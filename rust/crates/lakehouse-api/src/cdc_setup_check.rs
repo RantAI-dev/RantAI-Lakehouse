@@ -815,6 +815,77 @@ pub fn oracle_trace_checks(trace: &str) -> Vec<SetupCheck> {
     checks
 }
 
+// ── Failed captures, every driver (`SRC-51`) ───────────────────────────────
+
+/// Fragments of the failure traces `Debezium` and its drivers produce for a source that is not
+/// set up or cannot be reached (QA `LH-SRC-4-06` and `-19`, 2026-11-27, both traces seen on
+/// staging). Each is a fixed string, never a pattern built from the trace, and the trace itself is
+/// never shown (principle 4).
+///
+/// - `MySQL`: "User does not have the 'LOCK TABLES' privilege required to obtain a consistent
+///   snapshot by preventing concurrent writes to tables." and its `RELOAD` counterpart.
+/// - `MySQL`: "Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT
+///   privilege(s) for this operation" (and the `REPLICATION SLAVE` form).
+/// - `PostgreSQL`: "Creation of replication slot failed", and the server's "must be superuser or
+///   replication role to use replication slots".
+/// - Any driver: the JDBC and socket messages for a source that could not be reached.
+const TRACE_MYSQL_LOCK: &str = "'LOCK TABLES' privilege";
+const TRACE_MYSQL_RELOAD: &str = "RELOAD privilege";
+const TRACE_MYSQL_ACCESS_DENIED: &str = "Access denied";
+const TRACE_PG_SLOT_FAILED: &str = "Creation of replication slot failed";
+const TRACE_PG_REPLICATION_ROLE: &str = "must be superuser or replication role";
+const TRACE_UNREACHABLE: [&str; 4] = [
+    "Communications link failure",
+    "Connect timed out",
+    "Connection refused",
+    "UnknownHostException",
+];
+
+/// The setup checks a failed capture's `trace` explains, for every driver: `missing` for each
+/// fixed fragment above whose message it carries, plus the two Oracle ones
+/// ([`oracle_trace_checks`]). `user` is the dial's login, for the command of a check that names
+/// the account; `None` leaves a placeholder. Empty for a trace that matches nothing. Pure.
+#[must_use]
+pub fn trace_checks(trace: &str, user: Option<&str>) -> Vec<SetupCheck> {
+    let mut checks = oracle_trace_checks(trace);
+    let mysql_account = user.map_or_else(
+        || "<account>".to_owned(),
+        |u| format!("{}@'%'", mysql_string(u)),
+    );
+    if trace.contains(TRACE_MYSQL_LOCK) || trace.contains(TRACE_MYSQL_RELOAD) {
+        checks.push(mysql_snapshot_missing(&mysql_account));
+    }
+    if trace.contains(TRACE_MYSQL_ACCESS_DENIED)
+        && (trace.contains("REPLICATION SLAVE") || trace.contains("REPLICATION CLIENT"))
+    {
+        checks.push(mysql_grants(
+            &MysqlFacts {
+                grants: Some(Vec::new()),
+                ..MysqlFacts::default()
+            },
+            &mysql_account,
+        ));
+    }
+    if trace.contains(TRACE_PG_SLOT_FAILED) || trace.contains(TRACE_PG_REPLICATION_ROLE) {
+        checks.push(pg_replication(
+            &PgFacts {
+                replication: Some(vec![vec![Some("f".to_owned())]]),
+                ..PgFacts::default()
+            },
+            user.unwrap_or("<login>"),
+        ));
+    }
+    if TRACE_UNREACHABLE.iter().any(|f| trace.contains(f)) {
+        checks.push(SetupCheck {
+            setting: "source reachable".to_owned(),
+            status: SetupStatus::Missing,
+            message: "Kafka Connect could not reach the source database.".to_owned(),
+            command: None,
+        });
+    }
+    checks
+}
+
 const fn oracle_privilege_name(privilege: OraclePrivilege) -> &'static str {
     match privilege {
         OraclePrivilege::CreateSession => "CREATE SESSION",
@@ -1032,6 +1103,69 @@ mod tests {
             Some("GRANT RELOAD, LOCK TABLES ON *.* TO 'cdc'@'%';")
         );
         assert_eq!(check(None).status, SetupStatus::Unchecked);
+    }
+
+    /// `SRC-51`: the two traces seen on staging on 2026-11-27, and one that explains nothing.
+    #[test]
+    fn a_failed_capture_trace_is_matched_against_fixed_fragments_for_every_driver() {
+        let mysql = "org.apache.kafka.connect.errors.ConnectException: User does not have the \
+            'LOCK TABLES' privilege required to obtain a consistent snapshot by preventing \
+            concurrent writes to tables.";
+        let checks = trace_checks(mysql, Some("cdc"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "snapshot privileges");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("GRANT RELOAD, LOCK TABLES ON *.* TO 'cdc'@'%';")
+        );
+        assert!(!checks[0].message.contains("ConnectException"));
+
+        let pg = "io.debezium.DebeziumException: Creation of replication slot failed; when \
+            setting up a new slot, ERROR: permission denied to create replication slot";
+        let checks = trace_checks(pg, Some("cdc"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "replication role");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("ALTER ROLE \"cdc\" REPLICATION;")
+        );
+
+        assert!(trace_checks("java.lang.NullPointerException at Foo.bar", Some("cdc")).is_empty());
+    }
+
+    #[test]
+    fn a_trace_that_names_a_replication_privilege_denial_or_an_unreachable_source_is_explained() {
+        let denied = "Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT \
+            privilege(s) for this operation";
+        let checks = trace_checks(denied, None);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "replication privileges");
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO <account>;")
+        );
+        let down = trace_checks("Communications link failure The last packet sent", None);
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].setting, "source reachable");
+        assert_eq!(down[0].command, None);
+        assert_eq!(
+            down[0].message,
+            "Kafka Connect could not reach the source database."
+        );
+        // An access denial that is not about replication explains nothing.
+        assert!(trace_checks("Access denied for user 'x'@'y'", None).is_empty());
+    }
+
+    #[test]
+    fn the_oracle_fragments_still_apply_through_the_every_driver_matcher() {
+        let both = trace_checks(
+            "LOG_MODE=ARCHIVELOG and restart the connector Supplemental logging not properly \
+             configured",
+            None,
+        );
+        assert_eq!(both.len(), 2);
     }
 
     #[test]

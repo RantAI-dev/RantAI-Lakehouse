@@ -54,6 +54,7 @@ use lakehouse_store::connector_run::{
     RunTrigger,
 };
 use lakehouse_store::connectors::{self, ResumeOutcome};
+use lakehouse_store::ingest_spec::Dial;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -482,16 +483,18 @@ pub async fn change_capture(
         CaptureState::State(crate::kafka_connect::ConnectState::Running)
     );
     let lag = super::capture_lag::read_lag(&state, &id, running, OffsetDateTime::now_utc()).await?;
-    // S11-d: a failed Oracle connector says why, when its trace carries one of the two messages
-    // `Debezium` throws for a source that is not set up. The trace itself is never shown.
+    // S11-d, widened by `SRC-51` (QA `LH-SRC-4-06`, 2026-11-27) from Oracle to every driver: a
+    // failed connector says why, when its trace carries a message `Debezium` or the driver throws
+    // for a source that is not set up or not reachable. The trace itself is never shown.
     let failed = matches!(
         found,
         CaptureState::State(crate::kafka_connect::ConnectState::Failed)
     );
-    let setup_checks = if failed && oracle_connector(&state, &id).await {
+    let setup_checks = if failed {
+        let user = capture_user(&state, &id).await;
         let checks = crate::cdc_lifecycle::failure_trace(&state, &id)
             .await
-            .map(|trace| crate::cdc_setup_check::oracle_trace_checks(&trace))
+            .map(|trace| crate::cdc_setup_check::trace_checks(&trace, user.as_deref()))
             .unwrap_or_default();
         (!checks.is_empty()).then_some(checks)
     } else {
@@ -506,16 +509,16 @@ pub async fn change_capture(
     }))
 }
 
-/// Whether connector `id` is an Oracle change-capture connector; a store error is "no" (the
-/// checks are advice, and the state answer must not fail for them).
-async fn oracle_connector(state: &AppState, id: &str) -> bool {
-    let Ok(pool) = pool(state) else {
-        return false;
-    };
-    matches!(
-        connectors::get_connector_dial_info(pool, id).await,
-        Ok(Some(info)) if crate::cdc_oracle::is_oracle_cdc(&info)
-    )
+/// The login of connector `id`'s change-capture dial, for the command of a check that names the
+/// account. `None` when the dial cannot be read or has no such login (a `MongoDB` dial): the
+/// checks are advice, and the state answer must not fail for them.
+async fn capture_user(state: &AppState, id: &str) -> Option<String> {
+    let pool = pool(state).ok()?;
+    let info = connectors::get_connector_dial_info(pool, id)
+        .await
+        .ok()??;
+    let dial = Dial::parse(info.adapter.as_deref()?, &info.dial).ok()?;
+    dial.as_cdc().map(|cdc| cdc.user.clone())
 }
 
 // ── The orchestrator's reports ─────────────────────────────────────────────
