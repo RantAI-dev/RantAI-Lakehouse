@@ -2701,6 +2701,7 @@ async fn deprovision_postgres_connector(
     state: &AppState,
     id: &str,
     dial_info: &ConnectorDialInfo,
+    others: &[(String, connector_deprovision::CaptureNames)],
 ) -> Result<Option<Deprovisioned>, ApiError> {
     match dial_info.adapter.as_deref() {
         Some("cdc") => {
@@ -2772,9 +2773,16 @@ async fn deprovision_postgres_connector(
                 user: cdc.user.clone(),
                 database: cdc.database.clone(),
             };
-            deprovision_with_names(state, id, dial_info, &target, slot_name, publication_name)
-                .await
-                .map(Some)
+            deprovision_with_names(
+                state,
+                id,
+                dial_info,
+                &target,
+                (slot_name, publication_name),
+                others,
+            )
+            .await
+            .map(Some)
         }
         None if dial_info.kind.to_lowercase().contains("postgres") => {
             // A pre-WS3 row: its only record of the target is the legacy
@@ -2814,8 +2822,8 @@ async fn deprovision_postgres_connector(
                 id,
                 dial_info,
                 &target,
-                &format!("{slug}_slot"),
-                &format!("{slug}_pub"),
+                (&format!("{slug}_slot"), &format!("{slug}_pub")),
+                others,
             )
             .await
             .map(Some)
@@ -2850,9 +2858,35 @@ async fn deprovision_with_names(
     id: &str,
     dial_info: &ConnectorDialInfo,
     target: &PgHost,
-    slot_name: &str,
-    publication_name: &str,
+    (slot_name, publication_name): (&str, &str),
+    others: &[(String, connector_deprovision::CaptureNames)],
 ) -> Result<Deprovisioned, ApiError> {
+    // SRC-50 (QA LH-SRC-4, 2026-11-27): never drop a slot or publication that
+    // another registered connector on the same source still names.
+    let own = connector_deprovision::CaptureNames {
+        host: target.host.clone(),
+        port: target.port,
+        database: target.database.clone(),
+        slot: slot_name.to_owned(),
+        publication: publication_name.to_owned(),
+    };
+    let plan = connector_deprovision::plan_drops(&own, others);
+    if let Some(other) = &plan.slot_kept_for {
+        tracing::info!(connector_id = %id, slot = %slot_name, kept_for = %other,
+            "keeping a replication slot another connector still uses");
+    }
+    if let Some(other) = &plan.publication_kept_for {
+        tracing::info!(connector_id = %id, publication = %publication_name, kept_for = %other,
+            "keeping a publication another connector still uses");
+    }
+    if !plan.drop_slot && !plan.drop_publication {
+        // Nothing left to drop: the source is not dialled, so an unreachable
+        // source cannot block this delete either.
+        return Ok(Deprovisioned {
+            publication: connector_deprovision::DropOutcome::Kept,
+            slot: connector_deprovision::DropOutcome::Kept,
+        });
+    }
     // SEC-15: the clean-up dials the host a caller registered, so it gets the
     // same address check as a connection test, BEFORE the credential is
     // resolved, and dials the address the check approved. A refused target
@@ -2885,10 +2919,10 @@ async fn deprovision_with_names(
         password,
         database: target.database.clone(),
     };
-    connector_deprovision::drop_slot_and_publication(
+    connector_deprovision::drop_planned(
         &pg_target,
-        slot_name,
-        publication_name,
+        plan.drop_slot.then_some(slot_name),
+        plan.drop_publication.then_some(publication_name),
         state.config.connector_tls_ca(),
     )
     .await
@@ -2903,6 +2937,38 @@ async fn deprovision_with_names(
             &err,
         ))
     })
+}
+
+/// The slot and publication names every other registered `PostgreSQL`
+/// change-capture connector uses (`SRC-50`). A connector whose dial does not
+/// parse is skipped here: it cannot name anything this delete could break,
+/// and its own delete reports the data problem.
+async fn other_capture_names(
+    state: &AppState,
+    id: &str,
+) -> Result<Vec<(String, connector_deprovision::CaptureNames)>, ApiError> {
+    let all = connectors::list_ingestible_connectors(pool(state)?).await?;
+    Ok(all
+        .into_iter()
+        .filter(|c| c.id != id && c.adapter == "cdc")
+        .filter_map(|c| {
+            let dial = Dial::parse("cdc", &c.dial).ok()?;
+            let cdc = dial.as_cdc()?;
+            if cdc.driver != SqlDriver::Postgres {
+                return None;
+            }
+            Some((
+                c.id,
+                connector_deprovision::CaptureNames {
+                    host: cdc.host.clone(),
+                    port: cdc.port,
+                    database: cdc.database.clone(),
+                    slot: cdc.slot_name.clone()?,
+                    publication: cdc.publication_name.clone()?,
+                },
+            ))
+        })
+        .collect())
 }
 
 /// Render a [`DeprovisionError`] into text safe to put in a 409/500 body or
@@ -3056,7 +3122,8 @@ pub async fn delete(
         remove_connect_connector(&state, &id, query.force).await?;
     }
 
-    if let Err(err) = deprovision_postgres_connector(&state, &id, &dial_info).await {
+    let others = other_capture_names(&state, &id).await?;
+    if let Err(err) = deprovision_postgres_connector(&state, &id, &dial_info, &others).await {
         if query.force {
             let slug = connector_slug_for_id(&id).ok();
             tracing::error!(
@@ -5117,7 +5184,7 @@ mod tests {
                 "publicationName": "dial_supplied_pub",
             }),
         );
-        let err = deprovision_postgres_connector(&state, "conn-cdc-dial-wins", &info)
+        let err = deprovision_postgres_connector(&state, "conn-cdc-dial-wins", &info, &[])
             .await
             .expect_err("127.0.0.1:1 refuses every connection");
         let text = err.to_string();
@@ -5161,7 +5228,7 @@ mod tests {
                 "publicationName": "refused_pub",
             }),
         );
-        let err = deprovision_postgres_connector(&state, "conn-cdc-refused", &info)
+        let err = deprovision_postgres_connector(&state, "conn-cdc-refused", &info, &[])
             .await
             .expect_err("a loopback target must be refused");
         let ApiError::Conflict(text) = err else {
@@ -5198,9 +5265,10 @@ mod tests {
                 "user": "reader",
             }),
         );
-        let result = deprovision_postgres_connector(&state, "conn-sql-never-deprovisioned", &info)
-            .await
-            .expect("a sql-adapter connector must never even attempt a dial");
+        let result =
+            deprovision_postgres_connector(&state, "conn-sql-never-deprovisioned", &info, &[])
+                .await
+                .expect("a sql-adapter connector must never even attempt a dial");
         assert!(result.is_none());
     }
 
@@ -5214,7 +5282,7 @@ mod tests {
      {
         let state = state_with_stub_secret_resolver();
         let info = dial_info("PostgreSQL", None, serde_json::json!({}));
-        let err = deprovision_postgres_connector(&state, "conn-legacy-null-adapter", &info)
+        let err = deprovision_postgres_connector(&state, "conn-legacy-null-adapter", &info, &[])
             .await
             .expect_err("127.0.0.1:1 refuses every connection");
         let text = err.to_string();
@@ -5231,7 +5299,7 @@ mod tests {
     async fn deprovision_is_a_no_op_for_a_null_adapter_non_postgres_connector() {
         let state = state_with_stub_secret_resolver();
         let info = dial_info("Object storage", None, serde_json::json!({}));
-        let result = deprovision_postgres_connector(&state, "conn-s3-warehouse", &info)
+        let result = deprovision_postgres_connector(&state, "conn-s3-warehouse", &info, &[])
             .await
             .expect("a non-Postgres, null-adapter connector must never attempt a dial");
         assert!(result.is_none());
