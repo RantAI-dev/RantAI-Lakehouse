@@ -56,7 +56,8 @@ class MySqlSource(cdc_gate.Source):
     now = "NOW(6)"
     needs_schema_history = True
     expected_settings = (
-        "binary log", "binlog_format", "binlog_row_image", "replication privileges", "binlog retention",
+        "binary log", "binlog_format", "binlog_row_image", "replication privileges", "snapshot privileges",
+        "binlog retention",
     )
 
     def __init__(self) -> None:

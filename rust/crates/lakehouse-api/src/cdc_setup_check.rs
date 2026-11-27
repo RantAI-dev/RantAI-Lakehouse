@@ -258,7 +258,7 @@ fn mysql_string(value: &str) -> String {
 }
 
 /// The `MySQL` checks: the binary log, its format and row image, the login's
-/// replication privileges and the binlog retention.
+/// replication and snapshot privileges and the binlog retention.
 #[must_use]
 pub fn mysql_checks(facts: &MysqlFacts, user: &str) -> Vec<SetupCheck> {
     // Slice 4 review SHOULD-FIX 8: the account is the one the server says, not the dial's
@@ -288,6 +288,7 @@ pub fn mysql_checks(facts: &MysqlFacts, user: &str) -> Vec<SetupCheck> {
             "binlog_row_image must be FULL for change capture.",
         ),
         mysql_grants(facts, &account),
+        mysql_snapshot(facts, &account),
         mysql_retention(facts),
     ]
 }
@@ -324,9 +325,8 @@ fn mysql_setting(
     }
 }
 
-/// Whether the grants hold the two replication privileges on every database
-/// (`ON *.*`), directly or through `ALL PRIVILEGES`.
-fn has_replication_grants(grants: &[String]) -> bool {
+/// The privileges the grants hold on every database (`ON *.*`), upper-cased.
+fn global_privileges(grants: &[String]) -> Vec<String> {
     // Only the privilege list between `GRANT ` and ` ON *.*` counts (a role name or a
     // table name that contains a privilege's words must not).
     let mut held: Vec<String> = Vec::new();
@@ -342,6 +342,13 @@ fn has_replication_grants(grants: &[String]) -> bool {
             held.extend(privileges.split(',').map(|p| p.trim().to_owned()));
         }
     }
+    held
+}
+
+/// Whether the grants hold the two replication privileges on every database
+/// (`ON *.*`), directly or through `ALL PRIVILEGES`.
+fn has_replication_grants(grants: &[String]) -> bool {
+    let held = global_privileges(grants);
     held.iter().any(|p| p == "ALL PRIVILEGES")
         || (held.iter().any(|p| p == "REPLICATION SLAVE")
             && held.iter().any(|p| p == "REPLICATION CLIENT"))
@@ -360,6 +367,36 @@ fn mysql_grants(facts: &MysqlFacts, account: &str) -> SetupCheck {
             "The login needs REPLICATION SLAVE and REPLICATION CLIENT.",
             format!("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO {account};"),
         ),
+    }
+}
+
+/// Whether the grants let `Debezium` take its initial snapshot (`SRC-51`): the default
+/// snapshot takes a global read lock, which needs `RELOAD`, and falls back to table locks,
+/// which need `LOCK TABLES`; either one, or `ALL PRIVILEGES`, is enough.
+fn has_snapshot_grants(grants: &[String]) -> bool {
+    global_privileges(grants)
+        .iter()
+        .any(|p| matches!(p.as_str(), "ALL PRIVILEGES" | "RELOAD" | "LOCK TABLES"))
+}
+
+const SNAPSHOT_SETTING: &str = "snapshot privileges";
+
+fn mysql_snapshot_missing(account: &str) -> SetupCheck {
+    missing(
+        SNAPSHOT_SETTING,
+        "The login needs RELOAD or LOCK TABLES to take a consistent snapshot of the tables.",
+        format!("GRANT RELOAD, LOCK TABLES ON *.* TO {account};"),
+    )
+}
+
+fn mysql_snapshot(facts: &MysqlFacts, account: &str) -> SetupCheck {
+    match facts.grants.as_deref() {
+        None => unchecked(SNAPSHOT_SETTING, UNREAD),
+        Some(grants) if has_snapshot_grants(grants) => ok(
+            SNAPSHOT_SETTING,
+            "The login holds a privilege that lets the snapshot lock the tables.",
+        ),
+        Some(_) => mysql_snapshot_missing(account),
     }
 }
 
@@ -921,7 +958,7 @@ mod tests {
             binlog_format: Some("ROW".to_owned()),
             binlog_row_image: Some("FULL".to_owned()),
             grants: Some(vec![
-                "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc`@`%`".to_owned(),
+                "GRANT RELOAD, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc`@`%`".to_owned(),
                 "GRANT SELECT ON `app`.* TO `cdc`@`%`".to_owned(),
             ]),
             expire_seconds: Some("2592000".to_owned()),
@@ -933,7 +970,7 @@ mod tests {
     #[test]
     fn a_ready_mysql_source_passes_every_check() {
         let checks = mysql_checks(&mysql_ready(), "cdc");
-        assert_eq!(checks.len(), 5);
+        assert_eq!(checks.len(), 6);
         assert!(statuses(&checks).iter().all(|s| *s == SetupStatus::Ok));
     }
 
@@ -966,6 +1003,35 @@ mod tests {
             Some("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'cdc'@'%';")
         );
         assert_eq!(checks[0].status, SetupStatus::Ok);
+    }
+
+    /// `SRC-51` (QA `LH-SRC-4-06`, 2026-11-27): a login with the two replication privileges
+    /// but neither `RELOAD` nor `LOCK TABLES` passed every check and then failed in `Debezium`.
+    #[test]
+    fn the_snapshot_privileges_check_needs_all_privileges_reload_or_lock_tables() {
+        let check = |grants: Option<&[&str]>| {
+            let facts = MysqlFacts {
+                grants: grants.map(|g| g.iter().map(|s| (*s).to_owned()).collect()),
+                ..mysql_ready()
+            };
+            mysql_snapshot(&facts, "'cdc'@'%'")
+        };
+        let all = check(Some(&["GRANT ALL PRIVILEGES ON *.* TO `u`@`%`"]));
+        assert_eq!(all.status, SetupStatus::Ok);
+        let reload = check(Some(&["GRANT SELECT, RELOAD ON *.* TO `u`@`%`"]));
+        assert_eq!(reload.status, SetupStatus::Ok);
+        let lock = check(Some(&["GRANT LOCK TABLES ON *.* TO `u`@`%`"]));
+        assert_eq!(lock.status, SetupStatus::Ok);
+        let neither = check(Some(&[
+            "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `u`@`%`",
+            "GRANT LOCK TABLES ON `app`.* TO `u`@`%`",
+        ]));
+        assert_eq!(neither.status, SetupStatus::Missing);
+        assert_eq!(
+            neither.command.as_deref(),
+            Some("GRANT RELOAD, LOCK TABLES ON *.* TO 'cdc'@'%';")
+        );
+        assert_eq!(check(None).status, SetupStatus::Unchecked);
     }
 
     #[test]
