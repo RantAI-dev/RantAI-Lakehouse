@@ -49,6 +49,12 @@ const NOT_A_FILTER: &str = "A mode can only be set for a filter the dashboard ha
 /// both decide the approval and run it as its approver.
 const NO_OTHER_APPROVER: &str = "Only another manager of this dashboard can approve this, and it has none; make the change yourself in Share > Embed.";
 
+/// `AI-11` follow-up, PR 0: the sentence an approved replay answers with
+/// when the approver does not manage the board — the card already says the
+/// action ran and failed, so the reason is a sentence, never the guard's
+/// `permission_denied: …` code.
+const APPROVAL_COULD_NOT_RUN: &str = "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request.";
+
 /// The dashboards the stand-in holds: `(id, embed_enabled)`.
 const BOARDS: [(&str, &str); 2] = [("b1", "0"), ("b2", "1")];
 
@@ -654,7 +660,7 @@ async fn an_approved_enable_embed_turns_it_on_and_adds_the_site_to_the_earlier_o
 }
 
 #[tokio::test]
-async fn an_approver_without_manage_is_recorded_and_the_enable_does_not_run() {
+async fn an_approver_without_manage_is_recorded_with_the_sentence_and_the_enable_does_not_run() {
     let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
     let (user, cookie) = manager(&app).await;
     // The approval exists because another manager could run it (`AI-11`
@@ -679,9 +685,14 @@ async fn an_approver_without_manage_is_recorded_and_the_enable_does_not_run() {
     let (status, decided) = decide(&app, &outsider_cookie, approval_id).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     // The embed settings are managed as somebody with a dashboard level: an
-    // approver who holds none is refused by the guard's own sentence.
-    let error = decided["result"]["error"].as_str().unwrap_or_default();
-    assert!(error.contains("manage on this dashboard"), "{decided}");
+    // approver who holds none is refused at replay, and the card carries the
+    // sentence, never the guard's `permission_denied: …` code (`AI-11`
+    // follow-up, PR 0).
+    assert_eq!(
+        decided["result"]["error"],
+        json!(APPROVAL_COULD_NOT_RUN),
+        "{decided}"
+    );
     let run = lakehouse_store::agents::get_run(&app.pool, run_id)
         .await
         .unwrap()
@@ -702,6 +713,50 @@ async fn an_approver_without_manage_is_recorded_and_the_enable_does_not_run() {
         "{snippet}"
     );
     assert_eq!(snippet["result"]["embedding"], json!(false), "{snippet}");
+}
+
+#[tokio::test]
+async fn an_approver_without_manage_gets_the_sentence_and_no_mode_is_set() {
+    let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
+    let (user, cookie) = manager(&app).await;
+    // The approver exists before the ask, so the request is creatable
+    // (`AI-11`).
+    let _other_manager = approver(&app, &["b1"], &[user]).await;
+    let asked = call(
+        &app,
+        &cookie,
+        "set_embed_filter_modes",
+        json!({ "board": "b1", "modes": { "region": "locked" } }),
+        "build",
+    )
+    .await;
+    assert_eq!(asked["result"]["needs_approval"], json!(true), "{asked}");
+    let approval_id = asked["result"]["approval_id"].as_str().unwrap();
+
+    // `agent:approve` and `dashboard:read` but no rule on b1: it sees the
+    // dashboard and does not manage it.
+    let outsider =
+        create_principal_with_permissions(&app.pool, "agent:approve,dashboard:read").await;
+    let outsider_cookie = session_cookie_for_user(&app.pool, outsider).await;
+    let (status, decided) = decide(&app, &outsider_cookie, approval_id).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(
+        decided["result"]["error"],
+        json!(APPROVAL_COULD_NOT_RUN),
+        "{decided}"
+    );
+    // Nothing was written: the snippet lists no locked filter for `region`.
+    let snippet = call(
+        &app,
+        &cookie,
+        "get_embed_snippet",
+        json!({ "board": "b1" }),
+        "build",
+    )
+    .await;
+    let locked = snippet["result"]["lockedFilters"].as_array().unwrap();
+    assert!(locked.is_empty(), "{snippet}");
+    assert_no_secret(&decided["result"]);
 }
 
 // ── set_embed_filter_modes ─────────────────────────────────────────────

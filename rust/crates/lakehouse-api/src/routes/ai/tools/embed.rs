@@ -73,7 +73,7 @@ async fn enable_embed(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, true).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -128,7 +128,7 @@ async fn set_embed_filter_modes(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, true).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -174,7 +174,7 @@ async fn withdraw_embed_tokens(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, false).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -216,7 +216,7 @@ async fn get_embed_snippet(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, false).await {
         Ok(board) => board,
         Err(error) => return error,
     };

@@ -48,6 +48,12 @@ const DAYS_REFUSED: &str = "The link can be made for 1 to 30 days.";
 /// both decide the approval and run it as its approver.
 const NO_OTHER_APPROVER: &str = "Only another manager of this dashboard can approve this, and it has none; make the link yourself in Share.";
 
+/// `AI-11` follow-up, PR 0: the sentence an approved replay answers with
+/// when the approver does not manage the board — the card already says the
+/// action ran and failed, so the reason is a sentence, never the guard's
+/// `permission_denied: …` code.
+const APPROVAL_COULD_NOT_RUN: &str = "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request.";
+
 /// The dashboards the stand-in holds: `(id, embed_enabled)`; the personal
 /// board `b_own` gets its owner per test.
 const BOARDS: [&str; 3] = ["b1", "b2", "b_own"];
@@ -647,6 +653,43 @@ async fn an_approved_link_whose_replay_is_refused_returns_the_routes_sentence() 
     let (_status, decided) = decide(&app, &approver_cookie, &approval_id).await;
     assert_eq!(decided["executed"], json!(true), "{decided}");
     assert_eq!(decided["result"]["error"], json!(SWITCHED_OFF), "{decided}");
+    assert!(!live_link_exists(&app, "b1").await);
+}
+
+#[tokio::test]
+async fn an_approved_link_replayed_as_a_non_manager_says_the_sentence_and_makes_no_link() {
+    // `AI-11` follow-up, PR 0: the approved call runs as the approver. An
+    // approver without manage on `b1` is refused by the board guard at
+    // replay, and the result carries the sentence, never the guard's code.
+    let (app, _ch) = app("0").await;
+    let (user, cookie) = manager(&app, &["b1"]).await;
+    // Another manager exists, so the request is creatable (`AI-11`).
+    let _other_manager = approver(&app, &["b1"], &[user]).await;
+    let asked = call(
+        &app,
+        &cookie,
+        "create_public_link",
+        json!({ "board": "b1" }),
+        "build",
+    )
+    .await;
+    let approval_id = asked["result"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no approval: {asked}"))
+        .to_owned();
+
+    // `agent:approve` and `dashboard:read` but no rule on b1: it sees the
+    // dashboard and does not manage it.
+    let outsider =
+        create_principal_with_permissions(&app.pool, "agent:approve,dashboard:read").await;
+    let outsider_cookie = session_cookie_for_user(&app.pool, outsider).await;
+    let (status, decided) = decide(&app, &outsider_cookie, &approval_id).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(
+        decided["result"]["error"],
+        json!(APPROVAL_COULD_NOT_RUN),
+        "{decided}"
+    );
     assert!(!live_link_exists(&app, "b1").await);
 }
 
