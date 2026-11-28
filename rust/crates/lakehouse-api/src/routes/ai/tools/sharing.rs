@@ -81,16 +81,22 @@ pub(super) async fn run(
 /// guard the embed tools run (`super::managed_embed_board`, which calls
 /// `public_links::managed_board`); its sentence names "the embed tools", so
 /// this module carries its own copy of the guard with words that name these
-/// tools — the underlying route guard is shared, not duplicated.
+/// tools — the underlying route guard is shared, not duplicated. `replay`
+/// is set only for `create_public_link`: the approver, not the requester, is
+/// the caller then, and a manage refusal is answered with the sentence a
+/// person can act on instead of the guard's code
+/// (`super::api_error_reply_on_replay`). The pre-approval check and the other
+/// two sharing tools keep the guard's own sentence.
 ///
 /// # Errors
 ///
 /// The tool-result JSON the model sees: the no-caller sentence, or the
-/// route guard's refusal as `api_error_reply` maps it.
+/// route guard's refusal as `api_error_reply` (or its replay shape) maps it.
 async fn sharing_board(
     state: &AppState,
     principal: Option<&Principal>,
     args: &Map<String, Value>,
+    replay: bool,
 ) -> Result<lakehouse_bi::store::Board, Value> {
     let Some(principal) = principal else {
         return Err(json!({
@@ -98,9 +104,12 @@ async fn sharing_board(
         }));
     };
     let board = super::arg_str(args, "board");
-    super::api_error_reply(
-        crate::routes::public_links::managed_board(state, principal, Some(&board)).await,
-    )
+    let result = crate::routes::public_links::managed_board(state, principal, Some(&board)).await;
+    if replay {
+        super::api_error_reply_on_replay(result)
+    } else {
+        super::api_error_reply(result)
+    }
 }
 
 /// `days` as the tool reads it: absent means the default; a value outside
@@ -149,7 +158,7 @@ pub(super) async fn check_before_create(
     args: &Map<String, Value>,
 ) -> Result<(), Value> {
     requested_days(args)?;
-    let board = sharing_board(state, principal, args).await?;
+    let board = sharing_board(state, principal, args, false).await?;
     if board.owner_id.is_some() {
         return Err(json!({ "error": lakehouse_bi::store::PERSONAL_NOT_SHAREABLE }));
     }
@@ -187,7 +196,7 @@ async fn create_public_link(
         Ok(days) => days,
         Err(error) => return error,
     };
-    let board = match sharing_board(state, Some(principal), args).await {
+    let board = match sharing_board(state, Some(principal), args, true).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -237,7 +246,7 @@ async fn revoke_public_link(
     let Some(principal) = principal else {
         return json!({ "error": "revoke_public_link changes a dashboard as the signed-in person, and there is none." });
     };
-    let board = match sharing_board(state, Some(principal), args).await {
+    let board = match sharing_board(state, Some(principal), args, false).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -279,7 +288,7 @@ async fn list_dashboard_access(
     let Some(principal) = principal else {
         return json!({ "error": "list_dashboard_access reads a dashboard as the signed-in person, and there is none." });
     };
-    let board = match sharing_board(state, Some(principal), args).await {
+    let board = match sharing_board(state, Some(principal), args, false).await {
         Ok(board) => board,
         Err(error) => return error,
     };
