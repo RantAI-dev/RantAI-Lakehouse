@@ -2343,6 +2343,82 @@ fn no_route_runs_model_written_sql_outside_the_assistant_tool_gate() {
     }
 }
 
+/// Every `(method, pattern)` the route sources register, deduped and sorted.
+///
+/// This walks every `.rs` file under `src/routes/` rather than reading one
+/// file: registrations move into per-feature modules in a later step, and a
+/// single-file `include_str!` would silently stop seeing them after that move.
+fn registered_routes() -> Vec<(String, String)> {
+    // The extractor is applied to one source file at a time; its mechanics are
+    // unchanged from the single-file version this replaced.
+    fn parse_source(src: &str, registered: &mut Vec<(String, String)>) {
+        // Strip comment lines first. The route sources' own doc comments (in
+        // particular `routes/mod.rs`) contain a worked example of a
+        // deliberately-unclassified route (`/api/__throwaway`), which a naive
+        // scan reports as a real registration.
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find(".route(") {
+            rest = &rest[at + ".route(".len()..];
+            // The pattern is the first string literal in the call.
+            let Some(open) = rest.find('"') else { break };
+            let Some(close) = rest[open + 1..].find('"') else {
+                break;
+            };
+            let pattern = &rest[open + 1..open + 1 + close];
+            // Only the routes this file cares about: the `/api/*` surface and
+            // the two health routes (`/health` and, since REL-2 decision D7,
+            // `/health/ready` — the readiness probe is public too, so it must
+            // be classified like every other route).
+            if !pattern.starts_with("/api/") && pattern != "/health" && pattern != "/health/ready" {
+                continue;
+            }
+            // Method handlers appear between the pattern and the closing paren
+            // of this `.route(` call; a following `.route(` bounds the search.
+            let tail = &rest[open + 1 + close..];
+            let bound = tail.find(".route(").unwrap_or(tail.len());
+            let handlers = &tail[..bound];
+            for (needle, method) in [
+                ("get(", "GET"),
+                ("post(", "POST"),
+                ("put(", "PUT"),
+                ("patch(", "PATCH"),
+                ("delete(", "DELETE"),
+            ] {
+                if handlers.contains(needle) {
+                    registered.push((method.to_owned(), pattern.to_owned()));
+                }
+            }
+        }
+    }
+
+    fn visit(dir: &std::path::Path, registered: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("read src/routes directory") {
+            let path = entry.expect("read src/routes entry").path();
+            if path.is_dir() {
+                visit(&path, registered);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let src = std::fs::read_to_string(&path).expect("read route source");
+                parse_source(&src, registered);
+            }
+        }
+    }
+
+    let routes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
+    let mut registered = Vec::new();
+    visit(&routes_dir, &mut registered);
+    // One static `.route(` call can be reached through more than one source
+    // file, so dedupe before the list is pinned as a fixture.
+    registered.sort();
+    registered.dedup();
+    registered
+}
+
 /// Every route the router actually registers must have a `POLICY_TABLE`
 /// entry — the direction the two loops above do NOT cover.
 ///
@@ -2353,62 +2429,18 @@ fn no_route_runs_model_written_sql_outside_the_assistant_tool_gate() {
 /// test suite — `DELETE /api/connectors/{id}` shipped exactly that way, 500ing
 /// on every call.
 ///
-/// `axum::Router` exposes no way to enumerate its routes, so this reads
-/// `routes/mod.rs` at compile time via `include_str!` and extracts the
-/// `.route("<pattern>", get(..).post(..).delete(..))` registrations. Parsing
-/// source is unlovely, but the alternative is a hand-maintained list that
-/// drifts in exactly the same way the bug it is catching did.
+/// `axum::Router` exposes no way to enumerate its routes, so this parses the
+/// `.route("<pattern>", get(..).post(..).delete(..))` registrations out of the
+/// route sources via [`registered_routes`]. Parsing source is unlovely, but the
+/// alternative is a hand-maintained list that drifts in exactly the same way
+/// the bug it is catching did.
 #[test]
 fn every_registered_route_has_a_policy_entry() {
-    const ROUTES_SRC: &str = include_str!("../src/routes/mod.rs");
-
-    // Strip comment lines first. `routes/mod.rs`'s own doc comments contain a
-    // worked example of a deliberately-unclassified route
-    // (`/api/__throwaway`), which a naive scan reports as a real registration.
-    let code: String = ROUTES_SRC
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let mut registered: Vec<(String, String)> = Vec::new();
-    let mut rest = code.as_str();
-    while let Some(at) = rest.find(".route(") {
-        rest = &rest[at + ".route(".len()..];
-        // The pattern is the first string literal in the call.
-        let Some(open) = rest.find('"') else { break };
-        let Some(close) = rest[open + 1..].find('"') else {
-            break;
-        };
-        let pattern = &rest[open + 1..open + 1 + close];
-        // Only the routes this file cares about: the `/api/*` surface and
-        // the two health routes (`/health` and, since REL-2 decision D7,
-        // `/health/ready` — the readiness probe is public too, so it must
-        // be classified like every other route).
-        if !pattern.starts_with("/api/") && pattern != "/health" && pattern != "/health/ready" {
-            continue;
-        }
-        // Method handlers appear between the pattern and the closing paren of
-        // this `.route(` call; a following `.route(` bounds the search.
-        let tail = &rest[open + 1 + close..];
-        let bound = tail.find(".route(").unwrap_or(tail.len());
-        let handlers = &tail[..bound];
-        for (needle, method) in [
-            ("get(", "GET"),
-            ("post(", "POST"),
-            ("put(", "PUT"),
-            ("patch(", "PATCH"),
-            ("delete(", "DELETE"),
-        ] {
-            if handlers.contains(needle) {
-                registered.push((method.to_owned(), pattern.to_owned()));
-            }
-        }
-    }
+    let registered = registered_routes();
 
     assert!(
         registered.len() > 50,
-        "parsed only {} routes from routes/mod.rs — the extractor is probably \
+        "parsed only {} routes from src/routes/ — the extractor is probably \
          broken rather than the router being tiny",
         registered.len()
     );
@@ -2422,6 +2454,49 @@ fn every_registered_route_has_a_policy_entry() {
         missing.is_empty(),
         "these routes are registered but absent from POLICY_TABLE, so auth_gate \
          will 500 on every call to them: {missing:?}"
+    );
+}
+
+/// Pin the whole route/policy surface byte-for-byte so the by-feature split
+/// that follows cannot change a route or a policy unnoticed: code may move
+/// between files, but this fixture must not change by even one byte.
+#[test]
+fn route_policy_snapshot_matches_fixture() {
+    let mut policy_lines: Vec<String> = POLICY_TABLE
+        .iter()
+        .map(|(m, p, pol)| format!("{m} {p} {pol:?}"))
+        .collect();
+    policy_lines.sort();
+
+    let mut route_lines: Vec<String> = registered_routes()
+        .into_iter()
+        .map(|(m, p)| format!("{m} {p}"))
+        .collect();
+    route_lines.sort();
+    route_lines.dedup();
+
+    let actual = format!(
+        "# policy\n{}\n# routes\n{}\n",
+        policy_lines.join("\n"),
+        route_lines.join("\n")
+    );
+
+    let fixture_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/route_policy_snapshot.txt"
+    );
+    // Regeneration is opt-in so an accidental diff fails loudly instead of
+    // quietly rewriting the pin.
+    if std::env::var_os("UPDATE_ROUTE_POLICY_SNAPSHOT").is_some() {
+        std::fs::write(fixture_path, &actual).expect("write snapshot fixture");
+        return;
+    }
+    let expected = std::fs::read_to_string(fixture_path).expect("read snapshot fixture");
+    assert_eq!(
+        actual, expected,
+        "the route/policy surface changed; if that is intentional, set \
+         UPDATE_ROUTE_POLICY_SNAPSHOT=1 on purpose, commit the fixture diff, \
+         and say why"
     );
 }
 
