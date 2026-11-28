@@ -9479,7 +9479,7 @@ use axum::Router;
 /// ambiguous.
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn routes() -> Router<AppState> {
     // Access, grant, restore and drop doors share the catalog {id} namespace; one router keeps them from shadowing each other.

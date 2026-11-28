@@ -315,7 +315,7 @@ use axum::Router;
 /// reads it as `/api/pipelines/{id}`.
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn routes() -> Router<AppState> {
     // Preview and step-sql are static authoring doors; keeping them together keeps either from being read as a stored-pipeline id.

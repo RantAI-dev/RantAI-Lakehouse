@@ -13032,7 +13032,7 @@ use axum::Router;
 /// straight back in, with no separate middleware/state of its own.
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn routes() -> Router<AppState> {
     // The whole pipeline surface is one block; static doors are merged ahead of {id} doors so matchit never confuses them.
@@ -13188,7 +13188,7 @@ pub(crate) fn routes() -> Router<AppState> {
 /// [`authored_pipelines_router`] next to `compile`/`lag-check`.
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn chain_read_routes() -> Router<AppState> {
     // The page-facing chain read merges beside runs, not with the orchestrator-only chain write.

@@ -4765,7 +4765,7 @@ use axum::middleware::from_fn_with_state;
 /// included (it is added after the layer).
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn routes(state: &AppState) -> Router<AppState> {
     // The per-upload doors sit behind one tenant layer; the static paths beside them name no upload.

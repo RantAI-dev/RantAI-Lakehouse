@@ -6882,7 +6882,7 @@ use axum::Router;
 /// its own.
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn pipeline_compile_router() -> Router<AppState> {
     // A single orchestrator-only door, kept beside its authored-pipeline siblings instead of in the person-facing pipeline router.
@@ -6901,7 +6901,7 @@ pub(crate) fn pipeline_compile_router() -> Router<AppState> {
 /// thing a reader sees first.
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn routes() -> Router<AppState> {
     // The orchestrator-only doors stay in one router so they are mounted before the generic pipeline {id} routes at the merge site.
@@ -6934,7 +6934,7 @@ pub(crate) fn routes() -> Router<AppState> {
 /// route's "absent means unchanged" body cannot express.
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn target_lag_routes() -> Router<AppState> {
     // The two lag doors are one feature: the runnable one is orchestrator-only, the {id} one is a person's setting.

@@ -1618,7 +1618,7 @@ use axum::Router;
 /// same `clippy::too_many_lines` reason as [`pipelines_router`].
 #[allow(
     clippy::items_after_test_module,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn routes() -> Router<AppState> {
     // The alert doors are one block under /api/overview, merged next to the overview read.

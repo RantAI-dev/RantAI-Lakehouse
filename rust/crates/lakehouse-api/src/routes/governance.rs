@@ -4534,7 +4534,7 @@ use axum::Router;
 #[allow(
     clippy::items_after_test_module,
     clippy::too_many_lines,
-    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail; its flat route list is kept in one place"
+    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
 )]
 pub(crate) fn routes() -> Router<AppState> {
     // Every static governance door must be registered before the /api/governance/{kind} catch-all, so none is swallowed by it.

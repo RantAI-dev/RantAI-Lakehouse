@@ -383,6 +383,12 @@ fn chat_timeout_from(raw: Option<&str>) -> Duration {
 /// routing note; this one-liner exists only to satisfy `missing_docs` now
 /// that the `lakehouse-api` library target (`src/lib.rs`) makes `routes` a
 /// `pub mod`, and this the crate's one public router constructor.
+// OPS-31 deviation, recorded for the planner: the flat groups still in this
+// function - usage, alerts, gold, ops, query, dashboards and the other inline
+// feature groups - stay here because they are position-sensitive or were
+// deliberately deferred, so the split stays mechanical and short under the
+// OPS-31 file freeze. The byte-level route-policy snapshot fixture still
+// guards every registration in this function.
 #[allow(
     clippy::too_many_lines,
     reason = "a flat list of `.route(...)` registrations; splitting further \
