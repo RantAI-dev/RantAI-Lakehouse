@@ -163,10 +163,12 @@ fn size(text: &str) -> (usize, usize) {
 /// model receives them. Each has a ceiling below.
 ///
 /// The owner approved these ceilings (owner, 2026-11-22, via the Auditor).
-/// They sit at or above the totals [`measure`] reports on purpose: the headroom is
-/// reserved for a following change, so no one lowers a ceiling to the
-/// measured total. The admin Build ceiling is above the owner's earlier
-/// target of 68,000, which the sweep did not reach.
+/// Each ceiling equals the total [`measure`] reported for the change that last
+/// moved it (the entries below), so a total above its ceiling means the prompt
+/// grew since then. A change that grows a total raises its ceiling to the new
+/// measured total, and only within the growth the plan allows. The admin Build
+/// ceiling is above the owner's earlier target of 68,000, which the sweep did
+/// not reach.
 ///
 /// `OPS-36` scoped the data-map cache to each `AppState`, so a total is the
 /// same when this file runs alone and when the whole suite runs (`AI-32`).
@@ -174,9 +176,16 @@ fn size(text: &str) -> (usize, usize) {
 /// Raised for `AI-11`'s three sharing tools (owner, 2026-11-26, via the
 /// Auditor): the schemas and the prompt's sharing rule moved the measured
 /// totals to 78,143 / 20,214 / 31,627, deltas +1,736 / +490 / +1,928.
-const ADMIN_BUILD_CEILING: usize = 78_143;
-const ADMIN_ASK_CEILING: usize = 20_214;
-const VIEWER_BUILD_CEILING: usize = 31_627;
+///
+/// Raised for `AI-16`: the optional `query` of
+/// `list_datasets` and the sensitive-columns rule of the Build prompt moved
+/// the measured totals to 78,834 / 20,537 / 31,800. The deltas against the
+/// ceilings above, which are this branch's baseline totals, are +691 / +323 /
+/// +173 characters. Each is within the 1,500 characters the owner allows, so
+/// each ceiling rises to its measured total and no more.
+const ADMIN_BUILD_CEILING: usize = 78_834;
+const ADMIN_ASK_CEILING: usize = 20_537;
+const VIEWER_BUILD_CEILING: usize = 31_800;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

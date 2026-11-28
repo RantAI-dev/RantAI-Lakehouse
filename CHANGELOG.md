@@ -11,6 +11,7 @@ once a first release is tagged.
 
 ### Added
 
+- The assistant finds a table by its confirmed meanings, synonyms and your own terms, not only its title, and suggests sensitive columns for masking through a draft that a person reviews before it takes effect (backlog `AI-16`). The lookup is a plain word match, not semantic search.
 - Iceberg sync per table, with its own cadence (backlog `DATA-66`; feature page `docs/core/features/iceberg-sync-per-table.md`; migration `0162`). A Silver or Gold table switched on for open-format publishing now chooses how closely the copy follows ClickHouse: **On every update** (right after its own pipeline writes, and within 15 seconds of a change made outside a pipeline), **On a schedule** (hourly at a chosen minute, or daily at a chosen time in a time zone, with the next sync time on the card), or **Manual only** (only "Publish now"). Each table syncs in its own run, so one table no longer waits behind all the others, and a second sync of the same table queues instead of being dropped. A failed sync never fails or undoes the ClickHouse write: the card says "Last publish failed", and an "On every update" table retries every five minutes. The nightly 04:00 run now exports only `GOLD_EXPORT_MARTS` entries that are not switched on in the console, so a table with no console setting behaves exactly as before.
 
 ### Fixed
