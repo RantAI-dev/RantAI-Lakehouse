@@ -175,3 +175,19 @@ pub async fn record_chain_step(
     let recorded = lakehouse_store::pipeline_chain::record_chain_step(pool, &step).await?;
     Ok(ApiJson(json!({ "recorded": recorded })))
 }
+
+use axum::Router;
+
+/// `BLD-14` D8: the chain sensor's one write per (re-upload, pipeline).
+/// Orchestrator-only like `lag-check`, hence under `/runnable/`.
+#[allow(
+    clippy::items_after_test_module,
+    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+)]
+pub(crate) fn routes() -> Router<AppState> {
+    // The chain-step write is orchestrator-only; it stays out of the person-facing pipeline router it is merged into.
+    Router::new().route(
+        "/api/pipelines/runnable/{id}/chain-step",
+        axum::routing::post(self::record_chain_step),
+    )
+}

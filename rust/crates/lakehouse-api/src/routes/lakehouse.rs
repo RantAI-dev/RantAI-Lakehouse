@@ -2474,3 +2474,45 @@ mod tests {
         }
     }
 }
+
+use axum::Router;
+
+/// The `/api/lakehouse/*` sub-router (WS2 §4), split out for the same
+/// `clippy::too_many_lines` reason as [`pipelines_router`].
+#[allow(
+    clippy::items_after_test_module,
+    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+)]
+pub(crate) fn routes() -> Router<AppState> {
+    // Lakehouse reads are one block, merged before the Iceberg door so its catch-all stays unambiguous.
+    Router::new()
+        .route(
+            "/api/lakehouse/warehouses",
+            axum::routing::get(self::warehouses),
+        )
+        .route(
+            "/api/lakehouse/namespaces",
+            axum::routing::get(self::namespaces),
+        )
+        .route("/api/lakehouse/tables", axum::routing::get(self::tables))
+        .route(
+            "/api/lakehouse/tables/{ns}/{table}",
+            axum::routing::get(self::table_detail),
+        )
+        .route(
+            "/api/lakehouse/tables/{ns}/{table}/maintenance",
+            axum::routing::get(self::maintenance).post(self::set_maintenance_policy),
+        )
+        .route(
+            "/api/lakehouse/maintenance-policies",
+            axum::routing::get(self::list_maintenance_policies),
+        )
+        .route(
+            "/api/lakehouse/capacity",
+            axum::routing::get(self::capacity),
+        )
+        .route(
+            "/api/lakehouse/compaction-status",
+            axum::routing::get(self::compaction_status),
+        )
+}

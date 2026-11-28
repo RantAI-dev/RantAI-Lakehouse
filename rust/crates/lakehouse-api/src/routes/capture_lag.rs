@@ -599,7 +599,7 @@ mod tests {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let app = crate::routes::connectors_router(&h.state)
+        let app = crate::routes::connectors::routes(&h.state)
             .layer(Extension(principal.clone()))
             .with_state(h.state.clone());
         let mut request = Request::builder().method(verb).uri(uri);
@@ -932,4 +932,35 @@ mod tests {
         assert_eq!(answer["lag"]["tables"][0]["status"], "paused");
         assert!(answer["lag"]["tables"][0].get("seconds").is_none());
     }
+}
+
+use axum::Router;
+use axum::middleware::from_fn_with_state;
+
+/// The change-capture lag routes (`SRC-4` slice 4), merged into
+/// [`connectors_router`] and split from it for `clippy::too_many_lines`. The orchestrator's
+/// observations sit outside the tenant gate (a service identity belongs to no
+/// tenant; the handler checks `schema_changes::require_orchestrator`); a
+/// person's lag limit sits behind it.
+#[allow(
+    clippy::items_after_test_module,
+    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+)]
+pub(crate) fn routes(state: &AppState) -> Router<AppState> {
+    // The orchestrator's observation sits outside the tenant gate; the person's lag limit sits inside it.
+    let gated = Router::new()
+        .route(
+            "/api/connectors/{id}/lag-limit",
+            axum::routing::put(self::set_limit),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            crate::routes::connectors::require_connector_in_tenants,
+        ));
+    Router::new()
+        .route(
+            "/api/connectors/{id}/capture/observations",
+            axum::routing::post(self::observe),
+        )
+        .merge(gated)
 }

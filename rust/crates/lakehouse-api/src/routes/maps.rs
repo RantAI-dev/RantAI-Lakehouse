@@ -627,3 +627,30 @@ pub async fn delete(
     remove_region_lookup(&state, &id).await;
     Ok((StatusCode::OK, ApiJson(json!({ "ok": true }))))
 }
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+
+/// The `/api/maps/*` sub-router (`BI-16` part C2b): `POST /api/maps` alone
+/// takes the larger body ([`self::MAX_REQUEST_BODY_BYTES`]), as
+/// `POST /api/uploads` does; the layer on that one method router keeps the
+/// raised limit off every other route.
+#[allow(
+    clippy::items_after_test_module,
+    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+)]
+pub(crate) fn routes() -> Router<AppState> {
+    // POST /api/maps alone raises the body limit; the layer on that method keeps it off the other doors.
+    Router::new()
+        .route(
+            "/api/maps",
+            axum::routing::post(self::create)
+                .layer(DefaultBodyLimit::max(self::MAX_REQUEST_BODY_BYTES))
+                .get(self::list),
+        )
+        .route(
+            "/api/maps/{id}",
+            axum::routing::patch(self::rename).delete(self::delete),
+        )
+        .route("/api/maps/{id}/geojson", axum::routing::get(self::geojson))
+}

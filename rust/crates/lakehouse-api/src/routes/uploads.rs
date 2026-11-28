@@ -4747,3 +4747,99 @@ mod tests {
         }
     }
 }
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn_with_state;
+
+/// The `/api/uploads/*` sub-router (ADR 0014, plan T6), shaped like
+/// [`connectors_router`].
+///
+/// Every `/api/uploads/{id}/*` route sits behind
+/// [`self::require_upload_in_tenants`]: the caller must belong to the
+/// upload's tenant, and another tenant's upload answers the 404 an unknown id
+/// gets. `POST /api/uploads` alone takes a larger body than axum's 2 MB
+/// default, up to the cap plus the multipart framing
+/// ([`self::MAX_REQUEST_BODY_BYTES`]); `.layer` on that one method router
+/// is what keeps the raised limit off every other route, `GET /api/uploads`
+/// included (it is added after the layer).
+#[allow(
+    clippy::items_after_test_module,
+    reason = "the router builder is appended after tests so the source-scan in route_auth.rs sees a clean file tail"
+)]
+pub(crate) fn routes(state: &AppState) -> Router<AppState> {
+    // The per-upload doors sit behind one tenant layer; the static paths beside them name no upload.
+    let per_upload = Router::new()
+        .route(
+            "/api/uploads/{id}",
+            axum::routing::get(self::get).delete(self::delete),
+        )
+        .route(
+            "/api/uploads/{id}/preview",
+            axum::routing::get(self::preview),
+        )
+        // DATA-18: apply a column list to the sample, store nothing.
+        .route(
+            "/api/uploads/{id}/check",
+            axum::routing::post(self::columns::check),
+        )
+        .route(
+            "/api/uploads/{id}/ingest",
+            axum::routing::post(self::ingest),
+        )
+        // DATA-17 slice 5: which other files can load into one table with this one.
+        .route(
+            "/api/uploads/{id}/compare",
+            axum::routing::post(self::group::compare),
+        )
+        // DATA-17: the pieces of a chunked upload. Only the piece route takes
+        // a large body, and its own limit (a piece plus 64 KiB); the other
+        // routes keep axum's 2 MB default.
+        .route(
+            "/api/uploads/{id}/parts/{n}",
+            axum::routing::put(self::sessions::put_part)
+                .layer(DefaultBodyLimit::max(self::sessions::MAX_PART_BODY_BYTES)),
+        )
+        .route(
+            "/api/uploads/{id}/parts",
+            axum::routing::get(self::sessions::list_parts),
+        )
+        .route(
+            "/api/uploads/{id}/complete",
+            axum::routing::post(self::sessions::complete),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            self::require_upload_in_tenants,
+        ));
+    Router::new()
+        .route(
+            "/api/uploads",
+            axum::routing::post(self::create)
+                .layer(DefaultBodyLimit::max(self::MAX_REQUEST_BODY_BYTES))
+                .get(self::list),
+        )
+        // DATA-17: opens a chunked upload. A static path next to `{id}`; it
+        // belongs to no existing upload, so it sits outside the tenant layer.
+        .route(
+            "/api/uploads/sessions",
+            axum::routing::post(self::sessions::create_session),
+        )
+        // DATA-35: folders for uploaded files. Static paths next to `{id}` (the
+        // router prefers a static segment, and an upload id is `up-<uuid>`), outside
+        // the per-upload layer because they name no upload: each folder is checked
+        // against the caller's tenant by the store (`self::folders`).
+        .route(
+            "/api/uploads/folders",
+            axum::routing::get(self::folders::list).post(self::folders::create),
+        )
+        .route(
+            "/api/uploads/folders/{id}",
+            axum::routing::patch(self::folders::update).delete(self::folders::delete),
+        )
+        .route(
+            "/api/uploads/move",
+            axum::routing::post(self::folders::move_uploads),
+        )
+        .merge(per_upload)
+}
