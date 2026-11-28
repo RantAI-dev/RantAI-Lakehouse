@@ -145,7 +145,7 @@ fixes (CHANGELOG) · `ADR NNNN` · `P5 review fix (BLOCKER|SHOULD-FIX)` /
   `resolve_checked`; handlers return `ApiResult<ApiJson<T>>`; every route in
   `POLICY_TABLE` and asserted both ways in a per-feature file under
   `tests/route_auth/`; new features add entries in `src/policy/<feature>.rs`
-  and `src/routes/<feature>.rs`; `tests/fixtures/route_policy_snapshot.txt`
+  and `src/routes/<feature>_routes.rs`; `tests/fixtures/route_policy_snapshot.txt`
   pins the route/policy surface byte-for-byte; SQL values bound, `format!`
   only for constant identifiers; migrations `NNNN_*.sql`
   with a why-header, never edited once applied, targeted `UPDATE … AND col =

@@ -192,7 +192,7 @@ denied, `missing_docs` warned (`rust/Cargo.toml` `[workspace.lints]`).
 - Every route has a `POLICY_TABLE` entry. Adding a route without one fails at
   request time (deny-by-default) and in `routes::mod::route_policy_tests`.
   Add a new feature's entries in `src/policy/<feature>.rs` and its builder in
-  `src/routes/<feature>.rs`; `policy/mod.rs` joins the arrays at compile time.
+  `src/routes/<feature>_routes.rs`; `policy/mod.rs` joins the arrays at compile time.
 - `tests/route_auth/mod.rs` sweeps `POLICY_TABLE` itself; a new entry is
   covered automatically, but a permission-gated route must be asserted in
   *both* directions in its per-feature file under `tests/route_auth/`: wrong
