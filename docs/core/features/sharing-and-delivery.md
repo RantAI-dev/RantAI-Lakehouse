@@ -157,6 +157,9 @@ their features' pages.
   on the dashboard, checked before the approval request is made; the
   approver must also have it, because the approved call runs as the
   approver.
+- An approved request that then cannot run — the approver does not manage
+  the dashboard — answers in the chat with one sentence a person can act
+  on: "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request." This covers the tools an approval replays (`create_public_link`, `enable_embed`, `set_embed_filter_modes`); the other share tools keep the guard's own sentence.
 - Alerts (part C): `create_alert_rule` takes a chart or metric, filters and
   the new conditions, with the same rule as the console (yourself only,
   unless you hold `alert:write`).
