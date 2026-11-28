@@ -138,6 +138,7 @@ mod identity_roles;
 mod identity_table_access;
 mod identity_user_tenants;
 mod ingest_run;
+mod internal_console_table_sql;
 mod lakehouse_maintenance;
 mod lakehouse_tenant_scope;
 mod login_throttle;

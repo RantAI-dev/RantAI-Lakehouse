@@ -180,6 +180,14 @@ const RIGHT_PROPOSAL: &str = r#"{"sql":"SELECT order_id FROM silver.orders","rea
 /// A `run_sql` call whose statement the engine refuses.
 const RUN_SQL_FAILING: &str = r#"{"sql":"SELECT pengunjungg FROM silver.orders"}"#;
 
+/// SEC-20 follow-up (console internal tables, finding 2026-11-28): a model
+/// call that reads another person's chat transcript.
+const RUN_SQL_INTERNAL: &str = r#"{"sql":"SELECT count() FROM console.chat_session"}"#;
+
+/// The fixed refusal `policy_engine::refusal_message` gives for
+/// `RewriteError::ConsoleInternalTable`, byte for byte.
+const INTERNAL_REFUSAL: &str = "this table is internal to the console and cannot be queried";
+
 #[tokio::test]
 async fn an_allowlist_naming_propose_sql_offers_it_with_the_rules() {
     let llm = mock_model(vec![model_round(Some("Explained."), &[])]).await;
@@ -358,6 +366,47 @@ async fn a_failed_run_sql_shows_the_person_a_fixed_sentence_and_the_model_the_di
     assert!(
         model_error.contains(&format!(" Reference: {reference}")),
         "the model's copy carries the same reference: {model}"
+    );
+}
+
+/// SEC-20 follow-up (console internal tables, finding 2026-11-28): the
+/// assistant's `run_sql` uses the same classifier as Query Studio. A model
+/// call reading `console.chat_session` is refused with the fixed sentence and
+/// NO rows, and never reaches the engine: `run_sql` classifies synchronously
+/// before its `EXPLAIN AST` dry run (SEC-9's reason for that ordering).
+#[tokio::test]
+async fn a_run_sql_reading_an_internal_console_table_returns_the_refusal_not_rows() {
+    let llm = mock_model(vec![
+        model_round(None, &[("call_1", "run_sql", RUN_SQL_INTERNAL)]),
+        model_round(Some("I can't read that table."), &[]),
+    ])
+    .await;
+    let ch = mock_clickhouse(ResponseTemplate::new(200)).await;
+
+    let (status, body) = chat(
+        &llm,
+        &ch,
+        "true",
+        Some(json!(["run_sql"])),
+        "berapa percakapan yang ada?",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let trace = body["toolTrace"].as_array().expect("trace is a list");
+    assert_eq!(trace.len(), 1, "one step, the refused run: {trace:?}");
+    assert_eq!(trace[0]["tool"], "run_sql");
+    assert_eq!(trace[0]["ok"], false, "{trace:?}");
+    let result = &trace[0]["result"];
+    assert_eq!(result["error"], INTERNAL_REFUSAL, "{result}");
+    assert!(
+        result.get("rows").is_none(),
+        "an internal table yields no rows to the model: {result}"
+    );
+    let sent = statements(&ch).await;
+    assert!(
+        !sent.iter().any(|sql| sql.contains("chat_session")),
+        "the internal statement never reaches ClickHouse: {sent:?}"
     );
 }
 

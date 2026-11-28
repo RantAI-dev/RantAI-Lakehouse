@@ -1506,6 +1506,16 @@ pub enum RewriteError {
         /// The sensitive table's canonical `"schema.table"` name.
         table: String,
     },
+    /// An internal console object was read from user SQL — see
+    /// [`INTERNAL_CONSOLE_TABLE_PREFIXES`]. Refused for EVERY principal,
+    /// with no `audit:read`/`*:*` exception (unlike the system-table
+    /// variant above): these tables hold other users' transcripts and
+    /// definitions and are read only by the server's own console paths.
+    #[error("this table is internal to the console and cannot be queried")]
+    ConsoleInternalTable {
+        /// The internal object's canonical `"schema.table"` name.
+        table: String,
+    },
     /// A `dictGet*`/`joinGet*` family call was found while the calling
     /// principal has ANY authored obligation anywhere — see
     /// [`is_dict_or_join_function`]'s own doc comment for why the whole
@@ -4800,6 +4810,18 @@ const SENSITIVE_SYSTEM_TABLES: &[&str] = &[
     "system.text_log",
 ];
 
+/// Internal console objects are NEVER readable through user SQL, for ANY
+/// principal — not even one holding `audit:read` or `*:*`. They carry
+/// other users' chat transcripts, dashboard definitions and the source
+/// catalog; the server reads them through its own `ClickHouse` path and
+/// the console pages, never through a user's governed query. Every
+/// canonical name is lower-cased by [`object_name_parts`], so these
+/// prefixes are too. The trailing dot is deliberate: it matches only a
+/// canonical `console.<t>` / `bronze_meta.<t>` / `bronze_meta_sec.<t>`
+/// name (including a three-part name canonicalised to its last two
+/// segments) and can never swallow an ordinary `bronze.<t>` table.
+const INTERNAL_CONSOLE_TABLE_PREFIXES: &[&str] = &["console.", "bronze_meta.", "bronze_meta_sec."];
+
 /// `ClickHouse` table functions this module allows in a governed
 /// query — empty, deliberately. A table-function call reads data by a
 /// mechanism table substitution cannot see or govern (`merge()` reads
@@ -5122,6 +5144,14 @@ impl Visitor for Classifier<'_> {
         {
             return ControlFlow::Break(RewriteError::SensitiveSystemTable { table: canonical });
         }
+        // No permissions exception here, unlike the system tables above:
+        // an internal console object is refused for every principal.
+        if INTERNAL_CONSOLE_TABLE_PREFIXES
+            .iter()
+            .any(|prefix| canonical.starts_with(*prefix))
+        {
+            return ControlFlow::Break(RewriteError::ConsoleInternalTable { table: canonical });
+        }
         ControlFlow::Continue(())
     }
 
@@ -5139,15 +5169,18 @@ impl Visitor for Classifier<'_> {
 /// Classifies `sql` for a principal carrying `permissions`, refusing:
 /// a table-function call not on the (empty) [`ALLOWED_TABLE_FUNCTIONS`]
 /// allowlist; a [`SENSITIVE_SYSTEM_TABLES`] read without `audit:read`;
-/// and, when `has_any_obligation` is `true`, any `dictGet*`/`joinGet*`
-/// family call anywhere in the statement (see [`is_dict_or_join_function`]
-/// and [`DICT_JOIN_FUNCTIONS`]'s own doc comment for why the whole
-/// family, not just the tables this query's `FROM` names).
+/// an internal console object in [`INTERNAL_CONSOLE_TABLE_PREFIXES`]
+/// (for every principal, with no permission exception); and, when
+/// `has_any_obligation` is `true`, any `dictGet*`/`joinGet*` family call
+/// anywhere in the statement (see [`is_dict_or_join_function`] and
+/// [`DICT_JOIN_FUNCTIONS`]'s own doc comment for why the whole family,
+/// not just the tables this query's `FROM` names).
 ///
 /// # Errors
 /// [`RewriteError::Unparseable`] if `sql` does not parse;
 /// [`RewriteError::TableFunctionDenied`], [`RewriteError::SensitiveSystemTable`],
-/// or [`RewriteError::DictOrJoinFunctionDenied`] per the rules above.
+/// [`RewriteError::ConsoleInternalTable`], or
+/// [`RewriteError::DictOrJoinFunctionDenied`] per the rules above.
 pub fn classify_statement_for_principal(
     sql: &str,
     dialect: &dyn Dialect,
@@ -5491,6 +5524,132 @@ mod refusals {
             )
             .is_ok()
         );
+    }
+
+    /// SEC-20 follow-up (console internal tables, finding 2026-11-28):
+    /// the fixed, non-leaking sentence a user SQL surface must surface for
+    /// an internal-console-object refusal. Kept as a literal here so a
+    /// change to the route-facing message is a visible test failure, not
+    /// a silent drift.
+    const CONSOLE_INTERNAL_SENTENCE: &str =
+        "this table is internal to the console and cannot be queried";
+
+    /// The internal console objects a user SQL surface must never read,
+    /// in the forms the finding confirmed on staging plus every nesting
+    /// shape the classifier's derived `Visit` walk must descend into.
+    const INTERNAL_SQL_FORMS: &[&str] = &[
+        "SELECT * FROM console.chat_session",
+        "SELECT * FROM `console`.`chat_session`",
+        "SELECT * FROM lake.`bronze_meta.dataset_catalog`",
+        "SELECT * FROM lake.`bronze_meta_sec.dataset_catalog`",
+        "SELECT * FROM bronze_meta.dataset_catalog",
+        "SELECT * FROM lake.`console.chat_session`",
+        "SELECT * FROM x.console.chat_session",
+        "WITH c AS (SELECT * FROM console.chat_session) SELECT * FROM c",
+        "SELECT * FROM (SELECT * FROM console.chat_session) AS s",
+        "SELECT a.* FROM bronze.orders AS a JOIN console.chat_session AS b ON a.id = b.id",
+        "SELECT id FROM console.chat_session UNION ALL SELECT id FROM silver.customers",
+        "EXPLAIN SELECT * FROM console.chat_session",
+    ];
+
+    fn assert_console_internal_refused(
+        sql: &str,
+        permissions: &[String],
+        has_obligation: bool,
+        principal: &str,
+    ) {
+        let err = classify_statement_for_principal(
+            sql,
+            &ClickHouseDialect {},
+            permissions,
+            has_obligation,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RewriteError::ConsoleInternalTable { .. }),
+            "principal={principal} sql={sql}: expected ConsoleInternalTable, got {err:?}"
+        );
+        assert_eq!(
+            crate::policy_engine::refusal_message(&err),
+            CONSOLE_INTERNAL_SENTENCE,
+            "principal={principal} sql={sql}: wrong or missing refusal, got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            CONSOLE_INTERNAL_SENTENCE,
+            "principal={principal} sql={sql}: RewriteError Display must be the fixed sentence"
+        );
+    }
+
+    #[test]
+    fn refuses_internal_console_tables_for_a_plain_principal() {
+        for sql in INTERNAL_SQL_FORMS {
+            assert_console_internal_refused(sql, &[], false, "plain principal");
+        }
+    }
+
+    #[test]
+    fn refuses_internal_console_tables_even_with_wildcard_and_audit_read() {
+        let permissions = ["*:*".to_owned(), "audit:read".to_owned()];
+        for sql in INTERNAL_SQL_FORMS {
+            assert_console_internal_refused(sql, &permissions, true, "*:* + audit:read principal");
+        }
+    }
+
+    /// The API's `ClickHouse` session default database is `default`, not
+    /// `console`, so an UNQUALIFIED `chat_session` resolves to
+    /// `default.chat_session`, not an internal console object, and must stay
+    /// readable. The anchors (verified against this branch): `config.rs`
+    /// defaults `CH_URL` to `http://localhost:18123` and `CH_USER` to
+    /// `default` (`src/config.rs:2159-2160`); compose sets
+    /// `CLICKHOUSE_DB: ${CH_DB:-default}` (`docker-compose.yml:129`); and
+    /// `lakehouse-clickhouse`'s `query_with_options`/`query_with_settings`
+    /// send no `database` parameter, only settings and bound `param_*` pairs
+    /// (`lakehouse-clickhouse/src/lib.rs:401-470`). A two-part
+    /// `bronze_meta.dataset_catalog` carries its own schema and canonicalises
+    /// to a denied name, so it is refused without any catalog prefix.
+    /// If that default ever becomes `console`, unqualified names resolve into
+    /// the denied set and this test MUST be revisited.
+    #[test]
+    fn allows_unqualified_chat_session_but_refuses_unqualified_bronze_meta_catalog() {
+        assert!(
+            classify_statement_for_principal(
+                "SELECT * FROM chat_session",
+                &ClickHouseDialect {},
+                &[],
+                false
+            )
+            .is_ok(),
+            "default.chat_session is not an internal console object"
+        );
+        assert_console_internal_refused(
+            "SELECT * FROM bronze_meta.dataset_catalog",
+            &[],
+            false,
+            "plain principal",
+        );
+    }
+
+    #[test]
+    fn allows_normal_lake_bronze_silver_gold_and_system_columns() {
+        let privileged = ["*:*".to_owned(), "audit:read".to_owned()];
+        for sql in [
+            "SELECT * FROM lake.orders",
+            "SELECT * FROM bronze.orders",
+            "SELECT * FROM silver.customers",
+            "SELECT * FROM gold.revenue",
+            "SELECT name FROM system.columns",
+        ] {
+            assert!(
+                classify_statement_for_principal(sql, &ClickHouseDialect {}, &[], false).is_ok(),
+                "ordinary table must stay allowed: {sql}"
+            );
+            assert!(
+                classify_statement_for_principal(sql, &ClickHouseDialect {}, &privileged, true)
+                    .is_ok(),
+                "ordinary table must stay allowed for a privileged principal: {sql}"
+            );
+        }
     }
 
     #[test]
