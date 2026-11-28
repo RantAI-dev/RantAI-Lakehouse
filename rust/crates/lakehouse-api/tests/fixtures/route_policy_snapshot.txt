@@ -1,0 +1,847 @@
+# policy
+* /api/iceberg/v1/config RequiresPermission("iceberg:read")
+* /api/iceberg/v1/{prefix}/namespaces RequiresPermission("iceberg:read")
+* /api/iceberg/v1/{prefix}/namespaces/{namespace} RequiresPermission("iceberg:read")
+* /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables RequiresPermission("iceberg:read")
+* /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table} RequiresPermission("iceberg:read")
+* /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials RequiresPermission("iceberg:read")
+* /api/iceberg/{*rest} RequiresPermission("iceberg:read")
+DELETE /api/ai/sessions RequiresAnyPermission(["assistant:use", "assistant:ask"])
+DELETE /api/ai/terms RequiresAnyPermission(["assistant:use", "assistant:ask"])
+DELETE /api/alerts RequiresAuth
+DELETE /api/auth/sessions/{id} RequiresAuth
+DELETE /api/catalog/{id}/grants/{grant_id} RequiresPermission("access:approve")
+DELETE /api/connectors/{id} RequiresPermission("connector:manage")
+DELETE /api/dashboard/boards RequiresAuth
+DELETE /api/dashboard/calc-fields RequiresPermission("dashboard:write")
+DELETE /api/dashboard/comments/{id} RequiresAuth
+DELETE /api/dashboard/folders RequiresAuth
+DELETE /api/dashboard/hierarchies RequiresPermission("dashboard:write")
+DELETE /api/dashboard/metrics RequiresPermission("metric:write")
+DELETE /api/dashboard/params RequiresPermission("dashboard:write")
+DELETE /api/dashboard/public-link RequiresAuth
+DELETE /api/dashboard/reports/{id} RequiresPermission("dashboard:write")
+DELETE /api/dashboard/segments RequiresPermission("metric:write")
+DELETE /api/dashboard/sources RequiresPermission("dashboard:sql")
+DELETE /api/dashboard/specs RequiresAuth
+DELETE /api/dashboard/templates/{id} RequiresPermission("dashboard:write")
+DELETE /api/governance/classification/{id} RequiresPermission("governance:write")
+DELETE /api/governance/policies/{id} RequiresPermission("policy:write")
+DELETE /api/governance/quality/schedules/{asset} RequiresPermission("governance:write")
+DELETE /api/governance/quality/{id} RequiresPermission("governance:write")
+DELETE /api/governance/sla/{table} RequiresPermission("governance:write")
+DELETE /api/governance/tag-keys/{key} RequiresPermission("governance:write")
+DELETE /api/home/layout RequiresAuth
+DELETE /api/identity/roles/{id} RequiresPermission("identity:write")
+DELETE /api/identity/users/{id}/tenants/{tenant_id} RequiresPermission("identity:write")
+DELETE /api/maps/{id} RequiresPermission("settings:write")
+DELETE /api/pipelines/{id} RequiresPermission("pipeline:write")
+DELETE /api/query/folders/{id} RequiresPermission("query:read")
+DELETE /api/query/saved/{id} RequiresPermission("query:read")
+DELETE /api/reports/subscriptions/{id} RequiresPermission("dashboard:read")
+DELETE /api/settings/general RequiresPermission("settings:write")
+DELETE /api/settings/general/images/{kind} RequiresPermission("settings:write")
+DELETE /api/uploads/folders/{id} RequiresPermission("connector:manage")
+DELETE /api/uploads/{id} RequiresPermission("connector:manage")
+GET /api/agents/approvals RequiresPermission("agent:approve")
+GET /api/agents/employees RequiresAuth
+GET /api/agents/employees/{id} RequiresAuth
+GET /api/agents/runs/{id} RequiresPermission("agent:read")
+GET /api/agents/tools RequiresAuth
+GET /api/ai/build-status RequiresAnyPermission(["assistant:use", "assistant:ask"])
+GET /api/ai/sessions RequiresAnyPermission(["assistant:use", "assistant:ask"])
+GET /api/ai/terms RequiresAnyPermission(["assistant:use", "assistant:ask"])
+GET /api/alerts RequiresAnyPermission(["alert:read", "alert:write"])
+GET /api/alerts/mine RequiresAuth
+GET /api/alerts/run RequiresAuth
+GET /api/alerts/status RequiresAnyPermission(["alert:read", "alert:write"])
+GET /api/auth/me RequiresAuth
+GET /api/auth/oidc/callback Public
+GET /api/auth/oidc/start Public
+GET /api/auth/password-rules Public
+GET /api/auth/providers Public
+GET /api/auth/sessions RequiresAuth
+GET /api/branding Public
+GET /api/branding/images/{kind} Public
+GET /api/catalog RequiresPermission("catalog:read")
+GET /api/catalog/dropped/tables RequiresPermission("catalog:read")
+GET /api/catalog/query RequiresPermission("catalog:read")
+GET /api/catalog/{id} RequiresAuth
+GET /api/catalog/{id}/annotation RequiresPermission("catalog:read")
+GET /api/catalog/{id}/drop RequiresPermission("governance:write")
+GET /api/catalog/{id}/grants RequiresPermission("access:approve")
+GET /api/catalog/{id}/profile RequiresPermission("query:read")
+GET /api/catalog/{id}/restore RequiresPermission("catalog:read")
+GET /api/catalog/{id}/sample RequiresPermission("query:read")
+GET /api/connectors RequiresPermission("connector:manage")
+GET /api/connectors/credential-settings RequiresPermission("connector:manage")
+GET /api/connectors/ingestible RequiresPermission("ingest:read")
+GET /api/connectors/oauth/callback RequiresAuth
+GET /api/connectors/types RequiresPermission("connector:manage")
+GET /api/connectors/{id} RequiresPermission("connector:manage")
+GET /api/connectors/{id}/change-capture RequiresPermission("connector:manage")
+GET /api/connectors/{id}/discovery/{kind} RequiresPermission("connector:manage")
+GET /api/connectors/{id}/ingest-spec RequiresPermission("ingest:read")
+GET /api/connectors/{id}/oauth RequiresPermission("connector:manage")
+GET /api/connectors/{id}/probe-history RequiresPermission("connector:manage")
+GET /api/connectors/{id}/runs RequiresPermission("connector:manage")
+GET /api/connectors/{id}/runs/{runId}/log RequiresPermission("connector:manage")
+GET /api/connectors/{id}/schema-changes RequiresPermission("connector:manage")
+GET /api/dashboard RequiresAuth
+GET /api/dashboard/access RequiresAuth
+GET /api/dashboard/access-preview RequiresAuth
+GET /api/dashboard/boards RequiresAuth
+GET /api/dashboard/calc-fields RequiresAuth
+GET /api/dashboard/calc-fields/functions RequiresPermission("dashboard:read")
+GET /api/dashboard/chart-export RequiresAuth
+GET /api/dashboard/charts/{id}/lineage RequiresPermission("lineage:read")
+GET /api/dashboard/comments RequiresAuth
+GET /api/dashboard/comments/people RequiresAuth
+GET /api/dashboard/embed-info RequiresAuth
+GET /api/dashboard/export RequiresAuth
+GET /api/dashboard/export/pdf RequiresAuth
+GET /api/dashboard/fields RequiresAuth
+GET /api/dashboard/folders RequiresAuth
+GET /api/dashboard/frame-check RequiresPermission("dashboard:read")
+GET /api/dashboard/hierarchies RequiresAuth
+GET /api/dashboard/join-suggestions RequiresAuth
+GET /api/dashboard/metrics RequiresAuth
+GET /api/dashboard/metrics/{id}/usage RequiresPermission("dashboard:read")
+GET /api/dashboard/params RequiresAuth
+GET /api/dashboard/public-link RequiresAuth
+GET /api/dashboard/records RequiresAuth
+GET /api/dashboard/reports RequiresAuth
+GET /api/dashboard/reports/{id} RequiresAuth
+GET /api/dashboard/reports/{id}/pdf RequiresAuth
+GET /api/dashboard/search RequiresAuth
+GET /api/dashboard/segments RequiresAuth
+GET /api/dashboard/shortcuts RequiresAuth
+GET /api/dashboard/sources RequiresAuth
+GET /api/dashboard/specs RequiresAuth
+GET /api/dashboard/table-export RequiresAuth
+GET /api/dashboard/templates RequiresPermission("dashboard:write")
+GET /api/dashboard/trash RequiresAuth
+GET /api/dashboard/values RequiresAuth
+GET /api/dashboard/versions RequiresAuth
+GET /api/gold/export/{mart} RequiresAnyPermission(["gold:read", "gold:export"])
+GET /api/gold/export/{mart}/consumers RequiresAnyPermission(["gold:read", "gold:export"])
+GET /api/gold/export/{mart}/publication RequiresAnyPermission(["gold:read", "gold:export"])
+GET /api/gold/exports RequiresAnyPermission(["gold:read", "gold:export"])
+GET /api/gold/publications RequiresAnyPermission(["gold:read", "gold:export"])
+GET /api/gold/sync-due RequiresAnyPermission(["gold:read", "gold:export"])
+GET /api/governance/audit/actors RequiresPermission("audit:read")
+GET /api/governance/audit/events RequiresPermission("audit:read")
+GET /api/governance/audit/events/{id} RequiresPermission("audit:read")
+GET /api/governance/audit/export.csv RequiresPermission("audit:read")
+GET /api/governance/ingest-runs RequiresPermission("connector:manage")
+GET /api/governance/lineage RequiresPermission("lineage:read")
+GET /api/governance/lineage/columns RequiresPermission("lineage:read")
+GET /api/governance/lineage/used-by RequiresPermission("lineage:read")
+GET /api/governance/policies RequiresPermission("policy:read")
+GET /api/governance/quality/incidents RequiresAuth
+GET /api/governance/quality/learning/{asset} RequiresAuth
+GET /api/governance/quality/schedules RequiresAuth
+GET /api/governance/quality/{id}/runs RequiresAuth
+GET /api/governance/row-filter-grammar RequiresPermission("policy:read")
+GET /api/governance/sla RequiresPermission("policy:read")
+GET /api/governance/tag-keys RequiresPermission("catalog:read")
+GET /api/governance/{kind} RequiresPermission("governance:read")
+GET /api/home/layout RequiresAuth
+GET /api/iceberg/v1/config RequiresPermission("iceberg:read")
+GET /api/iceberg/v1/{prefix}/namespaces RequiresPermission("iceberg:read")
+GET /api/iceberg/v1/{prefix}/namespaces/{namespace} RequiresPermission("iceberg:read")
+GET /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables RequiresPermission("iceberg:read")
+GET /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table} RequiresPermission("iceberg:read")
+GET /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials RequiresPermission("iceberg:read")
+GET /api/iceberg/{*rest} RequiresPermission("iceberg:read")
+GET /api/identity/permissions RequiresPermission("identity:read")
+GET /api/identity/roles RequiresPermission("identity:read")
+GET /api/identity/roles/{id}/table-access RequiresPermission("identity:read")
+GET /api/identity/service-identities RequiresPermission("identity:read")
+GET /api/identity/tenants RequiresPermission("identity:read")
+GET /api/identity/users RequiresPermission("identity:read")
+GET /api/knowledge/sources RequiresAuth
+GET /api/knowledge/vector-jobs RequiresAuth
+GET /api/lakehouse/capacity RequiresPermission("catalog:read")
+GET /api/lakehouse/compaction-status RequiresPermission("catalog:read")
+GET /api/lakehouse/maintenance-policies RequiresAuth
+GET /api/lakehouse/namespaces RequiresPermission("catalog:read")
+GET /api/lakehouse/tables RequiresPermission("catalog:read")
+GET /api/lakehouse/tables/{ns}/{table} RequiresPermission("catalog:read")
+GET /api/lakehouse/tables/{ns}/{table}/maintenance RequiresPermission("catalog:read")
+GET /api/lakehouse/warehouses RequiresPermission("catalog:read")
+GET /api/maps RequiresAuth
+GET /api/maps/{id}/geojson RequiresAuth
+GET /api/notifications RequiresAuth
+GET /api/ops/logs RequiresPermission("ops:read")
+GET /api/ops/{kind} RequiresPermission("ops:read")
+GET /api/overview RequiresAuth
+GET /api/overview/alerts RequiresAnyPermission(["alert:read", "alert:write"])
+GET /api/pipelines RequiresPermission("pipeline:read")
+GET /api/pipelines/runnable RequiresPermission("pipeline:read")
+GET /api/pipelines/{id} RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/config-schema RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/reupload-chain RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/runs RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/runs/steps RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/runs/{runId}/logs RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/runs/{runId}/steps RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/schedule-ticks RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/sla RequiresPermission("pipeline:write")
+GET /api/pipelines/{id}/source RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/versions RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/versions/{version} RequiresPermission("pipeline:read")
+GET /api/pipelines/{id}/volume RequiresPermission("pipeline:read")
+GET /api/public/dashboard/{token} Public
+GET /api/public/dashboard/{token}/maps/{id}/geojson Public
+GET /api/query/folders RequiresPermission("query:read")
+GET /api/query/folders/{id}/access RequiresPermission("query:read")
+GET /api/query/grantees RequiresPermission("query:read")
+GET /api/query/history RequiresPermission("query:read")
+GET /api/query/run/{id}/download RequiresPermission("query:read")
+GET /api/query/saved RequiresPermission("query:read")
+GET /api/query/saved-trash RequiresPermission("query:read")
+GET /api/query/saved/{id} RequiresPermission("query:read")
+GET /api/query/saved/{id}/access RequiresPermission("query:read")
+GET /api/query/saved/{id}/versions RequiresPermission("query:read")
+GET /api/query/scheduling RequiresPermission("query:read")
+GET /api/render/image Public
+GET /api/reports/recipients RequiresAuth
+GET /api/reports/subscriptions RequiresPermission("dashboard:read")
+GET /api/reports/subscriptions/{id} RequiresPermission("dashboard:read")
+GET /api/reports/subscriptions/{id}/deliveries RequiresPermission("dashboard:read")
+GET /api/semantic RequiresPermission("catalog:read")
+GET /api/semantic/{asset} RequiresPermission("catalog:read")
+GET /api/settings/assistant RequiresPermission("settings:write")
+GET /api/settings/deployment RequiresPermission("settings:write")
+GET /api/settings/email RequiresPermission("settings:write")
+GET /api/settings/general RequiresPermission("settings:write")
+GET /api/settings/limits RequiresAuth
+GET /api/settings/reporting RequiresAuth
+GET /api/settings/sign-in RequiresPermission("settings:write")
+GET /api/settings/sso RequiresPermission("settings:write")
+GET /api/settings/sso/test/{id} RequiresPermission("settings:write")
+GET /api/storage RequiresAuth
+GET /api/storage/operations RequiresAuth
+GET /api/storage/policies RequiresAuth
+GET /api/uploads RequiresPermission("connector:manage")
+GET /api/uploads/folders RequiresPermission("connector:manage")
+GET /api/uploads/{id} RequiresPermission("connector:manage")
+GET /api/uploads/{id}/parts RequiresPermission("connector:manage")
+GET /api/uploads/{id}/preview RequiresPermission("connector:manage")
+GET /api/usage/queries RequiresPermission("usage:read")
+GET /api/usage/queries/export RequiresPermission("usage:read")
+GET /api/usage/rates RequiresPermission("usage:read")
+GET /api/usage/storage RequiresPermission("usage:read")
+GET /health Public
+GET /health/ready Public
+HEAD /api/iceberg/v1/{prefix}/namespaces/{namespace} RequiresPermission("iceberg:read")
+HEAD /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table} RequiresPermission("iceberg:read")
+PATCH /api/ai/sessions RequiresAnyPermission(["assistant:use", "assistant:ask"])
+PATCH /api/connectors/{id} RequiresPermission("connector:manage")
+PATCH /api/identity/users/{id} RequiresPermission("identity:write")
+PATCH /api/maps/{id} RequiresPermission("settings:write")
+PATCH /api/query/folders/{id} RequiresPermission("query:read")
+PATCH /api/query/saved/{id} RequiresPermission("query:read")
+PATCH /api/uploads/folders/{id} RequiresPermission("connector:manage")
+POST /api/agents/approvals/{id}/decide RequiresPermission("agent:approve")
+POST /api/agents/employees/{id}/run RequiresAuth
+POST /api/ai/chat RequiresAnyPermission(["assistant:use", "assistant:ask"])
+POST /api/ai/sessions RequiresAnyPermission(["assistant:use", "assistant:ask"])
+POST /api/ai/tool RequiresAnyPermission(["assistant:use", "assistant:ask"])
+POST /api/alerts RequiresAuth
+POST /api/alerts/run RequiresAuth
+POST /api/alerts/test RequiresAuth
+POST /api/auth/change-password RequiresAuth
+POST /api/auth/login Public
+POST /api/auth/logout RequiresAuth
+POST /api/catalog/access-requests/{id}/decide RequiresPermission("access:approve")
+POST /api/catalog/{id}/access-request RequiresPermission("catalog:read")
+POST /api/catalog/{id}/drop RequiresPermission("governance:write")
+POST /api/catalog/{id}/grants RequiresPermission("access:approve")
+POST /api/catalog/{id}/restore RequiresPermission("governance:write")
+POST /api/connectors RequiresPermission("connector:manage")
+POST /api/connectors/{id}/capture/observations RequiresPermission("ingest:read")
+POST /api/connectors/{id}/discovery-results RequiresPermission("ingest:read")
+POST /api/connectors/{id}/discovery/{kind} RequiresPermission("connector:manage")
+POST /api/connectors/{id}/ingest/run RequiresPermission("connector:manage")
+POST /api/connectors/{id}/oauth/refresh-token RequiresPermission("ingest:read")
+POST /api/connectors/{id}/oauth/sign-out RequiresPermission("connector:manage")
+POST /api/connectors/{id}/oauth/start RequiresPermission("connector:manage")
+POST /api/connectors/{id}/pause RequiresPermission("connector:manage")
+POST /api/connectors/{id}/resume RequiresPermission("connector:manage")
+POST /api/connectors/{id}/run-reports RequiresPermission("ingest:read")
+POST /api/connectors/{id}/run-reports/{runId}/attempts RequiresPermission("ingest:read")
+POST /api/connectors/{id}/run-reports/{runId}/end RequiresPermission("ingest:read")
+POST /api/connectors/{id}/run-reports/{runId}/log RequiresPermission("ingest:read")
+POST /api/connectors/{id}/schema-changes/approve RequiresPermission("connector:manage")
+POST /api/connectors/{id}/schema-observations RequiresPermission("ingest:read")
+POST /api/connectors/{id}/schema-observations/tables RequiresPermission("ingest:read")
+POST /api/connectors/{id}/test RequiresPermission("connector:manage")
+POST /api/dashboard/boards RequiresAuth
+POST /api/dashboard/calc-fields RequiresPermission("dashboard:write")
+POST /api/dashboard/calc-fields/validate RequiresPermission("dashboard:read")
+POST /api/dashboard/comments RequiresAuth
+POST /api/dashboard/comments/mentions/read RequiresAuth
+POST /api/dashboard/embed-revoke RequiresAuth
+POST /api/dashboard/folders RequiresAuth
+POST /api/dashboard/hierarchies RequiresPermission("dashboard:write")
+POST /api/dashboard/import RequiresAuth
+POST /api/dashboard/import/preview RequiresAuth
+POST /api/dashboard/metrics RequiresPermission("metric:write")
+POST /api/dashboard/metrics/validate RequiresPermission("dashboard:read")
+POST /api/dashboard/params RequiresPermission("dashboard:write")
+POST /api/dashboard/personal RequiresPermission("dashboard:write")
+POST /api/dashboard/recent RequiresAuth
+POST /api/dashboard/reports RequiresPermission("dashboard:write")
+POST /api/dashboard/segments RequiresPermission("metric:write")
+POST /api/dashboard/sources RequiresPermission("dashboard:sql")
+POST /api/dashboard/sources/preview RequiresPermission("dashboard:sql")
+POST /api/dashboard/specs RequiresAuth
+POST /api/dashboard/specs/preview RequiresAuth
+POST /api/dashboard/templates RequiresPermission("dashboard:write")
+POST /api/dashboard/templates/{id}/use RequiresPermission("dashboard:write")
+POST /api/dashboard/trash/restore RequiresAuth
+POST /api/dashboard/versions/revert RequiresAuth
+POST /api/embed/data Public
+POST /api/embed/frame Public
+POST /api/embed/maps/{id}/geojson Public
+POST /api/embed/values Public
+POST /api/gold/export/{mart} RequiresAuth
+POST /api/gold/export/{mart}/after-write RequiresAuth
+POST /api/governance/policies RequiresPermission("policy:write")
+POST /api/governance/policies/preview RequiresPermission("policy:write")
+POST /api/governance/quality/incidents/{id}/resolve RequiresPermission("governance:write")
+POST /api/governance/quality/{id}/run RequiresPermission("governance:write")
+POST /api/governance/tag-keys RequiresPermission("governance:write")
+POST /api/governance/{kind} RequiresPermission("governance:write")
+POST /api/identity/roles RequiresPermission("identity:write")
+POST /api/identity/service-identities RequiresPermission("identity:write")
+POST /api/identity/service-identities/{id}/rotate RequiresPermission("identity:write")
+POST /api/identity/tenants RequiresPermission("identity:write")
+POST /api/identity/users RequiresPermission("identity:write")
+POST /api/identity/users/{id}/deactivate RequiresPermission("identity:write")
+POST /api/identity/users/{id}/reactivate RequiresPermission("identity:write")
+POST /api/identity/users/{id}/reset-password RequiresPermission("identity:write")
+POST /api/knowledge/sources RequiresAuth
+POST /api/knowledge/vector-jobs RequiresAuth
+POST /api/lakehouse/tables/{ns}/{table}/maintenance RequiresPermission("governance:write")
+POST /api/maps RequiresPermission("settings:write")
+POST /api/ops/workloads/{id}/cancel RequiresPermission("workload:cancel")
+POST /api/overview RequiresAuth
+POST /api/overview/alerts/{id}/acknowledge RequiresPermission("alert:write")
+POST /api/overview/alerts/{id}/resolve RequiresPermission("alert:write")
+POST /api/overview/alerts/{id}/silence RequiresPermission("alert:write")
+POST /api/pipelines RequiresPermission("pipeline:write")
+POST /api/pipelines/events/run-failed RequiresPermission("pipeline:write")
+POST /api/pipelines/events/run-finished RequiresPermission("pipeline:write")
+POST /api/pipelines/generate RequiresPermission("pipeline:write")
+POST /api/pipelines/preview RequiresPermission("pipeline:write")
+POST /api/pipelines/runnable/{id}/chain-step RequiresPermission("pipeline:read")
+POST /api/pipelines/runnable/{id}/compile RequiresPermission("pipeline:read")
+POST /api/pipelines/runnable/{id}/lag-check RequiresPermission("pipeline:read")
+POST /api/pipelines/runs/{runId}/cancel RequiresPermission("pipeline:write")
+POST /api/pipelines/runs/{runId}/retry RequiresPermission("pipeline:write")
+POST /api/pipelines/step-sql RequiresPermission("pipeline:write")
+POST /api/pipelines/{id}/pause RequiresPermission("pipeline:write")
+POST /api/pipelines/{id}/resume RequiresPermission("pipeline:write")
+POST /api/pipelines/{id}/status RequiresPermission("pipeline:write")
+POST /api/pipelines/{id}/trigger RequiresPermission("pipeline:write")
+POST /api/pipelines/{id}/versions/{version}/restore RequiresPermission("pipeline:write")
+POST /api/public/dashboard/{token}/unlock Public
+POST /api/query/cancel RequiresAuth
+POST /api/query/estimate RequiresPermission("query:read")
+POST /api/query/folders RequiresPermission("query:read")
+POST /api/query/run RequiresPermission("query:read")
+POST /api/query/saved RequiresPermission("query:read")
+POST /api/query/saved/{id}/duplicate RequiresPermission("query:read")
+POST /api/query/saved/{id}/restore RequiresPermission("query:read")
+POST /api/query/saved/{id}/versions/{version}/revert RequiresPermission("query:read")
+POST /api/render/data Public
+POST /api/render/maps/{id}/geojson Public
+POST /api/reports/subscriptions RequiresPermission("dashboard:read")
+POST /api/reports/subscriptions/{id}/send RequiresPermission("dashboard:read")
+POST /api/settings/assistant/test RequiresPermission("settings:write")
+POST /api/settings/email/test RequiresPermission("settings:write")
+POST /api/settings/sso/test RequiresPermission("settings:write")
+POST /api/storage/policies RequiresAuth
+POST /api/storage/restore RequiresPermission("storage:restore")
+POST /api/uploads RequiresPermission("connector:manage")
+POST /api/uploads/folders RequiresPermission("connector:manage")
+POST /api/uploads/move RequiresPermission("connector:manage")
+POST /api/uploads/sessions RequiresPermission("connector:manage")
+POST /api/uploads/{id}/check RequiresPermission("connector:manage")
+POST /api/uploads/{id}/compare RequiresPermission("connector:manage")
+POST /api/uploads/{id}/complete RequiresPermission("connector:manage")
+POST /api/uploads/{id}/ingest RequiresPermission("connector:manage")
+POST /api/usage/rates RequiresPermission("settings:write")
+PUT /api/agents/employees/{id}/read-roles RequiresPermission("agent:manage")
+PUT /api/agents/employees/{id}/tenant RequiresPermission("agent:manage")
+PUT /api/ai/terms RequiresAnyPermission(["assistant:use", "assistant:ask"])
+PUT /api/alerts RequiresAuth
+PUT /api/catalog/{id}/annotation RequiresPermission("catalog:write")
+PUT /api/catalog/{id}/certification RequiresPermission("governance:write")
+PUT /api/connectors/{id}/credential RequiresPermission("connector:manage")
+PUT /api/connectors/{id}/ingest-spec RequiresPermission("connector:manage")
+PUT /api/connectors/{id}/lag-limit RequiresPermission("connector:manage")
+PUT /api/connectors/{id}/secret RequiresPermission("connector:manage")
+PUT /api/connectors/{id}/tenant RequiresPermission("identity:write")
+PUT /api/dashboard/access RequiresAuth
+PUT /api/dashboard/boards RequiresAuth
+PUT /api/dashboard/calc-fields RequiresPermission("dashboard:write")
+PUT /api/dashboard/comments/{id} RequiresAuth
+PUT /api/dashboard/embed-settings RequiresAuth
+PUT /api/dashboard/favourites RequiresAuth
+PUT /api/dashboard/folders RequiresAuth
+PUT /api/dashboard/hierarchies RequiresPermission("dashboard:write")
+PUT /api/dashboard/metrics RequiresPermission("metric:write")
+PUT /api/dashboard/params RequiresPermission("dashboard:write")
+PUT /api/dashboard/public-link RequiresAuth
+PUT /api/dashboard/reports/{id} RequiresPermission("dashboard:write")
+PUT /api/dashboard/segments RequiresPermission("metric:write")
+PUT /api/dashboard/sources RequiresPermission("dashboard:sql")
+PUT /api/dashboard/specs RequiresAuth
+PUT /api/gold/export/{mart}/publication RequiresPermission("gold:export")
+PUT /api/governance/policies/{id}/status RequiresPermission("policy:write")
+PUT /api/governance/quality/schedules/{asset} RequiresPermission("governance:write")
+PUT /api/governance/quality/{id} RequiresPermission("governance:write")
+PUT /api/governance/sla RequiresPermission("governance:write")
+PUT /api/governance/tag-keys/{key} RequiresPermission("governance:write")
+PUT /api/home/layout RequiresAuth
+PUT /api/identity/roles/{id} RequiresPermission("identity:write")
+PUT /api/identity/roles/{id}/table-access RequiresPermission("identity:write")
+PUT /api/identity/users/{id}/roles RequiresPermission("identity:write")
+PUT /api/identity/users/{id}/tenants/{tenant_id} RequiresPermission("identity:write")
+PUT /api/pipelines/{id} RequiresPermission("pipeline:write")
+PUT /api/pipelines/{id}/run-as RequiresPermission("identity:write")
+PUT /api/pipelines/{id}/sla RequiresPermission("pipeline:write")
+PUT /api/pipelines/{id}/target-lag RequiresPermission("pipeline:write")
+PUT /api/pipelines/{id}/tenant RequiresPermission("identity:write")
+PUT /api/query/folders/{id}/access RequiresPermission("query:read")
+PUT /api/query/saved/{id}/access RequiresPermission("query:read")
+PUT /api/reports/subscriptions/{id} RequiresPermission("dashboard:read")
+PUT /api/semantic/{asset} RequiresPermission("catalog:write")
+PUT /api/settings/assistant RequiresPermission("settings:write")
+PUT /api/settings/email RequiresPermission("settings:write")
+PUT /api/settings/general RequiresPermission("settings:write")
+PUT /api/settings/general/images/{kind} RequiresPermission("settings:write")
+PUT /api/settings/limits RequiresPermission("settings:write")
+PUT /api/settings/reporting RequiresPermission("settings:write")
+PUT /api/settings/sign-in RequiresPermission("settings:write")
+PUT /api/settings/sso RequiresPermission("settings:write")
+PUT /api/uploads/{id}/parts/{n} RequiresPermission("connector:manage")
+# routes
+DELETE /api/ai/sessions
+DELETE /api/ai/terms
+DELETE /api/alerts
+DELETE /api/auth/sessions/{id}
+DELETE /api/catalog/{id}/grants/{grant_id}
+DELETE /api/connectors/{id}
+DELETE /api/dashboard/boards
+DELETE /api/dashboard/calc-fields
+DELETE /api/dashboard/comments/{id}
+DELETE /api/dashboard/folders
+DELETE /api/dashboard/hierarchies
+DELETE /api/dashboard/metrics
+DELETE /api/dashboard/params
+DELETE /api/dashboard/public-link
+DELETE /api/dashboard/reports/{id}
+DELETE /api/dashboard/segments
+DELETE /api/dashboard/sources
+DELETE /api/dashboard/specs
+DELETE /api/dashboard/templates/{id}
+DELETE /api/governance/classification/{id}
+DELETE /api/governance/policies/{id}
+DELETE /api/governance/quality/schedules/{asset}
+DELETE /api/governance/quality/{id}
+DELETE /api/governance/sla/{table}
+DELETE /api/governance/tag-keys/{key}
+DELETE /api/home/layout
+DELETE /api/identity/roles/{id}
+DELETE /api/identity/users/{id}/tenants/{tenant_id}
+DELETE /api/maps/{id}
+DELETE /api/pipelines/{id}
+DELETE /api/query/folders/{id}
+DELETE /api/query/saved/{id}
+DELETE /api/reports/subscriptions/{id}
+DELETE /api/settings/general
+DELETE /api/uploads/folders/{id}
+DELETE /api/uploads/{id}
+GET /api/agents/approvals
+GET /api/agents/employees
+GET /api/agents/employees/{id}
+GET /api/agents/runs/{id}
+GET /api/agents/tools
+GET /api/ai/build-status
+GET /api/ai/sessions
+GET /api/ai/terms
+GET /api/alerts
+GET /api/alerts/mine
+GET /api/alerts/run
+GET /api/alerts/status
+GET /api/auth/me
+GET /api/auth/oidc/callback
+GET /api/auth/oidc/start
+GET /api/auth/password-rules
+GET /api/auth/providers
+GET /api/auth/sessions
+GET /api/branding
+GET /api/branding/images/{kind}
+GET /api/catalog
+GET /api/catalog/dropped/tables
+GET /api/catalog/query
+GET /api/catalog/{id}
+GET /api/catalog/{id}/annotation
+GET /api/catalog/{id}/drop
+GET /api/catalog/{id}/grants
+GET /api/catalog/{id}/profile
+GET /api/catalog/{id}/restore
+GET /api/catalog/{id}/sample
+GET /api/connectors
+GET /api/connectors/credential-settings
+GET /api/connectors/ingestible
+GET /api/connectors/oauth/callback
+GET /api/connectors/types
+GET /api/connectors/{id}
+GET /api/connectors/{id}/change-capture
+GET /api/connectors/{id}/discovery/{kind}
+GET /api/connectors/{id}/ingest-spec
+GET /api/connectors/{id}/oauth
+GET /api/connectors/{id}/probe-history
+GET /api/connectors/{id}/runs
+GET /api/connectors/{id}/runs/{runId}/log
+GET /api/connectors/{id}/schema-changes
+GET /api/dashboard
+GET /api/dashboard/access
+GET /api/dashboard/access-preview
+GET /api/dashboard/boards
+GET /api/dashboard/calc-fields
+GET /api/dashboard/calc-fields/functions
+GET /api/dashboard/chart-export
+GET /api/dashboard/charts/{id}/lineage
+GET /api/dashboard/comments
+GET /api/dashboard/comments/people
+GET /api/dashboard/embed-info
+GET /api/dashboard/export
+GET /api/dashboard/export/pdf
+GET /api/dashboard/fields
+GET /api/dashboard/folders
+GET /api/dashboard/frame-check
+GET /api/dashboard/hierarchies
+GET /api/dashboard/join-suggestions
+GET /api/dashboard/metrics
+GET /api/dashboard/metrics/{id}/usage
+GET /api/dashboard/params
+GET /api/dashboard/public-link
+GET /api/dashboard/records
+GET /api/dashboard/reports
+GET /api/dashboard/reports/{id}
+GET /api/dashboard/reports/{id}/pdf
+GET /api/dashboard/search
+GET /api/dashboard/segments
+GET /api/dashboard/shortcuts
+GET /api/dashboard/sources
+GET /api/dashboard/specs
+GET /api/dashboard/table-export
+GET /api/dashboard/templates
+GET /api/dashboard/trash
+GET /api/dashboard/values
+GET /api/dashboard/versions
+GET /api/gold/export/{mart}
+GET /api/gold/export/{mart}/consumers
+GET /api/gold/export/{mart}/publication
+GET /api/gold/exports
+GET /api/gold/publications
+GET /api/gold/sync-due
+GET /api/governance/audit/actors
+GET /api/governance/audit/events
+GET /api/governance/audit/events/{id}
+GET /api/governance/audit/export.csv
+GET /api/governance/ingest-runs
+GET /api/governance/lineage
+GET /api/governance/lineage/columns
+GET /api/governance/lineage/used-by
+GET /api/governance/policies
+GET /api/governance/quality/incidents
+GET /api/governance/quality/learning/{asset}
+GET /api/governance/quality/schedules
+GET /api/governance/quality/{id}/runs
+GET /api/governance/row-filter-grammar
+GET /api/governance/sla
+GET /api/governance/tag-keys
+GET /api/governance/{kind}
+GET /api/home/layout
+GET /api/iceberg/{*rest}
+GET /api/identity/permissions
+GET /api/identity/roles
+GET /api/identity/roles/{id}/table-access
+GET /api/identity/service-identities
+GET /api/identity/tenants
+GET /api/identity/users
+GET /api/knowledge/sources
+GET /api/knowledge/vector-jobs
+GET /api/lakehouse/capacity
+GET /api/lakehouse/compaction-status
+GET /api/lakehouse/maintenance-policies
+GET /api/lakehouse/namespaces
+GET /api/lakehouse/tables
+GET /api/lakehouse/tables/{ns}/{table}
+GET /api/lakehouse/tables/{ns}/{table}/maintenance
+GET /api/lakehouse/warehouses
+GET /api/maps
+GET /api/maps/{id}/geojson
+GET /api/notifications
+GET /api/ops/logs
+GET /api/ops/{kind}
+GET /api/overview
+GET /api/overview/alerts
+GET /api/pipelines
+GET /api/pipelines/runnable
+GET /api/pipelines/{id}
+GET /api/pipelines/{id}/config-schema
+GET /api/pipelines/{id}/reupload-chain
+GET /api/pipelines/{id}/runs
+GET /api/pipelines/{id}/runs/steps
+GET /api/pipelines/{id}/runs/{runId}/logs
+GET /api/pipelines/{id}/runs/{runId}/steps
+GET /api/pipelines/{id}/schedule-ticks
+GET /api/pipelines/{id}/sla
+GET /api/pipelines/{id}/source
+GET /api/pipelines/{id}/versions
+GET /api/pipelines/{id}/versions/{version}
+GET /api/pipelines/{id}/volume
+GET /api/public/dashboard/{token}
+GET /api/public/dashboard/{token}/maps/{id}/geojson
+GET /api/query/folders
+GET /api/query/folders/{id}/access
+GET /api/query/grantees
+GET /api/query/history
+GET /api/query/run/{id}/download
+GET /api/query/saved
+GET /api/query/saved-trash
+GET /api/query/saved/{id}
+GET /api/query/saved/{id}/access
+GET /api/query/saved/{id}/versions
+GET /api/query/scheduling
+GET /api/render/image
+GET /api/reports/recipients
+GET /api/reports/subscriptions
+GET /api/reports/subscriptions/{id}
+GET /api/reports/subscriptions/{id}/deliveries
+GET /api/semantic
+GET /api/semantic/{asset}
+GET /api/settings/assistant
+GET /api/settings/deployment
+GET /api/settings/email
+GET /api/settings/general
+GET /api/settings/limits
+GET /api/settings/reporting
+GET /api/settings/sign-in
+GET /api/settings/sso
+GET /api/settings/sso/test/{id}
+GET /api/storage
+GET /api/storage/operations
+GET /api/storage/policies
+GET /api/uploads
+GET /api/uploads/folders
+GET /api/uploads/{id}
+GET /api/uploads/{id}/parts
+GET /api/uploads/{id}/preview
+GET /api/usage/queries
+GET /api/usage/queries/export
+GET /api/usage/rates
+GET /api/usage/storage
+GET /health
+GET /health/ready
+PATCH /api/ai/sessions
+PATCH /api/connectors/{id}
+PATCH /api/identity/users/{id}
+PATCH /api/maps/{id}
+PATCH /api/query/folders/{id}
+PATCH /api/query/saved/{id}
+PATCH /api/uploads/folders/{id}
+POST /api/agents/approvals/{id}/decide
+POST /api/agents/employees/{id}/run
+POST /api/ai/chat
+POST /api/ai/sessions
+POST /api/ai/tool
+POST /api/alerts
+POST /api/alerts/run
+POST /api/alerts/test
+POST /api/auth/change-password
+POST /api/auth/login
+POST /api/auth/logout
+POST /api/catalog/access-requests/{id}/decide
+POST /api/catalog/{id}/access-request
+POST /api/catalog/{id}/drop
+POST /api/catalog/{id}/grants
+POST /api/catalog/{id}/restore
+POST /api/connectors
+POST /api/connectors/{id}/capture/observations
+POST /api/connectors/{id}/discovery-results
+POST /api/connectors/{id}/discovery/{kind}
+POST /api/connectors/{id}/ingest/run
+POST /api/connectors/{id}/oauth/refresh-token
+POST /api/connectors/{id}/oauth/sign-out
+POST /api/connectors/{id}/oauth/start
+POST /api/connectors/{id}/pause
+POST /api/connectors/{id}/resume
+POST /api/connectors/{id}/run-reports
+POST /api/connectors/{id}/run-reports/{runId}/attempts
+POST /api/connectors/{id}/run-reports/{runId}/end
+POST /api/connectors/{id}/run-reports/{runId}/log
+POST /api/connectors/{id}/schema-changes/approve
+POST /api/connectors/{id}/schema-observations
+POST /api/connectors/{id}/schema-observations/tables
+POST /api/connectors/{id}/test
+POST /api/dashboard/boards
+POST /api/dashboard/calc-fields
+POST /api/dashboard/calc-fields/validate
+POST /api/dashboard/comments
+POST /api/dashboard/comments/mentions/read
+POST /api/dashboard/embed-revoke
+POST /api/dashboard/folders
+POST /api/dashboard/hierarchies
+POST /api/dashboard/import
+POST /api/dashboard/import/preview
+POST /api/dashboard/metrics
+POST /api/dashboard/metrics/validate
+POST /api/dashboard/params
+POST /api/dashboard/personal
+POST /api/dashboard/recent
+POST /api/dashboard/reports
+POST /api/dashboard/segments
+POST /api/dashboard/sources
+POST /api/dashboard/sources/preview
+POST /api/dashboard/specs
+POST /api/dashboard/specs/preview
+POST /api/dashboard/templates
+POST /api/dashboard/templates/{id}/use
+POST /api/dashboard/trash/restore
+POST /api/dashboard/versions/revert
+POST /api/embed/data
+POST /api/embed/frame
+POST /api/embed/maps/{id}/geojson
+POST /api/embed/values
+POST /api/gold/export/{mart}
+POST /api/gold/export/{mart}/after-write
+POST /api/governance/policies
+POST /api/governance/policies/preview
+POST /api/governance/quality/incidents/{id}/resolve
+POST /api/governance/quality/{id}/run
+POST /api/governance/tag-keys
+POST /api/governance/{kind}
+POST /api/identity/roles
+POST /api/identity/service-identities
+POST /api/identity/service-identities/{id}/rotate
+POST /api/identity/tenants
+POST /api/identity/users
+POST /api/identity/users/{id}/deactivate
+POST /api/identity/users/{id}/reactivate
+POST /api/identity/users/{id}/reset-password
+POST /api/knowledge/sources
+POST /api/knowledge/vector-jobs
+POST /api/lakehouse/tables/{ns}/{table}/maintenance
+POST /api/maps
+POST /api/ops/workloads/{id}/cancel
+POST /api/overview
+POST /api/overview/alerts/{id}/acknowledge
+POST /api/overview/alerts/{id}/resolve
+POST /api/overview/alerts/{id}/silence
+POST /api/pipelines
+POST /api/pipelines/events/run-failed
+POST /api/pipelines/events/run-finished
+POST /api/pipelines/generate
+POST /api/pipelines/preview
+POST /api/pipelines/runnable/{id}/chain-step
+POST /api/pipelines/runnable/{id}/compile
+POST /api/pipelines/runnable/{id}/lag-check
+POST /api/pipelines/runs/{runId}/cancel
+POST /api/pipelines/runs/{runId}/retry
+POST /api/pipelines/step-sql
+POST /api/pipelines/{id}/pause
+POST /api/pipelines/{id}/resume
+POST /api/pipelines/{id}/status
+POST /api/pipelines/{id}/trigger
+POST /api/pipelines/{id}/versions/{version}/restore
+POST /api/public/dashboard/{token}/unlock
+POST /api/query/cancel
+POST /api/query/estimate
+POST /api/query/folders
+POST /api/query/run
+POST /api/query/saved
+POST /api/query/saved/{id}/duplicate
+POST /api/query/saved/{id}/restore
+POST /api/query/saved/{id}/versions/{version}/revert
+POST /api/render/data
+POST /api/render/maps/{id}/geojson
+POST /api/reports/subscriptions
+POST /api/reports/subscriptions/{id}/send
+POST /api/settings/assistant/test
+POST /api/settings/email/test
+POST /api/settings/sso/test
+POST /api/storage/policies
+POST /api/storage/restore
+POST /api/uploads
+POST /api/uploads/folders
+POST /api/uploads/move
+POST /api/uploads/sessions
+POST /api/uploads/{id}/check
+POST /api/uploads/{id}/compare
+POST /api/uploads/{id}/complete
+POST /api/uploads/{id}/ingest
+POST /api/usage/rates
+PUT /api/agents/employees/{id}/read-roles
+PUT /api/agents/employees/{id}/tenant
+PUT /api/ai/terms
+PUT /api/alerts
+PUT /api/catalog/{id}/annotation
+PUT /api/catalog/{id}/certification
+PUT /api/connectors/{id}/credential
+PUT /api/connectors/{id}/ingest-spec
+PUT /api/connectors/{id}/lag-limit
+PUT /api/connectors/{id}/secret
+PUT /api/connectors/{id}/tenant
+PUT /api/dashboard/access
+PUT /api/dashboard/boards
+PUT /api/dashboard/calc-fields
+PUT /api/dashboard/comments/{id}
+PUT /api/dashboard/embed-settings
+PUT /api/dashboard/favourites
+PUT /api/dashboard/folders
+PUT /api/dashboard/hierarchies
+PUT /api/dashboard/metrics
+PUT /api/dashboard/params
+PUT /api/dashboard/public-link
+PUT /api/dashboard/reports/{id}
+PUT /api/dashboard/segments
+PUT /api/dashboard/sources
+PUT /api/dashboard/specs
+PUT /api/gold/export/{mart}/publication
+PUT /api/governance/policies/{id}/status
+PUT /api/governance/quality/schedules/{asset}
+PUT /api/governance/quality/{id}
+PUT /api/governance/sla
+PUT /api/governance/tag-keys/{key}
+PUT /api/home/layout
+PUT /api/identity/roles/{id}
+PUT /api/identity/roles/{id}/table-access
+PUT /api/identity/users/{id}/roles
+PUT /api/identity/users/{id}/tenants/{tenant_id}
+PUT /api/pipelines/{id}
+PUT /api/pipelines/{id}/run-as
+PUT /api/pipelines/{id}/sla
+PUT /api/pipelines/{id}/target-lag
+PUT /api/pipelines/{id}/tenant
+PUT /api/query/folders/{id}/access
+PUT /api/query/saved/{id}/access
+PUT /api/reports/subscriptions/{id}
+PUT /api/semantic/{asset}
+PUT /api/settings/assistant
+PUT /api/settings/email
+PUT /api/settings/general
+PUT /api/settings/limits
+PUT /api/settings/reporting
+PUT /api/settings/sign-in
+PUT /api/settings/sso
+PUT /api/uploads/{id}/parts/{n}

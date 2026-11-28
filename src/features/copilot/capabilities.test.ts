@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { readFileSync } from "node:fs"
 
-import { toolsFromCaps } from "./capabilities"
+import { CAPABILITIES, toolsFromCaps } from "./capabilities"
 
 describe("toolsFromCaps", () => {
   it("offers ask_user with the Query Data capability in both modes", () => {
@@ -248,5 +248,59 @@ describe("the report and template tools", () => {
       expect(toolsFromCaps(new Set(["data"]), mode)).toContain("list_reports")
     }
     expect(toolsFromCaps(new Set(["dashboard"]), "build")).toContain("list_reports")
+  })
+})
+
+// AI-21 follow-up: the console's Tools list is an upper bound on what the
+// server offers (`prepare_chat`), so a server tool that no capability names is
+// never offered in the console, whatever its domain words say.
+describe("the capabilities name the server's tools (AI-21 follow-up)", () => {
+  const fixture = JSON.parse(
+    readFileSync(`${process.cwd()}/rust/crates/lakehouse-api/tests/fixtures/tool_schemas.json`, "utf8")
+  ) as { function: { name: string } }[]
+  const serverTools = fixture.map((t) => t.function.name)
+  const named = new Set(CAPABILITIES.flatMap((c) => c.tools))
+
+  // Deliberately in no capability. `propose_sql` is offered only when the
+  // operator's SQL-help switch is on and the allowlist names it (registry
+  // PROPOSE_SQL, routes/ai/mod.rs), so the Tools menu does not carry it.
+  const NOT_IN_THE_MENU = ["propose_sql"]
+
+  it("names every server tool in some capability, except the commented exclusions", () => {
+    const missing = serverTools.filter((t) => !named.has(t) && !NOT_IN_THE_MENU.includes(t))
+    expect(missing).toEqual([])
+  })
+
+  it("keeps the exclusions to tools the server really has", () => {
+    for (const tool of NOT_IN_THE_MENU) expect(serverTools).toContain(tool)
+  })
+
+  it("names every readTools entry among the tools of its own capability", () => {
+    for (const cap of CAPABILITIES) {
+      for (const tool of cap.readTools ?? []) expect(cap.tools).toContain(tool)
+    }
+  })
+
+  it("offers undo_last_change in Build mode with the Dashboard Builder, and never in Ask mode", () => {
+    expect(toolsFromCaps(new Set(["dashboard"]), "build")).toContain("undo_last_change")
+    expect(toolsFromCaps(new Set(["dashboard"]), "ask")).not.toContain("undo_last_change")
+  })
+
+  it("offers the saved-query reads in Ask mode, the Saved Queries capability being a write one", () => {
+    for (const tool of ["list_saved_queries", "run_saved_query"]) {
+      expect(toolsFromCaps(new Set(["queries"]), "ask")).toContain(tool)
+      expect(toolsFromCaps(new Set(["queries"]), "build")).toContain(tool)
+    }
+    expect(toolsFromCaps(new Set(["queries"]), "ask")).not.toContain("save_query")
+  })
+
+  it("offers the connector reads in Ask mode and keeps the connector writes out of it", () => {
+    for (const tool of ["list_connectors", "discover_source", "get_ingest_spec", "list_ingest_runs"]) {
+      expect(toolsFromCaps(new Set(["connectors"]), "ask")).toContain(tool)
+    }
+    for (const tool of ["run_ingest", "set_ingest_spec", "create_connector", "delete_connector"]) {
+      expect(toolsFromCaps(new Set(["connectors"]), "ask")).not.toContain(tool)
+      expect(toolsFromCaps(new Set(["connectors"]), "build")).toContain(tool)
+    }
   })
 })

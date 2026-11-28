@@ -1,0 +1,310 @@
+use super::{
+    POLICY_TABLE, Policy, StatusCode, TestApp, create_principal_with_permissions,
+    request_with_cookie, request_with_cookie_and_body, session_cookie_for_seeded_user,
+    session_cookie_for_user, spin_up,
+};
+use crate::common;
+
+/// BLD-1 / D2: `PUT /api/pipelines/{id}/run-as` decides whose permissions
+/// every future run of that pipeline is governed by, so it is
+/// `identity:write` — a governance decision, exactly like
+/// `PUT /api/pipelines/{id}/tenant` above it in [`POLICY_TABLE`].
+///
+/// Both directions are named here with a real principal: a seeded Data
+/// Engineer, who holds `pipeline:*` (so they can edit and run the
+/// pipeline) but not `identity:write`, is refused; a Platform Admin is
+/// not. Naming the Data Engineer rather than the Analyst is the stronger
+/// half — `pipeline:write` alone must never be enough to reassign who a
+/// pipeline reads as.
+#[tokio::test]
+async fn assigning_a_pipelines_author_is_denied_without_identity_write() {
+    let TestApp { router, pool } = spin_up().await;
+    let data_engineer = session_cookie_for_seeded_user(&pool, "bayu@meridian.example").await;
+    let admin = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let body = br#"{"userId":"00000000-0000-0000-0000-000000000001"}"#.to_vec();
+
+    let denied = request_with_cookie_and_body(
+        &router,
+        "PUT",
+        "/api/pipelines/pl-x/run-as",
+        &data_engineer,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(
+        denied.status(),
+        StatusCode::FORBIDDEN,
+        "a seeded Data Engineer's pipeline:write must not be enough to \
+         reassign who the pipeline reads as"
+    );
+
+    // The other half: the correctly-permissioned caller must never be
+    // refused by the auth gate. This asserts only "not 401/403" — the id
+    // does not exist, so a 404 from the handler is the right answer and
+    // the body is deliberately not checked here (see this file's header).
+    let allowed =
+        request_with_cookie_and_body(&router, "PUT", "/api/pipelines/pl-x/run-as", &admin, body)
+            .await;
+    assert!(
+        !matches!(
+            allowed.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "a Platform Admin must pass the auth gate on this route, got {}",
+        allowed.status()
+    );
+}
+
+/// BLD-2 (T4): the target-lag route needs `pipeline:write` and nothing less.
+/// Asserted both ways: a principal holding `pipeline:write` gets past the gate,
+/// one holding only `pipeline:read` is refused with 403.
+#[tokio::test]
+async fn the_target_lag_route_needs_pipeline_write_and_not_pipeline_read() {
+    let TestApp { router, pool } = spin_up().await;
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "PUT" && *p == "/api/pipelines/{id}/target-lag")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:write"))
+    );
+    let writer = common::create_principal_with_permissions(&pool, "pipeline:write").await;
+    let cookie = common::session_cookie_for_user(&pool, writer).await;
+    let resp = request_with_cookie(
+        &router,
+        "PUT",
+        "/api/pipelines/00000000-0000-0000-0000-000000000001/target-lag",
+        &cookie,
+    )
+    .await;
+    assert!(
+        resp.status() != StatusCode::UNAUTHORIZED && resp.status() != StatusCode::FORBIDDEN,
+        "a pipeline writer must get past the gate, got {}",
+        resp.status()
+    );
+    let reader = common::create_principal_with_permissions(&pool, "pipeline:read").await;
+    let cookie = common::session_cookie_for_user(&pool, reader).await;
+    let resp = request_with_cookie(
+        &router,
+        "PUT",
+        "/api/pipelines/00000000-0000-0000-0000-000000000001/target-lag",
+        &cookie,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// BLD-14 D8: the page's chain read is asserted both ways.
+#[tokio::test]
+async fn reupload_chain_route_authorization_asserted_both_ways() {
+    let TestApp { router, pool } = spin_up().await;
+    let uri = "/api/pipelines/pl-test/reupload-chain";
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "GET" && *p == "/api/pipelines/{id}/reupload-chain")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:read")),
+    );
+
+    let allowed = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let refused_user = common::create_principal_with_permissions(&pool, "query:read").await;
+    let refused = common::session_cookie_for_user(&pool, refused_user).await;
+
+    let resp = request_with_cookie(&router, "GET", uri, &refused).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = request_with_cookie(&router, "GET", uri, "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = request_with_cookie(&router, "GET", uri, &allowed).await;
+    assert!(
+        resp.status() != StatusCode::UNAUTHORIZED && resp.status() != StatusCode::FORBIDDEN,
+        "allowed principal must get past the auth gate, got {}",
+        resp.status()
+    );
+}
+
+/// BLD-14 D8: the chain-step write is asserted both ways, as `lag-check` is.
+#[tokio::test]
+async fn chain_step_route_authorization_asserted_both_ways() {
+    let TestApp { router, pool } = spin_up().await;
+    let uri = "/api/pipelines/runnable/pl-test/chain-step";
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && *p == "/api/pipelines/runnable/{id}/chain-step")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:read")),
+    );
+
+    let allowed = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let refused_user = common::create_principal_with_permissions(&pool, "query:read").await;
+    let refused = common::session_cookie_for_user(&pool, refused_user).await;
+
+    let resp = request_with_cookie(&router, "POST", uri, &refused).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = request_with_cookie(&router, "POST", uri, "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = request_with_cookie(&router, "POST", uri, &allowed).await;
+    assert!(
+        resp.status() != StatusCode::UNAUTHORIZED && resp.status() != StatusCode::FORBIDDEN,
+        "allowed principal must get past the auth gate, got {}",
+        resp.status()
+    );
+}
+
+/// BLD-2 review R1 BLOCKER 7: lag-check route authorization asserted both ways.
+#[tokio::test]
+async fn lag_check_route_authorization_asserted_both_ways() {
+    let TestApp { router, pool } = spin_up().await;
+    let uri = "/api/pipelines/runnable/pl-test/lag-check";
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && *p == "/api/pipelines/runnable/{id}/lag-check")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:read")),
+    );
+
+    // Platform admin has pipeline:read and passes the service_or_admin handler check
+    let allowed = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let refused_user = common::create_principal_with_permissions(&pool, "query:read").await;
+    let refused = common::session_cookie_for_user(&pool, refused_user).await;
+
+    // A user with wrong permission gets 403
+    let resp = request_with_cookie(&router, "POST", uri, &refused).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // No credentials gets 401
+    let resp = request_with_cookie(&router, "POST", uri, "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Allowed principal gets past auth gate (not 401/403)
+    let resp = request_with_cookie(&router, "POST", uri, &allowed).await;
+    assert!(
+        resp.status() != StatusCode::UNAUTHORIZED && resp.status() != StatusCode::FORBIDDEN,
+        "allowed principal must get past auth gate, got {}",
+        resp.status()
+    );
+}
+
+/// BLD-1 part 1 / D8: the run route that replaced `.../enforce` is in
+/// `POLICY_TABLE` as `pipeline:read`, the old path is gone from the table, and
+/// the gate answers both ways: no session is 401, `query:read` alone is 403,
+/// and `pipeline:read` gets past authentication (the handler then refuses a
+/// caller who is neither a service identity nor a Platform Admin).
+#[tokio::test]
+async fn the_pipeline_compile_route_authorization_is_asserted_both_ways() {
+    let TestApp { router, pool } = spin_up().await;
+    let uri = "/api/pipelines/runnable/pl-test/compile";
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && *p == "/api/pipelines/runnable/{id}/compile")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:read")),
+    );
+    assert!(
+        !POLICY_TABLE
+            .iter()
+            .any(|(_, path, _)| *path == "/api/pipelines/runnable/{id}/enforce"),
+        "the enforce route is gone in BLD-1 part 1 (D8); `tests/route_walk.rs` \
+         would otherwise still find it registered"
+    );
+
+    // The handler refuses anyone who is neither a service identity nor a
+    // Platform Admin (D8's caller rule), so the principal that gets past the
+    // permission floor is the seeded admin; the floor itself is what the two
+    // refusals above this line prove.
+    let reader_cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let refused_user = common::create_principal_with_permissions(&pool, "query:read").await;
+    let refused = common::session_cookie_for_user(&pool, refused_user).await;
+
+    let none = request_with_cookie(&router, "POST", uri, "").await;
+    assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
+    let denied = request_with_cookie(&router, "POST", uri, &refused).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let through = request_with_cookie(&router, "POST", uri, &reader_cookie).await;
+    assert!(
+        through.status() != StatusCode::UNAUTHORIZED && through.status() != StatusCode::FORBIDDEN,
+        "a Platform Admin must get past the gate, got {}",
+        through.status()
+    );
+}
+
+/// BLD-1 part 1 / D16: the pipeline preview is in `POLICY_TABLE` as
+/// `pipeline:write`, and the gate answers both ways: no session is 401,
+/// `query:read` alone is 403, and a `pipeline:write` holder gets past
+/// authentication (the handler then refuses the empty body it was sent with a
+/// 400, which is not an authorization answer).
+#[tokio::test]
+async fn the_pipeline_preview_route_authorization_is_asserted_both_ways() {
+    let TestApp { router, pool } = spin_up().await;
+    let uri = "/api/pipelines/preview";
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && *p == "/api/pipelines/preview")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:write")),
+    );
+
+    let reader = create_principal_with_permissions(&pool, "query:read").await;
+    let refused = session_cookie_for_user(&pool, reader).await;
+    let writer = create_principal_with_permissions(&pool, "pipeline:write").await;
+    let allowed = session_cookie_for_user(&pool, writer).await;
+
+    let none = request_with_cookie(&router, "POST", uri, "").await;
+    assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
+    let denied = request_with_cookie(&router, "POST", uri, &refused).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let through = request_with_cookie(&router, "POST", uri, &allowed).await;
+    assert!(
+        through.status() != StatusCode::UNAUTHORIZED && through.status() != StatusCode::FORBIDDEN,
+        "a pipeline:write holder must get past the gate, got {}",
+        through.status()
+    );
+}
+
+/// BLD-16 / J6: the step-SQL route is in `POLICY_TABLE` as `pipeline:write`,
+/// and the gate answers both ways: no session is 401, `query:read` alone is
+/// 403, and a `pipeline:write` holder gets past authentication (the handler
+/// then refuses the empty body it was sent with a 400, which is not an
+/// authorization answer).
+#[tokio::test]
+async fn the_pipeline_step_sql_route_authorization_is_asserted_both_ways() {
+    let TestApp { router, pool } = spin_up().await;
+    let uri = "/api/pipelines/step-sql";
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && *p == "/api/pipelines/step-sql")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:write")),
+    );
+
+    let reader = create_principal_with_permissions(&pool, "query:read").await;
+    let refused = session_cookie_for_user(&pool, reader).await;
+    let writer = create_principal_with_permissions(&pool, "pipeline:write").await;
+    let allowed = session_cookie_for_user(&pool, writer).await;
+
+    let none = request_with_cookie(&router, "POST", uri, "").await;
+    assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
+    let denied = request_with_cookie(&router, "POST", uri, &refused).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let through = request_with_cookie(&router, "POST", uri, &allowed).await;
+    assert!(
+        through.status() != StatusCode::UNAUTHORIZED && through.status() != StatusCode::FORBIDDEN,
+        "a pipeline:write holder must get past the gate, got {}",
+        through.status()
+    );
+}
