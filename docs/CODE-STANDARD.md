@@ -191,9 +191,14 @@ denied, `missing_docs` warned (`rust/Cargo.toml` `[workspace.lints]`).
   corpus records.
 - Every route has a `POLICY_TABLE` entry. Adding a route without one fails at
   request time (deny-by-default) and in `routes::mod::route_policy_tests`.
-- `tests/route_auth.rs` sweeps `POLICY_TABLE` itself; a new entry is covered
-  automatically, but a permission-gated route must be asserted in *both*
-  directions: wrong principal → 403, right principal → never 401/403.
+  Add a new feature's entries in `src/policy/<feature>.rs` and its builder in
+  `src/routes/<feature>_routes.rs`; `policy/mod.rs` joins the arrays at compile time.
+- `tests/route_auth/mod.rs` sweeps `POLICY_TABLE` itself; a new entry is
+  covered automatically, but a permission-gated route must be asserted in
+  *both* directions in its per-feature file under `tests/route_auth/`: wrong
+  principal → 403, right principal → never 401/403. The whole surface is
+  pinned byte-for-byte by `tests/fixtures/route_policy_snapshot.txt`, so code
+  may move between files without a route or policy changing unnoticed.
 - Caller-controlled network targets go through
   `connector_probe::resolve_checked` (DNS-resolved, internal ranges blocked
   unless `CONNECTOR_PROBE_ALLOW_INTERNAL_HOSTS=true` or the address is in

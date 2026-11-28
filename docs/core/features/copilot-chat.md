@@ -47,6 +47,9 @@ nothing recorded that it had.
    capabilities (Query Data, Dashboard Builder, Pipeline Builder, Alerts,
    Connectors, Saved Queries, Governance, Operations); each is a switch, and
    one that is off is not offered to the model in that chat.
+   The menu is an upper bound: a tool that no switch names is never offered
+   to the model, whatever the question says. In Ask mode a write capability
+   offers only its read tools (`AI-21` follow-up).
 6. Confirm a change the assistant wants to make. A change that only touches
    the lakehouse comes back as a card under the answer that says what will
    happen, with a Confirm button and a Cancel button; "Confirm" runs it and
@@ -145,6 +148,8 @@ and a change it may not make is refused with the permission it lacks.
   whose only grant is a per-table `query:read` gets no picker. The server
   still checks every mention a message carries, and a table they may not
   read adds nothing to the answer, whatever the client sent (`AI-26`).
+- A mention covers Silver and Gold tables; Bronze tables are not in the data
+  map, so the picker does not offer them.
 - Ask mode cannot change anything. A tool that changes something is refused
   with "refused: Ask mode cannot run a tool that changes anything; switch to
   Build mode".

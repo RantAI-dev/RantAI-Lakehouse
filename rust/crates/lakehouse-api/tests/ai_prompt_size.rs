@@ -177,15 +177,20 @@ fn size(text: &str) -> (usize, usize) {
 /// Auditor): the schemas and the prompt's sharing rule moved the measured
 /// totals to 78,143 / 20,214 / 31,627, deltas +1,736 / +490 / +1,928.
 ///
-/// Raised for `AI-16`: the optional `query` of
-/// `list_datasets` and the sensitive-columns rule of the Build prompt moved
-/// the measured totals to 78,834 / 20,537 / 31,800. The deltas against the
-/// ceilings above, which are this branch's baseline totals, are +691 / +323 /
-/// +173 characters. Each is within the 1,500 characters the owner allows, so
-/// each ceiling rises to its measured total and no more.
-const ADMIN_BUILD_CEILING: usize = 78_834;
+/// `AI-21` (owner, 2026-11-27): each variant may rise by 1,500 characters or
+/// less. Measured on the PR head against the previous ceilings: admin Build
+/// 79,106 (+963 against 78,143: the undo sentence and its tool entry, which
+/// the dashboard domain offers), admin Ask 20,214 (+0 against 20,214), viewer
+/// Build 31,658 (+31 against 31,627).
+/// `AI-16`: the optional `query` of `list_datasets` and the sensitive-columns
+/// rule of the Build prompt moved the measured totals to 79,810 / 20,537 /
+/// 32,039. The deltas against the ceilings above, which are the main baseline
+/// after `AI-21`, are +704 / +323 / +381 characters. Each is within the 1,500
+/// characters the owner allows, so each ceiling rises to its measured total
+/// and no more.
+const ADMIN_BUILD_CEILING: usize = 79_810;
 const ADMIN_ASK_CEILING: usize = 20_537;
-const VIEWER_BUILD_CEILING: usize = 31_800;
+const VIEWER_BUILD_CEILING: usize = 32_039;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

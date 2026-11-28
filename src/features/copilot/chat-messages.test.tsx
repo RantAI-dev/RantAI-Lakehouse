@@ -310,11 +310,16 @@ describe("ChatMessages status line after a confirm", () => {
     expect(container.textContent).toContain("Saved: Rename board")
   })
 
-  it("keeps the line out of the history the console sends next", () => {
+  it("names the save in the history the console sends next, not the status words", () => {
+    // The chat shows the status line; the model reads the save as its own
+    // `Saved:` line, after the reply the model wrote (AI-21 follow-up).
     const messages = draftReply([SAVED_CHART])
     expect(chatHistory(messages)).toEqual([
       { role: "user", content: "Add a chart" },
-      { role: "assistant", content: "The draft is ready. Confirm it in the console to save it." },
+      {
+        role: "assistant",
+        content: 'The draft is ready. Confirm it in the console to save it.\nSaved: create_chart c1 "Revenue by month"',
+      },
     ])
   })
 })

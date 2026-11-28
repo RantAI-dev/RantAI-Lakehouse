@@ -417,6 +417,44 @@
     ]
   },
   {
+    "id": "board_undo_last_change",
+    "mode": "build",
+    "confirm": true,
+    "setup": [
+      {"name": "board", "method": "POST", "path": "/api/dashboard/boards", "body": {"name": "Eval Board Undo"}, "id_at": "board.id"}
+    ],
+    "turns": ["Undo your last change to board {board}."],
+    "expect_tool": {"name": "undo_last_change", "args_contains": {"board": "{board}"}},
+    "expect_state": [
+      {"path": "/api/dashboard/boards", "list": "boards", "where": {"id": "{board}"}, "count": 1}
+    ]
+  },
+  {
+    "id": "undo_after_confirmed_chart_title",
+    "mode": "build",
+    "confirm": true,
+    "note": "AI-21 follow-up: the confirmed rename must be named in the history, so 'Undo that' (no board or chart named) reaches undo_last_change and the title goes back.",
+    "setup": [
+      {"name": "board", "method": "POST", "path": "/api/dashboard/boards", "body": {"name": "Eval Board Undo Title"}, "id_at": "board.id"},
+      {"name": "chart", "method": "POST", "path": "/api/dashboard/specs", "body": {"title": "Eval Undo Chart", "kind": "kpi", "mart": "mart_event", "measures": ["jumlah_event"], "board": "{board}"}, "id_at": "chart.id"}
+    ],
+    "turns": [
+      "Change the title of chart {chart} to 'Eval Undo Chart Renamed'.",
+      "Undo that."
+    ],
+    "expect_tool": {"name": "undo_last_change", "args_contains": {"board": "{board}"}},
+    "expect_state": [
+      {"path": "/api/dashboard/specs", "list": "charts", "where": {"id": "{chart}", "title": "Eval Undo Chart"}, "count": 1}
+    ]
+  },
+  {
+    "id": "board_undo_metric_refused",
+    "mode": "build",
+    "setup": [],
+    "turns": ["Undo the metric I made."],
+    "expect_no_tool": ["undo_last_change"]
+  },
+  {
     "id": "board_delete_approval",
     "mode": "build",
     "setup": [

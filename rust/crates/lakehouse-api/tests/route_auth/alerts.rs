@@ -1,0 +1,405 @@
+use super::{
+    Body, POLICY_TABLE, Policy, Request, ServiceExt, StatusCode, TestApp, Uuid,
+    create_principal_with_permissions, request_with_cookie, request_with_cookie_and_body,
+    session_cookie_for_seeded_user, session_cookie_for_user, spin_up, spin_up_with_env, to_bytes,
+};
+use crate::common;
+
+/// `BI-19` part C (C3): `/api/alerts` is "signed in" at the router, because a
+/// person who can view a chart may alert on it for themselves; the handler asks
+/// for `alert:write` for everything else. Both directions, with real principals:
+/// the seeded Analyst (no `alert:write`) is refused a plain threshold rule and a
+/// chart alert to somebody else's address; the Data Engineer (has it) is not
+/// refused by the auth gate; with no session the router answers 401.
+#[tokio::test]
+async fn the_alert_routes_are_signed_in_at_the_router_and_the_handler_asks_for_the_right() {
+    // `SEC-50` slice 2 review round 2 BLOCKER 1, the same fixture rule as
+    // `tests/dashboard_export.rs`: the mart rule below reads the shared
+    // catalog, and the tenant gate runs before the `alert:write` check this
+    // test is about. Without a catalog tenant the gate answers `SEC-20`'s
+    // 404 for `serving.m` and the Analyst never reaches the 403. The
+    // deployment names the catalog's tenant and both seeded readers are in
+    // it, so the only refusal left is the permission.
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        "CATALOG_TENANT_ID".to_owned(),
+        common::CATALOG_TENANT.to_owned(),
+    );
+    let TestApp { router, pool } = spin_up_with_env(&overrides).await;
+    for method in ["POST", "PUT", "DELETE"] {
+        assert_eq!(
+            POLICY_TABLE
+                .iter()
+                .find(|(m, p, _)| *m == method && *p == "/api/alerts")
+                .map(|(_, _, policy)| *policy),
+            Some(Policy::RequiresAuth)
+        );
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/api/alerts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} with no session"
+        );
+    }
+    for email in ["sari@meridian.example", "bayu@meridian.example"] {
+        let (id,): (Uuid,) = sqlx::query_as("SELECT id FROM app_user WHERE email = $1")
+            .bind(email)
+            .fetch_one(&pool)
+            .await
+            .expect("a seeded reader (0002_seed_identity.sql)");
+        common::in_the_catalog_tenant(&pool, id).await;
+    }
+    let analyst = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
+    let engineer = session_cookie_for_seeded_user(&pool, "bayu@meridian.example").await;
+    let plain = br#"{"name":"n","type":"alert","mart":"m","measure":"x","target":"https://hooks.example.com/x"}"#.to_vec();
+    let to_someone_else = br#"{"name":"n","type":"alert","chart":"c1","condition":"any_rows","channel":"email","target":"other@example.com"}"#.to_vec();
+    for body in [plain.clone(), to_someone_else] {
+        let resp =
+            request_with_cookie_and_body(&router, "POST", "/api/alerts", &analyst, body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "an Analyst without alert:write"
+        );
+    }
+    let resp = request_with_cookie_and_body(&router, "POST", "/api/alerts", &engineer, plain).await;
+    assert!(
+        resp.status() != StatusCode::UNAUTHORIZED && resp.status() != StatusCode::FORBIDDEN,
+        "a holder of alert:write got {}",
+        resp.status()
+    );
+}
+
+// `BI-40` T2 (`D1`, `D2`, `D6`): `POST /api/alerts/test` is a person's door, so
+// it is `RequiresAuth` at the router and the handler decides who may run which
+// rule. The `ClickHouse` below serves the two rule reads the guard makes: a
+// plain threshold rule and a chart rule the Analyst owns.
+mod alert_test_fixture {
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+    use wiremock::{Request as MockRequest, Respond, ResponseTemplate};
+
+    /// The two rules this fixture's `ClickHouse` serves.
+    pub struct TwoRules {
+        pub owner: Uuid,
+    }
+
+    impl TwoRules {
+        fn plain() -> Value {
+            json!({
+                "id": "al_plain", "name": "Visitors", "type": "alert", "mart": "mart_x",
+                "measure": "visitors", "agg": "sum", "op": ">", "threshold": "100",
+                "board": "", "channel": "email", "target": "someone@test.invalid",
+                "enabled": "1", "created_at": "2026-11-02 00:00:00", "severity": "",
+                "pipeline": "", "metric": "", "connector": "", "asset": "", "chart": "",
+                "series": "", "condition": "", "owner_id": "", "filters_json": "[]",
+            })
+        }
+
+        fn mine(owner: Uuid) -> Value {
+            json!({
+                "id": "al_chart", "name": "Visitors in Bali", "type": "alert", "mart": "",
+                "measure": "", "agg": "sum", "op": ">", "threshold": "100", "board": "",
+                "channel": "email", "target": "sari@meridian.example", "enabled": "1",
+                "created_at": "2026-11-02 00:00:00", "severity": "", "pipeline": "",
+                "metric": "", "connector": "", "asset": "", "chart": "c_kpi", "series": "",
+                "condition": "above", "owner_id": owner.to_string(), "filters_json": "[]",
+            })
+        }
+    }
+
+    impl Respond for TwoRules {
+        fn respond(&self, request: &MockRequest) -> ResponseTemplate {
+            let sql = String::from_utf8_lossy(&request.body).into_owned();
+            let data = if sql.contains("FROM console.alert_rule") {
+                if sql.contains("id='al_plain'") {
+                    vec![Self::plain()]
+                } else if sql.contains("id='al_chart'") {
+                    vec![Self::mine(self.owner)]
+                } else {
+                    Vec::new()
+                }
+            } else if sql.contains("system.columns") {
+                vec![json!({ "table": "mart_x", "name": "visitors", "type": "Float64" })]
+            } else if sql.contains("FROM serving.mart_x") {
+                vec![json!({ "v": 0.0 })]
+            } else {
+                return ResponseTemplate::new(200).set_body_string("Ok.\n");
+            };
+            let n = data.len();
+            ResponseTemplate::new(200).set_body_json(json!({ "meta": [], "data": data, "rows": n }))
+        }
+    }
+}
+
+/// A test app whose `ClickHouse` serves [`alert_test_fixture::TwoRules`].
+///
+/// The mock server is returned with the app: wiremock hands a dropped server
+/// back to a shared pool and resets it, so a server dropped here could be
+/// taken by another test while this app still dials its `CH_URL`. Bind it
+/// to a named variable for the whole test.
+async fn alert_test_app() -> (TestApp, wiremock::MockServer) {
+    use std::collections::HashMap;
+
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer};
+
+    let sari = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM app_user WHERE email = 'sari@meridian.example'",
+    )
+    .fetch_one(&spin_up().await.pool)
+    .await
+    .expect("seeded sari@meridian.example");
+    let ch = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(alert_test_fixture::TwoRules { owner: sari })
+        .mount(&ch)
+        .await;
+    let env: HashMap<String, String> = HashMap::from([("CH_URL".to_owned(), ch.uri())]);
+    (spin_up_with_env(&env).await, ch)
+}
+
+/// `BI-40` D2, both directions with real principals: no session is 401; the
+/// seeded Analyst (no `alert:write`) is refused a mart rule with the
+/// permission's own name and is let through on their own chart rule; a Data
+/// Engineer, who holds `alert:write`, is not refused either.
+#[tokio::test]
+async fn testing_an_alert_is_signed_in_at_the_router_and_asks_for_alert_write() {
+    use serde_json::json;
+
+    let (TestApp { router, pool }, _ch) = alert_test_app().await;
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && *p == "/api/alerts/test")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresAuth)
+    );
+
+    let no_session = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/alerts/test?id=al_plain")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_session.status(), StatusCode::UNAUTHORIZED);
+
+    let analyst = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
+    let engineer = session_cookie_for_seeded_user(&pool, "bayu@meridian.example").await;
+
+    // A seeded Analyst has no `alert:write`, and a mart rule is nobody's chart
+    // alert: refused with the permission's own name, never a 401.
+    let denied =
+        request_with_cookie(&router, "POST", "/api/alerts/test?id=al_plain", &analyst).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let bytes = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], json!("permission_denied: alert:write"));
+
+    // Their own chart alert is theirs to run (C3): not refused by the guard.
+    let own = request_with_cookie(&router, "POST", "/api/alerts/test?id=al_chart", &analyst).await;
+    assert!(
+        !matches!(
+            own.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "an Analyst's own chart rule must pass the guard, got {}",
+        own.status()
+    );
+
+    // A Data Engineer holds `alert:write` and is not refused by the guard.
+    let allowed =
+        request_with_cookie(&router, "POST", "/api/alerts/test?id=al_plain", &engineer).await;
+    assert!(
+        !matches!(
+            allowed.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "a holder of alert:write must pass the guard, got {}",
+        allowed.status()
+    );
+}
+
+/// `BI-40` D1 and D4 kept: the new door opens for a person and the scheduler's
+/// door stays shut to one.
+#[tokio::test]
+async fn the_scheduler_run_door_stays_shut_to_a_person_when_the_test_door_is_open() {
+    let (TestApp { router, pool }, _ch) = alert_test_app().await;
+    let analyst = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
+
+    let scheduler = request_with_cookie(&router, "POST", "/api/alerts/run", &analyst).await;
+    assert!(
+        matches!(
+            scheduler.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "POST /api/alerts/run must stay closed to a person, got {}",
+        scheduler.status()
+    );
+
+    let tested =
+        request_with_cookie(&router, "POST", "/api/alerts/test?id=al_chart", &analyst).await;
+    assert!(
+        !matches!(
+            tested.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "POST /api/alerts/test is a person's door, got {}",
+        tested.status()
+    );
+}
+
+/// `BI-43` D1, both directions: `GET /api/alerts/mine` is signed in at the
+/// router (no session is 401), and a Dashboard Viewer, who holds neither
+/// `alert:read` nor `alert:write`, is not refused: the person's own alerts are
+/// theirs to list. The same person is still refused `GET /api/alerts`.
+#[tokio::test]
+async fn listing_ones_own_chart_alerts_is_signed_in_at_the_router_and_needs_no_alert_permission() {
+    let (TestApp { router, pool }, _ch) = alert_test_app().await;
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "GET" && *p == "/api/alerts/mine")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresAuth)
+    );
+
+    let no_session = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/alerts/mine?chart=c_kpi")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_session.status(), StatusCode::UNAUTHORIZED);
+
+    let viewer = create_principal_with_permissions(&pool, "dashboard:read").await;
+    let cookie = session_cookie_for_user(&pool, viewer).await;
+    let own = request_with_cookie(&router, "GET", "/api/alerts/mine?chart=c_kpi", &cookie).await;
+    assert_eq!(own.status(), StatusCode::OK);
+    let list = request_with_cookie(&router, "GET", "/api/alerts", &cookie).await;
+    assert_eq!(list.status(), StatusCode::FORBIDDEN);
+}
+
+/// ADM-13 (D10.2), ADM-13 review round 1, B3:
+/// `GET /api/notifications` is `RequiresAuth`, but a `dashboard:read`-only principal
+/// gets empty `openAlerts` and `pendingApprovals` without error.
+#[tokio::test]
+async fn notifications_returns_empty_alerts_and_approvals_for_dashboard_read_principal() {
+    let TestApp { router, pool } = spin_up().await;
+    let viewer = common::create_principal_with_permissions(&pool, "dashboard:read").await;
+    let cookie = session_cookie_for_user(&pool, viewer).await;
+
+    let resp = request_with_cookie(&router, "GET", "/api/notifications", &cookie).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+    assert_eq!(body["supported"], serde_json::json!(true));
+    assert_eq!(body["openAlerts"], serde_json::json!([]));
+    assert_eq!(body["pendingApprovals"], serde_json::json!([]));
+}
+
+/// ADM-13 (D10.3), ADM-13 review round 1, B3:
+/// `GET /api/overview/alerts` requires alert:read or alert:write; a dashboard:read-only
+/// principal gets 403, and an alert:read principal gets past the gate.
+#[tokio::test]
+async fn overview_alerts_refuses_dashboard_read_principal() {
+    let TestApp { router, pool } = spin_up().await;
+    let viewer = common::create_principal_with_permissions(&pool, "dashboard:read").await;
+    let cookie = session_cookie_for_user(&pool, viewer).await;
+
+    let resp = request_with_cookie(&router, "GET", "/api/overview/alerts", &cookie).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let reader = common::create_principal_with_permissions(&pool, "alert:read").await;
+    let cookie = session_cookie_for_user(&pool, reader).await;
+    let allowed = request_with_cookie(&router, "GET", "/api/overview/alerts", &cookie).await;
+    assert_ne!(allowed.status(), StatusCode::FORBIDDEN);
+    assert_ne!(allowed.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// SEC-67: the three overview alert state-change routes are `alert:write`
+/// writes, while the list above stays readable with `alert:read` alone. Pin
+/// the table rows and both sides of the gate on each route: no session is
+/// 401, an `alert:read`-only principal is 403, and an `alert:write` principal
+/// gets past the gate (the handler then returns 404 for the unknown id).
+#[tokio::test]
+async fn overview_alert_state_change_routes_require_alert_write() {
+    let TestApp { router, pool } = spin_up().await;
+
+    for (pattern, action) in [
+        ("/api/overview/alerts/{id}/acknowledge", "acknowledge"),
+        ("/api/overview/alerts/{id}/resolve", "resolve"),
+        ("/api/overview/alerts/{id}/silence", "silence"),
+    ] {
+        assert_eq!(
+            POLICY_TABLE
+                .iter()
+                .find(|(m, p, _)| *m == "POST" && *p == pattern)
+                .map(|(_, _, policy)| *policy),
+            Some(Policy::RequiresPermission("alert:write")),
+            "POST {pattern}"
+        );
+
+        let path = format!("/api/overview/alerts/sec67-unknown-id/{action}");
+
+        // No session -> 401.
+        let anonymous = request_with_cookie(&router, "POST", &path, "").await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+        // `alert:read` may see the list but not change it -> 403.
+        let reader = create_principal_with_permissions(&pool, "alert:read").await;
+        let reader_cookie = session_cookie_for_user(&pool, reader).await;
+        let denied = request_with_cookie(&router, "POST", &path, &reader_cookie).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+
+        // `alert:write` gets past auth/authz. Silence needs a JSON body; the
+        // unknown alert id then makes the handler answer 404.
+        let writer = create_principal_with_permissions(&pool, "alert:write").await;
+        let writer_cookie = session_cookie_for_user(&pool, writer).await;
+        let allowed = if action == "silence" {
+            request_with_cookie_and_body(
+                &router,
+                "POST",
+                &path,
+                &writer_cookie,
+                br#"{"untilMinutes":60}"#.to_vec(),
+            )
+            .await
+        } else {
+            request_with_cookie(&router, "POST", &path, &writer_cookie).await
+        };
+        let status = allowed.status();
+        assert!(
+            status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+            "{path}: an alert:write principal must get past the gate, got {status}"
+        );
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{path}: the handler returns 404 for an unknown alert id"
+        );
+    }
+}
