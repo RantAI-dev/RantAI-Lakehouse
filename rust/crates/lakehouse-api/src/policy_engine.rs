@@ -201,6 +201,9 @@ pub fn refusal_message(err: &sql_rewrite::RewriteError) -> &'static str {
         sql_rewrite::RewriteError::SensitiveSystemTable { .. } => {
             "This system table cannot be read from here. Use the Audit page."
         }
+        sql_rewrite::RewriteError::ConsoleInternalTable { .. } => {
+            "this table is internal to the console and cannot be queried"
+        }
         sql_rewrite::RewriteError::DictOrJoinFunctionDenied { .. } => {
             "dictGet and joinGet are not allowed while a policy applies to you, because their \
              source table cannot be checked."
@@ -1222,7 +1225,7 @@ mod tests {
     fn refusal_messages_are_distinct_ascii_english_sentences() {
         use sql_rewrite::RewriteError;
 
-        let cases: [(RewriteError, &str); 8] = [
+        let cases: [(RewriteError, &str); 9] = [
             (
                 RewriteError::Unparseable,
                 crate::upstream_error::SYNTAX_SENTENCE,
@@ -1250,6 +1253,12 @@ mod tests {
                     table: "system.processes".to_owned(),
                 },
                 "This system table cannot be read from here. Use the Audit page.",
+            ),
+            (
+                RewriteError::ConsoleInternalTable {
+                    table: "console.chat_session".to_owned(),
+                },
+                "this table is internal to the console and cannot be queried",
             ),
             (
                 RewriteError::DictOrJoinFunctionDenied {
