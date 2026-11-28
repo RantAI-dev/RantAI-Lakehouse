@@ -47,6 +47,9 @@ nothing recorded that it had.
    capabilities (Query Data, Dashboard Builder, Pipeline Builder, Alerts,
    Connectors, Saved Queries, Governance, Operations); each is a switch, and
    one that is off is not offered to the model in that chat.
+   The menu is an upper bound: a tool that no switch names is never offered
+   to the model, whatever the question says. In Ask mode a write capability
+   offers only its read tools (`AI-21` follow-up).
 6. Confirm a change the assistant wants to make. A change that only touches
    the lakehouse comes back as a card under the answer that says what will
    happen, with a Confirm button and a Cancel button; "Confirm" runs it and

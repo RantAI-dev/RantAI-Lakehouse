@@ -926,6 +926,23 @@ const DOMAINS: &[Domain] = &[
             "run_alert_rule",
         ],
     },
+    // AI-21 follow-up: "undo that" must offer `undo_last_change` on its own.
+    // The dashboard domain above has no undo word, so a turn that says only
+    // "undo that" (after a confirmed save) never got the tool. Kept small on
+    // purpose: the words are not added to the dashboard domain, which would
+    // pull its whole tool list into every such turn.
+    Domain {
+        words: &[
+            "undo",
+            "revert",
+            "go back",
+            "take back",
+            "batalkan",
+            "urungkan",
+            "kembalikan",
+        ],
+        tools: &["undo_last_change", "list_boards"],
+    },
     // BI-37 D8: what people wrote on a dashboard. Reading is a question, so
     // Ask mode offers it too; `list_boards` names the dashboard it is about.
     Domain {
@@ -1346,6 +1363,48 @@ mod tests {
             assert!(
                 !tools.contains("list_calculated_fields"),
                 "`{question}` should not offer list_calculated_fields: {tools:?}"
+            );
+        }
+    }
+
+    /// `AI-21` follow-up: "undo that" after a confirmed change reaches
+    /// `undo_last_change`, in English and in Indonesian. The staging retest
+    /// found the tool missing for "undo that", so the model answered from
+    /// the chat text instead.
+    #[test]
+    fn an_undo_request_offers_undo_last_change() {
+        for question in [
+            "undo that",
+            "revert the last change",
+            "batalkan perubahan tadi",
+            "kembalikan yang tadi",
+        ] {
+            let tools = select_tools(&[question], true);
+            assert!(
+                tools.contains("undo_last_change"),
+                "`{question}` should offer undo_last_change: {tools:?}"
+            );
+            assert!(
+                tools.contains("list_boards"),
+                "`{question}` should offer list_boards: {tools:?}"
+            );
+        }
+    }
+
+    /// `AI-21` follow-up: a data question with no undo word and no dashboard
+    /// word does not get the tool, so the small domain does not widen ordinary
+    /// requests. A chart request still gets it through the dashboard domain,
+    /// which has offered it since `AI-21` (the existing tool list, not this change).
+    #[test]
+    fn a_question_without_an_undo_word_does_not_offer_undo_last_change() {
+        for question in [
+            "How many foreign tourists came in 2024?",
+            "Which province had the most visitors last year?",
+        ] {
+            let tools = select_tools(&[question], false);
+            assert!(
+                !tools.contains("undo_last_change"),
+                "`{question}` should not offer undo_last_change: {tools:?}"
             );
         }
     }
