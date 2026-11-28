@@ -225,24 +225,3 @@ mod tests {
         assert!(!VALID_KINDS.contains(&body.kind.as_str()));
     }
 }
-
-use axum::Router;
-
-/// The `/api/knowledge/*` sub-router (Task 2.8), split out for the same
-/// `clippy::too_many_lines` reason as [`pipelines_router`].
-#[allow(
-    clippy::items_after_test_module,
-    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
-)]
-pub(crate) fn routes() -> Router<AppState> {
-    // Knowledge doors are one block; there is deliberately no search route in this module.
-    Router::new()
-        .route(
-            "/api/knowledge/sources",
-            axum::routing::get(self::list_sources).post(self::create_source),
-        )
-        .route(
-            "/api/knowledge/vector-jobs",
-            axum::routing::get(self::list_vector_jobs).post(self::create_vector_job),
-        )
-}

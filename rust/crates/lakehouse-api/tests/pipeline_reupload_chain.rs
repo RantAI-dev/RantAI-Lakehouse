@@ -539,18 +539,19 @@ fn the_reupload_chain_read_is_registered_next_to_runs() {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let pipelines = std::fs::read_to_string(format!("{manifest}/src/routes/pipelines.rs"))
         .expect("read pipelines.rs");
-    let mod_rs =
-        std::fs::read_to_string(format!("{manifest}/src/routes/mod.rs")).expect("read mod.rs");
+    let pipelines_routes =
+        std::fs::read_to_string(format!("{manifest}/src/routes/pipelines_routes.rs"))
+            .expect("read pipelines_routes.rs");
     let authored = std::fs::read_to_string(format!("{manifest}/src/routes/authored_pipelines.rs"))
         .expect("read authored_pipelines.rs");
     assert!(
         pipelines.contains("pub async fn reupload_chain"),
         "the chain read's handler lives with runs in pipelines.rs"
     );
-    let runs_at = mod_rs
-        .find(".route(\"/api/pipelines/{id}/runs\"")
+    let runs_at = pipelines_routes
+        .find("\"/api/pipelines/{id}/runs\"")
         .expect("the runs route is registered");
-    let chain_at = mod_rs
+    let chain_at = pipelines_routes
         .find("\"/api/pipelines/{id}/reupload-chain\"")
         .expect("the chain read is registered");
     assert!(

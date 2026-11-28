@@ -957,7 +957,7 @@ mod tests {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, axum::http::HeaderMap, String) {
-        let app = crate::routes::connectors::routes(&h.state)
+        let app = crate::routes::connectors_routes::routes(&h.state)
             .layer(Extension(principal.clone()))
             .with_state(h.state.clone());
         let mut request = Request::builder().method(verb).uri(uri);

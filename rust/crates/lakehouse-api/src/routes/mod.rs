@@ -6,6 +6,7 @@
 //! domain under `/api/identity/*`.
 
 pub(crate) mod agents;
+pub(crate) mod agents_routes;
 pub(crate) mod ai;
 mod alerts;
 // `SEC-20` (plan 100): the ONE place that turns a caller's reach into the
@@ -14,6 +15,7 @@ mod alerts;
 mod audit_events;
 pub(crate) mod audit_scope;
 pub mod auth;
+pub(crate) mod auth_routes;
 // `DATA-42` D7: the `ClickHouse` registry fixture the readers' tests share
 // (`governance`, `overview`, `storage`, `lineage`, `catalog_profile`).
 // Test-only, so it is declared `#[cfg(test)]` and never reaches a build.
@@ -25,8 +27,10 @@ mod chart_alerts;
 // re-deriving the `authored__<id>` mapping in a second place is exactly
 // the drift the one definition exists to prevent.
 pub(crate) mod authored_pipelines;
+pub(crate) mod authored_pipelines_routes;
 mod calc_fields;
 mod capture_lag;
+pub(crate) mod capture_lag_routes;
 // `pub(crate)`, not private: `main.rs` starts the background build of the
 // catalog search copy at start-up (`DATA-41` D4), so it names
 // `catalog::spawn_startup_search_copy`.
@@ -37,6 +41,7 @@ mod catalog_grants;
 mod catalog_profile;
 mod catalog_query;
 mod catalog_restore;
+pub(crate) mod catalog_routes;
 // `pub(crate)`, not private: `crate::catalog_search_cache` holds the
 // prepared search index (`DATA-41` D2), so the type it holds has to be
 // nameable from outside this module.
@@ -46,6 +51,7 @@ mod connector_discovery;
 mod connector_oauth;
 mod connector_runs;
 mod connectors;
+pub(crate) mod connectors_routes;
 mod dashboard;
 pub(crate) mod dashboard_access;
 // `pub` only so the route test can build its expected 403 body from `SERVICE_REFUSED`
@@ -68,9 +74,11 @@ mod reports;
 // DATA-10 review SHOULD-FIX 1: route modules stay private; tests call gold_export_history
 mod gold;
 mod governance;
+pub(crate) mod governance_routes;
 mod hierarchies;
 mod home;
 mod identity;
+pub(crate) mod identity_routes;
 // DATA-5 / ADR 0016: the door outside tools read published Gold tables
 // through. Its own router, because its routes answer in the Iceberg
 // error shape rather than the console's. `pub(crate)`, because
@@ -78,23 +86,30 @@ mod identity;
 // namespace to (ADR 0016 point 3).
 pub(crate) mod iceberg_door;
 mod knowledge;
+pub(crate) mod knowledge_routes;
 mod lakehouse;
+pub(crate) mod lakehouse_routes;
 pub(crate) mod layers;
 mod lineage;
 mod load_alerts;
 mod maps;
+pub(crate) mod maps_routes;
 pub(crate) mod metrics;
 mod notifications;
 mod ops;
 mod overview;
+pub(crate) mod overview_routes;
 pub(crate) mod params;
 // The picture route's drain (`ADM-2`, plan adm-120): reads the request body
 // an early answer left behind, so the client is not left writing into a
 // closed connection. See the module's own doc comment.
 mod picture_drain;
 pub(crate) mod pipeline_chain;
+pub(crate) mod pipeline_chain_routes;
 mod pipeline_preview;
+pub(crate) mod pipeline_preview_routes;
 mod pipelines;
+pub(crate) mod pipelines_routes;
 mod quality;
 mod quality_anomaly;
 mod quality_incidents;
@@ -119,11 +134,13 @@ mod schema_changes;
 pub(crate) mod schema_versions;
 mod settings;
 mod storage;
+pub(crate) mod storage_routes;
 pub(crate) mod support;
 // `pub(crate)`, because `crate::upload_convert` (the child process's
 // protocol) needs this module's own sentences: a file that is too large is
 // refused with the same words wherever it is noticed (`SEC-22` D4).
 pub(crate) mod uploads;
+pub(crate) mod uploads_routes;
 mod usage;
 
 use std::time::Duration;
@@ -427,9 +444,9 @@ pub fn router(state: AppState) -> Router {
             "/api/semantic/{asset}",
             get(ai::semantic_api::get_asset).put(ai::semantic_api::put_entry),
         )
-        .merge(catalog::routes())
+        .merge(catalog_routes::routes())
         .route("/api/overview", get(overview::get).post(overview::refresh))
-        .merge(overview::routes())
+        .merge(overview_routes::routes())
         // `/api/ops/logs` is a literal segment registered ahead of the
         // `/api/ops/{kind}` wildcard below (WS5 item G1) -- axum matches a
         // static segment over a path parameter when both are registered,
@@ -450,13 +467,13 @@ pub fn router(state: AppState) -> Router {
         )
         // OPS-8 part C: the size of every layer, for the platform operator.
         .route("/api/usage/storage", get(usage::storage))
-        .merge(governance::routes())
+        .merge(governance_routes::routes())
         .route(
             "/api/governance/{kind}",
             get(governance::get).post(governance::create_rule),
         )
-        .merge(storage::routes())
-        .merge(lakehouse::routes())
+        .merge(storage_routes::routes())
+        .merge(lakehouse_routes::routes())
         // DATA-5 / ADR 0016: the door for outside readers. Merged LAST
         // among the domain routers because it owns a catch-all under
         // `/api/iceberg`, and a catch-all is only unambiguous while no
@@ -563,7 +580,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/query/history", get(query::list_history))
         .route("/api/query/run/{id}/download", get(query::download))
         .route("/api/query/scheduling", get(query::scheduling))
-        .merge(pipelines::routes())
+        .merge(pipelines_routes::routes())
         .route("/api/dashboard", get(dashboard::get))
         .route(
             "/api/dashboard/specs",
@@ -958,23 +975,23 @@ pub fn router(state: AppState) -> Router {
             get(query_limits::get_limits).put(query_limits::put_limits),
         )
         // Phase 2 identity domain.
-        .merge(identity::routes())
+        .merge(identity_routes::routes())
         // Phase 2, Task 2.7: connector definitions.
-        .merge(connectors::routes(&state))
+        .merge(connectors_routes::routes(&state))
         // ADR 0014: files uploaded from the console and loaded into raw
         // tables. Tenant-scoped like connectors.
-        .merge(uploads::routes(&state))
-        .merge(maps::routes())
+        .merge(uploads_routes::routes(&state))
+        .merge(maps_routes::routes())
         // Phase 2, Task 2.8: knowledge sources and vector jobs (metadata
         // only — no `search` route here, see `routes::knowledge`'s module
         // doc comment).
-        .merge(knowledge::routes())
+        .merge(knowledge_routes::routes())
         // Phase 2, Task 2.9 (WEB-4): the employee list/detail/run reads,
         // tools, run detail and approvals. Workflows, employee creation,
         // lifecycle changes and the runs list were retired.
-        .merge(agents::routes())
+        .merge(agents_routes::routes())
         // Task 3.2: login/logout/me/change-password.
-        .merge(auth::routes());
+        .merge(auth_routes::routes());
 
     gated(routes, state)
 }

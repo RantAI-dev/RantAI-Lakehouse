@@ -1611,34 +1611,3 @@ mod feed_scope {
         Ok(())
     }
 }
-
-use axum::Router;
-
-/// The `/api/overview/alerts/*` sub-router (Task 2.6), split out for the
-/// same `clippy::too_many_lines` reason as [`pipelines_router`].
-#[allow(
-    clippy::items_after_test_module,
-    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
-)]
-pub(crate) fn routes() -> Router<AppState> {
-    // The alert doors are one block under /api/overview, merged next to the overview read.
-    Router::new()
-        .route(
-            "/api/overview/alerts",
-            axum::routing::get(self::list_alerts),
-        )
-        .route(
-            "/api/overview/alerts/{id}/acknowledge",
-            axum::routing::post(self::acknowledge_alert),
-        )
-        .route(
-            "/api/overview/alerts/{id}/resolve",
-            axum::routing::post(self::resolve_alert),
-        )
-        // WS5 item C1: silence a fired alert (and its rule's future
-        // firings) for a caller-chosen number of minutes.
-        .route(
-            "/api/overview/alerts/{id}/silence",
-            axum::routing::post(self::silence_alert),
-        )
-}

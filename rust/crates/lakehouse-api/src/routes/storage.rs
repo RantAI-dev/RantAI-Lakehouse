@@ -389,29 +389,3 @@ mod tests {
         }
     }
 }
-
-use axum::Router;
-
-/// The `/api/storage/*` sub-router (Task 2.6), split out for the same
-/// `clippy::too_many_lines` reason as [`pipelines_router`].
-#[allow(
-    clippy::items_after_test_module,
-    reason = "registered_routes() bounds each .route()'s method tokens by the next .route() in the same file; appending this builder last keeps later test-module get()/post() tokens from being attributed to it"
-)]
-pub(crate) fn routes() -> Router<AppState> {
-    // Storage reads are one block, merged before the Iceberg door that owns the /api/iceberg catch-all.
-    Router::new()
-        .route("/api/storage", axum::routing::get(self::get))
-        .route(
-            "/api/storage/policies",
-            axum::routing::get(self::list_policies).post(self::create_policy),
-        )
-        .route(
-            "/api/storage/operations",
-            axum::routing::get(self::list_operations),
-        )
-        .route(
-            "/api/storage/restore",
-            axum::routing::post(self::restore_asset),
-        )
-}
