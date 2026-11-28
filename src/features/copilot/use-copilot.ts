@@ -121,8 +121,29 @@ export function chatHistory(messages: Msg[]): { role: Msg["role"]; content: stri
     if (m.role === "assistant" && m.stopped) {
       return [{ role: m.role, content: STOPPED_ANSWER_TEXT }];
     }
-    return m.content ? [{ role: m.role, content: m.content }] : [];
+    const content = withSettledSteps(m);
+    return content ? [{ role: m.role, content }] : [];
   });
+}
+
+/**
+ * The message's text with one line per tool step the person settled
+ * (`AI-21` follow-up). The model reads only the chat text, so a confirmed
+ * save that is not written down here looks like a draft still waiting for
+ * confirmation, and "undo that" finds nothing to undo. A step still waiting
+ * for confirmation adds nothing: it is still a draft. A message with no
+ * settled step is returned as it is.
+ */
+function withSettledSteps(m: Msg): string {
+  const lines = (m.tools ?? []).flatMap((step) => {
+    const saved = savedItem(step);
+    if (saved !== null) return [`Saved: ${saved}`];
+    const result = (step.result ?? {}) as { cancelled?: unknown };
+    if (step.ok === false && result.cancelled === true) return [`Cancelled by the person: ${step.tool}`];
+    return [];
+  });
+  if (lines.length === 0) return m.content;
+  return [m.content, ...lines].filter(Boolean).join("\n");
 }
 
 /**

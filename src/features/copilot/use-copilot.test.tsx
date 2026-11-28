@@ -539,6 +539,59 @@ describe("the Copilot goes on after the draft is confirmed (AI-15)", () => {
   });
 });
 
+describe("a settled draft is named in the history the model reads (AI-21 follow-up)", () => {
+  it("sends the Saved line in the request after a confirm, on the message that drafted it", async () => {
+    renderCopilot();
+
+    await act(async () => {
+      await copilot!.send("Build me a dashboard about events.");
+    });
+    await act(async () => {
+      await copilot!.confirmTool(1, 0);
+    });
+
+    // Request 1 is the continuation the confirm sends; the draft's message
+    // carries the line that says the board was saved.
+    expect(chatRequests.length).toBe(2);
+    const draftMessage = sentMessages(1).find((m) => m.role === "assistant");
+    expect(draftMessage?.content).toBe('The board draft is ready.\nSaved: create_board b1 "Overview"');
+  });
+
+  it("sends the Cancelled line, and no Saved line, after the person cancels a draft", async () => {
+    renderCopilot();
+
+    await act(async () => {
+      await copilot!.send("Build me a dashboard about events.");
+    });
+    await act(async () => {
+      copilot!.cancelTool(1, 0);
+    });
+    await act(async () => {
+      await copilot!.send("Never mind, undo that.");
+    });
+
+    expect(chatRequests.length).toBe(2);
+    const draftMessage = sentMessages(1).find((m) => m.role === "assistant");
+    expect(draftMessage?.content).toBe("The board draft is ready.\nCancelled by the person: create_board");
+    expect(draftMessage?.content).not.toContain("Saved:");
+  });
+
+  it("adds nothing for a draft the person has not settled yet", async () => {
+    renderCopilot();
+
+    await act(async () => {
+      await copilot!.send("Build me a dashboard about events.");
+    });
+    await act(async () => {
+      await copilot!.send("Thanks, what else can you do?");
+    });
+
+    expect(chatRequests.length).toBe(2);
+    const draftMessage = sentMessages(1).find((m) => m.role === "assistant");
+    expect(draftMessage?.content).toBe("The board draft is ready.");
+  });
+});
+
 describe("the status line under a confirmed draft stays out of the chat (AI-6)", () => {
   const modelText = "The board draft is ready.";
 
@@ -563,9 +616,15 @@ describe("the status line under a confirmed draft stays out of the chat (AI-6)",
       await copilot!.send("Thanks.");
     });
 
+    // The reply the chat shows stays the model's text alone. The model's
+    // history names the save on that message (AI-21 follow-up).
     const history = sentMessages(1);
-    expect(history.map((m) => m.content)).toEqual(["Build me a board.", modelText, "Thanks."]);
-    expect(history.some((m) => m.content.includes("Saved:"))).toBe(false);
+    expect(history.map((m) => m.content)).toEqual([
+      "Build me a board.",
+      `${modelText}\nSaved: create_board b1 "Overview"`,
+      "Thanks.",
+    ]);
+    expect(copilot!.messages[1].content).toBe(modelText);
   });
 
   it("leaves the reply as the model wrote it and out of the continuation the console sends", async () => {
@@ -580,8 +639,7 @@ describe("the status line under a confirmed draft stays out of the chat (AI-6)",
 
     expect(copilot!.messages[1].content).toBe(modelText);
     const history = sentMessages(1);
-    expect(history[1]).toEqual({ role: "assistant", content: modelText });
-    expect(history.some((m) => m.content.includes("Saved:"))).toBe(false);
+    expect(history[1]).toEqual({ role: "assistant", content: `${modelText}\nSaved: create_board b1 "Overview"` });
     // The continuation names the object in its own words, not the line the
     // chat shows.
     expect(history.at(-1)?.content).toContain("Confirmed and saved:");
@@ -860,6 +918,26 @@ describe("one message in another mode (BI-62 D8)", () => {
       await copilot!.send("Build me a dashboard about events.");
     });
     expect((JSON.parse(chatRequests[1].body) as { mode: string }).mode).toBe("build");
+  });
+});
+
+describe("the Tools a request carries (AI-21 follow-up)", () => {
+  it("carries the saved-query reads in Ask mode, and undo_last_change in Build mode", async () => {
+    renderCopilot();
+    await act(async () => {
+      await copilot!.send("Which saved queries do I have?", undefined, { mode: "ask" });
+    });
+    const askTools = (JSON.parse(chatRequests[0].body) as { tools: string[] }).tools;
+    expect(askTools).toContain("list_saved_queries");
+    expect(askTools).toContain("run_saved_query");
+    expect(askTools).not.toContain("save_query");
+    expect(askTools).not.toContain("undo_last_change");
+
+    await act(async () => {
+      await copilot!.send("Undo that.", undefined, { mode: "build" });
+    });
+    const buildTools = (JSON.parse(chatRequests[1].body) as { tools: string[] }).tools;
+    expect(buildTools).toContain("undo_last_change");
   });
 });
 
