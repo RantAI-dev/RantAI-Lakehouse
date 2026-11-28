@@ -213,110 +213,42 @@ use usage_ops::USAGE_OPS_ENTRIES;
 const TOTAL: usize = 431;
 
 const fn joined() -> [(&'static str, &'static str, Policy); TOTAL] {
+    #[allow(
+        clippy::large_stack_arrays,
+        reason = "`out` is local to const fn `joined()`, const-evaluated into `POLICY_TABLE` at compile time; it never occupies runtime stack"
+    )]
     let mut out = [("", "", Policy::Public); TOTAL];
     let mut i = 0;
-    let mut j = 0;
-    while j < PUBLIC_ENTRIES.len() {
-        out[i] = PUBLIC_ENTRIES[j];
-        i += 1;
-        j += 1;
+    let mut j;
+    // One source line per feature array; the expansion is the same copy loop the
+    // table used before, in the same order. Keeps `joined()` under the line limit.
+    macro_rules! append {
+        ($out:ident, $i:ident, $j:ident, $entries:expr) => {{
+            $j = 0;
+            while $j < $entries.len() {
+                $out[$i] = $entries[$j];
+                $i += 1;
+                $j += 1;
+            }
+        }};
     }
-    j = 0;
-    while j < AUTH_ENTRIES.len() {
-        out[i] = AUTH_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < CATALOG_LAKEHOUSE_ENTRIES.len() {
-        out[i] = CATALOG_LAKEHOUSE_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < USAGE_OPS_ENTRIES.len() {
-        out[i] = USAGE_OPS_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < GOVERNANCE_ENTRIES.len() {
-        out[i] = GOVERNANCE_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < STORAGE_ALERTS_ENTRIES.len() {
-        out[i] = STORAGE_ALERTS_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < GOLD_ENTRIES.len() {
-        out[i] = GOLD_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < QUERY_ENTRIES.len() {
-        out[i] = QUERY_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < PIPELINES_ENTRIES.len() {
-        out[i] = PIPELINES_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < DASHBOARDS_BI_ENTRIES.len() {
-        out[i] = DASHBOARDS_BI_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < SETTINGS_ADMIN_ENTRIES.len() {
-        out[i] = SETTINGS_ADMIN_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < AGENTS_AI_ENTRIES.len() {
-        out[i] = AGENTS_AI_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < IDENTITY_ENTRIES.len() {
-        out[i] = IDENTITY_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < CONNECTORS_UPLOADS_ENTRIES.len() {
-        out[i] = CONNECTORS_UPLOADS_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < MAPS_KNOWLEDGE_ENTRIES.len() {
-        out[i] = MAPS_KNOWLEDGE_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < AGENTS_ENTRIES.len() {
-        out[i] = AGENTS_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
-    j = 0;
-    while j < ICEBERG_DOOR_ENTRIES.len() {
-        out[i] = ICEBERG_DOOR_ENTRIES[j];
-        i += 1;
-        j += 1;
-    }
+    append!(out, i, j, PUBLIC_ENTRIES);
+    append!(out, i, j, AUTH_ENTRIES);
+    append!(out, i, j, CATALOG_LAKEHOUSE_ENTRIES);
+    append!(out, i, j, USAGE_OPS_ENTRIES);
+    append!(out, i, j, GOVERNANCE_ENTRIES);
+    append!(out, i, j, STORAGE_ALERTS_ENTRIES);
+    append!(out, i, j, GOLD_ENTRIES);
+    append!(out, i, j, QUERY_ENTRIES);
+    append!(out, i, j, PIPELINES_ENTRIES);
+    append!(out, i, j, DASHBOARDS_BI_ENTRIES);
+    append!(out, i, j, SETTINGS_ADMIN_ENTRIES);
+    append!(out, i, j, AGENTS_AI_ENTRIES);
+    append!(out, i, j, IDENTITY_ENTRIES);
+    append!(out, i, j, CONNECTORS_UPLOADS_ENTRIES);
+    append!(out, i, j, MAPS_KNOWLEDGE_ENTRIES);
+    append!(out, i, j, AGENTS_ENTRIES);
+    append!(out, i, j, ICEBERG_DOOR_ENTRIES);
     out
 }
 
