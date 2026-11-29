@@ -6,13 +6,13 @@
 | Backlog | `DATA-4` |
 | Kind | Feature |
 | Spec | `docs/core/specs/data-4.md` (every *(proposed)* number is signed under Decisions) |
-| Status | Planned |
+| Status | In Acceptance |
 | Priority | P3 |
 | Owner | The module's owner, in the base. Not named here (the repo is public). |
 | Acceptor | Held in the base; not the Owner. |
-| Plan | Built across `DATA-65` (#717), `DATA-66` (#742), and `DATA-4` (ADR 0016 addendum, 2026-11-29). |
+| Plan | Built across `DATA-65` (#717), `DATA-66` (#742), and `DATA-4` (#761, ADR 0016 addendum, 2026-11-29). |
 | Started | 2026-11-29 |
-| Shipped | |
+| Shipped | 2026-11-29 (#761) |
 | Evidence | |
 
 ## Problem
