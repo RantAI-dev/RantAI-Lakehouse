@@ -2396,6 +2396,58 @@ pub const NO_AUTHOR_REASON: &str =
 /// final and what to do about it.
 pub const NO_TENANT_REASON: &str = "This pipeline belongs to no tenant. An administrator assigns one with PUT /api/pipelines/{id}/tenant.";
 
+/// BLD-17 S1-T7 (security rule 2) + BLD-1 part 1 / D8: the caller narrowing
+/// and author resolution `compile_pipeline` and the publish check share —
+/// moved into one helper so the two doors cannot admit different callers
+/// (rule 4).
+///
+/// Only the orchestrator's service identity or a Platform Admin reaches
+/// either route (`pipeline:read` alone is not enough: the answers reveal how a
+/// governed table rewrites and whether a pipeline's rules pass). The pipeline
+/// must then have an author to read as (D2, fail closed) and, unless that
+/// author is unrestricted, a tenant (SEC-50 R3).
+///
+/// # Errors
+///
+/// `403` for a caller who is neither a service identity nor an admin, `404`
+/// for an unknown pipeline, `409` for no usable author or no tenant.
+pub(crate) async fn runnable_pipeline_as_author(
+    state: &AppState,
+    principal: &Principal,
+    id: &str,
+) -> Result<(pipelines::Pipeline, Principal), ApiError> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity compiles or checks a pipeline's queries"
+                .to_owned(),
+        ));
+    }
+    let pool = crate::routes::pipelines::pool(state)?;
+    let pipeline = pipelines::get_pipeline(pool, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    // D2, fail closed: no author, or an author who cannot log in any more.
+    // Both refuse rather than run the query unrewritten, and neither is
+    // retryable from the orchestrator's side -- what changes the answer is an
+    // administrator assigning an author, not another attempt.
+    //
+    // BLD-1 part 1 / D9: this is the same resolution the save path runs
+    // (`pipeline_actor`), so "who reads" has one implementation.
+    let PipelineActor::Author(author) = pipeline_actor(pool, pipeline.run_as).await? else {
+        return Err(ApiError::Conflict(NO_AUTHOR_REASON.to_owned()));
+    };
+    // SEC-50 R3: a pipeline in NO tenant is refused with its own sentence
+    // before the gate, because the gate's table sentence would blame a table
+    // for a pipeline that was never assigned a tenant. An unrestricted author
+    // is exempt (R1), which keeps the G7 harness's admin pipelines runnable.
+    if pipeline.tenant_id.is_none() && !crate::routes::catalog::is_unrestricted(&author) {
+        return Err(ApiError::Conflict(NO_TENANT_REASON.to_owned()));
+    }
+    Ok((pipeline, *author))
+}
+
 /// `SEC-50` R2: a tenant-gate refusal on this route answers **422**, not
 /// 404.
 ///
@@ -2488,35 +2540,8 @@ pub async fn compile_pipeline(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    if !matches!(principal.id, PrincipalId::Service(_))
-        && !crate::routes::catalog::is_unrestricted(&principal)
-    {
-        return Err(ApiError::PermissionDenied(
-            "only the orchestrator's service identity compiles a pipeline's queries".to_owned(),
-        )
-        .into());
-    }
+    let (pipeline, author) = runnable_pipeline_as_author(&state, &principal, &id).await?;
     let pool = crate::routes::pipelines::pool(&state)?;
-    let pipeline = pipelines::get_pipeline(pool, &id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
-    // D2, fail closed: no author, or an author who cannot log in any more.
-    // Both refuse rather than run the query unrewritten, and neither is
-    // retryable from the orchestrator's side -- what changes the answer is an
-    // administrator assigning an author, not another attempt.
-    //
-    // BLD-1 part 1 / D9: this is the same resolution the save path runs
-    // (`pipeline_actor`), so "who reads" has one implementation.
-    let PipelineActor::Author(author) = pipeline_actor(pool, pipeline.run_as).await? else {
-        return Err(ApiError::Conflict(NO_AUTHOR_REASON.to_owned()).into());
-    };
-    // SEC-50 R3: a pipeline in NO tenant is refused with its own sentence
-    // before the gate, because the gate's table sentence would blame a table
-    // for a pipeline that was never assigned a tenant. An unrestricted author
-    // is exempt (R1), which keeps the G7 harness's admin pipelines runnable.
-    if pipeline.tenant_id.is_none() && !crate::routes::catalog::is_unrestricted(&author) {
-        return Err(ApiError::Conflict(NO_TENANT_REASON.to_owned()).into());
-    }
     let definition = pipelines::get_definition(pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;

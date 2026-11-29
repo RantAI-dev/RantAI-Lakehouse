@@ -340,6 +340,7 @@ POST /api/pipelines/preview RequiresPermission("pipeline:write")
 POST /api/pipelines/runnable/{id}/chain-step RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/compile RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/lag-check RequiresPermission("pipeline:read")
+POST /api/pipelines/runnable/{id}/publish-check RequiresPermission("pipeline:read")
 POST /api/pipelines/runs/{runId}/cancel RequiresPermission("pipeline:write")
 POST /api/pipelines/runs/{runId}/retry RequiresPermission("pipeline:write")
 POST /api/pipelines/step-sql RequiresPermission("pipeline:write")
@@ -756,6 +757,7 @@ POST /api/pipelines/preview
 POST /api/pipelines/runnable/{id}/chain-step
 POST /api/pipelines/runnable/{id}/compile
 POST /api/pipelines/runnable/{id}/lag-check
+POST /api/pipelines/runnable/{id}/publish-check
 POST /api/pipelines/runs/{runId}/cancel
 POST /api/pipelines/runs/{runId}/retry
 POST /api/pipelines/step-sql

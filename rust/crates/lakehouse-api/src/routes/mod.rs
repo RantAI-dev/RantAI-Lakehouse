@@ -108,6 +108,7 @@ pub(crate) mod pipeline_chain;
 pub(crate) mod pipeline_chain_routes;
 mod pipeline_preview;
 pub(crate) mod pipeline_preview_routes;
+pub(crate) mod pipeline_publish;
 mod pipelines;
 pub(crate) mod pipelines_routes;
 mod quality;
