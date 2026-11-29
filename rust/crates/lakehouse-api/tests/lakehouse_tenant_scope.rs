@@ -2572,6 +2572,67 @@ async fn the_quality_incidents_hold_only_the_tables_the_caller_may_read() {
     );
 }
 
+/// `AI-16` (quality part): the `list_quality_incidents` tool reads
+/// `GET /api/governance/quality/incidents` as the signed-in person, so it
+/// keeps the route's reach behaviour byte for byte: the owning tenant sees
+/// its own upload's incident, the other tenant is refused and names
+/// nothing, and a person without `governance:read` is refused.
+#[tokio::test]
+async fn the_quality_incidents_tool_lists_only_the_tables_the_caller_may_read() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_empty_clickhouse(&ch).await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    seed_the_quality_rows(&pool).await;
+    let owner = cookie_in_tenant(&pool, "governance:read, assistant:use", CATALOG_TENANT).await;
+    let other = cookie_in_tenant(&pool, "governance:read, assistant:use", OTHER_TENANT).await;
+    let without = cookie_in_tenant(&pool, "assistant:use", CATALOG_TENANT).await;
+
+    let body = call_tool(&router, &owner, "list_quality_incidents", json!({})).await;
+    assert_eq!(
+        incident_assets(&body["result"]),
+        vec![format!("bronze.{GROUP_TABLE}")],
+        "{body}"
+    );
+    assert_no_trace_of_the_retail_upload("list_quality_incidents", &body);
+
+    // Another tenant: the shared catalog's own rule refuses it, and the
+    // refusal names nothing of the owning tenant.
+    let body = call_tool(&router, &other, "list_quality_incidents", json!({})).await;
+    assert!(
+        body["result"].get("incidents").is_none(),
+        "another tenant gets no incidents: {body}"
+    );
+    assert_no_trace_of_the_group_upload("list_quality_incidents", &body);
+
+    // A person without the tool's permission is refused before any read.
+    let body = call_tool(&router, &without, "list_quality_incidents", json!({})).await;
+    assert!(
+        body["result"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("governance:read")),
+        "the tool permission names itself: {body}"
+    );
+    assert_no_trace_of_the_retail_upload("list_quality_incidents", &body);
+    assert_no_trace_of_the_group_upload("list_quality_incidents", &body);
+
+    // The optional asset narrows the list to one table.
+    let body = call_tool(
+        &router,
+        &owner,
+        "list_quality_incidents",
+        json!({ "asset": format!("bronze.{GROUP_TABLE}") }),
+    )
+    .await;
+    assert_eq!(
+        incident_assets(&body["result"]),
+        vec![format!("bronze.{GROUP_TABLE}")],
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn the_quality_schedules_hold_only_the_tables_the_caller_may_read() {
     let catalog = MockServer::start().await;

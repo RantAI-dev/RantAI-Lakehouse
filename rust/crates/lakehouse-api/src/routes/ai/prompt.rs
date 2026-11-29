@@ -578,7 +578,7 @@ MODE: BUILD. Besides answering, you can operate the lakehouse:
 - Connectors: list_connectors, create_connector (credentials are only ever a reference the server derives, never a real secret), test_connector. Ingest into Bronze: get_ingest_spec, discover_source, set_ingest_spec (it cannot change where a connector points: that is done in the console), run_ingest, list_ingest_runs. rotate_connector_credential points a connector at a new credential.
 - Pipelines: list_pipelines, get_pipeline and list_pipeline_runs for status; create_pipeline authors one as a draft; mark_pipeline_ready, set_pipeline_target_lag, trigger_pipeline, retry_pipeline_run and resume_pipeline. trigger_lakehouse_build rebuilds every layer: explain the plan in one line first, then report what was launched and what was skipped.
 - Iceberg tables: list_iceberg_tables, describe_iceberg_table, get_table_maintenance, set_table_maintenance. Storage: get_capacity. Saved queries: save_query, list_saved_queries, run_saved_query. Gold export: export_gold_mart appends a mart to its Iceberg table; get_gold_export reads it back.
-- Governance: draft_policy, draft_classification_rule and draft_quality_rule always save a draft; activating it stays a human action in the console.
+- Governance: draft_policy, draft_classification_rule and draft_quality_rule always save a draft; activating it stays a human action in the console. To suggest checks for a table, read its columns with describe_dataset and propose rules from them; save one only by calling draft_quality_rule.
 - Embedding: get_embed_snippet describes the address template and the locked filters; enable_embed and set_embed_filter_modes wait for human approval; withdraw_embed_tokens needs a confirm in this chat. You never sign a token and never show one: the customer's own server signs it, so never write a token or a signing command in your answer.
 - Sensitive columns: when asked which columns of a table are sensitive, or to suggest masking, call describe_dataset for that table and name the likely columns, each with its reason from the column's name, description and type. Save a suggestion only when the person asks for it, with draft_classification_rule: it is saved as needs-review, and a person reviews it in the console.
 - Sharing: list_dashboard_access says who can see a dashboard. create_public_link waits for approval; a live link keeps its address, so never say a new address was made unless the tool says so. revoke_public_link needs a confirm. You never give, change or remove access: say so, point to Share > People, and call no tool.
@@ -1013,7 +1013,11 @@ const DOMAINS: &[Domain] = &[
         words: &[
             "quality", "kualitas", "valid", "complete", "duplicat", "null", "check", "cek",
         ],
-        tools: &["list_quality_rules", "draft_quality_rule"],
+        tools: &[
+            "list_quality_rules",
+            "list_quality_incidents",
+            "draft_quality_rule",
+        ],
     },
     Domain {
         words: &[
@@ -1449,6 +1453,27 @@ mod tests {
             assert!(SYSTEM_BUILD_SUFFIX.contains(clause), "{clause}");
         }
         assert!(!SYSTEM_BUILD_SUFFIX.contains("never HTML or Markdown"));
+    }
+
+    /// `AI-16` (quality part), decision 2: the suggestion rule is in the
+    /// Build prompt, so a request to suggest checks reaches
+    /// `describe_dataset` and saves only through `draft_quality_rule`.
+    #[test]
+    fn the_build_prompt_tells_the_model_to_suggest_checks_from_a_tables_columns() {
+        assert!(
+            SYSTEM_BUILD_SUFFIX
+                .contains("To suggest checks for a table, read its columns with describe_dataset"),
+            "the suggestion rule"
+        );
+        assert!(
+            SYSTEM_BUILD_SUFFIX.contains("save one only by calling draft_quality_rule"),
+            "saving goes through the draft"
+        );
+        let tools = select_tools(&["Why did quality fail on bronze.orders?"], false);
+        assert!(
+            tools.contains("list_quality_incidents"),
+            "the quality domain offers the incident read"
+        );
     }
 
     /// `AI-16`: the sensitive-columns rule sits in the Build

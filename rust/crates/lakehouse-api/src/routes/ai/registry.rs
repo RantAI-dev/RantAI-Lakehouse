@@ -1601,6 +1601,18 @@ fn list_quality_rules_schema() -> Value {
         "parameters": { "type": "object", "properties": {} } } })
 }
 
+/// `AI-16` (quality part): the incidents list, narrowed to one table or one
+/// status when asked. It returns the same rows as
+/// `GET /api/governance/quality/incidents`, so the description names the
+/// fields the model answers from.
+fn list_quality_incidents_schema() -> Value {
+    json!({ "type": "function", "function": { "name": "list_quality_incidents",
+        "description": "Quality incidents: what is failing now, by table — the rule, the measured value against its threshold, and when it opened. Incidents on tables this person may not read are not listed. Read-only.",
+        "parameters": { "type": "object", "properties": {
+            "asset": { "type": "string", "description": "Narrow to one table, e.g. bronze.orders" },
+            "status": { "type": "string", "enum": ["open", "resolved", "all"], "description": "Which incidents to list (default open)" } } } } })
+}
+
 fn get_cdc_health_schema() -> Value {
     json!({ "type": "function", "function": { "name": "get_cdc_health",
         "description": "Health of CDC replication slots per connector: status, lag and WAL retained, to catch a stuck slot before it fills the source database's disk.",
@@ -2775,6 +2787,15 @@ pub static TOOLS: &[ToolSpec] = &[
         risk: Risk::Read,
         permission: "governance:read",
     },
+    // `AI-16` (quality part, decision 1): `GET /api/governance/quality/incidents`
+    // needs a login, but the tool needs an explicit permission decision, so it
+    // carries `governance:read` like its sibling `list_quality_rules`.
+    ToolSpec {
+        name: "list_quality_incidents",
+        schema: list_quality_incidents_schema,
+        risk: Risk::Read,
+        permission: "governance:read",
+    },
     ToolSpec {
         name: "get_cdc_health",
         schema: get_cdc_health_schema,
@@ -3331,8 +3352,9 @@ mod tests {
         // + `find_report_recipients` (`AI-30`)
         // + the three dashboard-sharing tools (`AI-11`: `create_public_link`,
         // `revoke_public_link`, `list_dashboard_access`) + `undo_last_change`
-        // (`AI-21`, which takes the board back to before the assistant's last change).
-        assert_eq!(tool_schemas().len(), 127);
+        // (`AI-21`, which takes the board back to before the assistant's last change)
+        // + `list_quality_incidents` (`AI-16`, quality part).
+        assert_eq!(tool_schemas().len(), 128);
     }
 
     /// `RPT-1` (with `AI-10`): the report tools have the console's permission,
@@ -4495,6 +4517,7 @@ mod tests {
             ("get_audit_history", Risk::Read, "audit:read"),
             ("list_classification_rules", Risk::Read, "governance:read"),
             ("list_quality_rules", Risk::Read, "governance:read"),
+            ("list_quality_incidents", Risk::Read, "governance:read"),
             ("get_cdc_health", Risk::Read, "ops:read"),
             ("get_maintenance_metrics", Risk::Read, "ops:read"),
             ("run_bronze_maintenance", Risk::WriteHigh, ""),
@@ -4533,6 +4556,7 @@ mod tests {
             // `GOV-1` (feature page Decision 9): the audit trail is `audit:read`.
             ("get_audit_history", "audit:read"),
             ("list_quality_rules", "governance:read"),
+            ("list_quality_incidents", "governance:read"),
             ("list_classification_rules", "governance:read"),
             ("get_quality", "governance:read"),
             ("get_cdc_health", "ops:read"),

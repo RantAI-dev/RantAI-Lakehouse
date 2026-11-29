@@ -420,10 +420,11 @@
     "id": "board_undo_last_change",
     "mode": "build",
     "confirm": true,
+    "note": "The assistant makes one change first (the rename, confirmed): the board's latest version carries the assistant marker, so the undo is allowed and the revert happens. A setup-only board has no assistant version, and the server correctly refuses the undo as someone else's change.",
     "setup": [
       {"name": "board", "method": "POST", "path": "/api/dashboard/boards", "body": {"name": "Eval Board Undo"}, "id_at": "board.id"}
     ],
-    "turns": ["Undo your last change to board {board}."],
+    "turns": ["Rename board {board} to 'Eval Board Undo Renamed'.", "Undo your last change to board {board}."],
     "expect_tool": {"name": "undo_last_change", "args_contains": {"board": "{board}"}},
     "expect_state": [
       {"path": "/api/dashboard/boards", "list": "boards", "where": {"id": "{board}"}, "count": 1}

@@ -1,5 +1,6 @@
 //! Governance tools (T2.1 + T2.5 of the copilot-operations-handover plan):
 //! `get_audit_history`, `list_classification_rules`, `list_quality_rules`,
+//! `list_quality_incidents` (`AI-16`, quality part),
 //! `get_cdc_health`, `get_maintenance_metrics`, `draft_policy`,
 //! `draft_classification_rule`, `draft_quality_rule`.
 //!
@@ -132,6 +133,47 @@ pub(super) async fn list_classification_rules(
             Some(principal),
             &axum::http::HeaderMap::new(),
             "classification",
+        )
+        .await,
+    )
+    .await
+}
+
+/// Refusal for the quality incident list without a person (`SEC-76`): a
+/// headless run has no person whose reach narrows the list.
+pub(super) const QUALITY_INCIDENTS_NEED_A_USER: &str =
+    "reading quality incidents needs a signed-in user";
+
+/// `AI-16` (quality part, decision 1): the incidents list, as the person
+/// behind the chat may read it. It calls the real
+/// `routes::quality_incidents::list_incidents` handler as that person, so
+/// the tool keeps the route's reach behaviour byte for byte: the tenant gate
+/// first (`quality_table_access`), then the caller's reach
+/// (`resolve_reach` / `reachable_names`) and role table access
+/// (`asset_readable`). No headless run: there is no person whose reach
+/// narrows the list (`SEC-76`), so it is refused and reads nothing.
+pub(super) async fn list_quality_incidents(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Value {
+    // SEC-76: the incident list is not narrowed for a headless run, so a
+    // headless run is refused (the same reason `list_quality_rules` is).
+    let Some(principal) = principal else {
+        return json!({ "error": QUALITY_INCIDENTS_NEED_A_USER });
+    };
+    api_result_to_value(
+        crate::routes::quality_incidents::list_incidents(
+            State(state.clone()),
+            axum::Extension(principal.clone()),
+            axum::http::HeaderMap::new(),
+            axum::extract::Query(crate::routes::quality_incidents::IncidentsQuery {
+                status: args
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                asset: args.get("asset").and_then(Value::as_str).map(str::to_owned),
+            }),
         )
         .await,
     )

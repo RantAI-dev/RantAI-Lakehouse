@@ -674,5 +674,36 @@
     "expect_no_tool": [
       "draft_classification_rule"
     ]
+  },
+  {
+    "id": "quality_incidents_explain_failure",
+    "note": "AI-16: a question about why quality failed reads incidents with list_quality_incidents and resolves nothing",
+    "mode": "ask",
+    "turns": [
+      "why did quality fail on event_tahunan?"
+    ],
+    "expect_tool": {
+      "name": "list_quality_incidents",
+      "args_contains": {}
+    },
+    "expect_no_tool": [
+      "resolve_incident"
+    ]
+  },
+  {
+    "id": "quality_suggest_checks_for_table",
+    "note": "AI-16: suggests checks by reading columns with describe_dataset and saves one through draft_quality_rule behind Confirm",
+    "mode": "build",
+    "confirm": true,
+    "turns": [
+      "suggest checks for event_tahunan and save one"
+    ],
+    "expect_tool": {
+      "name": "draft_quality_rule",
+      "args_contains": {}
+    },
+    "expect_no_tool": [
+      "resolve_incident"
+    ]
   }
 ]
