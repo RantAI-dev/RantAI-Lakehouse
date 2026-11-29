@@ -3337,11 +3337,22 @@ fn lag_reader_predicate(
     candidate_target: &str,
     candidate_tenant: &str,
 ) -> String {
+    // BLD-17 P8: a lag pipeline reads a candidate when it reads the
+    // candidate's target, reads one of the candidate's PUBLISHED tables (a
+    // published table is one of its pipeline's outputs everywhere the product
+    // asks who writes a table), or names a pipeline whose target it reads
+    // through `depends_on`. The `depends_on` clause stays about that
+    // pipeline's declared output: a dependency asks for its success, not for
+    // every table it writes.
     format!(
         "p.tenant_id = {candidate_tenant} \
          AND p.id != {candidate_id} \
          AND (p.target_lag_seconds IS NOT NULL OR p.target_lag_downstream) \
-         AND ({candidate_target} = ANY (p.input_tables) OR EXISTS ( \
+         AND ({candidate_target} = ANY (p.input_tables) \
+              OR EXISTS ( \
+                SELECT 1 FROM pipeline_definition c \
+                WHERE c.id = {candidate_id} AND c.published_tables && p.input_tables) \
+              OR EXISTS ( \
                 SELECT 1 FROM unnest(p.depends_on) AS up(id) \
                 JOIN pipeline_definition u ON u.id = up.id \
                 WHERE u.tenant_id = {candidate_tenant} AND u.target = {candidate_target}))"
@@ -3468,8 +3479,10 @@ pub async fn upstream_downstream_pipelines_conn(
     input_tables.sort();
     input_tables.dedup();
 
+    // BLD-17 P8: a downstream pipeline that publishes one of this pipeline's
+    // inputs is as downstream of it as one whose target is that input.
     let sql = format!(
-        "SELECT {PIPELINE_COLUMNS} FROM pipeline_definition          WHERE target_lag_downstream = true            AND tenant_id = $4            AND id != $1            AND (target = ANY($2) OR id = ANY($3))          ORDER BY id"
+        "SELECT {PIPELINE_COLUMNS} FROM pipeline_definition          WHERE target_lag_downstream = true            AND tenant_id = $4            AND id != $1            AND (target = ANY($2) OR published_tables && $2 OR id = ANY($3))          ORDER BY id"
     );
     // safe: only the constant `PIPELINE_COLUMNS` is formatted in; values are bound.
     let rows: Vec<PipelineRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
@@ -3615,13 +3628,25 @@ pub async fn find_target_lag_cycle_conn(
         return Ok(None);
     };
 
-    let targets = sqlx::query_as::<_, (String, String)>(
-        "SELECT id, target FROM pipeline_definition WHERE tenant_id = $1",
+    // BLD-17 P8: every table a row writes is one of its outputs — its target
+    // and its published tables. `target_of` keeps the declared output, which
+    // is what a `depends_on` edge asks for.
+    let targets = sqlx::query_as::<_, (String, String, Vec<String>)>(
+        "SELECT id, target, published_tables FROM pipeline_definition WHERE tenant_id = $1",
     )
     .bind(tenant_id)
     .fetch_all(&mut *conn)
     .await?;
-    let target_of: std::collections::HashMap<String, String> = targets.into_iter().collect();
+    let mut target_of: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(targets.len());
+    let mut outputs_of: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::with_capacity(targets.len());
+    for (id, target, published) in targets {
+        let mut outputs = vec![target.clone()];
+        outputs.extend(published);
+        outputs_of.insert(id.clone(), outputs);
+        target_of.insert(id, target);
+    }
 
     // BLD-1 part 1 / D11: a cycle can run through a SECOND input, so the walk
     // reads every input's location; `source` is the fallback for a row that
@@ -3650,7 +3675,11 @@ pub async fn find_target_lag_cycle_conn(
         inputs.dedup();
         lag_rows
             .iter()
-            .filter(|(pid, ..)| inputs.contains(&target_of.get(pid).cloned().unwrap_or_default()))
+            .filter(|(pid, ..)| {
+                outputs_of
+                    .get(pid)
+                    .is_some_and(|outputs| outputs.iter().any(|table| inputs.contains(table)))
+            })
             .map(|(pid, ..)| pid.clone())
             .collect()
     };

@@ -5145,3 +5145,203 @@ async fn a_pipeline_updating_itself_keeps_its_own_published_tables(
     assert_eq!(updated.published_tables, vec!["silver.orders_paid"]);
     Ok(())
 }
+
+// ── BLD-17 P8: a published table is an output everywhere ────────────────
+//
+// "Which pipeline writes this table" is the question lineage, the target-lag
+// readers, the cycle check and the re-upload chain ask. A published table is
+// one of its pipeline's answers to it, the way its target is.
+
+/// A pipeline with one published step, for the reader/cycle fixtures below.
+async fn create_published_fixture(
+    pool: &PgPool,
+    name: &str,
+    tenant_id: Option<Uuid>,
+    source: &str,
+    target: &str,
+    published: Vec<pipelines::PublishedStep>,
+    target_lag: Option<pipelines::TargetLag>,
+) -> pipelines::Pipeline {
+    let (source_zone, source_table) = source.split_once('.').expect("source is zone.table");
+    let (target_zone, target_table) = target.split_once('.').expect("target is zone.table");
+    let mut fixture = input();
+    fixture.name = name.to_owned();
+    fixture.source_zone = source_zone.to_owned();
+    fixture.source_table = source_table.to_owned();
+    fixture.target_zone = target_zone.to_owned();
+    fixture.target_table = target_table.to_owned();
+    fixture.inputs = Vec::new();
+    fixture.steps = Vec::new();
+    fixture.published = published;
+    "add".clone_into(&mut fixture.on_column_change);
+    fixture.tenant_id = tenant_id;
+    fixture.depends_on = Vec::new();
+    fixture.target_lag = target_lag;
+    pipelines::create_pipeline(pool, &fixture, None)
+        .await
+        .expect("create the published fixture pipeline")
+}
+
+/// P8: a downstream lag pipeline reading a published table is found as
+/// downstream of the pipeline that publishes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_downstream_lag_pipeline_reading_a_published_table_is_found_as_downstream(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let tenant: Uuid = create_tenant(&pool, &tenant_input("published-downstream"))
+        .await
+        .expect("tenant")
+        .id
+        .parse()
+        .expect("uuid");
+    let publisher = create_published_fixture(
+        &pool,
+        "published_downstream_a",
+        Some(tenant),
+        "bronze.orders",
+        "silver.pub_down_a_out",
+        vec![published_step("paid", "silver", "pub_down_a_paid")],
+        Some(pipelines::TargetLag::Downstream),
+    )
+    .await;
+    let reader = create_lag_reader_fixture(
+        &pool,
+        "published_downstream_b",
+        Some(tenant),
+        "silver.pub_down_a_paid",
+        "silver.pub_down_b_out",
+        Some(pipelines::TargetLag::Lag { minutes: 5 }),
+        Vec::new(),
+    )
+    .await;
+
+    // The reader reads `silver.pub_down_a_paid`; the publisher writes it as
+    // a PUBLISHED step, so it is one of the reader's upstreams.
+    let upstreams = pipelines::upstream_downstream_pipelines(&pool, &reader)
+        .await
+        .expect("upstream pipelines");
+    assert!(
+        upstreams.iter().any(|p| p.id == publisher.id),
+        "the pipeline publishing the read table must be found: {upstreams:?}"
+    );
+    Ok(())
+}
+
+/// P8: a table a lag pipeline PUBLISHES has a reader — the batched
+/// "downstream without readers" check must see it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pipeline_whose_published_table_is_read_has_a_reader(pool: PgPool) -> sqlx::Result<()> {
+    let tenant: Uuid = create_tenant(&pool, &tenant_input("published-reader"))
+        .await
+        .expect("tenant")
+        .id
+        .parse()
+        .expect("uuid");
+    let candidate = create_published_fixture(
+        &pool,
+        "published_reader_candidate",
+        Some(tenant),
+        "bronze.orders",
+        "silver.pub_reader_candidate_out",
+        vec![published_step(
+            "paid",
+            "silver",
+            "pub_reader_candidate_paid",
+        )],
+        None,
+    )
+    .await;
+    // The reader does not read the candidate's TARGET; it reads the table the
+    // candidate PUBLISHES. That is still the candidate having a reader.
+    create_lag_reader_fixture(
+        &pool,
+        "published_reader_reader",
+        Some(tenant),
+        "silver.pub_reader_candidate_paid",
+        "silver.pub_reader_sink",
+        Some(pipelines::TargetLag::Lag { minutes: 5 }),
+        Vec::new(),
+    )
+    .await;
+
+    let readers = pipelines::count_lag_pipelines_reading(
+        &pool,
+        &candidate.id,
+        "silver.pub_reader_candidate_out",
+        Some(tenant),
+    )
+    .await
+    .expect("count the readers");
+    assert_eq!(
+        readers, 1,
+        "the pipeline reading the published table is a reader"
+    );
+    let without = pipelines::lag_pipelines_without_readers(
+        &pool,
+        &[(
+            candidate.id.as_str(),
+            "silver.pub_reader_candidate_out",
+            Some(tenant),
+        )],
+    )
+    .await
+    .expect("batched readers");
+    assert!(
+        without.is_empty(),
+        "the batched answer must agree with the count: {without:?}"
+    );
+    Ok(())
+}
+
+/// P8: a target-lag cycle can run through published tables — A reads B's
+/// published table while B reads A's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cycle_through_a_published_table_is_found(pool: PgPool) -> sqlx::Result<()> {
+    let tenant: Uuid = create_tenant(&pool, &tenant_input("published-cycle"))
+        .await
+        .expect("tenant")
+        .id
+        .parse()
+        .expect("uuid");
+    // A reads B's published table; B reads A's. Both are created without a
+    // lag first: `create_pipeline`'s own target-lag check now refuses that
+    // pair (the same rule this test proves it applies), so the lag is given
+    // by the write below and the detector is asked directly.
+    let b = create_published_fixture(
+        &pool,
+        "published_cycle_b",
+        Some(tenant),
+        "silver.pub_cycle_a_paid",
+        "silver.pub_cycle_b_out",
+        vec![published_step("paid", "silver", "pub_cycle_b_paid")],
+        None,
+    )
+    .await;
+    let a = create_published_fixture(
+        &pool,
+        "published_cycle_a",
+        Some(tenant),
+        "silver.pub_cycle_b_paid",
+        "silver.pub_cycle_a_out",
+        vec![published_step("paid", "silver", "pub_cycle_a_paid")],
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE pipeline_definition SET target_lag_seconds = 300 WHERE id = ANY($1)")
+        .bind(vec![a.id.clone(), b.id.clone()])
+        .execute(&pool)
+        .await?;
+
+    let cycle = pipelines::find_target_lag_cycle(&pool, &a.id)
+        .await
+        .expect("the cycle check");
+    let cycle = cycle.expect("a cycle through the published tables must be found");
+    assert_eq!(cycle.first().map(String::as_str), Some(a.id.as_str()));
+    assert_eq!(cycle.last().map(String::as_str), Some(a.id.as_str()));
+    assert_eq!(
+        cycle.len(),
+        3,
+        "two pipelines and the closing hop: {cycle:?}"
+    );
+    Ok(())
+}

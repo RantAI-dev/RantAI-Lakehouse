@@ -396,6 +396,67 @@ async fn draft_quality_rule_is_never_passed_or_failed() {
     assert_ne!(last_status, "failed");
 }
 
+/// BLD-17 P15: `draft_quality_rule` forwards `blocksPublish` to the console's
+/// create route, so the switch and its D6 refusals are the form's, not a
+/// second implementation.
+#[tokio::test]
+async fn draft_quality_rule_forwards_blocks_publish() {
+    let (router, pool, _ch) = app().await;
+    let result = run_write_low_tool(
+        &router,
+        &pool,
+        "draft_quality_rule",
+        json!({
+            "name": "copilot_publishing_blocker",
+            "asset": "serving.mart_wisman",
+            "dimension": "completeness",
+            "threshold": "rows >= 1",
+            "severity": "high",
+            "blocksPublish": true,
+        }),
+    )
+    .await;
+    assert_eq!(result["blocksPublish"], true, "{result}");
+    let (blocks,): (bool,) =
+        sqlx::query_as("SELECT blocks_publish FROM quality_rule WHERE name = $1")
+            .bind("copilot_publishing_blocker")
+            .fetch_one(&pool)
+            .await
+            .expect("row must exist");
+    assert!(blocks);
+
+    // The rule the evaluator cannot read is refused by the same route, so the
+    // tool's answer is the form's sentence.
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let resp = post(
+        &router,
+        "/api/ai/tool",
+        &cookie,
+        json!({
+            "tool": "draft_quality_rule",
+            "args": {
+                "name": "copilot_unreadable_blocker",
+                "asset": "serving.mart_wisman",
+                "dimension": "completeness",
+                "threshold": ">= 95%",
+                "severity": "high",
+                "blocksPublish": true,
+                "confirmed": true,
+            },
+            "mode": "build",
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["outcome"], "failed", "{body}");
+    assert_eq!(
+        body["result"]["error"],
+        "only a check with a threshold the evaluator can read can stop a pipeline from publishing",
+        "{body}"
+    );
+}
+
 /// Review round 1 R2 (`DATA-54`): the drafted rule's table must exist, so a
 /// table the stand-in answers no columns for is refused and nothing is stored.
 /// The `ClickHouse` stand-in is the one [`app`] mounts for every other test;

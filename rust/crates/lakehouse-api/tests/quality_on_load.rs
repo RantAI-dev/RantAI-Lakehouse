@@ -265,6 +265,61 @@ async fn seed_pipeline(pool: &PgPool, target_zone: &str, target_table: &str) -> 
     created.id
 }
 
+/// [`seed_pipeline`] with one published step: the published table is an
+/// output of the pipeline too (BLD-17 P8).
+async fn seed_published_pipeline(
+    pool: &PgPool,
+    target_zone: &str,
+    target_table: &str,
+    published_zone: &str,
+    published_table: &str,
+) -> String {
+    let created = pipelines::create_pipeline(
+        pool,
+        &CreatePipelineInput {
+            published: vec![pipelines::PublishedStep {
+                step: "paid".to_owned(),
+                zone: published_zone.to_owned(),
+                table: published_table.to_owned(),
+            }],
+            on_column_change: "add".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            name: "quality-on-load-published".to_owned(),
+            kind: "batch".to_owned(),
+            source_zone: "bronze".to_owned(),
+            source_table: "orders".to_owned(),
+            target_zone: target_zone.to_owned(),
+            target_table: target_table.to_owned(),
+            schedule: "0 3 * * *".to_owned(),
+            description: None,
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            max_retries: None,
+            owner: None,
+            tenant_id: None,
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: None,
+            run_as: None,
+            target_lag: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE pipeline_definition SET status = 'ready' WHERE id = $1")
+        .bind(&created.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    created.id
+}
+
 fn job_name(id: &str) -> String {
     let safe: String = id
         .chars()
@@ -302,6 +357,24 @@ async fn a_pipelines_success_runs_the_on_load_rules_of_its_target() {
     app.wait_for_incident("silver.orders_clean").await;
     App::settle().await;
     assert_eq!(app.incident_assets().await, vec!["silver.orders_clean"]);
+}
+
+/// BLD-17 P8: a published table is an output of its pipeline, so its
+/// `on_load` rules run after a successful run too.
+#[tokio::test]
+async fn an_on_load_rule_on_a_published_table_runs_after_the_run() {
+    let app = app().await;
+    let id =
+        seed_published_pipeline(&app.pool, "silver", "orders_clean", "silver", "orders_paid").await;
+    app.knows_run("run-p-published", json!({}), "SUCCESS").await;
+    app.failing_rule("published_rows", "silver.orders_paid")
+        .await;
+    app.schedule("silver.orders_paid", ScheduleMode::OnLoad)
+        .await;
+
+    let (status, body) = app.run_finished("run-p-published", &job_name(&id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    app.wait_for_incident("silver.orders_paid").await;
 }
 
 /// A gold target is checked as the `serving` table it is.
