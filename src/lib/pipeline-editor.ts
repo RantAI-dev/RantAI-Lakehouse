@@ -44,6 +44,7 @@ import type {
   PipelineStep,
   PipelineStepCondition,
   PipelineTransformStep,
+  PublishedStep,
 } from "@/services/contracts/pipelines"
 
 /** Decision 4; `pipeline_compile::MAX_INPUTS`. */
@@ -54,6 +55,8 @@ export const MAX_STEPS = 20
 export const MAX_NAME_CHARS = 48
 /** Decision 16; `sql_guard::SQL_SOURCE_MAX_CHARS`, the limit a dashboard's SQL source has. */
 export const MAX_SQL_CHARS = 20_000
+/** BLD-17 P1; `pipeline_compile::MAX_PUBLISHED`. */
+export const MAX_PUBLISHED = 5
 
 export type EditorInput = { id: string; name: string; zone: string; table: string }
 
@@ -187,11 +190,19 @@ export function knownStep(step: PipelineStep): KnownStep | null {
 }
 
 /**
+ * BLD-17 D2: a step published as its own table. It names the step by its id,
+ * as a form step's `reads` does (R1-B2), so a rename follows with nothing to
+ * rewrite and the name is written only when the body is built.
+ */
+export type EditorPublished = { stepId: string; zone: string; table: string }
+
+/**
  * The definition being edited. `seq` hands out ids: it only grows, so an
  * item added after another was removed never takes the removed one's id
- * (and with it its preview or its error).
+ * (and with it its preview or its error). `published` is BLD-17's list, in
+ * the order it is sent.
  */
-export type EditorState = { inputs: EditorInput[]; steps: EditorStep[]; seq: number }
+export type EditorState = { inputs: EditorInput[]; steps: EditorStep[]; published: EditorPublished[]; seq: number }
 
 /** What the rail has selected. */
 export type EditorSelection =
@@ -212,8 +223,10 @@ function nextId(state: EditorState, prefix: "input" | "step"): [string, EditorSt
  * returns it as one input and, when it had transforms, one `transform` step
  * (D3, migration `0140`), so it opens as exactly that (`BLD-1-AC9`).
  */
-export function editorStateFrom(def: Pick<AuthoredDefinition, "inputs" | "steps"> | null): EditorState {
-  if (!def) return { inputs: [{ id: "input-1", name: "", zone: "bronze", table: "" }], steps: [], seq: 1 }
+export function editorStateFrom(
+  def: (Pick<AuthoredDefinition, "inputs" | "steps"> & Pick<Partial<AuthoredDefinition>, "published">) | null
+): EditorState {
+  if (!def) return { inputs: [{ id: "input-1", name: "", zone: "bronze", table: "" }], steps: [], published: [], seq: 1 }
   let seq = 0
   const inputs = def.inputs.map((input) => ({ id: `input-${++seq}`, name: input.name, zone: input.zone, table: input.table }))
   const stepIds = def.steps.map(() => `step-${++seq}`)
@@ -272,7 +285,19 @@ export function editorStateFrom(def: Pick<AuthoredDefinition, "inputs" | "steps"
     const readId = byName.get(step.reads)
     return { id, kind: "transform", name: step.name, reads: readId ? { id: readId } : { name: step.reads }, transforms: [...step.transforms] }
   })
-  return { inputs, steps, seq }
+  // BLD-17 D2: a stored entry names a step exactly; it is resolved to that
+  // step's id once, here, the first step of that name as `reads` resolves.
+  // An entry that names no step cannot be stored (S1-T3 checks the stored
+  // list against every save's steps), so there is nothing to keep for one.
+  const stepByName = new Map<string, string>()
+  def.steps.forEach((step, i) => {
+    if (!stepByName.has(step.name)) stepByName.set(step.name, stepIds[i])
+  })
+  const published = (def.published ?? []).flatMap((entry) => {
+    const stepId = stepByName.get(entry.step)
+    return stepId ? [{ stepId, zone: entry.zone, table: entry.table }] : []
+  })
+  return { inputs, steps, published, seq }
 }
 
 // ── names (D2, D6a) ─────────────────────────────────────────────────────
@@ -428,11 +453,17 @@ export function addStep(
   return { state: { ...next, steps: [...next.steps, step] }, id }
 }
 
+/**
+ * Removes an input or a step. A removed step's published entry goes with it
+ * (BLD-17 P7: its table stays as it was and stops being refreshed; the page
+ * says so).
+ */
 export function removeItem(state: EditorState, id: string): EditorState {
   return {
     ...state,
     inputs: state.inputs.filter((input) => input.id !== id),
     steps: state.steps.filter((step) => step.id !== id),
+    published: state.published.filter((entry) => entry.stepId !== id),
   }
 }
 
@@ -451,7 +482,11 @@ export function renameItem(state: EditorState, id: string, name: string): Editor
   }
 }
 
-/** Moves a step one place up (`-1`) or down (`+1`); nothing at either end. */
+/**
+ * Moves a step one place up (`-1`) or down (`+1`); nothing at either end.
+ * A published step moved last keeps its entry: BLD-17 P1 refuses it, and
+ * `editorProblems` says so on that step rather than dropping the entry.
+ */
 export function moveStep(state: EditorState, id: string, delta: -1 | 1): EditorState {
   const from = state.steps.findIndex((step) => step.id === id)
   const to = from + delta
@@ -546,6 +581,97 @@ export function updateStep(state: EditorState, id: string, patch: StepPatch): Ed
   }
 }
 
+// ── published steps (BLD-17 P1, P2, P3, P7) ──────────────────────────────
+
+/**
+ * A zone as the API compares it: Gold's stored zone is `serving` (`BLD-19`),
+ * and a pipeline saved before that can still hold `gold` for the same tables
+ * (`pipeline_compile::canonical_clickhouse_zone`).
+ */
+function canonicalZone(zone: string): string {
+  const trimmed = zone.trim()
+  return trimmed === "gold" ? "serving" : trimmed
+}
+
+/** A table's `zone.table`, folded the way the API folds it before comparing two tables. */
+function tableKey(zone: string, table: string): string {
+  return `${canonicalZone(zone)}.${table.trim()}`
+}
+
+/**
+ * P2: the name a step is first published as, `<output table>_<step name>`,
+ * cut to D2's 48 characters (`validate_target_table` refuses a longer one).
+ * With no output table yet it is the step's own name.
+ */
+export function suggestPublishedName(outputTable: string, stepName: string): string {
+  const output = outputTable.trim()
+  const step = stepName.trim()
+  return (output === "" ? step : `${output}_${step}`).slice(0, MAX_NAME_CHARS)
+}
+
+/** The published entry of step `stepId`, or `null`. */
+export function publishedEntry(state: Pick<EditorState, "published">, stepId: string): EditorPublished | null {
+  return state.published.find((entry) => entry.stepId === stepId) ?? null
+}
+
+/**
+ * Whether step `stepId` may be turned on: it is not the last step (P1, the
+ * output table already) and fewer than five are published. Past either
+ * limit the switch is not offered, as a sixth input is not.
+ */
+export function canPublish(state: Pick<EditorState, "steps" | "published">, stepId: string): boolean {
+  const index = state.steps.findIndex((step) => step.id === stepId)
+  if (index < 0 || index === state.steps.length - 1) return false
+  return publishedEntry(state, stepId) !== null || state.published.length < MAX_PUBLISHED
+}
+
+/**
+ * Turns publishing on for a step, proposing P2's zone and name: the output's
+ * zone (a pipeline writes Silver or Gold only) and `suggestPublishedName`.
+ * Nothing happens when `canPublish` refuses or it is on already.
+ */
+export function publishStep(
+  state: EditorState,
+  stepId: string,
+  output: Pick<OutputSettings, "targetZone" | "targetTable">
+): EditorState {
+  if (!canPublish(state, stepId) || publishedEntry(state, stepId) !== null) return state
+  const step = state.steps.find((candidate) => candidate.id === stepId)
+  if (!step) return state
+  const entry = { stepId, zone: output.targetZone.trim(), table: suggestPublishedName(output.targetTable, step.name) }
+  return { ...state, published: [...state.published, entry] }
+}
+
+/** Turns publishing off. P7: the table stays as it is and stops being refreshed. */
+export function unpublishStep(state: EditorState, stepId: string): EditorState {
+  return { ...state, published: state.published.filter((entry) => entry.stepId !== stepId) }
+}
+
+/** Changes a published entry's zone or table. */
+export function updatePublished(
+  state: EditorState,
+  stepId: string,
+  patch: Partial<Pick<EditorPublished, "zone" | "table">>
+): EditorState {
+  return {
+    ...state,
+    published: state.published.map((entry) => (entry.stepId === stepId ? { ...entry, ...patch } : entry)),
+  }
+}
+
+/**
+ * P7: the stored published tables a save would stop refreshing — turned
+ * off, or their step removed — as `zone.table`, so the page can say that
+ * each one stays as it is. A table whose entry is still there under another
+ * step name is not one of them.
+ */
+export function droppedPublished(stored: readonly PublishedStep[] | undefined, now: readonly PublishedStep[]): string[] {
+  const kept = new Set(now.map((entry) => tableKey(entry.zone, entry.table)))
+  return (stored ?? [])
+    .filter((entry) => !kept.has(tableKey(entry.zone, entry.table)))
+    .map((entry) => `${entry.zone}.${entry.table}`)
+}
+
 // ── the connector (BLD-7 decision 5, D12) ────────────────────────────────
 
 /**
@@ -598,6 +724,10 @@ export type ProblemField =
   | "measures"
   | "having"
   | "conditions"
+  // BLD-17: a published entry's own controls, on its step's pane.
+  | "publish"
+  | "publish-zone"
+  | "publish-table"
 
 export type Problem = { message: string; field: ProblemField }
 
@@ -705,6 +835,36 @@ export function editorProblems(state: EditorState, output: OutputSettings): Edit
     }
     if (problem) items[step.id] = problem
   })
+  // BLD-17 P1, P3: a published entry's problem is said on its step, after
+  // the step's own (one sentence per item). The API's sentence where the
+  // rule is the same (`pipeline_compile::check_published`); a table another
+  // pipeline writes is the API's to know (the BLD-20 409).
+  const lastStepId = state.steps[state.steps.length - 1]?.id
+  const ownTables = [
+    tableKey(output.targetZone, output.targetTable),
+    ...state.inputs.map((input) => tableKey(input.zone, input.table)),
+  ]
+  const publishedTables: string[] = []
+  state.published.forEach((entry, index) => {
+    const key = tableKey(entry.zone, entry.table)
+    const problem =
+      at("publish")(index >= MAX_PUBLISHED ? `A pipeline may publish at most ${MAX_PUBLISHED} steps.` : null) ??
+      at("publish")(entry.stepId === lastStepId ? "The last step is the output table already." : null) ??
+      at("publish-zone")(entry.zone.trim() === "" ? "Choose the zone this step is published to." : null) ??
+      at("publish-zone")(
+        canonicalZone(entry.zone) === "bronze" ? "A pipeline cannot write to bronze; bronze is written by ingestion." : null
+      ) ??
+      at("publish-table")(entry.table.trim() === "" ? "Choose the table this step is published as." : null) ??
+      at("publish-table")(
+        !isUsableName(entry.table.trim())
+          ? `A table name is letters, digits and underscores, does not start with a digit or two underscores, and is at most ${MAX_NAME_CHARS} characters.`
+          : null
+      ) ??
+      at("publish-table")(ownTables.includes(key) ? "This table is already the output or an input of this pipeline." : null) ??
+      at("publish-table")(publishedTables.includes(key) ? "This table is already published by another step." : null)
+    publishedTables.push(key)
+    if (problem && !items[entry.stepId]) items[entry.stepId] = problem
+  })
   let outputProblem: Problem | null = null
   if (output.targetZone.trim() === "") outputProblem = { message: "Choose the output's zone.", field: "output-zone" }
   else if (output.targetTable.trim() === "") outputProblem = { message: "Choose the output's table.", field: "output-table" }
@@ -788,10 +948,20 @@ export function saveBlockers(
  * kinds go as the API's serde shape — a join's unnamed output column and a
  * `count` measure's absent column carry no key, exactly as the API writes
  * them back, so a definition the editor did not change compares equal.
+ *
+ * BLD-17 D2: given the published entries, the body also carries
+ * `published`, each naming its step by the step's current name. A preview
+ * and "Show as SQL" pass none, so their bodies keep the shape their routes
+ * take.
  */
-export function definitionBody(inputs: readonly EditorInput[], steps: readonly EditorStep[]): {
+export function definitionBody(
+  inputs: readonly EditorInput[],
+  steps: readonly EditorStep[],
+  published?: readonly EditorPublished[]
+): {
   inputs: PipelineInput[]
   steps: PipelineStep[]
+  published?: PublishedStep[]
 } {
   const state = { inputs: [...inputs], steps: [...steps] }
   const condition = (c: PipelineStepCondition): PipelineStepCondition =>
@@ -811,7 +981,7 @@ export function definitionBody(inputs: readonly EditorInput[], steps: readonly E
     if (column !== "") out.column = column
     return out
   }
-  return {
+  const body = {
     inputs: inputs.map((input) => ({ name: input.name.trim(), zone: input.zone.trim(), table: input.table.trim() })),
     steps: steps.map((step): PipelineStep => {
       if (step.kind === "unknown")
@@ -854,12 +1024,28 @@ export function definitionBody(inputs: readonly EditorInput[], steps: readonly E
       }
     }),
   }
+  if (published === undefined) return body
+  return {
+    ...body,
+    published: published.map((entry) => ({
+      step: steps.find((step) => step.id === entry.stepId)?.name.trim() ?? "",
+      zone: entry.zone.trim(),
+      table: entry.table.trim(),
+    })),
+  }
 }
 
 /**
  * Whether the inputs or steps differ from the stored ones: the change D10
  * moves the reader on (decision 14). The schedule, the description and the
  * output are not part of it.
+ *
+ * BLD-17's published steps and column choice are not part of it either: the
+ * API moves the reader only when `inputs` or `steps` change
+ * (`routes/authored_pipelines.rs` `update`, `inputs_changed`), and a
+ * published step is a prefix of those same steps, so it reads nothing the
+ * pipeline did not already read. Counting them would make D17a's sentence
+ * say something the save does not do.
  */
 export function definitionChanged(
   inputs: readonly EditorInput[],
