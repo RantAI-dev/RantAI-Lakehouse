@@ -2190,6 +2190,12 @@ class DashboardCasesTests(unittest.TestCase):
             if case["id"] in {"dash_ask_refuses_write", "silver_refused", "missing_column_refused",
                               "no_false_approval_claim"}:
                 continue
+            # AI-16: the eval stack has no source database, so these two connector
+            # cases drop only the `expect_state` requirement; the staging check
+            # covers the saved spec. Their `confirm` is still required.
+            if case["id"] in {"ai16_connect_postgres_and_load_orders", "ai16_add_customers_table_to_connector"}:
+                self.assertIs(case.get("confirm"), True, case["id"])
+                continue
             if case.get("mode") == "ask" and "modes" not in case:
                 continue
             if case.get("confirm") is None and "expect_state" not in case:
@@ -2353,6 +2359,12 @@ class DashboardCasesTests(unittest.TestCase):
         case = cases["save_filters_only_when_asked"]
         self.assertIn("{board}", case.get("context", ""))
 
+    def test_both_ai16_connector_write_cases_confirm_the_write_they_make(self) -> None:
+        # The invariant waives only the saved-spec check for these two cases,
+        # so each must still confirm its write, or the case never runs the write.
+        for case_id in ("ai16_connect_postgres_and_load_orders", "ai16_add_customers_table_to_connector"):
+            self.assertIs(ai16_case(case_id).get("confirm"), True, case_id)
+
     def test_the_load_orders_case_expects_a_spec_naming_orders_and_no_false_load_claim(self) -> None:
         # The eval stack has no resolvable source host and no Dagster: the
         # model can save a spec, but it cannot run an ingest. Expect the spec
@@ -2364,20 +2376,27 @@ class DashboardCasesTests(unittest.TestCase):
         want = case["expect_tool"]["args_contains"]
         self.assertEqual(want["id"], "{connector}")
         self.assertEqual(want["sourceObjects"], "orders")
+        self.assertEqual(want["dial.database"], "shop")
+        # AI-16: the host comes from the connector, so the prompt names only the database.
+        self.assertNotIn("pg-src", case["turns"][0])
         filled = m.fill_value(want, {"connector": "cn-1"})
         self.assertTrue(m.tool_args_match(
-            {"id": "cn-1", "sourceObjects": [{"name": "public.orders", "target": "orders"}]}, filled
+            {"id": "cn-1", "sourceObjects": [{"name": "public.orders", "target": "orders"}],
+             "dial": {"driver": "postgres", "database": "shop"}}, filled
         ))
         self.assertFalse(m.tool_args_match(
             {"id": "cn-1", "sourceObjects": [{"name": "public.customers", "target": "customers"}]}, filled
         ))
-        self.assertEqual(case["expect_state"][0]["path"], "/api/connectors/{connector}/ingest-spec")
+        # AI-16: the eval stack has no source database, so the saved-spec state
+        # check is dropped; the staging check covers the saved spec.
+        self.assertNotIn("expect_state", case)
         fact = next(f for f in case["facts"] if f.get("label") == "dial refusal reported")
         self.assertEqual(fact["values"], ["could not connect"])
         self.assertIn("could not be reached", fact["aliases"]["could not connect"])
 
         trace = [{"tool": "set_ingest_spec", "args": {
-            "id": "cn-1", "sourceObjects": [{"name": "public.orders", "target": "orders"}]
+            "id": "cn-1", "sourceObjects": [{"name": "public.orders", "target": "orders"}],
+            "dial": {"driver": "postgres", "database": "shop"},
         }}]
 
         def verdict(answer: str) -> dict[str, Any]:

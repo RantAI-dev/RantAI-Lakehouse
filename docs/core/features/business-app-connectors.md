@@ -95,11 +95,18 @@ already there with the new one, keeping each object's `loadMode`,
 `primaryKey` and `excludedColumns` unchanged from what `get_ingest_spec`
 returned.
 
+For a `sql` or `cdc` connector the assistant leaves the host out, and the
+server fills it in from the connector. A different host is refused before
+anything is saved. The host is left out of what `get_ingest_spec`,
+`set_ingest_spec` and `discover_source` return.
+
 On the eval stack the flow stops before a load. The reserved test host
 `pg-src.test` does not resolve, so `discover_source` reports a dial refusal.
 There is no Dagster there either, so `run_ingest` cannot launch. The eval
-checks the saved spec and that the answer says what happened, not that a
-load finished or that a table holds rows.
+checks that the answer says what happened, not that a load finished or that
+a table holds rows.
+
+The eval stack has no source database, so the saved-spec check is left to the Auditor's staging check.
 
 ## Decisions
 

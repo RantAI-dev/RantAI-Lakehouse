@@ -103,9 +103,8 @@ async fn dagster_for_ingest() -> MockServer {
 }
 
 /// Sends one tool call through the assistant's tool route and returns the
-/// tool's own result. `step_name` appears in every assertion so a reader can
-/// see exactly which step of the flow broke.
-async fn step(app: &TestApp, cookie: &str, step_name: &str, tool: &str, args: Value) -> Value {
+/// tool's own result, error or not.
+async fn call(app: &TestApp, cookie: &str, tool: &str, args: Value) -> Value {
     let response = app
         .router
         .clone()
@@ -125,16 +124,22 @@ async fn step(app: &TestApp, cookie: &str, step_name: &str, tool: &str, args: Va
     assert_eq!(
         response.status(),
         StatusCode::OK,
-        "step {step_name} ({tool}): unexpected HTTP status"
+        "{tool}: unexpected HTTP status"
     );
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("read body");
     let body: Value = serde_json::from_slice(&bytes).expect("valid JSON");
-    let result = body.get("result").cloned().unwrap_or_else(|| body.clone());
+    body.get("result").cloned().unwrap_or_else(|| body.clone())
+}
+
+/// Sends one tool call and asserts it succeeded. `step_name` appears in every
+/// assertion so a reader can see exactly which step of the flow broke.
+async fn step(app: &TestApp, cookie: &str, step_name: &str, tool: &str, args: Value) -> Value {
+    let result = call(app, cookie, tool, args).await;
     assert!(
         result.get("error").is_none(),
-        "step {step_name} ({tool}) failed: {body}"
+        "step {step_name} ({tool}) failed: {result}"
     );
     result
 }
@@ -275,7 +280,9 @@ async fn the_assistant_builds_a_postgres_connector_and_loads_orders_into_bronze(
             "name": "assistant flow pg",
             "type": "PostgreSQL",
             "direction": "source",
-            "host": "pg-src.test",
+            // The host the dial reaches. A connector that holds another host
+            // would make the first save a host change, which is refused.
+            "host": "127.0.0.1",
             "credential": { "source": "env", "primary": "password" },
             "environment": "production",
             "tenant": "meridian",
@@ -299,4 +306,440 @@ async fn the_assistant_builds_a_postgres_connector_and_loads_orders_into_bronze(
 
     set_spec_discover_and_run(&app, &cookie, &id, dial).await;
     assert_bronze_result(&app, &id, &dagster).await;
+}
+
+/// The sentence `set_ingest_spec` answers when a save names a host the
+/// connector does not hold. Copied here, not imported, so a change to the
+/// wording fails these tests.
+const DIFFERENT_HOST_REFUSAL: &str = "This change points the connector at a different server, \
+     so every credential it signs in with must be sent again in the same request. Nothing was \
+     saved and no connection was made.";
+
+/// A test app and the connection facts the host tests share. `proxy` stands in
+/// for the Postgres TLS endpoint, so a saved dial reaches the test database.
+struct Flow {
+    app: TestApp,
+    cookie: String,
+    proxy: common::tls_proxy::TlsProxy,
+    user: String,
+    database: String,
+}
+
+/// Builds the app the flow tests run against. `allow_internal` lets the save
+/// probe dial loopback, which the SSRF refusal test turns off.
+async fn flow_app(allow_internal: bool) -> Flow {
+    let (user, password, host, port) = parse_postgres_url(&lakehouse_test_support::database_url());
+    let proxy = common::tls_proxy::TlsProxy::start(&host, port).await;
+    let mut overrides = HashMap::new();
+    if allow_internal {
+        overrides.insert(
+            "CONNECTOR_PROBE_ALLOW_INTERNAL_HOSTS".to_owned(),
+            "true".to_owned(),
+        );
+    }
+    let app =
+        spin_up_with_connector_secret_resolver(&overrides, Arc::new(PgPasswordResolver(password)))
+            .await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "bayu@meridian.example").await;
+    let (database,): (String,) = sqlx::query_as("SELECT current_database()")
+        .fetch_one(&app.pool)
+        .await
+        .expect("read the test database's own name");
+    Flow {
+        app,
+        cookie,
+        proxy,
+        user,
+        database,
+    }
+}
+
+/// Creates a PostgreSQL source connector that holds `host`, and returns its id.
+async fn create_pg_connector(flow: &Flow, host: &str) -> String {
+    let created = step(
+        &flow.app,
+        &flow.cookie,
+        "create_connector",
+        "create_connector",
+        json!({
+            "name": "assistant host flow",
+            "type": "PostgreSQL",
+            "direction": "source",
+            "host": host,
+            "credential": { "source": "env", "primary": "password" },
+            "environment": "production",
+            "tenant": "meridian",
+            "tenantId": "11111111-1111-4111-8111-000000000001",
+            "confirmed": true,
+        }),
+    )
+    .await;
+    created["id"]
+        .as_str()
+        .expect("step create_connector: the generated connector id")
+        .to_owned()
+}
+
+/// A `sql` dial that reaches the test database through the proxy. `host` is
+/// left out when `None`, which is the case the assistant fills in.
+fn sql_dial(flow: &Flow, host: Option<&str>) -> Value {
+    let mut dial = json!({
+        "driver": "postgres",
+        "port": flow.proxy.port(),
+        "database": flow.database,
+        "user": flow.user,
+    });
+    if let Some(host) = host {
+        dial["host"] = json!(host);
+    }
+    dial
+}
+
+/// The `set_ingest_spec` arguments for a first save with `dial`.
+fn set_args(id: &str, dial: &Value) -> Value {
+    json!({
+        "id": id,
+        "adapter": "sql",
+        "ingestMode": "batch",
+        "dial": dial,
+        "sourceObjects": [{ "name": "public.orders", "target": "orders" }],
+        "confirmed": true,
+    })
+}
+
+/// The `dial` the connector row holds, as the database stores it.
+async fn stored_dial(app: &TestApp, id: &str) -> Value {
+    sqlx::query_scalar("SELECT dial FROM connector WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("read the stored dial")
+}
+
+/// Asserts a tool result names none of the connector's host, in any case.
+fn assert_no_host(label: &str, value: &Value) {
+    let text = value.to_string().to_ascii_lowercase();
+    assert!(
+        !text.contains("localhost"),
+        "{label} result names the connector's host: {value}"
+    );
+}
+
+#[tokio::test]
+async fn set_ingest_spec_fills_an_omitted_host_from_the_connector() {
+    let flow = flow_app(true).await;
+    let id = create_pg_connector(&flow, "localhost").await;
+
+    step(
+        &flow.app,
+        &flow.cookie,
+        "set_ingest_spec",
+        "set_ingest_spec",
+        set_args(&id, &sql_dial(&flow, None)),
+    )
+    .await;
+
+    assert_eq!(stored_dial(&flow.app, &id).await["host"], "localhost");
+}
+
+#[tokio::test]
+async fn set_ingest_spec_refuses_a_different_host_and_saves_nothing() {
+    let flow = flow_app(true).await;
+    let id = create_pg_connector(&flow, "localhost").await;
+    let before = stored_dial(&flow.app, &id).await;
+
+    let result = call(
+        &flow.app,
+        &flow.cookie,
+        "set_ingest_spec",
+        set_args(&id, &sql_dial(&flow, Some("other.test"))),
+    )
+    .await;
+
+    assert_eq!(result["error"], json!(DIFFERENT_HOST_REFUSAL), "{result}");
+    assert_eq!(stored_dial(&flow.app, &id).await, before);
+}
+
+#[tokio::test]
+async fn set_ingest_spec_accepts_an_explicit_host_equal_to_the_connectors() {
+    let flow = flow_app(true).await;
+    let id = create_pg_connector(&flow, "localhost").await;
+
+    step(
+        &flow.app,
+        &flow.cookie,
+        "set_ingest_spec",
+        "set_ingest_spec",
+        set_args(&id, &sql_dial(&flow, Some("LOCALHOST"))),
+    )
+    .await;
+
+    assert_eq!(stored_dial(&flow.app, &id).await["host"], "LOCALHOST");
+}
+
+#[tokio::test]
+async fn assistant_host_never_appears_in_a_tool_result() {
+    // The saved connector: the set, the read and a refused change.
+    let flow = flow_app(true).await;
+    let id = create_pg_connector(&flow, "localhost").await;
+    let saved = step(
+        &flow.app,
+        &flow.cookie,
+        "set_ingest_spec",
+        "set_ingest_spec",
+        set_args(&id, &sql_dial(&flow, None)),
+    )
+    .await;
+    let spec = step(
+        &flow.app,
+        &flow.cookie,
+        "get_ingest_spec",
+        "get_ingest_spec",
+        json!({ "id": id }),
+    )
+    .await;
+    let refused = call(
+        &flow.app,
+        &flow.cookie,
+        "set_ingest_spec",
+        set_args(&id, &sql_dial(&flow, Some("other.test"))),
+    )
+    .await;
+    assert_no_host("set_ingest_spec", &saved);
+    assert_no_host("get_ingest_spec", &spec);
+    assert_no_host("refused set_ingest_spec", &refused);
+
+    // The save-time SSRF refusal names the host it refused, so it is the
+    // error text most likely to echo the connector's host.
+    let internal = flow_app(false).await;
+    let internal_id = create_pg_connector(&internal, "localhost").await;
+    let echoed = call(
+        &internal.app,
+        &internal.cookie,
+        "set_ingest_spec",
+        set_args(&internal_id, &sql_dial(&internal, None)),
+    )
+    .await;
+    let error = echoed["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("refusing to dial"),
+        "the SSRF refusal did not run: {echoed}"
+    );
+    assert_no_host("SSRF refusal", &echoed);
+}
+
+/// The answer text with a connector id replaced by a placeholder. The
+/// not-found sentence names the id the caller sent, so two answers about two
+/// different ids compare equal once each id is replaced.
+fn answer_without_id(answer: &Value, id: &str) -> String {
+    answer.to_string().replace(id, "<connector id>")
+}
+
+#[tokio::test]
+async fn set_ingest_spec_gives_a_stranger_the_same_answer_for_any_host() {
+    // Andi Kusuma holds Data Engineer (`connector:manage`) in meridian-retail
+    // only. The connector belongs to meridian-group, so Andi sits outside the
+    // connector's tenant and the tool gate lets the call through.
+    let flow = flow_app(true).await;
+    let id = create_pg_connector(&flow, "localhost").await;
+    let before = stored_dial(&flow.app, &id).await;
+    let stranger = session_cookie_for_seeded_user(&flow.app.pool, "andi@meridian.example").await;
+    let unknown = "00000000-0000-4000-8000-00000000dead";
+
+    let unknown_answer = call(
+        &flow.app,
+        &stranger,
+        "set_ingest_spec",
+        set_args(unknown, &sql_dial(&flow, Some("pg-src.test"))),
+    )
+    .await;
+
+    for host in ["pg-src.test", "other.test"] {
+        let answer = call(
+            &flow.app,
+            &stranger,
+            "set_ingest_spec",
+            set_args(&id, &sql_dial(&flow, Some(host))),
+        )
+        .await;
+        assert!(
+            !answer.to_string().contains(DIFFERENT_HOST_REFUSAL),
+            "a stranger learned the connector holds another host (asked {host}): {answer}"
+        );
+        assert_eq!(
+            answer_without_id(&answer, &id),
+            answer_without_id(&unknown_answer, unknown),
+            "a stranger told a connector it may not see apart from an unknown one (asked {host})"
+        );
+    }
+    assert_eq!(stored_dial(&flow.app, &id).await, before);
+}
+
+/// Makes the connector a `sql` connector holding `dial` and one source object,
+/// as a saved spec leaves it. The row is written directly because the save
+/// path dials the host, and a host that does not resolve in the test cannot be
+/// saved.
+async fn hold_sql_spec(app: &TestApp, id: &str, dial: &Value) {
+    sqlx::query(
+        "UPDATE connector SET adapter = 'sql', ingest_mode = 'batch', dial = $2, \
+         source_objects = '[{\"name\":\"public.orders\",\"target\":\"orders\"}]'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(dial)
+    .execute(&app.pool)
+    .await
+    .expect("hold a saved sql spec");
+}
+
+#[tokio::test]
+async fn get_ingest_spec_keeps_a_driver_named_like_the_host() {
+    // The connector's host is the word `postgres`, the same word the dial's
+    // driver is. Removing the host from the result must leave the driver alone.
+    let flow = flow_app(true).await;
+    let id = create_pg_connector(&flow, "postgres").await;
+    hold_sql_spec(
+        &flow.app,
+        &id,
+        &json!({
+            "driver": "postgres",
+            "host": "postgres",
+            "port": 5432,
+            "database": "meridian",
+            "user": "etl",
+        }),
+    )
+    .await;
+
+    let spec = step(
+        &flow.app,
+        &flow.cookie,
+        "get_ingest_spec",
+        "get_ingest_spec",
+        json!({ "id": id }),
+    )
+    .await;
+
+    assert_eq!(spec["dial"]["driver"], "postgres", "{spec}");
+    assert!(spec["dial"].get("host").is_none(), "{spec}");
+}
+
+#[tokio::test]
+async fn discover_source_error_never_shows_the_connectors_host() {
+    // `pg-src.test` does not resolve, so the discovery's own host check fails
+    // and names the host it could not resolve.
+    let flow = flow_app(false).await;
+    let id = create_pg_connector(&flow, "pg-src.test").await;
+    hold_sql_spec(&flow.app, &id, &sql_dial(&flow, Some("pg-src.test"))).await;
+
+    let result = call(
+        &flow.app,
+        &flow.cookie,
+        "discover_source",
+        json!({ "id": id, "schema": "public" }),
+    )
+    .await;
+
+    let error = result["error"].as_str().unwrap_or_default();
+    assert!(
+        !error.to_ascii_lowercase().contains("pg-src.test"),
+        "discover_source names the connector's host: {result}"
+    );
+    assert!(
+        error.contains("the connector's host"),
+        "the host check did not run or its message was not redacted: {result}"
+    );
+}
+
+#[tokio::test]
+async fn discover_source_gives_a_stranger_the_same_answer_for_any_host() {
+    // Andi Kusuma sits outside the connector's tenant, as in the set test.
+    let flow = flow_app(false).await;
+    let id = create_pg_connector(&flow, "pg-src.test").await;
+    hold_sql_spec(&flow.app, &id, &sql_dial(&flow, Some("pg-src.test"))).await;
+    let stranger = session_cookie_for_seeded_user(&flow.app.pool, "andi@meridian.example").await;
+    let unknown = "00000000-0000-4000-8000-00000000dead";
+
+    let unknown_answer = call(
+        &flow.app,
+        &stranger,
+        "discover_source",
+        json!({ "id": unknown, "schema": "public" }),
+    )
+    .await;
+    let answer = call(
+        &flow.app,
+        &stranger,
+        "discover_source",
+        json!({ "id": id, "schema": "public" }),
+    )
+    .await;
+
+    assert!(
+        !answer
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("pg-src.test"),
+        "a stranger learned the connector's host: {answer}"
+    );
+    assert_eq!(
+        answer_without_id(&answer, &id),
+        answer_without_id(&unknown_answer, unknown),
+        "a stranger told a connector it may not see apart from an unknown one"
+    );
+}
+
+#[tokio::test]
+async fn get_ingest_spec_gives_a_stranger_the_same_answer_for_any_id() {
+    // Andi Kusuma sits outside the connector's tenant, as in the set and
+    // discover tests. The saved spec holds a host, a database and a user, so
+    // a stranger who could read the row would see all three.
+    let flow = flow_app(false).await;
+    let id = create_pg_connector(&flow, "pg-src.test").await;
+    hold_sql_spec(&flow.app, &id, &sql_dial(&flow, Some("pg-src.test"))).await;
+    let stranger = session_cookie_for_seeded_user(&flow.app.pool, "andi@meridian.example").await;
+    let unknown = "00000000-0000-4000-8000-00000000dead";
+
+    // The owner reads the saved database and user, so the stranger's answer
+    // is checked against a spec that really holds them.
+    let owner_spec = step(
+        &flow.app,
+        &flow.cookie,
+        "get_ingest_spec",
+        "get_ingest_spec",
+        json!({ "id": id }),
+    )
+    .await;
+    assert_eq!(
+        owner_spec["dial"]["database"],
+        flow.database.as_str(),
+        "{owner_spec}"
+    );
+    assert_eq!(
+        owner_spec["dial"]["user"],
+        flow.user.as_str(),
+        "{owner_spec}"
+    );
+
+    let unknown_answer = call(
+        &flow.app,
+        &stranger,
+        "get_ingest_spec",
+        json!({ "id": unknown }),
+    )
+    .await;
+    let answer = call(&flow.app, &stranger, "get_ingest_spec", json!({ "id": id })).await;
+
+    let text = answer.to_string().to_ascii_lowercase();
+    for secret in [flow.database.as_str(), flow.user.as_str(), "pg-src.test"] {
+        assert!(
+            !text.contains(&secret.to_ascii_lowercase()),
+            "a stranger learned the connector's saved spec ({secret}): {answer}"
+        );
+    }
+    assert_eq!(
+        answer_without_id(&answer, &id),
+        answer_without_id(&unknown_answer, unknown),
+        "a stranger told a connector it may not see apart from an unknown one"
+    );
 }

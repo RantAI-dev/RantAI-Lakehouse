@@ -277,9 +277,9 @@ pub(in crate::routes) async fn run_tool(
         "draft_policy" => governance::draft_policy(state, principal, args).await,
         "draft_classification_rule" => governance::draft_classification_rule(state, args).await,
         "draft_quality_rule" => governance::draft_quality_rule(state, principal, args).await,
-        "get_ingest_spec" => ingest::get_ingest_spec(state, args).await,
-        "set_ingest_spec" => ingest::set_ingest_spec(state, args).await,
-        "discover_source" => ingest::discover_source(state, args).await,
+        "get_ingest_spec" => ingest::get_ingest_spec(state, principal, args).await,
+        "set_ingest_spec" => ingest::set_ingest_spec(state, principal, args).await,
+        "discover_source" => ingest::discover_source(state, principal, args).await,
         "run_ingest" => ingest::run_ingest(state, args).await,
         "list_ingest_runs" => ingest::list_ingest_runs(state, args).await,
         "rotate_connector_credential" => {
