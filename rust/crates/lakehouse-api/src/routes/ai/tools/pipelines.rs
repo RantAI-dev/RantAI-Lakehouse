@@ -1243,6 +1243,71 @@ mod t1_3_tests {
         );
     }
 
+    /// BLD-17 P15: the assistant's `create_pipeline` takes `published` and
+    /// `onColumnChange`, and they reach the same CREATE route the console
+    /// uses — so P1/P3 and the save-time gate apply with no second copy.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_pipeline_accepts_a_published_step_and_the_column_choice(pool: PgPool) {
+        let (state, _dagster) = state_with_pg(&pool).await;
+        let user: Uuid =
+            sqlx::query_scalar("SELECT id FROM app_user WHERE email = 'fajar@meridian.example'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let tenant: Uuid =
+            sqlx::query_scalar("SELECT tenant_id FROM app_user_tenant WHERE user_id = $1 LIMIT 1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let principal = Principal {
+            id: PrincipalId::User(user),
+            tenant_ids: vec![tenant],
+            display_name: "Platform Admin".to_owned(),
+            permissions: PermissionSet::parse("*:*"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+
+        let mut args = Map::new();
+        args.insert("name".to_owned(), json!("tool-published"));
+        args.insert(
+            "inputs".to_owned(),
+            json!([{ "name": "orders", "zone": "silver", "table": "orders" }]),
+        );
+        args.insert(
+            "steps".to_owned(),
+            json!([
+                { "name": "paid", "kind": "sql", "sql": "SELECT * FROM orders" },
+                { "name": "final", "kind": "sql", "sql": "SELECT * FROM paid" },
+            ]),
+        );
+        args.insert(
+            "published".to_owned(),
+            json!([{ "step": "paid", "zone": "silver", "table": "tool_published_paid" }]),
+        );
+        args.insert("onColumnChange".to_owned(), json!("fail"));
+        args.insert("targetZone".to_owned(), json!("silver"));
+        args.insert("targetTable".to_owned(), json!("tool_published_out"));
+
+        let created = create_pipeline(&state, Some(&principal), &args).await;
+        assert_eq!(created["name"], "tool-published", "{created}");
+        assert_eq!(
+            created["publishedTables"],
+            json!(["silver.tool_published_paid"]),
+            "{created}"
+        );
+        let id = created["id"].as_str().expect("the created pipeline's id");
+        let definition = lakehouse_store::pipelines::get_definition(&pool, id)
+            .await
+            .expect("get_definition")
+            .expect("the pipeline exists");
+        assert_eq!(definition.published.len(), 1);
+        assert_eq!(definition.published[0].step, "paid");
+        assert_eq!(definition.on_column_change, "fail");
+    }
+
     /// BLD-19: the assistant's `create_pipeline` advertises `serving` as
     /// the Gold zone and lands on the same CREATE route as the console.
     /// A Gold pipeline it authors must therefore store `serving.mart` —
@@ -1456,6 +1521,8 @@ mod t1_3_tests {
         let created = lakehouse_store::pipelines::create_pipeline(
             &pool,
             &lakehouse_store::pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,

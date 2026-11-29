@@ -67,12 +67,12 @@
   {
     "name": "gold:export",
     "area": "Pipelines",
-    "description": "Publish Gold marts and export them as open files."
+    "description": "Publish Gold and Silver tables and export them as open files."
   },
   {
     "name": "gold:read",
     "area": "Pipelines",
-    "description": "View Gold mart exports, publication state and outside readers."
+    "description": "View Gold and Silver table exports, publication state and outside readers."
   },
   {
     "name": "policy:read",

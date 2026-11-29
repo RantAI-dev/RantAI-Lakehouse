@@ -19,6 +19,8 @@ use time::OffsetDateTime;
 
 fn input() -> CreatePipelineInput {
     CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
         incremental_strategy: "append".to_owned(),
         partition_granularity: "day".to_owned(),
         lookback_hours: 0,

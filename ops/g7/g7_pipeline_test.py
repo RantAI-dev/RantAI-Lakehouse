@@ -1637,6 +1637,278 @@ def step_verify_target_lag_bronze_to_silver(pipeline_id: str) -> None:
     )
 
 
+def _run_authored_pipeline_once(pipeline_id: str) -> tuple[str, list[dict]]:
+    """Trigger one authored pipeline and wait for its steps to be terminal.
+
+    Same wait as `_create_and_run_authored_pipeline`, but it does NOT raise on
+    a failed run: the publish cases below assert the failure's own message.
+    """
+    job = f"authored__{pipeline_id.replace('-', '_')}"
+    _wait_for(f"{job} to load", lambda: _dagster_job_is_loaded(job), 180)
+    trigger = _post_trigger(f"{API_URL}/api/pipelines/{pipeline_id}/trigger", job)
+    if not trigger.ok:
+        raise G7Failure(f"POST .../trigger failed: {trigger.status_code} {trigger.text}")
+    run_id = trigger.json().get("id") or trigger.json().get("runId")
+    if not run_id:
+        raise G7Failure(f"trigger response had no run id: {trigger.json()}")
+
+    def steps_are_terminal() -> bool:
+        resp = API.get(f"{API_URL}/api/pipelines/{pipeline_id}/runs/{run_id}/steps", timeout=30)
+        resp.raise_for_status()
+        steps = resp.json().get("steps", [])
+        return bool(steps) and all(s.get("status") in TERMINAL_STEP_STATUSES for s in steps)
+
+    _wait_for(
+        f"run {run_id} terminal",
+        steps_are_terminal,
+        timeout_s=RUN_TERMINAL_TIMEOUT_S,
+        interval_s=3.0,
+    )
+    steps = API.get(
+        f"{API_URL}/api/pipelines/{pipeline_id}/runs/{run_id}/steps", timeout=30
+    ).json()["steps"]
+    return run_id, steps
+
+
+def _put_authored_pipeline(pipeline_id: str, body: dict) -> None:
+    resp = API.put(f"{API_URL}/api/pipelines/{pipeline_id}", json=body, timeout=30)
+    if not resp.ok:
+        raise G7Failure(f"PUT /api/pipelines/{pipeline_id} failed: {resp.status_code} {resp.text}")
+
+
+def _silver_columns(table: str) -> str:
+    """`system.columns` of one Silver table, in table order, as text — the
+    shape `P6` compares before and after a refused run."""
+    return ch_query(
+        "SELECT name, type FROM system.columns WHERE database = 'silver' "
+        f"AND table = '{table}' ORDER BY position FORMAT TabSeparated"
+    ).strip()
+
+
+def _silver_rows(table: str) -> int:
+    text = ch_query(f"SELECT count() FROM silver.`{table}` FORMAT TabSeparated").strip()
+    return int(text or "0")
+
+
+def step_a_published_step_feeds_another_pipeline_and_the_checks_hold_the_table() -> None:
+    """BLD-17 (`BLD-1` part 3) P1-P13, end to end on the real stack.
+
+    1. Pipeline A publishes its `paid` step as `silver.g7_bld17_paid` and
+       writes `silver.g7_bld17_by_country`; both tables hold what the same
+       SELECT computes directly.
+    2. Pipeline B reads the published table (no step: a copy) and writes
+       `silver.g7_bld17_paid_copy` with the same rows.
+    3. An edit that drops a measure from A's last step is REFUSED: the run
+       fails, its message is D6's `columns changed (removed: ...)`, and
+       neither table changed (P6: nothing is published when one table fails).
+    4. With the step back, a blocking rule on the output (`rows >=
+       100000000`) fails the run with the quality sentence, and the rule's
+       history holds a failed run by `pipeline ..., before publishing`.
+    5. Everything this case created is removed, on success and on failure.
+    """
+    paid = "g7_bld17_paid"
+    by_country = "g7_bld17_by_country"
+    paid_copy = "g7_bld17_paid_copy"
+    pipeline_a: str | None = None
+    pipeline_b: str | None = None
+    rule_id: str | None = None
+    inputs = [{"name": "orders", "zone": "bronze", "table": BRONZE_TABLE_NAME}]
+    paid_step = {
+        "name": "paid",
+        "kind": "filter",
+        "reads": "orders",
+        "match": "all",
+        "conditions": [{"column": "amount", "operator": ">", "value": "0"}],
+    }
+    by_country_step = {
+        "name": "by_country",
+        "kind": "aggregate",
+        "reads": "paid",
+        "groupBy": ["customer"],
+        "measures": [
+            {"function": "sum", "column": "amount", "name": "total"},
+            {"function": "count", "name": "rows_n"},
+        ],
+    }
+    try:
+        pipeline_a = _create_and_run_authored_pipeline(
+            {
+                "name": "g7_bld17_publisher",
+                "kind": "batch",
+                "inputs": inputs,
+                "steps": [paid_step, by_country_step],
+                "published": [{"step": "paid", "zone": "silver", "table": paid}],
+                "onColumnChange": "fail",
+                "targetZone": "silver",
+                "targetTable": by_country,
+                "schedule": "manual",
+            },
+            "published-step",
+        )
+        direct_paid = int(
+            ch_query(
+                f"SELECT count() FROM {CATALOG_DB}.`bronze.{BRONZE_TABLE_NAME}` "
+                "WHERE amount > 0 SETTINGS allow_database_iceberg = 1 FORMAT TabSeparated"
+            ).strip()
+        )
+        direct_by_country = int(
+            ch_query(
+                "SELECT count() FROM (SELECT customer FROM "
+                f"{CATALOG_DB}.`bronze.{BRONZE_TABLE_NAME}` WHERE amount > 0 "
+                "GROUP BY customer) SETTINGS allow_database_iceberg = 1 FORMAT TabSeparated"
+            ).strip()
+        )
+        if _silver_rows(paid) != direct_paid:
+            raise G7Failure(
+                f"the published table holds {_silver_rows(paid)} rows, the direct "
+                f"SELECT {direct_paid}"
+            )
+        if _silver_rows(by_country) != direct_by_country:
+            raise G7Failure(
+                f"the output holds {_silver_rows(by_country)} rows, the direct "
+                f"SELECT {direct_by_country}"
+            )
+
+        pipeline_b = _create_and_run_authored_pipeline(
+            {
+                "name": "g7_bld17_reader",
+                "kind": "batch",
+                "inputs": [{"name": "paid", "zone": "silver", "table": paid}],
+                "steps": [],
+                "targetZone": "silver",
+                "targetTable": paid_copy,
+                "schedule": "manual",
+            },
+            "published-reader",
+        )
+        if _silver_rows(paid_copy) != _silver_rows(paid):
+            raise G7Failure(
+                f"the reader copied {_silver_rows(paid_copy)} rows of the published "
+                f"table's {_silver_rows(paid)}"
+            )
+        print("[g7] a published step feeds a second pipeline with the same rows")
+
+        # P9's `fail`: dropping a measure is a removed column, refused before
+        # anything is made live (P6 keeps BOTH tables at their last version).
+        by_country_before = _silver_columns(by_country)
+        paid_before = _silver_columns(paid)
+        _put_authored_pipeline(
+            pipeline_a,
+            {
+                "kind": "batch",
+                "inputs": inputs,
+                "steps": [
+                    paid_step,
+                    {
+                        "name": "by_country",
+                        "kind": "aggregate",
+                        "reads": "paid",
+                        "groupBy": ["customer"],
+                        "measures": [{"function": "sum", "column": "amount", "name": "total"}],
+                    },
+                ],
+                "targetZone": "silver",
+                "targetTable": by_country,
+                "schedule": "manual",
+                "onColumnChange": "fail",
+            },
+        )
+        run_id, steps = _run_authored_pipeline_once(pipeline_a)
+        if not any(s.get("status") == "failed" for s in steps):
+            raise G7Failure("the run whose last step dropped a measure did not fail")
+        message = _run_failure_message(pipeline_a, run_id)
+        if "columns changed (removed:" not in message:
+            raise G7Failure(
+                "the refused run does not carry the column-change sentence:\n" + message
+            )
+        if _silver_columns(by_country) != by_country_before:
+            raise G7Failure("the output changed although the run was refused")
+        if _silver_columns(paid) != paid_before:
+            raise G7Failure("the published table changed although the run was refused")
+        print("[g7] a column change is refused and neither table is touched")
+
+        # P11/P13: a blocking rule that cannot pass stops the publish.
+        _put_authored_pipeline(
+            pipeline_a,
+            {
+                "kind": "batch",
+                "inputs": inputs,
+                "steps": [paid_step, by_country_step],
+                "targetZone": "silver",
+                "targetTable": by_country,
+                "schedule": "manual",
+                "onColumnChange": "fail",
+            },
+        )
+        rule = API.post(
+            f"{API_URL}/api/governance/quality",
+            json={
+                "name": "g7_bld17_rows_blocker",
+                "asset": f"silver.{by_country}",
+                "dimension": "volume",
+                "threshold": "rows >= 100000000",
+                "severity": "high",
+                "blocksPublish": True,
+            },
+            timeout=30,
+        )
+        if not rule.ok:
+            raise G7Failure(
+                f"POST /api/governance/quality failed: {rule.status_code} {rule.text}"
+            )
+        rule_id = rule.json()["id"]
+        run_id, steps = _run_authored_pipeline_once(pipeline_a)
+        if not any(s.get("status") == "failed" for s in steps):
+            raise G7Failure("the run with a failing blocking rule did not fail")
+        message = _run_failure_message(pipeline_a, run_id)
+        if "quality rule" not in message:
+            raise G7Failure(
+                "the refused run does not carry the quality sentence:\n" + message
+            )
+        runs = API.get(f"{API_URL}/api/governance/quality/{rule_id}/runs", timeout=30)
+        if not runs.ok:
+            raise G7Failure(
+                f"GET .../quality/{rule_id}/runs failed: {runs.status_code} {runs.text}"
+            )
+        by_pipeline = [
+            run
+            for run in runs.json().get("runs", [])
+            if run.get("status") == "failed"
+            and "before publishing" in str(run.get("runBy", ""))
+        ]
+        if not by_pipeline:
+            raise G7Failure(
+                "the rule's history holds no failed run by the pipeline: "
+                f"{runs.json().get('runs', [])}"
+            )
+        print("[g7] a blocking rule stops the publish and its verdict is recorded")
+    finally:
+        # Leave nothing behind: the rule, both pipelines and the three tables.
+        if rule_id is not None:
+            deleted = API.delete(f"{API_URL}/api/governance/quality/{rule_id}", timeout=30)
+            if not deleted.ok:
+                print(
+                    f"[g7] WARNING: could not delete quality rule {rule_id}: "
+                    f"{deleted.status_code} {deleted.text}",
+                    file=sys.stderr,
+                )
+        for pipeline_id in (pipeline_b, pipeline_a):
+            if pipeline_id is None:
+                continue
+            deleted = API.delete(f"{API_URL}/api/pipelines/{pipeline_id}", timeout=30)
+            if not deleted.ok:
+                print(
+                    f"[g7] WARNING: could not delete pipeline {pipeline_id}: "
+                    f"{deleted.status_code} {deleted.text}",
+                    file=sys.stderr,
+                )
+        for table in (by_country, paid, paid_copy):
+            try:
+                ch_query(f"DROP TABLE IF EXISTS silver.`{table}`")
+            except G7Failure as exc:
+                print(f"[g7] WARNING: could not drop silver.{table}: {exc}", file=sys.stderr)
+
+
 def main() -> int:
     seeded_spec: dict | None = None
     try:
@@ -1704,6 +1976,7 @@ def main() -> int:
         step_verify_target_lag_bronze_to_silver(pipeline_id)
         step_a_two_input_sql_pipeline_matches_a_direct_query()
         step_a_form_step_pipeline_matches_its_sql_twin_and_a_direct_query()
+        step_a_published_step_feeds_another_pipeline_and_the_checks_hold_the_table()
     except G7Failure as exc:
         print(f"[g7] FAILED: {exc}", file=sys.stderr)
         return 1

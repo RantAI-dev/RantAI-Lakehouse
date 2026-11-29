@@ -1738,7 +1738,8 @@ fn draft_quality_rule_schema() -> Value {
             "asset": { "type": "string" },
             "dimension": { "type": "string", "description": "e.g. completeness, uniqueness, accuracy" },
             "threshold": { "type": "string", "description": "e.g. \">= 95%\"" },
-            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] } },
+            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+            "blocksPublish": { "type": "boolean", "description": "stop pipelines from publishing this table when the check fails" } },
             "required": ["name", "asset", "dimension", "threshold", "severity"] } } })
 }
 
@@ -1752,7 +1753,7 @@ fn get_ingest_spec_schema() -> Value {
 
 fn set_ingest_spec_schema() -> Value {
     json!({ "type": "function", "function": { "name": "set_ingest_spec",
-        "description": "Set what a connector ingests into Bronze. Call get_ingest_spec and discover_source first. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Example for a Postgres table: adapter \"sql\", ingestMode \"batch\", sourceObjects [{\"name\":\"public.orders\",\"target\":\"orders\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where a connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again.",
+        "description": "Set what a connector ingests into Bronze. To build a connector: create_connector, then this tool with sourceObjects, then discover_source to check the tables, then get_ingest_spec, then run_ingest. This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Example for a Postgres table: adapter \"sql\", ingestMode \"batch\", sourceObjects [{\"name\":\"public.orders\",\"target\":\"orders\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where a connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again.",
         "parameters": { "type": "object", "properties": {
             "id": { "type": "string", "description": "connector id" },
             "adapter": { "type": "string", "enum": ["sql", "cdc", "files", "rest", "sheets", "mongodb", "kafka", "sftp", "saas"] },
@@ -1817,7 +1818,7 @@ fn create_pipeline_schema() -> Value {
     // to beats a raised `recursion_limit` the whole crate would carry.
     let steps = create_pipeline_steps_parameter();
     json!({ "type": "function", "function": { "name": "create_pipeline",
-        "description": "Author a new pipeline that reads tables and writes a target table, saved as a draft; mark_pipeline_ready makes it runnable. Source zones: bronze, silver, serving. Target zones: silver, serving. Gold marts live in the ClickHouse serving database -- that is the zone for Gold inputs and outputs, matching the catalog and describe_mart. A pipeline never writes bronze, which ingestion writes. A pipeline is 1-5 named inputs and 0-20 named steps, in one of two shapes: (a) inputs and steps, where a step is { name, kind: 'sql', sql } (one read-only SELECT over the inputs and earlier steps by name; every table you read must be listed under inputs), { name, kind: 'transform', reads, transforms }, or a form step: { name, kind: 'join', left, right, joinType, on, columns }, { name, kind: 'aggregate', reads, groupBy, measures, havingMatch, having }, { name, kind: 'filter', reads, match, conditions }; or (b) sourceZone, sourceTable and transforms, one input and one transform step. Send one shape, never both. Prefer a form step when it says what the person asked, because they can then change it in the form; use a SQL step for a CASE, a calculated column, a window function, a join that is not on equal columns, or mixed all and any. A join matches on equal columns only, 1-10 pairs; look its sides' columns up first with describe_mart, describe_dataset or run_sql and list every output column. A measure's name cannot be a column the step reads; a having names a group-by column or a measure; values are text, except a count, sum or average compared with a number. Transforms: dedupe(col), filter(col = 'value') with = != < > <= >=, rename(old,new), cast(col,Int64) with String Int32 Int64 Float64 Boolean Date DateTime UUID, select(col1,col2).",
+        "description": "Author a new pipeline that reads tables and writes a target table, saved as a draft; mark_pipeline_ready makes it runnable. Source zones: bronze, silver, serving. Target zones: silver, serving. Gold marts live in the ClickHouse serving database -- that is the zone for Gold inputs and outputs, matching the catalog and describe_mart. A pipeline never writes bronze, which ingestion writes. A pipeline is 1-5 named inputs and 0-20 named steps, in one of two shapes: (a) inputs and steps, where a step is { name, kind: 'sql', sql } (one read-only SELECT over the inputs and earlier steps by name; every table you read must be listed under inputs), { name, kind: 'transform', reads, transforms }, or a form step: { name, kind: 'join', left, right, joinType, on, columns }, { name, kind: 'aggregate', reads, groupBy, measures, havingMatch, having }, { name, kind: 'filter', reads, match, conditions }; or (b) sourceZone, sourceTable and transforms, one input and one transform step. Send one shape, never both. Prefer a form step when it says what the person asked, because they can then change it in the form; use a SQL step for a CASE, a calculated column, a window function, a join that is not on equal columns, or mixed all and any. A join matches on equal columns only, 1-10 pairs; look its sides' columns up first with describe_mart, describe_dataset or run_sql and list every output column. A measure's name cannot be a column the step reads; a having names a group-by column or a measure; values are text, except a count, sum or average compared with a number. Transforms: dedupe(col), filter(col = 'value') with = != < > <= >=, rename(old,new), cast(col,Int64) with String Int32 Int64 Float64 Boolean Date DateTime UUID, select(col1,col2). To let other pipelines read an intermediate step, list it under published with its own table; onColumnChange says what a run does when the columns change (default add: new columns are fine, a removed or retyped column stops the run).",
         "parameters": { "type": "object", "properties": {
             "name": { "type": "string" },
             "description": { "type": "string" },
@@ -1829,6 +1830,15 @@ fn create_pipeline_schema() -> Value {
                     "table": { "type": "string" } },
                     "required": ["name", "zone", "table"] } },
             "steps": steps,
+            "published": { "type": "array", "maxItems": 5,
+                "description": "intermediate steps other pipelines can read as their own tables; at most 5, none of them the last step",
+                "items": { "type": "object", "properties": {
+                    "step": { "type": "string", "description": "the step's name, exactly" },
+                    "zone": { "type": "string", "enum": ["silver", "serving"] },
+                    "table": { "type": "string" } },
+                    "required": ["step", "zone", "table"] } },
+            "onColumnChange": { "type": "string", "enum": ["fail", "add", "replace"],
+                "description": "what a run does when a table's columns change: fail stops on any change, add allows new columns (default), replace takes whatever the steps return" },
             "sourceZone": { "type": "string", "enum": ["bronze", "silver", "serving"] },
             "sourceTable": { "type": "string" },
             "targetZone": { "type": "string", "enum": ["silver", "serving"] },
@@ -3682,6 +3692,32 @@ mod tests {
             assert!(
                 description.contains(clause),
                 "set_board_view_filters must say: {clause}"
+            );
+        }
+    }
+
+    /// `AI-16` decision 2: the old description told the model to call
+    /// `get_ingest_spec` and `discover_source` before `set_ingest_spec`, the
+    /// reverse of the order the tool actually needs, and it hid that this tool
+    /// replaces `sourceObjects` wholesale instead of adding to them.
+    #[test]
+    fn set_ingest_spec_description_names_the_call_order_and_replacement() {
+        let schema = (find("set_ingest_spec").expect("registered tool").schema)();
+        let description = schema["function"]["description"]
+            .as_str()
+            .expect("set_ingest_spec has a description");
+        assert!(
+            !description.contains("Call get_ingest_spec and discover_source first"),
+            "set_ingest_spec must not reverse the call order: {description}"
+        );
+        for clause in [
+            "create_connector, then this tool with sourceObjects, then discover_source",
+            "then get_ingest_spec, then run_ingest",
+            "This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one",
+        ] {
+            assert!(
+                description.contains(clause),
+                "set_ingest_spec must say: {clause}"
             );
         }
     }

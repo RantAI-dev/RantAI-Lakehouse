@@ -450,6 +450,7 @@ export function HomePage() {
               rows={1}
               mode={copilot.mode}
               setMode={copilot.setMode}
+              chooseMode={copilot.chooseMode}
               onSend={(text, mentions) => ask(text, copilot.mode, mentions)}
               busy={false}
               enabledCaps={copilot.enabledCaps}

@@ -842,6 +842,117 @@ writer and factory tests; S2's tests.
 
 ## Handoff
 
+### S1 — feat/bld-17-publish-api
+
+Base `origin/main` `dc11cb958`, plan commit `b38f020b7`. Migration `0163`
+was free (`ls rust/migrations` checked before the first commit). One task
+per commit, each pushed.
+
+Commits (oldest first):
+
+- `d20cadd12` feat(store): BLD-17 S1-T1 store the published steps and the column choice
+- `8b350ea64` feat(pipelines): BLD-17 S1-T2 check and compile the published steps
+- `e625d2fe6` feat(pipelines): BLD-17 S1-T3 take published and onColumnChange on save
+- `9f22eda3c` feat(pipelines): BLD-17 S1-T4 compile each published step for the author
+- `b5fefcbf1` feat(pipelines): BLD-17 S1-T5 compare columns and write the refusal text
+- `403274f36` feat(quality): BLD-17 S1-T6 gate a publish on the blocking rules
+- `69a230adf` feat(pipelines): BLD-17 S1-T7 check a publish before the swap
+- `e39868193` feat(pipelines): BLD-17 S1-T8 published tables are outputs, and the assistant
+- `31962e5db` feat(orchestrator): BLD-17 S1-T9 stage everything, check, then commit
+- `639923a2e` test(g7): BLD-17 S1-T10 a published step feeds a pipeline; checks hold
+
+Commands run, with counts (all foreground, `CARGO_TARGET_DIR=/home/rismana/rantai/cargo-target-1`; the
+Python tests ran in a throwaway venv `/home/rismana/rantai/bld17-venv` built with
+`pip install -e dagster` + `pytest`, because this worktree has no project venv):
+
+- `cargo fmt --check` — clean on every commit.
+- `cargo clippy -p lakehouse-store --all-targets -- -D warnings` — clean.
+- `cargo clippy -p lakehouse-api --all-targets -- -D warnings` — clean.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` — clean
+  (before the handoff; this is the section 8 Rust line minus `cargo test --workspace`).
+- `cargo nextest run -p lakehouse-store --test it -E 'test(/^(pipelines|governance|quality)::/)'`
+  — 132 passed at S1-T1 (including the 10 new store tests), 135 passed after S1-T8
+  (the three new lag/cycle tests).
+- `cargo test -p lakehouse-api --lib pipeline_compile` — 68 passed.
+- `cargo test -p lakehouse-api --test it pipeline_definition_save::` — 30 passed.
+- `cargo test -p lakehouse-api --test it pipeline_compile_route::` — 30 passed.
+- `cargo test -p lakehouse-api --lib pipeline_publish` — 9 passed.
+- `cargo test -p lakehouse-api --lib publish_gate` — 7 passed.
+- `cargo test -p lakehouse-api --test it quality_publish_gate::` — 2 passed.
+- `cargo test -p lakehouse-api --test it pipeline_publish_check::` — 9 passed.
+- `cargo test -p lakehouse-api --test it route_auth::` — 114 passed (with the new
+  two-way publish-check assertion); `sec11_guard` — 4 passed.
+- `UPDATE_ROUTE_POLICY_SNAPSHOT=1 cargo test ... route_auth::route_policy_snapshot_matches_fixture`
+  then the plain test — regenerated `tests/fixtures/route_policy_snapshot.txt` (+2 lines).
+- `cargo test -p lakehouse-api --lib write_tool_schema_fixture -- --ignored` then
+  `tool_schemas_snapshot_is_byte_identical` — regenerated `tests/fixtures/tool_schemas.json`
+  and byte-identical after.
+- `(cd dagster && python -m pytest dispar_orchestrate/test_incremental_write.py
+  dispar_orchestrate/test_authored_factory.py dispar_orchestrate/test_reupload_chain.py -q)`
+  — 188 passed, 9 subtests.
+- `(cd dagster && python -m pytest dispar_orchestrate -q)` — 2884 passed, 1 skipped,
+  301 warnings, 2 failed: `test_adapters_oracle.py::test_a_tls_dial_really_encrypts_and_checks_the_certificate_dn`
+  (`assert ['refused'] == ['ok']` — the local TLS listener is refused in this
+  environment) and `test_parquet_ingest.py::test_floats_are_written_in_the_shortest_form_that_reads_back`
+  (`OverflowError: float too large to pack with f format`, an arrow/numpy version in
+  this ad-hoc venv). Neither file touches S1; **not verified** as pre-existing on
+  `main` — CI's pinned environment is the authority.
+- `python3 ops/lint/check_bare_iceberg_count.py && python3 ops/lint/check_intra_package_imports.py`
+  — both OK on every commit.
+
+Not run here / not verified:
+
+- `cargo test --workspace` and CI's six nextest partitions: CI runs them on the PR
+  (the owner's rule of 2026-10-30 stands in).
+- The `g7` case: this worktree has no stack, so only
+  `python3 -m py_compile ops/g7/g7_pipeline_test.py` ran. **Not verified**; it runs
+  in CI's `g7` job on the PR.
+- `docker compose config` / `up`: no compose change in S1.
+
+Deviations and notes for the reviewer (none changes a P or D decision):
+
+1. **S1-T6 test placement.** `check_before_publish`/`PublishCheckError` are
+   `pub(crate)` as the plan says, and `ReadSource` is `pub(crate)` too, so an
+   integration test cannot build the gate's input. Its five behavioural tests are
+   therefore `#[sqlx::test]` unit tests in `routes/quality.rs`'s
+   `mod tests::publish_gate` (real Postgres + wiremock `ClickHouse`), and
+   `tests/quality_publish_gate.rs` holds the two route refusals. S1-T6 carried a
+   temporary `#[allow(dead_code, reason = ...)]` on the gate (its only product
+   caller is S1-T7's handler); it was removed in `69a230adf`.
+2. **S1-T3 shared seams, for the handoff record.** `check_published_definition`
+   (zones + `check_published` + each published statement's `save_check_compiled`
+   with path `published[i]`, then the output's own `compile_and_save_check`),
+   `check_new_pipeline_definition` (create and `generate`) and
+   `check_edited_definition` (update; the effective list is the body's or the
+   stored one). `set_status_route`'s `draft -> ready` calls
+   `check_published_definition` + `parse_on_column_change` too. `generate` and
+   `draft -> ready` therefore share `create`'s path: `check_new_pipeline_definition`
+   and `compile_and_save_check`.
+3. **S1-T4 message for a stale entry.** `compile_published` re-paths the
+   compiler's own inner refusal, so a stored entry naming a missing step answers
+   `published[0]: upTo must name an input or a step of this pipeline` (not
+   `check_published`'s sentence) — the plan's "the error path rewritten to
+   `published[i]`" taken literally; the compile route never runs `check_published`.
+4. **S1-T8 `targets_for_conn` is unchanged**, as asked: both callers
+   (`upstream_downstream_pipelines_conn` and `pipeline_lag`'s input list) use it
+   for a `depends_on` edge, which asks for the upstream pipeline's declared
+   OUTPUT to have succeeded, not for every table it writes.
+5. **S1-T8 assistant forwarding.** `tools/governance.rs` already passes the whole
+   tool-args map to the console's `create_quality_rule`, so `blocksPublish` is
+   forwarded with no code change; the test pins it end to end.
+6. **S1-T2 extra.** `cargo clippy -p lakehouse-api --all-targets` compiles the
+   crate's test code, so that commit also filled the test-side construction sites
+   of S1-T1's new fields (today's values); the change is in `8b350ea64` with a note.
+7. **S1-T9 test changes.** The writer now reads the staged row count (the publish
+   check sends it), so the count iterators in `test_authored_factory.py` gained a
+   third answer; `_compiled_sql`'s answer is a dataclass; and the live table's
+   `CREATE` moved into the commit on purpose (F4). Reasons are at each test site.
+8. **S1-T5 name-list review.** `column_change` sorts every list; `not_published_columns`
+   emits `removed`, `added`, `type changed` in that order, each cut at ten with
+   `and N more`.
+
+## Review
+
 ### S2 — feat/bld-1-console-finish
 
 Developer: Opus developer session (console UI, `AGENTS.md` 2026-11-04).
@@ -939,6 +1050,12 @@ Choices made inside the plan's decisions, for the reviewer to check:
   API.
 
 ## Review
+
+### S1, round 1 — planner review, 2026-11-29, at `550b43da1` (PR #764)
+
+Reviewed all ten tasks (`d20cadd12`..`639923a2e`): one-pipeline-per-table guard covers published tables with fixed lock order and `gold` -> `serving` folding; publish-check route compares staged tables to the stored definition, never leaks engine error text, and skips rule checks on an empty incremental batch; quality gate runs only blocking rules and fails closed when a rule cannot be checked; orchestrator stages every table, checks once, commits output first, and makes nothing live on refusal (no empty live table on first-run refusal); Iceberg sync requested once per published table; assistant schema updated with `published`, `onColumnChange`, and `blocksPublish` and `tool_schemas.json` regenerated; no `unwrap`/`expect` outside tests.
+
+No `BLOCKER`, no `SHOULD-FIX`. One CI fix landed on PR #764 (`4ac7d225c`): `authored_factory.py` logs refusal reasons via `context.log.error` before raising `Failure` so `GET /api/pipelines/{id}/runs/{runId}/logs` and `g7` display the refusal sentence instead of only `Execution of step "..." failed.`. PR #764 merged 2026-11-29 after 51/51 CI checks (including `G3a`/`g7`) passed.
 
 ### S2, round 1 — planner review, 2026-11-29, at `3210b923c`
 

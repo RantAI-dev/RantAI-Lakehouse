@@ -169,6 +169,8 @@ function chatBody(): string {
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
+  // The chosen mode is saved between renders; one test's choice must not start the next.
+  window.localStorage.clear();
   chatRequests.length = 0;
   toolResult = { outcome: "ok", result: { created: true, id: "b1", name: "Overview" } };
   toolResults = {};
@@ -1176,5 +1178,121 @@ describe("a reopened conversation shows what happened to its approvals (AI-28, L
     await waitFor(() => {
       expect(copilot!.messages[0]?.tools?.[0]?.approvalState).toBe("rejected");
     });
+  });
+});
+
+/** The key the chosen mode is saved under in localStorage. */
+const MODE_KEY = "copilot-mode";
+
+/** Renders the hook without choosing a mode, so the mode it starts in is the one under test. */
+function renderFresh(canBuild?: boolean): ReturnType<typeof render> {
+  return render(
+    <CopilotProvider canBuild={canBuild}>
+      <Harness />
+    </CopilotProvider>,
+  );
+}
+
+describe("the chosen mode is remembered (AI-21 follow-up)", () => {
+  it("a programmatic setMode does not overwrite the saved mode (AI-21 follow-up)", () => {
+    window.localStorage.setItem(MODE_KEY, "ask");
+    const first = renderFresh();
+    act(() => {
+      copilot!.setMode("build");
+    });
+    expect(copilot!.mode).toBe("build");
+    first.unmount();
+
+    renderFresh();
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("chooseMode saves Build, so the next start opens in Build (AI-21 follow-up)", () => {
+    const first = renderFresh();
+    act(() => {
+      copilot!.chooseMode("build");
+    });
+    expect(window.localStorage.getItem(MODE_KEY)).toBe("build");
+    first.unmount();
+
+    renderFresh();
+
+    expect(copilot!.mode).toBe("build");
+  });
+
+  it("starts in Ask when the saved value is not a mode", () => {
+    window.localStorage.setItem(MODE_KEY, "turbo");
+
+    renderFresh();
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("starts in Ask when Build was saved but the person cannot build (AI-21 follow-up, decision 3)", () => {
+    window.localStorage.setItem(MODE_KEY, "build");
+
+    renderFresh(false);
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("stays in Ask when the person cannot build and picks Build (AI-21 follow-up, decision 3)", () => {
+    renderFresh(false);
+
+    act(() => {
+      copilot!.setMode("build");
+    });
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("starts in Ask and does not crash when localStorage throws on read and write", () => {
+    const own = Object.getOwnPropertyDescriptor(window, "localStorage");
+    const blocked = {
+      getItem: () => {
+        throw new Error("storage is blocked");
+      },
+      setItem: () => {
+        throw new Error("storage is blocked");
+      },
+      removeItem: () => {},
+      clear: () => {},
+      key: () => null,
+      length: 0,
+    };
+    Object.defineProperty(window, "localStorage", { configurable: true, value: blocked });
+    try {
+      renderFresh();
+      expect(copilot!.mode).toBe("ask");
+
+      act(() => {
+        copilot!.chooseMode("build");
+      });
+      expect(copilot!.mode).toBe("build");
+    } finally {
+      if (own) Object.defineProperty(window, "localStorage", own);
+      else Reflect.deleteProperty(window, "localStorage");
+    }
+  });
+
+  it("a loaded conversation's own mode wins over the saved mode", async () => {
+    const first = renderFresh();
+    act(() => {
+      copilot!.chooseMode("build");
+    });
+    first.unmount();
+    sessionOpens = {
+      old: { status: 200, json: { session: { id: "old", title: "Old", mode: "ask", messages: [] } } },
+    };
+
+    renderFresh();
+    expect(copilot!.mode).toBe("build");
+
+    await act(async () => {
+      await copilot!.loadSession("old");
+    });
+
+    expect(copilot!.mode).toBe("ask");
   });
 });

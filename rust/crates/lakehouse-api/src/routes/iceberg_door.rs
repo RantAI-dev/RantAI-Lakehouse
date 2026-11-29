@@ -1,5 +1,6 @@
-//! The door: outside tools read published Gold tables through the API, and
-//! every read is counted (DATA-5, ADR 0016).
+//! The door: outside tools read published Gold and Silver tables through the
+//! API, and every read is counted (DATA-5, DATA-4, ADR 0016 + 2026-11-29
+//! addendum).
 //!
 //! # What this is
 //!
@@ -14,7 +15,7 @@
 //! | Rule | Where |
 //! | --- | --- |
 //! | Only a service identity may use the door (D1) | [`refuse`] |
-//! | Only the `gold` namespace, and only reads (D2) | [`namespace_is_gold`], [`method_is_served`] |
+//! | Only `gold` and `silver` namespaces, and only reads (D2, DATA-4) | [`namespace_is_served`], [`method_is_served`] |
 //! | A table name this door may forward (DATA-5 S1 review BLOCKER 1) | [`table_name_is_allowed`] |
 //! | Forwarded under `outside-readers`, never the tool's key (D3) | [`call_catalog`] |
 //! | The published storage address, or an honest "not set up" (D4) | [`setup`], [`rewrite_endpoint`] |
@@ -36,12 +37,12 @@
 //!
 //! Every route answers in this order: (1) is outside reading set up on
 //! this deployment at all, (2) is the caller a service identity, (3) is
-//! the method one this route serves, (4) is the namespace `gold`, (5) is
-//! the table name one this door may forward, (6) is the warehouse this
-//! deployment's. The deployment's own state comes first because a
-//! deployment that has not published its storage address has no door to
-//! answer with — every request, from every caller, gets the same 503
-//! naming the setting that is missing (D4).
+//! the method one this route serves, (4) is the namespace served (`gold`
+//! or `silver`), (5) is the table name one this door may forward, (6) is
+//! the warehouse this deployment's. The deployment's own state comes first
+//! because a deployment that has not published its storage address has no
+//! door to answer with — every request, from every caller, gets the same
+//! 503 naming the setting that is missing (D4).
 //!
 //! # How the forwarded path is built
 //!
@@ -105,15 +106,17 @@ use crate::lakekeeper_token::{read_token_file, token_unavailable_message};
 use crate::state::AppState;
 use crate::upstream_error::{self, Class, FailedAs};
 
-/// The one namespace the door serves (ADR 0016 point 2).
-///
-/// DATA-65: Silver publications also exist in Iceberg, but the door stays
-/// deliberately Gold-only — its namespace path guard, its grant and every
-/// outside-reader count are scoped to `gold`, and widening it would expose
-/// a namespace ADR 0016 never authorised. Silver tables are published for
-/// readers that reach the catalog through their own credentials; this
-/// proxy does not serve them.
+/// The `gold` namespace served by the door (ADR 0016 point 2).
 pub const GOLD_NAMESPACE: &str = "gold";
+
+/// The `silver` namespace served by the door (DATA-4, ADR 0016 addendum
+/// 2026-11-29).
+pub const SILVER_NAMESPACE: &str = "silver";
+
+/// The namespaces the door serves (ADR 0016 point 2 + 2026-11-29 addendum
+/// for DATA-4): `gold` and `silver` only. `bronze` and every other
+/// namespace remain refused with the 403 Iceberg error shape.
+const SERVED_NAMESPACES: &[&str] = &[GOLD_NAMESPACE, SILVER_NAMESPACE];
 
 /// The catalog principal the door forwards an outside tool's call under
 /// (ADR 0016 point 3).
@@ -121,13 +124,13 @@ pub const GOLD_NAMESPACE: &str = "gold";
 /// The tool's own key never reaches the catalog. This is the principal
 /// `ops/oidc-mock` mints a token for, `docker-compose.yml`'s
 /// `lakekeeper-authz-init` registers and grants `describe` on, and the
-/// Gold export grants `select` on the `gold` namespace to
+/// export path grants `select` on the `gold` and `silver` namespaces to
 /// (`crate::gold_export::grant_outside_readers_select`).
 pub const OUTSIDE_READERS_PRINCIPAL: &str = "outside-readers";
 
 /// The refusal every "that is not yours to read" answer carries
-/// (ADR 0016 point 2).
-const REFUSED_MESSAGE: &str = "Outside readers may only read published Gold tables.";
+/// (ADR 0016 point 2 + 2026-11-29 addendum for DATA-4).
+const REFUSED_MESSAGE: &str = "Outside readers may only read published Gold or Silver tables.";
 
 /// The refusal for a caller that is not a service identity (ADR 0016
 /// point 1, plan D1). A browser session is refused too: the count is per
@@ -318,9 +321,10 @@ fn refuse(principal: &Principal, route: Route, method: &Method) -> Option<DoorRe
     None
 }
 
-/// Only the `gold` namespace is served (ADR 0016 point 2).
-fn namespace_is_gold(namespace: &str) -> bool {
-    namespace == GOLD_NAMESPACE
+/// Only the `gold` and `silver` namespaces are served (ADR 0016 point 2 +
+/// 2026-11-29 addendum for DATA-4).
+fn namespace_is_served(namespace: &str) -> bool {
+    SERVED_NAMESPACES.contains(&namespace)
 }
 
 /// The longest table name the door forwards.
@@ -630,18 +634,20 @@ fn strip_uri_override(body: &mut Value) {
     }
 }
 
-/// Keep only the `gold` namespace in a namespace list (ADR 0016 point 2).
+/// Keep only served namespaces (`gold` and `silver`) in a namespace list
+/// (ADR 0016 point 2 + 2026-11-29 addendum for DATA-4).
 ///
-/// A filter, not a fabrication: if `gold` does not exist yet, the list is
-/// empty — the door never reports a namespace the catalog does not have.
-fn filter_namespaces_to_gold(body: &mut Value) {
+/// A filter, not a fabrication: if a served namespace does not exist yet,
+/// it is not added — the door never reports a namespace the catalog does
+/// not have.
+fn filter_namespaces_to_served(body: &mut Value) {
     let Some(namespaces) = body.get_mut("namespaces").and_then(Value::as_array_mut) else {
         return;
     };
     namespaces.retain(|namespace| {
-        namespace
-            .as_array()
-            .is_some_and(|parts| parts.len() == 1 && parts[0].as_str() == Some(GOLD_NAMESPACE))
+        namespace.as_array().is_some_and(|parts| {
+            parts.len() == 1 && parts[0].as_str().is_some_and(namespace_is_served)
+        })
     });
 }
 
@@ -657,19 +663,26 @@ fn pool(state: &AppState) -> Result<&lakehouse_store::PgPool, ApiError> {
     })
 }
 
-/// Count one read of `table` for `principal` (ADR 0016 point 5, plan D6).
+/// Count one read of `namespace`.`table` for `principal` (ADR 0016 point 5,
+/// plan D6; DATA-4 records the actual served namespace so `silver` and
+/// `gold` counts stay isolated).
 ///
 /// A load whose count cannot be written is REFUSED, not served
 /// uncounted: an uncounted read would make the count a lie (principle
 /// 5). The message is the store's own fixed text; the driver's text goes
 /// to the log, never to the caller (SEC-11).
-async fn record_read(state: &AppState, principal: &Principal, table: &str) -> Result<(), ApiError> {
+async fn record_read(
+    state: &AppState,
+    principal: &Principal,
+    namespace: &str,
+    table: &str,
+) -> Result<(), ApiError> {
     let pool = pool(state)?;
     lakehouse_store::outside_reads::record_outside_read(
         pool,
         principal.id.uuid(),
         &principal.display_name,
-        GOLD_NAMESPACE,
+        namespace,
         table,
     )
     .await
@@ -812,7 +825,7 @@ pub async fn config(
 }
 
 /// `GET /api/iceberg/v1/{prefix}/namespaces` — the namespaces, filtered
-/// to `gold` (D2).
+/// to `gold` and `silver` (D2, DATA-4).
 pub async fn namespaces(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -842,12 +855,12 @@ pub async fn namespaces(
         return Ok(refused_by_catalog(answer.status));
     }
     let mut body = answer.body;
-    filter_namespaces_to_gold(&mut body);
+    filter_namespaces_to_served(&mut body);
     Ok((answer.status, ApiJson(body)))
 }
 
 /// `GET`/`HEAD /api/iceberg/v1/{prefix}/namespaces/{namespace}` — one
-/// namespace's metadata (D2). Only `gold` is served.
+/// namespace's metadata (D2, DATA-4). Only `gold` and `silver` are served.
 pub async fn namespace(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -860,7 +873,7 @@ pub async fn namespace(
     if let Some(response) = refuse(&principal, Route::Namespace, &method) {
         return Ok(response);
     }
-    if !namespace_is_gold(&namespace) {
+    if !namespace_is_served(&namespace) {
         return Ok(refused());
     }
     let expected = expected_prefix(&state, &setup, &headers).await?;
@@ -883,7 +896,7 @@ pub async fn namespace(
 }
 
 /// `GET /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables` — the
-/// tables in `gold` (D2).
+/// tables in a served namespace (`gold` or `silver`, D2, DATA-4).
 pub async fn tables(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -896,7 +909,7 @@ pub async fn tables(
     if let Some(response) = refuse(&principal, Route::Tables, &method) {
         return Ok(response);
     }
-    if !namespace_is_gold(&namespace) {
+    if !namespace_is_served(&namespace) {
         return Ok(refused());
     }
     let expected = expected_prefix(&state, &setup, &headers).await?;
@@ -925,8 +938,8 @@ pub async fn tables(
 }
 
 /// `GET`/`HEAD /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}`
-/// — the table load (D2). The `GET` is COUNTED; the `HEAD` is the
-/// "does it exist" probe and is not.
+/// — the table load (D2, DATA-4). The `GET` is COUNTED under `namespace`;
+/// the `HEAD` is the "does it exist" probe and is not.
 pub async fn table(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -939,12 +952,12 @@ pub async fn table(
     if let Some(response) = refuse(&principal, Route::Table, &method) {
         return Ok(response);
     }
-    if !namespace_is_gold(&namespace) {
+    if !namespace_is_served(&namespace) {
         return Ok(refused());
     }
     // The table name is checked before anything is forwarded
     // (DATA-5 S1 review BLOCKER 1): a name that carries a path
-    // separator would walk out of the `gold` namespace.
+    // separator would walk out of the served namespace.
     if !table_name_is_allowed(&table) {
         return Ok(refused());
     }
@@ -977,14 +990,14 @@ pub async fn table(
     if counted {
         // The count is written BEFORE the body is returned, and a count
         // that cannot be written refuses the load (ADR 0016 point 5).
-        record_read(&state, &principal, &table).await?;
+        record_read(&state, &principal, &namespace, &table).await?;
     }
     Ok((answer.status, ApiJson(body)))
 }
 
 /// `GET /api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials`
-/// — the table's short-lived storage credentials (D2), with the published
-/// storage address (D4).
+/// — the table's short-lived storage credentials (D2, DATA-4), with the
+/// published storage address (D4).
 pub async fn credentials(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -997,13 +1010,13 @@ pub async fn credentials(
     if let Some(response) = refuse(&principal, Route::Credentials, &method) {
         return Ok(response);
     }
-    if !namespace_is_gold(&namespace) {
+    if !namespace_is_served(&namespace) {
         return Ok(refused());
     }
     // The table name is checked before anything is forwarded
     // (DATA-5 S1 review BLOCKER 1), for the same reason the table load
     // checks it: a name that carries a path separator would walk out of
-    // the `gold` namespace.
+    // the served namespace.
     if !table_name_is_allowed(&table) {
         return Ok(refused());
     }
@@ -1085,14 +1098,17 @@ mod tests {
         assert!(!method_is_served(Route::Credentials, &Method::POST));
     }
 
-    /// Only `gold` is served (ADR 0016 point 2).
+    /// Only `gold` and `silver` are served (ADR 0016 point 2 + 2026-11-29
+    /// addendum for DATA-4).
     #[test]
-    fn only_the_gold_namespace_is_served() {
-        assert!(namespace_is_gold("gold"));
-        assert!(!namespace_is_gold("bronze"));
-        assert!(!namespace_is_gold("silver"));
-        assert!(!namespace_is_gold("Gold"));
-        assert!(!namespace_is_gold("gold.sales"));
+    fn only_gold_and_silver_namespaces_are_served() {
+        assert!(namespace_is_served("gold"));
+        assert!(namespace_is_served("silver"));
+        assert!(!namespace_is_served("bronze"));
+        assert!(!namespace_is_served("Gold"));
+        assert!(!namespace_is_served("Silver"));
+        assert!(!namespace_is_served("gold.sales"));
+        assert!(!namespace_is_served("silver.orders"));
     }
 
     /// The `s3.endpoint` rewrite replaces the vended address in the
@@ -1172,16 +1188,21 @@ mod tests {
         );
     }
 
-    /// The namespace list is filtered to `gold` — and an empty list stays
-    /// empty (the door never reports a namespace the catalog lacks).
+    /// The namespace list is filtered to `gold` and `silver` — and an empty
+    /// list stays empty (the door never reports a namespace the catalog lacks).
     #[test]
-    fn the_namespace_list_is_filtered_to_gold() {
-        let mut body = json!({"namespaces": [["gold"], ["bronze"], ["silver", "sales"]]});
-        filter_namespaces_to_gold(&mut body);
-        assert_eq!(body["namespaces"], json!([["gold"]]));
+    fn the_namespace_list_is_filtered_to_gold_and_silver() {
+        let mut body =
+            json!({"namespaces": [["gold"], ["silver"], ["bronze"], ["silver", "sales"]]});
+        filter_namespaces_to_served(&mut body);
+        assert_eq!(body["namespaces"], json!([["gold"], ["silver"]]));
+
+        let mut gold_only = json!({"namespaces": [["gold"], ["bronze"]]});
+        filter_namespaces_to_served(&mut gold_only);
+        assert_eq!(gold_only["namespaces"], json!([["gold"]]));
 
         let mut empty = json!({"namespaces": []});
-        filter_namespaces_to_gold(&mut empty);
+        filter_namespaces_to_served(&mut empty);
         assert_eq!(empty["namespaces"], json!([]));
     }
 

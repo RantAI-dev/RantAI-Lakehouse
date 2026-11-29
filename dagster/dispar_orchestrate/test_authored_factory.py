@@ -70,6 +70,22 @@ def _cfg(run_token: str = "a-real-token") -> authored_factory.AuthoredPipelineCo
     )
 
 
+def _compiled_run(
+    sql: str,
+    reads_iceberg: bool = False,
+    published: tuple[authored_factory.PublishedSql, ...] = (),
+    on_column_change: str = "replace",
+) -> authored_factory.CompiledRun:
+    """The compile answer the op reads (BLD-17 S1-T9: a dataclass, not a
+    tuple, because the answer also carries the published statements)."""
+    return authored_factory.CompiledRun(
+        sql=sql,
+        reads_iceberg=reads_iceberg,
+        published=tuple(published),
+        on_column_change=on_column_change,
+    )
+
+
 @contextlib.contextmanager
 def _compile_passthrough(reads_iceberg: bool = False):
     """Make the op's compile call answer with a fixed statement and flag.
@@ -83,8 +99,15 @@ def _compile_passthrough(reads_iceberg: bool = False):
     with mock.patch.object(
         authored_factory,
         "_compiled_sql",
-        side_effect=lambda cfg, pid: (compiled, reads_iceberg),
-    ) as compiled_call:
+        side_effect=lambda cfg, pid: _compiled_run(compiled, reads_iceberg),
+    ) as compiled_call, mock.patch.object(
+        # BLD-17 S1-T9: the op asks the API before it commits. These tests are
+        # about the write, so the check approves; its own cases are
+        # `PublishCheckTest` below.
+        authored_factory,
+        "_publish_check",
+        return_value=None,
+    ):
         yield compiled_call
 
 
@@ -215,7 +238,7 @@ class BronzeSourceTest(unittest.TestCase):
         pipeline = _ready_pipeline(**definition_overrides)
         run_fn = authored_factory._op_for_pipeline(pipeline)
         calls: list[tuple[str, str]] = []
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         with mock.patch.object(
             authored_factory,
             "_ch_exec",
@@ -257,7 +280,7 @@ class BronzeSourceTest(unittest.TestCase):
         pipeline = _ready_pipeline(**self._bronze_pipeline())
         run_fn = authored_factory._op_for_pipeline(pipeline)
         calls: list[tuple[str, str]] = []
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         with mock.patch.object(
             authored_factory,
             "_ch_exec",
@@ -273,11 +296,10 @@ class BronzeSourceTest(unittest.TestCase):
         ), mock.patch.object(
             authored_factory,
             "_compiled_sql",
-            side_effect=lambda cfg, pid: (
-                "SELECT id, name FROM icecat_api.`bronze.g3a_orders`",
-                True,
+            side_effect=lambda cfg, pid: _compiled_run(
+                "SELECT id, name FROM icecat_api.`bronze.g3a_orders`", True
             ),
-        ):
+        ), mock.patch.object(authored_factory, "_publish_check", return_value=None):
             run_fn(build_op_context())
         reads = [s for s in self._statements(calls) if "icecat_api" in s]
         self.assertEqual(len(reads), 3, f"expected CREATE, staging CREATE and INSERT: {reads}")
@@ -323,7 +345,7 @@ class AuthoredSyncAskTest(unittest.TestCase):
             targetZone=target_zone, targetTable=target_table
         )
         run_fn = authored_factory._op_for_pipeline(pipeline)
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         cfg = mock.Mock(api_url="http://api.invalid:8080", run_token="tok")
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
@@ -380,7 +402,7 @@ class AuthoredSyncAskTest(unittest.TestCase):
     def test_no_post_when_the_run_token_is_unset(self) -> None:
         pipeline = _ready_pipeline(targetZone="serving", targetTable="orders_clean")
         run_fn = authored_factory._op_for_pipeline(pipeline)
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         cfg = mock.Mock(api_url="http://api.invalid:8080", run_token="")
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
@@ -429,12 +451,13 @@ class CompileSqlTest(unittest.TestCase):
     def _run_op_with(self, post: Any, **definition_overrides: object) -> Any:
         pipeline = _ready_pipeline(**definition_overrides)
         run_fn = authored_factory._op_for_pipeline(pipeline)
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         statements: list[str] = []
         with mock.patch.object(authored_factory, "_ch_exec", side_effect=lambda t, s: statements.append(s)), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")), \
              mock.patch.object(authored_factory.requests, "post", return_value=post) as mocked_post, \
+             mock.patch.object(authored_factory, "_publish_check", return_value=None), \
              mock.patch.dict(os.environ, {"LAKEHOUSE_API_URL": "http://api.invalid:8080", "PIPELINE_RUN_TOKEN": "run-tok"}):
             result = run_fn(build_op_context())
         return result, statements, mocked_post
@@ -570,7 +593,7 @@ class OpForPipelineTest(unittest.TestCase):
         # insert on staging, after exchange on target -- the staging
         # table is dropped after EXCHANGE, so the post-count must
         # read the swapped-in target).
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])  # before, after
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])  # before, after
         exec_calls: list[str] = []
         with mock.patch.object(authored_factory, "_ch_exec", side_effect=lambda t, s: exec_calls.append(s)), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
@@ -603,7 +626,7 @@ class OpForPipelineTest(unittest.TestCase):
         # from `_ensure_target_table`, so 0). Second count(): after
         # EXCHANGE, on the swapped-in target that started as staging
         # and now holds the 3 rows -- 3.
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")), \
@@ -632,7 +655,8 @@ class OpForPipelineTest(unittest.TestCase):
         pipeline = _ready_pipeline()
         run_fn = authored_factory._op_for_pipeline(pipeline)
 
-        # Each invocation: before=0, after=3. We don't share state
+        # Each invocation: before=0, staged=3, after=3 (BLD-17 S1-T9 adds the
+        # staged count the publish check sends). We don't share state
         # between calls because `_write_clickhouse_table` drops the
         # staging table before the INSERT, so each run begins from
         # the same starting point. One iter per invocation (not a
@@ -640,7 +664,7 @@ class OpForPipelineTest(unittest.TestCase):
         # fresh iter were returned on every call, the second
         # `_ch_query_json` would also read `{"n":"0"}` and the row
         # delta would be 0.
-        counts_1 = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts_1 = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         # First invocation -- staging-write + EXCHANGE.
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts_1)), \
@@ -649,7 +673,7 @@ class OpForPipelineTest(unittest.TestCase):
             first = run_fn(build_op_context())
         self.assertEqual(first["rows"], 3)
 
-        counts_2 = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts_2 = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         # Second invocation -- same op body, must still report 3
         # rows of delta (no double-count, no leftover staging rows).
         with mock.patch.object(authored_factory, "_ch_exec"), \
@@ -663,7 +687,7 @@ class OpForPipelineTest(unittest.TestCase):
         pipeline = _ready_pipeline(fbicEnabled=True)
         run_fn = authored_factory._op_for_pipeline(pipeline)
 
-        counts = iter([[{"n": "0"}], [{"n": "1"}]])
+        counts = iter([[{"n": "0"}], [{"n": "1"}], [{"n": "1"}]])
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")), \
@@ -712,13 +736,14 @@ class OpForPipelineTest(unittest.TestCase):
         run_fn = authored_factory._op_for_pipeline(pipeline)
         compiled = "SELECT id, name FROM icecat_api.`bronze.orders`"
 
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         exec_calls: list[str] = []
         with mock.patch.object(
             authored_factory,
             "_compiled_sql",
-            side_effect=lambda _cfg, _pipeline_id: (compiled, True),
+            side_effect=lambda _cfg, _pipeline_id: _compiled_run(compiled, True),
         ), mock.patch.object(authored_factory, "_ch_exec", side_effect=lambda t, s: exec_calls.append(s)), \
+             mock.patch.object(authored_factory, "_publish_check", return_value=None), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")):
             result = run_fn(build_op_context())
@@ -807,7 +832,7 @@ class ServingGoldZoneTest(unittest.TestCase):
     def _run(target_zone: str, **definition_overrides: object):
         pipeline = _ready_pipeline(targetZone=target_zone, **definition_overrides)
         run_fn = authored_factory._op_for_pipeline(pipeline)
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         exec_calls: list[str] = []
         events: list[Any] = []
         context = build_op_context()
@@ -883,7 +908,7 @@ class ServingGoldZoneTest(unittest.TestCase):
         direct call with a legacy `gold` still never issues
         `CREATE DATABASE IF NOT EXISTS gold`."""
         calls: list[str] = []
-        counts = iter([[{"n": "0"}], [{"n": "2"}]])
+        counts = iter([[{"n": "0"}], [{"n": "2"}], [{"n": "2"}]])
         with mock.patch.object(
             authored_factory, "_ch_exec", side_effect=lambda t, s: calls.append(s)
         ), mock.patch.object(
@@ -3150,15 +3175,30 @@ class BLD12FactoryHookTest(unittest.TestCase):
         resp.json.return_value = {"sql": "SELECT id, event_time FROM silver.`orders`", "readsIceberg": False}
         seen: dict[str, Any] = {}
 
-        def fake_writer(*args: Any, **_kwargs: Any) -> MaterializationResult:
+        def fake_prepare(*args: Any, **_kwargs: Any) -> Any:
+            # BLD-17 S1-T9: the output's config is the sixth argument of
+            # `prepare_write`.
             seen["config"] = args[5]
+            return mock.Mock(zone="serving", table="orders_clean", rows=0, mode="full")
+
+        def fake_commit(*_args: Any, **_kwargs: Any) -> MaterializationResult:
             return MaterializationResult(rows=0, materialization_mode="full", full_reason="requested")
 
-        with mock.patch.object(authored_factory, "_compiled_sql", return_value=("SELECT 1", False)), \
-             mock.patch.object(authored_factory, "write_incrementally", side_effect=fake_writer), \
-             mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")), \
-             mock.patch.object(authored_factory, "AuthoredPipelineConfig", return_value=_cfg()), \
-             mock.patch.object(authored_factory.requests, "post", return_value=resp):
+        with mock.patch.object(
+            authored_factory, "_compiled_sql", return_value=_compiled_run("SELECT 1")
+        ), mock.patch.object(
+            authored_factory, "prepare_write", side_effect=fake_prepare
+        ), mock.patch.object(
+            authored_factory, "commit_write", side_effect=fake_commit
+        ), mock.patch.object(
+            authored_factory, "_publish_check", return_value=None
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ), mock.patch.object(authored_factory.requests, "post", return_value=resp):
             run_fn = authored_factory._op_for_pipeline(pipeline)
             run_fn(build_op_context(op_config={"full_refresh": True}))
 
@@ -3308,3 +3348,390 @@ class TestDependencySensorTagsAReupload:
         assert len(out) == 1
         assert isinstance(out[0], RunRequest)
         assert not out[0].tags
+
+
+class PublishCheckTest(unittest.TestCase):
+    """BLD-17 S1-T9/P6: stage everything, check once, commit output first.
+
+    The ClickHouse and publish-check seams are patched; no test here touches
+    the network or an engine.
+    """
+
+    OUTPUT = "SELECT id, name FROM silver.`orders`"
+    PAID = "SELECT id FROM silver.`orders` WHERE paid"
+    REASON = (
+        "serving.orders_clean was not published: columns changed (added: note). "
+        "It keeps its last version. Change the steps, or allow the change under Output."
+    )
+
+    def _published(self) -> tuple[Any, ...]:
+        return (
+            authored_factory.PublishedSql(
+                step="paid",
+                zone="silver",
+                table="orders_paid",
+                sql=self.PAID,
+                reads_iceberg=False,
+            ),
+        )
+
+    @staticmethod
+    def _router(*, exists: int = 1, columns: list[dict] | None = None):
+        compiled = columns or [{"name": "id", "type": "UInt64"}]
+
+        def router(statement: str) -> list[dict]:
+            if "FROM system.tables" in statement and "partition_key" in statement:
+                return [{"partition_key": ""}]
+            if "FROM system.tables" in statement:
+                return [{"n": exists}]
+            if "DESCRIBE TABLE" in statement or "FROM system.columns" in statement:
+                return compiled
+            if "FROM system.parts" in statement:
+                return []
+            if "SELECT count() AS n, max(" in statement:
+                return [{"n": 10, "wm": "2026-01-02 05:00:00"}]
+            if "SELECT max(" in statement:
+                return [{"wm": "2026-01-02 05:00:00"}]
+            if "SELECT count() AS n FROM" in statement:
+                return [{"n": 3}] if "__staging_" in statement else [{"n": 0}]
+            raise AssertionError(f"unexpected query: {statement}")
+
+        return router
+
+    def _run(
+        self,
+        check: Any,
+        *,
+        published: tuple[Any, ...] = (),
+        kind: str = "batch",
+        definition: dict | None = None,
+        router: Any = None,
+    ) -> dict[str, Any]:
+        pipeline = _ready_pipeline(**(definition or {}))
+        pipeline["kind"] = kind
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        self.exec_calls: list[str] = []
+        self.publish = mock.Mock(side_effect=check)
+        self.sync = mock.Mock()
+        self.compiled = mock.Mock(
+            return_value=_compiled_run(self.OUTPUT, False, published=published)
+        )
+        self.router = router or self._router()
+        with mock.patch.object(authored_factory, "_compiled_sql", self.compiled), \
+             mock.patch.object(
+                 authored_factory,
+                 "_ch_exec",
+                 side_effect=lambda t, s: self.exec_calls.append(s),
+             ), mock.patch.object(
+                 authored_factory,
+                 "_ch_query_json",
+                 side_effect=lambda t, s: self.router(s),
+             ), mock.patch.object(
+                 authored_factory.ClickHouseTarget,
+                 "from_env",
+                 return_value=ClickHouseTarget("http://ch", "default", ""),
+             ), mock.patch.object(
+                 authored_factory, "_publish_check", self.publish
+             ), mock.patch.object(
+                 authored_factory, "request_iceberg_sync", self.sync
+             ):
+            result = run_fn(build_op_context())
+        return {"result": result, "publish": self.publish, "sync": self.sync}
+
+    def test_a_published_step_is_staged_checked_and_committed_after_the_output(self) -> None:
+        out = self._run(lambda *_: None, published=self._published())
+        self.assertEqual(out["publish"].call_count, 1)
+        exchanges = [s for s in self.exec_calls if s.startswith("EXCHANGE TABLES")]
+        self.assertEqual(len(exchanges), 2, self.exec_calls)
+        self.assertTrue(exchanges[0].startswith("EXCHANGE TABLES serving.`orders_clean`"))
+        self.assertTrue(exchanges[1].startswith("EXCHANGE TABLES silver.`orders_paid`"))
+        first_commit = self.exec_calls.index(exchanges[0])
+        self.assertTrue(
+            any(
+                "CREATE TABLE silver.`__staging_orders_paid`" in s
+                for s in self.exec_calls[:first_commit]
+            ),
+            f"the published step must be staged before the first commit: {self.exec_calls}",
+        )
+
+    def test_a_refused_check_commits_nothing_and_drops_every_staging_table(self) -> None:
+        from dagster import Failure
+
+        with self.assertRaises(Failure):
+            self._run(lambda *_: self.REASON, published=self._published())
+        self.assertFalse(any(s.startswith("EXCHANGE TABLES") for s in self.exec_calls))
+        self.assertFalse(
+            any(
+                s.startswith("INSERT INTO") and "__staging_" not in s
+                for s in self.exec_calls
+            ),
+            self.exec_calls,
+        )
+        drops = [s for s in self.exec_calls if s.startswith("DROP TABLE IF EXISTS")]
+        self.assertTrue(any("__staging_orders_clean" in s for s in drops), drops)
+        self.assertTrue(any("__staging_orders_paid" in s for s in drops), drops)
+
+    def test_a_refused_check_fails_without_retry_and_says_why(self) -> None:
+        from dagster import Failure
+
+        with self.assertRaises(Failure) as ctx:
+            self._run(lambda *_: self.REASON)
+        self.assertFalse(ctx.exception.allow_retries)
+        self.assertIn(f"not published: {self.REASON}", str(ctx.exception))
+
+    def test_a_refused_check_logs_the_reason_at_error_level_for_run_logs(self) -> None:
+        # PR #764 CI fix: `GET /api/pipelines/{id}/runs/{runId}/logs` reads
+        # Dagster `MessageEvent`s, where `ExecutionStepFailureEvent.message` is
+        # only `Execution of step "..." failed.`; logging the refusal sentence
+        # at ERROR level ensures the operator and `g7` see why it was refused.
+        from dagster import Failure
+
+        context = build_op_context()
+        error_messages: list[str] = []
+        with mock.patch.object(
+            context.log, "error", side_effect=lambda msg, *_a, **_kw: error_messages.append(str(msg))
+        ), mock.patch.object(
+            authored_factory, "_compiled_sql", return_value=_compiled_run(self.OUTPUT, False)
+        ), mock.patch.object(
+            authored_factory, "_ch_exec", return_value=None
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda _t, s: self._router()(s)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "_publish_check", return_value=self.REASON
+        ):
+            run_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+            with self.assertRaises(Failure):
+                run_fn(context)
+        self.assertTrue(
+            any(self.REASON in msg for msg in error_messages),
+            f"expected refusal reason in ERROR logs, got: {error_messages}",
+        )
+
+    def test_a_check_the_api_cannot_answer_is_left_retryable(self) -> None:
+        import requests as requests_module
+
+        def fail(*_args: Any, **_kwargs: Any) -> Any:
+            raise requests_module.ConnectionError("refused")
+
+        with self.assertRaises(requests_module.ConnectionError):
+            self._run(fail, published=self._published())
+        self.assertFalse(any(s.startswith("EXCHANGE TABLES") for s in self.exec_calls))
+
+    def test_the_check_is_sent_the_mode_and_rows_of_each_staged_table(self) -> None:
+        pipeline = _ready_pipeline()
+        pipeline["kind"] = "batch"
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        response = mock.Mock(status_code=200)
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"publish": True}
+        self.exec_calls = []
+        with mock.patch.object(
+            authored_factory,
+            "_compiled_sql",
+            return_value=_compiled_run(self.OUTPUT, False, published=self._published()),
+        ), mock.patch.object(
+            authored_factory, "_ch_exec", side_effect=lambda t, s: self.exec_calls.append(s)
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda t, s: self._router()(s)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ), mock.patch.object(
+            authored_factory.requests, "post", return_value=response
+        ) as mocked_post, mock.patch.object(
+            authored_factory, "request_iceberg_sync"
+        ):
+            run_fn(build_op_context())
+
+        body = mocked_post.call_args.kwargs["json"]
+        self.assertEqual(body["runId"], build_op_context().run_id)
+        staged = {entry["table"]: entry for entry in body["staged"]}
+        self.assertEqual(staged["orders_clean"], {
+            "zone": "serving", "table": "orders_clean", "mode": "full", "rows": 3,
+        })
+        self.assertEqual(staged["orders_paid"], {
+            "zone": "silver", "table": "orders_paid", "mode": "full", "rows": 3,
+        })
+
+    def test_an_incremental_output_with_a_published_step_appends_the_output_and_rebuilds_the_step(
+        self,
+    ) -> None:
+        router = self._router(columns=[{"name": "event_time", "type": "DateTime"}])
+        out = self._run(
+            lambda *_: None,
+            published=self._published(),
+            kind="incremental",
+            definition={
+                "incrementalColumn": "event_time",
+                "incrementalStrategy": "append",
+                "targetZone": "serving",
+                "targetTable": "orders_clean",
+            },
+            router=router,
+        )
+        self.assertEqual(out["result"]["rows"], 3)
+        live_inserts = [
+            s
+            for s in self.exec_calls
+            if s.startswith("INSERT INTO serving.`orders_clean`")
+            and "__staging_orders_clean` SELECT" not in s
+        ]
+        self.assertEqual(len(live_inserts), 1, self.exec_calls)
+        self.assertIn("SELECT * FROM serving.`__staging_orders_clean`", live_inserts[0])
+        exchanges = [s for s in self.exec_calls if s.startswith("EXCHANGE TABLES")]
+        self.assertEqual(exchanges, ["EXCHANGE TABLES silver.`orders_paid` AND silver.`__staging_orders_paid`"])
+
+    def test_each_committed_table_asks_for_its_iceberg_sync_and_a_refused_run_asks_for_none(
+        self,
+    ) -> None:
+        out = self._run(lambda *_: None, published=self._published())
+        asked = [call.args[:2] for call in out["sync"].call_args_list]
+        self.assertEqual(asked, [("serving", "orders_clean"), ("silver", "orders_paid")])
+
+        from dagster import Failure
+
+        with self.assertRaises(Failure):
+            self._run(lambda *_: self.REASON, published=self._published())
+        self.sync.assert_not_called()
+
+    def test_a_published_entry_with_an_unsafe_name_is_refused_before_any_sql(self) -> None:
+        from dagster import Failure
+
+        pipeline = _ready_pipeline()
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        response = mock.Mock(status_code=200)
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "sql": self.OUTPUT,
+            "readsIceberg": False,
+            "published": [
+                {
+                    "step": "paid",
+                    "zone": "silver",
+                    "table": "x; DROP TABLE y",
+                    "sql": self.PAID,
+                    "readsIceberg": False,
+                }
+            ],
+            "onColumnChange": "add",
+        }
+        with mock.patch.object(
+            authored_factory.requests, "post", return_value=response
+        ), mock.patch.object(
+            authored_factory, "_ch_exec"
+        ) as mocked_exec, mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ):
+            with self.assertRaises(Failure) as ctx:
+                run_fn(build_op_context())
+        self.assertFalse(ctx.exception.allow_retries)
+        mocked_exec.assert_not_called()
+
+    def test_an_api_without_published_writes_only_the_output(self) -> None:
+        pipeline = _ready_pipeline()
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        response = mock.Mock(status_code=200)
+        response.raise_for_status.return_value = None
+        # An API older than this change sends neither field.
+        response.json.return_value = {"sql": self.OUTPUT, "readsIceberg": False}
+        self.exec_calls = []
+        with mock.patch.object(
+            authored_factory.requests, "post", return_value=response
+        ), mock.patch.object(
+            authored_factory, "_publish_check", return_value=None
+        ), mock.patch.object(
+            authored_factory, "_ch_exec", side_effect=lambda t, s: self.exec_calls.append(s)
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda t, s: self._router()(s)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ), mock.patch.object(
+            authored_factory, "request_iceberg_sync"
+        ) as sync:
+            run_fn(build_op_context())
+        self.assertEqual(
+            [call.args[:2] for call in sync.call_args_list],
+            [("serving", "orders_clean")],
+        )
+        self.assertEqual(
+            len([s for s in self.exec_calls if s.startswith("EXCHANGE TABLES")]), 1
+        )
+
+
+def test_a_downstream_lag_pipeline_follows_a_published_table() -> None:
+    """BLD-17 P8: a lag pipeline reading a PUBLISHED table attaches the
+    pipeline that publishes it, exactly as it would its target."""
+    consumer = {
+        "id": "pl-consumer",
+        "status": "ready",
+        "tenantId": "t1",
+        "source": "silver.orders_paid",
+        "target": "gold.paid_daily",
+        "targetLag": {"kind": "lag", "minutes": 10},
+    }
+    publisher = {
+        "id": "pl-publisher",
+        "status": "ready",
+        "tenantId": "t1",
+        "source": "bronze.orders",
+        "target": "silver.orders_clean",
+        "targetLag": {"kind": "downstream"},
+        "definition": {
+            "sourceZone": "bronze",
+            "sourceTable": "orders",
+            "targetZone": "silver",
+            "targetTable": "orders_clean",
+            "published": [
+                {"step": "paid", "zone": "silver", "table": "orders_paid"},
+            ],
+        },
+    }
+    unrelated = {
+        "id": "pl-unrelated",
+        "status": "ready",
+        "tenantId": "t1",
+        "source": "bronze.other",
+        "target": "silver.elsewhere",
+        "targetLag": {"kind": "downstream"},
+    }
+
+    @job(name="authored__pl_consumer")
+    def j_consumer() -> None:
+        pass
+
+    @job(name="authored__pl_publisher")
+    def j_publisher() -> None:
+        pass
+
+    @job(name="authored__pl_unrelated")
+    def j_unrelated() -> None:
+        pass
+
+    sensors = authored_factory.build_authored_lag_sensors(
+        [
+            (consumer, j_consumer),
+            (publisher, j_publisher),
+            (unrelated, j_unrelated),
+        ]
+    )
+    assert len(sensors) == 1
+    attached = {j.name for j in sensors[0].jobs}
+    assert "authored__pl_publisher" in attached, (
+        "the pipeline publishing the table the lag pipeline reads must be attached"
+    )
+    assert "authored__pl_unrelated" not in attached

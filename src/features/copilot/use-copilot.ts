@@ -315,8 +315,42 @@ function stepsSettled(messages: Msg[], index: number): boolean {
   });
 }
 
-function useCopilotState() {
-  const [mode, setMode] = React.useState<Mode>("ask");
+/** The localStorage key the chosen mode is saved under (AI-21 follow-up). */
+const MODE_STORAGE_KEY = "copilot-mode";
+
+/**
+ * The mode the person chose last, or "ask" when none is saved, the saved
+ * value is not a mode, or storage is blocked. The server still decides what
+ * an Ask-only person may do, whatever this returns.
+ */
+function readSavedMode(): Mode {
+  try {
+    return window.localStorage.getItem(MODE_STORAGE_KEY) === "build" ? "build" : "ask";
+  } catch {
+    return "ask";
+  }
+}
+
+function useCopilotState(canBuild: boolean) {
+  const [mode, setModeState] = React.useState<Mode>("ask");
+  /**
+   * Switches the mode for this session only and does not save it. Programmatic
+   * callers use it (Home's prompt, the dashboard's Ask AI button), so they do
+   * not overwrite the person's saved choice (AI-21 follow-up). A person who
+   * cannot build stays in Ask (decision 3).
+   */
+  const setMode = React.useCallback((next: Mode) => {
+    setModeState(next === "build" && !canBuild ? "ask" : next);
+  }, [canBuild]);
+  /**
+   * The mode the person picks with their own toggle. It is saved, so the next
+   * start opens in it (AI-21 follow-up).
+   */
+  const chooseMode = React.useCallback((next: Mode) => {
+    const allowed: Mode = next === "build" && !canBuild ? "ask" : next;
+    setMode(allowed);
+    try { window.localStorage.setItem(MODE_STORAGE_KEY, allowed); } catch { /* ignore */ }
+  }, [canBuild, setMode]);
   const [messages, setMessages] = React.useState<Msg[]>([]);
   // Confirm/Cancel resolve after an `await`; they read the latest list from
   // here so the copy they persist is the same one they render.
@@ -362,6 +396,7 @@ function useCopilotState() {
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
+    setModeState(canBuild ? readSavedMode() : "ask");
     try {
       const savedPos = window.localStorage.getItem("copilot-dock-pos");
       if (savedPos === "right" || savedPos === "bottom") setDockPositionState(savedPos);
@@ -375,7 +410,7 @@ function useCopilotState() {
         setSidebarWidthState(savedWidth);
       }
     } catch { /* ignore */ }
-  }, []);
+  }, [canBuild]);
 
   const setDockPosition = React.useCallback((pos: DockPosition) => {
     setDockPositionState(pos);
@@ -728,7 +763,8 @@ function useCopilotState() {
         m.id ? m : { ...m, id: newMsgId() }
       );
       setMessages(loaded);
-      if (session.mode === "build" || session.mode === "ask") setMode(session.mode);
+      // A conversation's own mode is not the person's saved choice, so it does not overwrite the saved one.
+      if (session.mode === "build" || session.mode === "ask") setModeState(session.mode);
       setSessionId(session.id);
       setSessionTitle(session.title);
 
@@ -823,7 +859,7 @@ function useCopilotState() {
   const main = React.useMemo(
     () => ({
       sessionTitle,
-      mode, setMode, messages, busy, error, askNotice, sessionId, sessions, sessionsRead,
+      mode, setMode, chooseMode, messages, busy, error, askNotice, sessionId, sessions, sessionsRead,
       enabledCaps, toggleCap, pageContext, setPageContext,
       send, newChat, loadSession, removeSession, renameSession, refreshSessions,
       stop, retry, editAndResend, deleteMessage, clearError, answerAskOption,
@@ -838,7 +874,7 @@ function useCopilotState() {
       stop, retry, editAndResend, deleteMessage, clearError, answerAskOption,
       confirmTool, cancelTool, completeToolStep, confirmingKey,
       dockPosition, setDockPosition, expanded, setExpanded,
-      sidebarWidth, setSidebarWidth,
+      sidebarWidth, setSidebarWidth, setMode, chooseMode,
     ],
   );
 
@@ -868,9 +904,14 @@ function makeStore(value: CopilotValue): CopilotStore {
 }
 const CopilotStoreContext = React.createContext<CopilotStore | null>(null);
 
-/** A single provider — wraps the app so dock/page/sidebar share one conversation. */
-export function CopilotProvider({ children }: { children: React.ReactNode }) {
-  const { main, stream } = useCopilotState();
+/**
+ * A single provider — wraps the app so dock/page/sidebar share one conversation.
+ * `canBuild` is whether the person holds `assistant:use`; the caller passes it
+ * because the hook cannot read the session itself. Without it the mode stays
+ * in Ask, whatever was saved.
+ */
+export function CopilotProvider({ children, canBuild = true }: { children: React.ReactNode; canBuild?: boolean }) {
+  const { main, stream } = useCopilotState(canBuild);
   const [store] = React.useState<CopilotStore>(() => makeStore(main));
   React.useLayoutEffect(() => {
     store.set(main);
@@ -890,6 +931,7 @@ const NOOP_COPILOT: CopilotValue = {
   sessionTitle: "",
   mode: "ask",
   setMode: () => {},
+  chooseMode: () => {},
   messages: [],
   busy: false,
   error: null,

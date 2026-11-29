@@ -187,6 +187,7 @@ export function CopilotSidebar({ hasAssistant = true }: { readonly hasAssistant?
         <ChatComposer onStop={c.stop}
           mode={c.mode}
           setMode={c.setMode}
+          chooseMode={c.chooseMode}
           onSend={(t, mentions) => c.send(t, undefined, { mentions })}
           busy={c.busy}
           rows={2}

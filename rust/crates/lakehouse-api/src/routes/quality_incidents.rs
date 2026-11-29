@@ -413,6 +413,7 @@ mod tests {
 
     fn rule(asset: &str) -> QualityRule {
         QualityRule {
+            blocks_publish: false,
             id: "r1".to_owned(),
             name: "email_filled".to_owned(),
             asset: asset.to_owned(),

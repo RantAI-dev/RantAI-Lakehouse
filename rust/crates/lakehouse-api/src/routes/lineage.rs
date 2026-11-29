@@ -459,12 +459,13 @@ async fn add_tenant_owned(
         // BLD-1 part 1 / D11 and review R1-B7: a pipeline reads EVERY input,
         // so it draws one edge per input. `input_tables_of` is the store's one
         // rule for a row that predates the column.
+        let inputs = lakehouse_store::pipelines::input_tables_of(pipeline);
         let Some((to, to_label, to_kind)) = zone_node(&pipeline.target) else {
             continue;
         };
         g.node(&to, &to_label, to_kind);
-        for table in lakehouse_store::pipelines::input_tables_of(pipeline) {
-            let Some((from, from_label, from_kind)) = zone_node(&table) else {
+        for table in &inputs {
+            let Some((from, from_label, from_kind)) = zone_node(table) else {
                 continue;
             };
             g.node(&from, &from_label, from_kind);
@@ -474,6 +475,31 @@ async fn add_tenant_owned(
                 "pipeline",
                 &format!("authored pipeline {} ({})", pipeline.name, pipeline.id),
             );
+        }
+        // BLD-17 P8: every published table is an output of this pipeline too,
+        // so it gets the same node and one edge from every input — labelled
+        // as a published step's table so a reader can tell it from the
+        // pipeline's own output.
+        for published in &pipeline.published_tables {
+            let Some((to, to_label, to_kind)) = zone_node(published) else {
+                continue;
+            };
+            g.node(&to, &to_label, to_kind);
+            for table in &inputs {
+                let Some((from, from_label, from_kind)) = zone_node(table) else {
+                    continue;
+                };
+                g.node(&from, &from_label, from_kind);
+                g.edge(
+                    &from,
+                    &to,
+                    "pipeline",
+                    &format!(
+                        "authored pipeline {} ({}), step published",
+                        pipeline.name, pipeline.id
+                    ),
+                );
+            }
         }
     }
 }
@@ -1278,6 +1304,65 @@ mod tests {
             edge_tuples.contains(&("bronze:second", "table:silver.multi", "pipeline")),
             "the second input's edge: {edge_tuples:?}"
         );
+        Ok(())
+    }
+
+    /// BLD-17 P8: a published table is an output of its pipeline in the
+    /// graph too — a node of its own, and one edge from every input,
+    /// labelled as a published step's table.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_lineage_graph_draws_a_published_table_from_every_input(
+        pool: lakehouse_store::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let state = state_for(&pool)?;
+        let tenant = uuid::Uuid::from_u128(1);
+        sqlx::query(
+            "INSERT INTO tenant (id, name, slug, plan, residency) \
+             VALUES ($1, $2, $3, 'Standard', 'US')",
+        )
+        .bind(tenant)
+        .bind("Tenant 1")
+        .bind("tenant-1")
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO pipeline_definition \
+                (id, name, kind, status, source, target, schedule, tenant_id, \
+                 input_tables, published_tables) \
+             VALUES ('pl-published', 'Pipeline published', 'batch', 'draft', \
+                     'bronze.first', 'silver.published_out', '@hourly', $1, \
+                     ARRAY['bronze.first', 'bronze.second'], \
+                     ARRAY['silver.published_paid'])",
+        )
+        .bind(tenant)
+        .execute(&pool)
+        .await?;
+
+        let principal = restricted_principal();
+        let mut g = Graph::default();
+        add_tenant_owned(&state, &principal, Some(tenant), &mut g).await;
+
+        assert!(
+            g.nodes.contains_key("table:silver.published_paid"),
+            "the published table needs its own node: {:?}",
+            g.nodes.keys().collect::<Vec<_>>()
+        );
+        let edges: Vec<(&str, &str, &str, &str)> = g
+            .edges
+            .iter()
+            .map(|(from, to, kind, label)| (from.as_str(), to.as_str(), *kind, label.as_str()))
+            .collect();
+        for input in ["bronze:first", "bronze:second"] {
+            assert!(
+                edges.iter().any(|(from, to, kind, label)| {
+                    *from == input
+                        && *to == "table:silver.published_paid"
+                        && *kind == "pipeline"
+                        && label.contains("step published")
+                }),
+                "the published table needs an edge from {input}: {edges:?}"
+            );
+        }
         Ok(())
     }
 

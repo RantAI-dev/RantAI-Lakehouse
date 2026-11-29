@@ -1390,9 +1390,10 @@ pub async fn exports(
 ///   Never a count of zero: "not measured" and "measured, and nobody
 ///   read it" are different answers (principle 2).
 ///
-/// The mart is looked up under the name the EXPORT gave its table in the
-/// `gold` namespace (`lakehouse_iceberg::gold::sanitize_mart_name`), so
-/// the count is found under exactly that name.
+/// The table is looked up under the name the EXPORT gave it in `zone`'s
+/// namespace (`gold` or `silver`, via
+/// `lakehouse_iceberg::gold::sanitize_mart_name`), so the count is found
+/// under exactly that namespace and table name.
 ///
 /// # Errors
 ///
@@ -1429,9 +1430,9 @@ pub async fn consumers(
         })));
     }
 
-    // The published table's name in the `gold` namespace — the export
-    // names it this way (`gold::sanitize_mart_name`), so the count is
-    // looked up under exactly that name.
+    // The published table's name in `zone`'s namespace (`gold` or `silver`)
+    // — the export names it this way (`gold::sanitize_mart_name`), so the
+    // count is looked up under exactly that name.
     let table = lakehouse_iceberg::gold::sanitize_mart_name(mart_name)
         .map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
 

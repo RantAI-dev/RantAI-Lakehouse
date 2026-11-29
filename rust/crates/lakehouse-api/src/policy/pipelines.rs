@@ -4,7 +4,7 @@
 use super::Policy;
 
 #[rustfmt::skip]
-pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 37] = [
+pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 38] = [
     // ── Pipelines: seeded Data Engineer permission `pipeline:*`. ─────────
     ("GET",  "/api/pipelines",                        Policy::RequiresPermission("pipeline:read")),
     ("POST", "/api/pipelines",                        Policy::RequiresPermission("pipeline:write")),
@@ -45,6 +45,11 @@ pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 37] = [
     // any tenant, so it cannot be reachable by someone who merely holds
     // `pipeline:read`.
     ("POST", "/api/pipelines/runnable/{id}/compile",   Policy::RequiresPermission("pipeline:read")),
+    // BLD-17 D5: the orchestrator's check before a run's staged rows are made
+    // live. Same floor and the same handler-level narrowing as `compile`
+    // above: it reads the staging table's columns and runs the blocking rules'
+    // SQL, so `pipeline:read` alone must not reach it.
+    ("POST", "/api/pipelines/runnable/{id}/publish-check", Policy::RequiresPermission("pipeline:read")),
     // BLD-14 D8: the chain sensor posts one outcome per re-upload and
     // pipeline. Same floor as `lag-check`/`compile` above (`pipeline:read`),
     // with the same handler-side refusal: only the orchestrator's service

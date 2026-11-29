@@ -42,7 +42,8 @@ nothing recorded that it had.
    at the left of the composer's bottom row, next to the "Tools" button, and
    it is in every composer: Home's, the one on the conversation page, the
    floating dock and the right sidebar. **Ask** answers and reads; **Build**
-   can also change things.
+   can also change things. The panel keeps the mode you chose on this browser,
+   and starts in Ask when nothing is saved or the browser blocks storage.
 5. Narrow what the assistant may use. The "Tools" button lists the
    capabilities (Query Data, Dashboard Builder, Pipeline Builder, Alerts,
    Connectors, Saved Queries, Governance, Operations); each is a switch, and
