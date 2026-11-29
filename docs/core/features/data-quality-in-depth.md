@@ -119,7 +119,8 @@ Exceptions, each with an owner and a date: none.
 ## Asking the assistant
 
 Not part of the dashboards assistant. AI work for the Data module is handed
-to the AI team in [`AI-16`](ai-16.md); AI-suggested checks are out of scope.
+to the AI team in [`AI-16`](ai-16.md); the assistant now reads quality
+incidents and suggests checks only as drafts for review.
 
 ## Before anyone builds it
 

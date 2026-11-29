@@ -264,6 +264,9 @@ pub(in crate::routes) async fn run_tool(
             governance::list_classification_rules(state, principal).await
         }
         "list_quality_rules" => governance::list_quality_rules(state, principal).await,
+        "list_quality_incidents" => {
+            governance::list_quality_incidents(state, principal, args).await
+        }
         "get_cdc_health" => governance::get_cdc_health(state).await,
         "get_maintenance_metrics" => governance::get_maintenance_metrics(state, principal).await,
         "run_bronze_maintenance" => pipelines::run_bronze_maintenance(&state.dagster).await,
@@ -1257,6 +1260,18 @@ mod tests {
             server.received_requests().await.unwrap().is_empty(),
             "{tool}: a refused call must not have asked the engine anything"
         );
+    }
+
+    /// `SEC-76`: the quality incident list is not narrowed for a headless
+    /// run, so it is refused for one.
+    #[tokio::test]
+    async fn the_quality_incident_list_refuses_a_run_with_no_principal_and_reads_nothing() {
+        Box::pin(a_run_with_no_principal_gets_the_refusal_and_no_rows(
+            "list_quality_incidents",
+            &Map::new(),
+            governance::QUALITY_INCIDENTS_NEED_A_USER,
+        ))
+        .await;
     }
 
     /// `SEC-76`: the quality list is not narrowed for a headless run,

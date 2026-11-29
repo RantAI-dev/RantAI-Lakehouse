@@ -210,6 +210,7 @@ export const CAPABILITIES: Capability[] = [
       "get_audit_history",
       "list_classification_rules",
       "list_quality_rules",
+      "list_quality_incidents",
       "get_cdc_health",
       "get_maintenance_metrics",
       "run_bronze_maintenance",
@@ -219,8 +220,8 @@ export const CAPABILITIES: Capability[] = [
     ],
     // Ask mode sends these: the reads of this capability (see the type's `readTools`).
     readTools: [
-      "get_audit_history", "list_classification_rules", "list_quality_rules", "get_cdc_health",
-      "get_maintenance_metrics",
+      "get_audit_history", "list_classification_rules", "list_quality_rules", "list_quality_incidents",
+      "get_cdc_health", "get_maintenance_metrics",
     ],
   },
   {
