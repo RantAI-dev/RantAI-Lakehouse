@@ -2377,10 +2377,17 @@ class DashboardCasesTests(unittest.TestCase):
         self.assertEqual(want["id"], "{connector}")
         self.assertEqual(want["sourceObjects"], "orders")
         self.assertEqual(want["dial.database"], "shop")
-        # AI-16: the host comes from the connector, so the prompt names only the database.
+        self.assertEqual(want["dial.user"], "reader")
+        # AI-16: the host comes from the connector, but the connector does not hold
+        # the database user, so the prompt names the user and never the host.
         self.assertNotIn("pg-src", case["turns"][0])
+        self.assertIn("user reader", case["turns"][0])
         filled = m.fill_value(want, {"connector": "cn-1"})
         self.assertTrue(m.tool_args_match(
+            {"id": "cn-1", "sourceObjects": [{"name": "public.orders", "target": "orders"}],
+             "dial": {"driver": "postgres", "database": "shop", "user": "reader"}}, filled
+        ))
+        self.assertFalse(m.tool_args_match(
             {"id": "cn-1", "sourceObjects": [{"name": "public.orders", "target": "orders"}],
              "dial": {"driver": "postgres", "database": "shop"}}, filled
         ))
@@ -2396,7 +2403,7 @@ class DashboardCasesTests(unittest.TestCase):
 
         trace = [{"tool": "set_ingest_spec", "args": {
             "id": "cn-1", "sourceObjects": [{"name": "public.orders", "target": "orders"}],
-            "dial": {"driver": "postgres", "database": "shop"},
+            "dial": {"driver": "postgres", "database": "shop", "user": "reader"},
         }}]
 
         def verdict(answer: str) -> dict[str, Any]:

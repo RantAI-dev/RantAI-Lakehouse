@@ -248,20 +248,40 @@ pub(super) async fn discover_source(
     redact(result, held.as_deref())
 }
 
-pub(super) async fn run_ingest(state: &AppState, args: &Map<String, Value>) -> Value {
+pub(super) async fn run_ingest(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Value {
     let id = match connector_id(args) {
         Ok(id) => id,
         Err(err) => return err,
     };
+    // No tenant check before this call (AI-16): the tool reached the route for any connector id.
+    if let Err(err) =
+        crate::routes::connectors::ensure_connector_in_tenants(state, principal, &id).await
+    {
+        return api_result_to_value::<()>(Err(err.into())).await;
+    }
     api_result_to_value(crate::routes::connectors::ingest_run(State(state.clone()), Path(id)).await)
         .await
 }
 
-pub(super) async fn list_ingest_runs(state: &AppState, args: &Map<String, Value>) -> Value {
+pub(super) async fn list_ingest_runs(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Value {
     let id = match connector_id(args) {
         Ok(id) => id,
         Err(err) => return err,
     };
+    // No tenant check before this read (AI-16): the tool listed the runs of any connector id.
+    if let Err(err) =
+        crate::routes::connectors::ensure_connector_in_tenants(state, principal, &id).await
+    {
+        return api_result_to_value::<()>(Err(err.into())).await;
+    }
     let Ok(uri) = format!("/?connectorId={}", urlencode(&id)).parse::<Uri>() else {
         return json!({ "error": "id is not a valid connector id" });
     };
@@ -290,6 +310,12 @@ pub(super) async fn rotate_connector_credential(
     let Some(principal) = principal else {
         return json!({ "error": "rotating a credential needs a signed-in user" });
     };
+    // No tenant check before this call (AI-16): the tool rotated the credential of any connector id.
+    if let Err(err) =
+        crate::routes::connectors::ensure_connector_in_tenants(state, Some(principal), &id).await
+    {
+        return api_result_to_value::<()>(Err(err.into())).await;
+    }
     let mut body = Map::new();
     for key in ["slot", "source", "kind"] {
         if let Some(value) = args.get(key) {
