@@ -51,6 +51,7 @@ pub mod pg_probe;
 pub mod pipeline_compile;
 pub mod pipeline_forms;
 pub mod pipeline_lag;
+pub mod pipeline_publish;
 pub mod pipeline_source;
 pub mod policy;
 pub mod policy_engine;
