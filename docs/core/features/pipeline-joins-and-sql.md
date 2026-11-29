@@ -6,14 +6,14 @@
 | Backlog | `BLD-1` |
 | Kind | Feature |
 | Spec | `docs/core/specs/bld-1.md` |
-| Status | Building (every part built; acceptance below) |
+| Status | In Acceptance |
 | Priority | In `BACKLOG.md`, the one place it is kept |
 | Owner | The module's owner, in the base. Not named here (the repo is public). |
 | Acceptor | Held in the base; not the Owner. |
 | Plan | Reads as its author: `docs/superpowers/plans/2026-10-15-bld-1-run-as-author.md` (merged). Part 1: `docs/superpowers/plans/2026-11-12-bld-1-part-1-steps-and-sql.md`. The text form, the last slice of part 1: `docs/superpowers/plans/2026-11-13-bld-1-part-1-pipeline-as-text.md`. Part 2 (`BLD-16`): `docs/superpowers/plans/2026-11-20-bld-16-joins-and-aggregations.md`. Part 3 (`BLD-17`): `docs/superpowers/plans/2026-11-20-bld-17-publish-step.md`. |
 | Started | 2026-10-15 |
-| Shipped | |
-| Evidence | PR #173 (a pipeline reads as its author); PR #481 (part 1, S1: inputs and steps, the compiler, the check at save, the run route, the assistant); PR #500 (part 1, S2: the preview of a step); PR #499 (part 1, S3: the editor in the console); PR #619 (part 2, `BLD-16`); the part 3 API PR and the console PR (part 3's console and the text form) are listed in `BACKLOG.md` |
+| Shipped | 2026-11-29 (#764, #759) |
+| Evidence | PR #173 (a pipeline reads as its author); PR #481 (part 1, S1: inputs and steps, the compiler, the check at save, the run route, the assistant); PR #500 (part 1, S2: the preview of a step); PR #499 (part 1, S3: the editor in the console); PR #619 (part 2, `BLD-16`); PR #764 (part 3 S1, `BLD-17` API/orchestrator/`g7`); PR #759 (part 3 S2 console + part 1 YAML text form) |
 
 ## Problem
 
