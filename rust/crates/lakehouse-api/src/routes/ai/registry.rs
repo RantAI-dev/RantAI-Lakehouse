@@ -1753,7 +1753,7 @@ fn get_ingest_spec_schema() -> Value {
 
 fn set_ingest_spec_schema() -> Value {
     json!({ "type": "function", "function": { "name": "set_ingest_spec",
-        "description": "Set what a connector ingests into Bronze. To build a connector: create_connector, then this tool with sourceObjects, then discover_source to check the tables, then get_ingest_spec, then run_ingest. This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Example for a Postgres table: adapter \"sql\", ingestMode \"batch\", dial {\"driver\":\"postgres\",\"host\":\"db.internal\",\"port\":5432,\"database\":\"orders\",\"user\":\"reader\"} (the host, port, database and user there are placeholders: send the connector's own values), sourceObjects [{\"name\":\"public.orders\",\"target\":\"orders\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where a connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again.",
+        "description": "Set what a connector ingests into Bronze. To build a connector: create_connector, then this tool with sourceObjects, then discover_source to check the tables, then get_ingest_spec, then run_ingest. This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Omit the host from a sql or cdc dial: the server fills in the connector's own host, and it refuses a different one. Never send a host the connector does not hold, and never copy an example value. A connector with no saved spec holds no database, port or user, so ask the person for the database and the user, and for the table when they have not named one; never guess them. 5432 is the Postgres default port: use it when the person names no other port. Example for a Postgres table (the angle-bracket values are placeholders to replace, not values to copy): adapter \"sql\", ingestMode \"batch\", dial {\"driver\":\"postgres\",\"port\":5432,\"user\":\"<user the person names>\",\"database\":\"<database the person names>\"}, sourceObjects [{\"name\":\"<schema.table>\",\"target\":\"<bronze table>\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where a connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again.",
         "parameters": { "type": "object", "properties": {
             "id": { "type": "string", "description": "connector id" },
             "adapter": { "type": "string", "enum": ["sql", "cdc", "files", "rest", "sheets", "mongodb", "kafka", "sftp", "saas"] },
@@ -3738,7 +3738,13 @@ mod tests {
         let object = &description[start + "dial ".len()..];
         // The example dial has no nested object, so its first `}` closes it.
         let end = object.find('}').expect("the example dial object closes") + 1;
-        let dial: Value = serde_json::from_str(&object[..end]).expect("the example dial is JSON");
+        let mut dial: Value =
+            serde_json::from_str(&object[..end]).expect("the example dial is JSON");
+        // The example omits the host, and the server fills it in from the
+        // connector before it parses the dial (`routes/ai/tools/ingest.rs`).
+        // This stand-in host stands in for that fill, so the rest of the
+        // example is checked against the parser.
+        dial["host"] = json!("warehouse.test");
         lakehouse_store::ingest_spec::Dial::parse("sql", &dial)
             .expect("the example dial must parse for the sql adapter");
     }
@@ -4281,6 +4287,37 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(description.contains("excludedColumns exactly as get_ingest_spec returned"));
+    }
+
+    /// `AI-16` (ai-157 PR 4): the server fills `dial.host` from the connector
+    /// and refuses a different host, so the description must tell the model to
+    /// omit the host. The Postgres example holds placeholders in angle
+    /// brackets, never the values the old example taught the model to copy.
+    #[test]
+    fn set_ingest_spec_omits_the_host_and_never_copies_an_example_value() {
+        let schema = (find("set_ingest_spec").expect("registered tool").schema)();
+        let description = schema["function"]["description"]
+            .as_str()
+            .expect("set_ingest_spec has a description");
+        for phrase in [
+            "Omit the host from a sql or cdc dial: the server fills in the connector's own host",
+            "Never send a host the connector does not hold, and never copy an example value",
+            "dial {\"driver\":\"postgres\",\"port\":5432,\"user\":\"<user the person names>\",\"database\":\"<database the person names>\"}",
+            "5432 is the Postgres default port",
+            "sourceObjects [{\"name\":\"<schema.table>\",\"target\":\"<bronze table>\"}]",
+            "such a change is refused with a conflict and is made in the console, where the credentials are entered again",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "set_ingest_spec must say: {phrase}: {description}"
+            );
+        }
+        for old in ["\"db\"", "\"db.internal\"", "\"shop\"", "\"reader\""] {
+            assert!(
+                !description.contains(old),
+                "set_ingest_spec must not carry the old example value {old}: {description}"
+            );
+        }
     }
 
     #[test]

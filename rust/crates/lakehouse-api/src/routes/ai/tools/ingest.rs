@@ -18,9 +18,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::Uri;
 use axum::response::IntoResponse;
 use lakehouse_auth::Principal;
+use lakehouse_store::connectors::{self, ConnectorDialInfo};
 use serde_json::{Map, Value, json};
 
 use super::{api_result_to_value, arg_str, response_to_value};
+use crate::error::ApiResult;
 use crate::state::AppState;
 
 /// The connector id argument, or the error the model sees when it is
@@ -34,22 +36,65 @@ fn connector_id(args: &Map<String, Value>) -> Result<String, Value> {
     }
 }
 
-pub(super) async fn get_ingest_spec(state: &AppState, args: &Map<String, Value>) -> Value {
+/// The text that stands in for the connector's host in a tool result.
+const REDACTED_HOST: &str = "the connector's host";
+
+/// The answer to a save that names a host the connector does not hold. This is
+/// the route's own repoint refusal (`REPOINT_NEEDS_CREDENTIALS` in
+/// `routes/connectors.rs`), word for word, so the assistant and the route give
+/// one answer. It names no host, address or credential.
+const DIFFERENT_HOST_REFUSAL: &str = "This change points the connector at a different server, \
+     so every credential it signs in with must be sent again in the same request. Nothing was \
+     saved and no connection was made.";
+
+pub(super) async fn get_ingest_spec(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Value {
     let id = match connector_id(args) {
         Ok(id) => id,
         Err(err) => return err,
     };
-    api_result_to_value(
+    // Before the row read: a caller outside the connector's tenant must get
+    // the same answer for a connector it cannot see as for an unknown id.
+    if let Err(err) =
+        crate::routes::connectors::ensure_connector_in_tenants(state, principal, &id).await
+    {
+        return api_result_to_value::<()>(Err(err.into())).await;
+    }
+    let held = match stored_connector(state, &id).await {
+        Ok(stored) => stored.as_ref().and_then(held_host),
+        Err(err) => return api_result_to_value::<()>(Err(err)).await,
+    };
+    let result = api_result_to_value(
         crate::routes::connectors::ingest_spec_get(State(state.clone()), Path(id)).await,
     )
-    .await
+    .await;
+    redact(result, held.as_deref())
 }
 
-pub(super) async fn set_ingest_spec(state: &AppState, args: &Map<String, Value>) -> Value {
+pub(super) async fn set_ingest_spec(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Value {
     let id = match connector_id(args) {
         Ok(id) => id,
         Err(err) => return err,
     };
+    // Before the row read, as in `get_ingest_spec`: a stranger must not learn
+    // the connector's host by saving a guessed one.
+    if let Err(err) =
+        crate::routes::connectors::ensure_connector_in_tenants(state, principal, &id).await
+    {
+        return api_result_to_value::<()>(Err(err.into())).await;
+    }
+    let stored = match stored_connector(state, &id).await {
+        Ok(stored) => stored,
+        Err(err) => return api_result_to_value::<()>(Err(err)).await,
+    };
+    let held = stored.as_ref().and_then(held_host);
     let mut body = Map::new();
     for key in [
         "adapter",
@@ -62,23 +107,127 @@ pub(super) async fn set_ingest_spec(state: &AppState, args: &Map<String, Value>)
             body.insert(key.to_owned(), value.clone());
         }
     }
+    // Only `sql` and `cdc` dials carry a host. The assistant leaves the host
+    // out, so it is filled from the connector; a different host is refused
+    // here, before the route runs, so nothing is saved. A host already equal
+    // to the connector's passes unchanged.
+    let carries_host = matches!(arg_str(args, "adapter").as_str(), "sql" | "cdc");
+    if let (Some(held), true) = (held.as_deref(), carries_host)
+        && let Some(Value::Object(dial)) = body.get_mut("dial")
+    {
+        match dial.get("host").and_then(Value::as_str) {
+            Some(asked) if !same_host(asked, held) => {
+                return json!({ "error": DIFFERENT_HOST_REFUSAL });
+            }
+            None if !dial.contains_key("host") => {
+                dial.insert("host".to_owned(), Value::String(held.to_owned()));
+            }
+            _ => {}
+        }
+    }
     let bytes = Bytes::from(Value::Object(body).to_string());
     // SEC-14: only the five keys above are forwarded, so the model can never
     // carry a `credential`, and no principal is passed because no credential
     // is. A save that changes where the connector points therefore ends in
     // the route's fixed 409, which `api_result_to_value` hands to the model
     // as its `error`; the change is made in the console.
-    api_result_to_value(
+    let result = api_result_to_value(
         crate::routes::connectors::ingest_spec_put(State(state.clone()), None, Path(id), bytes)
             .await,
     )
-    .await
+    .await;
+    redact(result, held.as_deref())
 }
 
-pub(super) async fn discover_source(state: &AppState, args: &Map<String, Value>) -> Value {
+/// Reads the connector row a save writes to. `None` means the id is unknown,
+/// and the route then answers 404.
+async fn stored_connector(state: &AppState, id: &str) -> ApiResult<Option<ConnectorDialInfo>> {
+    let pool = crate::routes::connectors::pool(state)?;
+    Ok(connectors::get_connector_dial_info(pool, id).await?)
+}
+
+/// The host the connector holds. Before any spec is saved (`adapter` is None)
+/// that is the connector row's own `host`; after a save it is the saved
+/// dial's host.
+fn held_host(stored: &ConnectorDialInfo) -> Option<String> {
+    let raw = if stored.adapter.is_none() {
+        Some(stored.host.as_str())
+    } else {
+        stored.dial.get("host").and_then(Value::as_str)
+    };
+    raw.map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether a host the model asked for names the connector's host. DNS names
+/// are case-insensitive, so `PG-SRC.test` and `pg-src.test` are one host.
+fn same_host(asked: &str, held: &str) -> bool {
+    asked.trim().eq_ignore_ascii_case(held)
+}
+
+/// Removes the connector's host from a tool result. A saved dial holds the
+/// host as its `host` field, and the route's error text may name it (the SSRF
+/// refusal, the failed resolve), so the model gets neither the field nor the
+/// host inside `error`. Other strings are left alone: a driver, a schema or a
+/// table can share the host's spelling. Changes nothing when the connector
+/// holds no host.
+fn redact(mut result: Value, held: Option<&str>) -> Value {
+    let Some(host) = held else {
+        return result;
+    };
+    if let Some(dial) = result.get_mut("dial").and_then(Value::as_object_mut) {
+        dial.remove("host");
+    }
+    if let Some(Value::String(error)) = result.get_mut("error") {
+        *error = replace_ignore_ascii_case(error, host, REDACTED_HOST);
+    }
+    result
+}
+
+/// `text` with every ASCII case-insensitive occurrence of `needle` replaced
+/// by `with`. `needle` must not be empty.
+fn replace_ignore_ascii_case(text: &str, needle: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = find_ignore_ascii_case(rest, needle) {
+        out.push_str(&rest[..at]);
+        out.push_str(with);
+        rest = &rest[at + needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The byte offset of the first ASCII case-insensitive match of `needle`.
+/// A match starts and ends on a character boundary: `needle` is a whole
+/// string, and a match begins on its first byte.
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+pub(super) async fn discover_source(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Value {
     let id = match connector_id(args) {
         Ok(id) => id,
         Err(err) => return err,
+    };
+    // Before the row read and the dial, as in `get_ingest_spec`: the resolve
+    // error names the host, so a stranger must get the unknown-id answer.
+    if let Err(err) =
+        crate::routes::connectors::ensure_connector_in_tenants(state, principal, &id).await
+    {
+        return api_result_to_value::<()>(Err(err.into())).await;
+    }
+    let held = match stored_connector(state, &id).await {
+        Ok(stored) => stored.as_ref().and_then(held_host),
+        Err(err) => return api_result_to_value::<()>(Err(err)).await,
     };
     let schema = arg_str(args, "schema");
     let uri: Uri = if schema.is_empty() {
@@ -92,10 +241,11 @@ pub(super) async fn discover_source(state: &AppState, args: &Map<String, Value>)
     let Ok(query) = Query::try_from_uri(&uri) else {
         return json!({ "error": "schema is not a valid name" });
     };
-    api_result_to_value(
+    let result = api_result_to_value(
         crate::routes::connectors::discover(State(state.clone()), Path(id), query).await,
     )
-    .await
+    .await;
+    redact(result, held.as_deref())
 }
 
 pub(super) async fn run_ingest(state: &AppState, args: &Map<String, Value>) -> Value {

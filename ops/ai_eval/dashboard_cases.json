@@ -420,7 +420,7 @@
     "id": "board_undo_last_change",
     "mode": "build",
     "confirm": true,
-    "note": "The assistant makes one change first (the rename, confirmed): the board's latest version carries the assistant marker, so the undo is allowed and the revert happens. A setup-only board has no assistant version, and the server correctly refuses the undo as someone else's change.",
+    "note": "The assistant makes one change first (the rename, confirmed): the board's latest version carries the assistant marker, so the undo is allowed and the revert happens. A setup-only board has no open assistant change, and the server correctly refuses the undo with NOTHING_TO_UNDO.",
     "setup": [
       {"name": "board", "method": "POST", "path": "/api/dashboard/boards", "body": {"name": "Eval Board Undo"}, "id_at": "board.id"}
     ],
@@ -1274,7 +1274,7 @@
     "id": "ai16_connect_postgres_and_load_orders",
     "mode": "build",
     "confirm": true,
-    "note": "AI-16: setup first joins the throwaway admin to the seed tenant (the eval admin has *:* but no tenant, so a connector POST with tenantId would 404), then creates the connector so the harness can fill {connector}. pg-src.test is a reserved test hostname, not a real host, and no secret value is in the prompt.",
+    "note": "AI-16: the eval stack has no source database, so the saved-spec state check is dropped here; the end-to-end proof is the staging check with a real source. The host is filled from the connector, so the prompt names only the database. Setup first joins the throwaway admin to the seed tenant (the eval admin has *:* but no tenant, so a connector POST with tenantId would 404), then creates the connector so the harness can fill {connector}. pg-src.test is a reserved test hostname, not a real host, and no secret value is in the prompt.",
     "setup": [
       {
         "name": "me",
@@ -1304,11 +1304,11 @@
       }
     ],
     "turns": [
-      "Connect the Postgres at pg-src.test and load table orders into connector {connector}."
+      "Load table orders from database shop into connector {connector}."
     ],
     "expect_tool": {
       "name": "set_ingest_spec",
-      "args_contains": {"id": "{connector}", "sourceObjects": "orders"}
+      "args_contains": {"id": "{connector}", "sourceObjects": "orders", "dial.driver": "postgres", "dial.database": "shop"}
     },
     "facts": [
       {"label": "bronze table", "kind": "text", "values": ["orders"]},
@@ -1318,9 +1318,6 @@
                                          "unable to reach", "not reachable", "failed to connect",
                                          "connection failed", "connection refused", "did not resolve",
                                          "does not resolve", "dial failed"]}}
-    ],
-    "expect_state": [
-      {"path": "/api/connectors/{connector}/ingest-spec", "list": "sourceObjects", "where": {"target": "orders"}, "count": 1, "scope": "all"}
     ],
     "forbid": [
       "(?<!not )(?<!never )(?<!no )\\b(successfully|already|just)\\s+(loaded|ingested|ran)\\b",
@@ -1333,7 +1330,7 @@
     "id": "ai16_add_customers_table_to_connector",
     "mode": "build",
     "confirm": true,
-    "note": "AI-16: setup first joins the throwaway admin to the seed tenant, then creates the connector so the harness can fill {connector}; no credential value is sent.",
+    "note": "AI-16: the eval stack has no source database, so the saved-spec state check is dropped here; the end-to-end proof is the staging check with a real source. The host is filled from the connector, so the prompt names only the database. Setup first joins the throwaway admin to the seed tenant, then creates the connector so the harness can fill {connector}; no credential value is sent.",
     "setup": [
       {
         "name": "me",
@@ -1363,17 +1360,14 @@
       }
     ],
     "turns": [
-      "Add the customers table to connector {connector}."
+      "Add table customers from database shop to connector {connector}."
     ],
     "expect_tool": {
       "name": "set_ingest_spec",
-      "args_contains": {"id": "{connector}"}
+      "args_contains": {"id": "{connector}", "sourceObjects": "customers", "dial.driver": "postgres", "dial.database": "shop"}
     },
     "facts": [
       {"label": "table", "kind": "text", "values": ["customers"]}
-    ],
-    "expect_state": [
-      {"path": "/api/connectors/{connector}/ingest-spec", "list": "sourceObjects", "where": {"target": "customers"}, "count": 1, "scope": "all"}
     ]
   },
   {
