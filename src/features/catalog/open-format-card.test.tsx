@@ -1171,4 +1171,39 @@ describe("OpenFormatCard — Silver assets (DATA-65)", () => {
     await waitFor(() => expect(posts.length).toBe(1))
     expect(posts[0]).toBe("/api/gold/export/orders_clean?zone=silver")
   })
+
+  it("fetches and displays Silver outside readers with ?zone=silver (DATA-4)", async () => {
+    const consumerUrls: string[] = []
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/consumers")) {
+        consumerUrls.push(url)
+        return jsonResponse({
+          mart: "orders_clean",
+          zone: "silver",
+          supported: true,
+          windowDays: 7,
+          consumers: [
+            {
+              identityId: "00000000-0000-0000-0000-000000000099",
+              name: "duckdb-silver-reader",
+              reads: 4,
+              lastReadAt: "2026-11-29T05:00:00Z",
+            },
+          ],
+        })
+      }
+      if (url.includes("/publication")) return jsonResponse(silverPublication)
+      if (url.includes("/api/gold/export/orders_clean") && !url.includes("/exports")) {
+        return jsonResponse({ ...readBackBody, zone: "silver", namespace: "silver", table: "orders_clean" })
+      }
+      if (url.includes("/api/gold/exports")) return jsonResponse({ mart: "orders_clean", runs: [] })
+      throw new Error(`unexpected fetch: ${url}`)
+    }) as unknown as typeof fetch
+
+    render(<OpenFormatCard assetId="silver.orders_clean" />)
+    await waitFor(() => expect(screen.getByText(/duckdb-silver-reader/)).toBeDefined())
+    expect(consumerUrls).toEqual(["/api/gold/export/orders_clean/consumers?zone=silver"])
+    expect(screen.getByText(/4 reads/)).toBeDefined()
+  })
 })

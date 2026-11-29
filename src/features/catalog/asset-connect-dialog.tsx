@@ -15,7 +15,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useService } from "@/hooks/use-service"
 import { goldService } from "@/services"
 import type { AssetDetail } from "@/services/contracts/assets"
-import type { GoldReadBack } from "@/services/contracts/gold"
+import type { GoldReadBack, GoldZone } from "@/services/contracts/gold"
 import {
   buildIcebergSnippets,
   buildRestApiSnippet,
@@ -52,18 +52,20 @@ export type AssetConnectDialogProps = {
  * The compact "Connect" dialog on an asset's detail page.
  *
  * The REST tab is offered for every zone. The Iceberg tab is offered only
- * when the catalog's own read-back says the Gold copy exists — `enabled` on
- * the publication is not enough, because a mart can be switched on without
- * a copy having been exported, or after its copy was removed. A failed or
- * in-flight read never yields a tab: that would be a broken snippet.
+ * when the catalog's own read-back says the published Gold or Silver copy
+ * exists (`DATA-4`, ADR 0016 addendum) — `enabled` on the publication is not
+ * enough, because a table can be switched on without a copy having been
+ * exported, or after its copy was removed. A failed or in-flight read never
+ * yields a tab: that would be a broken snippet.
  */
 export function AssetConnectDialog({ asset, open, onOpenChange }: AssetConnectDialogProps) {
-  const isGold = asset.layer === "gold"
+  const publishZone: GoldZone | null =
+    asset.layer === "gold" ? "gold" : asset.layer === "silver" ? "silver" : null
   const mart = martFromAssetId(asset.id)
   const iceberg = useService<GoldReadBack | null>(async (signal) => {
-    if (!open || !isGold) return null
-    return await goldService.getLastExport(mart, signal)
-  }, [open, isGold, mart])
+    if (!open || publishZone === null) return null
+    return await goldService.getLastExport(mart, signal, publishZone)
+  }, [open, publishZone, mart])
 
   const published =
     iceberg.status === "success" && iceberg.data?.published === true ? iceberg.data : null
@@ -118,8 +120,9 @@ export function AssetConnectDialog({ asset, open, onOpenChange }: AssetConnectDi
           {published && icebergSnippets ? (
             <TabsContent value="iceberg" className="mt-0 grid gap-3">
               <p className="text-sm text-muted-foreground">
-                Outside tools read the published Gold table through the Iceberg
-                REST catalog door at{" "}
+                Outside tools read the published{" "}
+                {publishZone === "silver" ? "Silver" : "Gold"} table through the
+                Iceberg REST catalog door at{" "}
                 <code className="font-mono">{ICEBERG_REST_PATH}</code>. Reads are
                 counted per service identity.
               </p>

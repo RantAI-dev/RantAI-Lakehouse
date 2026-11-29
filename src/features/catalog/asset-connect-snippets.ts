@@ -8,8 +8,9 @@
  *   zone; the server applies the caller's column masks, row filters and audit
  *   event on the way through.
  * - The Iceberg REST catalog door (`/api/iceberg/v1`), for a published Gold
- *   table only. The API forwards reads under its own catalog principal and
- *   counts them.
+ *   or Silver table (ADR 0016 + 2026-11-29 addendum, `DATA-4`). The API
+ *   forwards reads under its own catalog principal and counts them per
+ *   namespace.
  *
  * There is deliberately NO raw ClickHouse snippet here. A `:8123`/`:9000`
  * JDBC or native connection would go around masking, RLS and audit entirely
@@ -37,8 +38,9 @@ export const ICEBERG_TOKEN_PLACEHOLDER = "<iceberg-token>"
 /** The one warehouse the door serves (`LAKEKEEPER_WAREHOUSE` in this stack). */
 export const DEFAULT_WAREHOUSE = "default"
 
-/** The one namespace outside readers may touch (ADR 0016 point 2). */
+/** The namespaces outside readers may touch (ADR 0016 point 2 + DATA-4 addendum). */
 export const GOLD_NAMESPACE = "gold"
+export const SILVER_NAMESPACE = "silver"
 
 /** Plain-language governance note, shown under the REST snippet. */
 export const GOVERNED_API_NOTE =
@@ -57,13 +59,16 @@ export const EXPORTED_AT_NOTE =
   "the newest copy and needs no filter."
 
 /**
- * The mart name behind a Gold asset id. The catalog names a serving mart
- * `serving.<mart>`, while the Gold export routes name it `<mart>` — the same
- * trim the publish card uses, kept in one place so a change to that
- * convention cannot leave the connect snippets pointing at a wrong table.
+ * The table name behind a Gold or Silver asset id. The catalog names a serving
+ * mart `serving.<mart>` and a Silver table `silver.<table>`, while the export
+ * routes name both `<table_name>` (with `?zone=silver` for Silver) — the same
+ * trim the publish card uses, kept in one place so a change to that convention
+ * cannot leave the connect snippets pointing at a wrong table.
  */
 export function martFromAssetId(assetId: string): string {
-  return assetId.startsWith("serving.") ? assetId.slice("serving.".length) : assetId
+  if (assetId.startsWith("serving.")) return assetId.slice("serving.".length)
+  if (assetId.startsWith("silver.")) return assetId.slice("silver.".length)
+  return assetId
 }
 
 /** A ClickHouse identifier part is safe to leave bare only when it is a word. */
@@ -117,7 +122,7 @@ export function buildRestApiSnippet(input: RestSnippetInput): string {
 
 /** What the three Iceberg-snippet builders need. */
 export type IcebergSnippetInput = {
-  /** Iceberg namespace, `gold` for the published copy. */
+  /** Iceberg namespace, `gold` or `silver` for the published copy. */
   namespace: string
   /** The published table's name, without the namespace prefix. */
   table: string

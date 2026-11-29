@@ -58,16 +58,29 @@ function expectGovernedRestOnly() {
 }
 
 describe("AssetConnectDialog — governed REST API for every zone", () => {
-  it.each([
-    ["bronze", "bronze.events"],
-    ["silver", "silver.orders"],
-  ] as const)("opens the REST tab for a %s table and hides Iceberg", (layer, id) => {
+  it("opens the REST tab for a bronze table and never asks the publish routes", () => {
     const fetchMock = mock(async () => json({ error: "not stubbed" }, 404)) as unknown as typeof fetch
     global.fetch = fetchMock
-    openDialog(asset({ id, layer }))
+    openDialog(asset({ id: "bronze.events", layer: "bronze" }))
     expectGovernedRestOnly()
-    // A non-Gold asset never asks the Gold routes.
+    // A Bronze asset never asks the Gold/Silver publish routes.
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("does not offer Iceberg for an unpublished Silver table", async () => {
+    const urls: string[] = []
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString()
+      urls.push(url)
+      if (url.includes("/api/gold/export/orders?zone=silver")) {
+        return json({ zone: "silver", namespace: "silver", table: "orders", published: false })
+      }
+      return json({ error: "not stubbed" }, 404)
+    }) as unknown as typeof fetch
+    openDialog(asset({ id: "silver.orders", layer: "silver" }))
+    await waitFor(() => expect(urls.length).toBeGreaterThan(0))
+    expect(urls[0]).toContain("/api/gold/export/orders?zone=silver")
+    await waitFor(() => expectGovernedRestOnly())
   })
 
   it("does not offer Iceberg for a Gold mart whose read-back says unpublished", async () => {
@@ -132,5 +145,43 @@ describe("AssetConnectDialog — Iceberg REST catalog for a published Gold table
       expect(snippet).not.toContain(":8123")
       expect(snippet).not.toContain(":9000")
     }
+  })
+})
+
+describe("AssetConnectDialog — Iceberg REST catalog for a published Silver table (DATA-4)", () => {
+  it("fetches ?zone=silver and shows Iceberg snippets targeting the silver namespace", async () => {
+    const urls: string[] = []
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString()
+      urls.push(url)
+      if (url.includes("/api/gold/export/orders_clean?zone=silver")) {
+        return json({
+          zone: "silver",
+          namespace: "silver",
+          table: "orders_clean",
+          published: true,
+          formatVersion: 2,
+          rowsInIceberg: 99,
+          snapshotId: { value: 67890, measured: true },
+          exportedAt: "2026-11-29T04:00:00Z",
+        })
+      }
+      return json({ error: "not stubbed" }, 404)
+    }) as unknown as typeof fetch
+
+    openDialog(asset({ id: "silver.orders_clean", name: "Orders Clean", layer: "silver" }))
+
+    const icebergTab = await screen.findByRole("tab", { name: "Iceberg REST Catalog" })
+    expect(urls.some((u) => u.includes("/api/gold/export/orders_clean?zone=silver"))).toBe(true)
+
+    fireEvent.click(icebergTab)
+    expect(await screen.findByText(/published Silver table/)).toBeTruthy()
+    expect(screen.getByText(/SELECT count\(\*\) FROM cat\.silver\.orders_clean;/)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole("tab", { name: "PyIceberg" }))
+    expect(screen.getByText(/catalog\.load_table\(\("silver", "orders_clean"\)\)/)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole("tab", { name: "Spark" }))
+    expect(screen.getByText(/lakehouse\.silver\.orders_clean/)).toBeTruthy()
   })
 })

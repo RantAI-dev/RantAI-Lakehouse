@@ -852,7 +852,8 @@ fn build_publish_batch(
 
 /// The result of one export run.
 pub struct GoldExportResult {
-    /// The Gold namespace exported into (always [`gold::GOLD_NAMESPACE`]).
+    /// The Iceberg namespace exported into (`gold` or `silver`, matching
+    /// [`PublishZone::namespace_name`]).
     pub namespace: String,
     /// The sanitized Iceberg table name exported into.
     pub table: String,
@@ -1118,17 +1119,12 @@ pub(crate) async fn export_mart_for_zone(
             mart: mart_name.to_owned(),
         });
     }
-    // ADR 0016 point 3: the `outside-readers` principal must be able to
-    // `select` in the `gold` namespace — and only there. The namespace
-    // exists now (the export just created or loaded its table in it),
-    // so the grant can be made.
-    // ADR 0016 point 3's door serves the `gold` namespace only: a Silver
-    // publish gets the same table mechanics but no Silver namespace grant,
-    // because the door's own path guard would refuse a `silver` read
-    // anyway. Granting it here would widen access the door cannot use.
-    if zone == PublishZone::Gold {
-        grant_outside_readers_select(state, &client).await;
-    }
+    // ADR 0016 point 3 + 2026-11-29 addendum (DATA-4): the `outside-readers`
+    // principal must be able to `select` in the published zone's namespace
+    // (`gold` or `silver`) — and only there. The namespace exists now (the
+    // export just created or loaded its table in it), so the grant can be
+    // made idempotently.
+    grant_outside_readers_select(state, &client, zone).await;
 
     let arrow_schema = Arc::new(
         iceberg::arrow::schema_to_arrow_schema(table.schema())
@@ -1211,42 +1207,57 @@ pub(crate) async fn export_mart_for_zone(
     })
 }
 
-/// ADR 0016 point 3: grant the `outside-readers` principal the `select`
-/// relation on the `gold` namespace — and only there.
+/// ADR 0016 point 3 + 2026-11-29 addendum (`DATA-4`): grant the
+/// `outside-readers` principal the `select` relation on `zone`'s namespace
+/// (`gold` or `silver`) — and only there.
 ///
 /// The door (`routes::iceberg_door`) forwards an outside tool's catalog
 /// call under this principal, so without the grant the catalog itself
 /// refuses the read, even though the API's own path guard allowed it.
 /// The grant is NAMESPACE-scoped, which is the point: the catalog refuses
-/// anything outside `gold` even if the API had a bug (ADR 0016 point 3).
-/// It is the first namespace-scoped grant in this stack; every other
-/// grant here is warehouse-scoped.
+/// anything outside `gold` and `silver` (such as `bronze`) even if the API
+/// had a bug (ADR 0016 point 3).
 ///
 /// # Why this does NOT fail the export
 ///
-/// The export's own work — publishing the mart — is done by the time this
+/// The export's own work — publishing the table — is done by the time this
 /// runs. Failing the export because a DIFFERENT feature's setup did not
-/// work would report a failure that did not happen (the mart IS
-/// published), and it would break Gold export on every deployment that
-/// has no admin token and never wants outside reading. So a failure here
-/// is logged with its reason, and the next export tries again: the grant
-/// is idempotent, so a repaired deployment heals on its next export.
+/// work would report a failure that did not happen (the table IS
+/// published), and it would break export on every deployment that has no
+/// admin token and never wants outside reading. So a failure here is
+/// logged with its reason, and the next export tries again: the grant is
+/// idempotent, so a repaired deployment heals on its next export.
 ///
 /// The tool's own read then fails honestly at the catalog if the grant
 /// never landed, which is the truthful answer for a door that was not
 /// set up.
-async fn grant_outside_readers_select(state: &AppState, client: &IcebergClient) {
+async fn grant_outside_readers_select(state: &AppState, client: &IcebergClient, zone: PublishZone) {
     let Some(admin) = state.lakekeeper_admin.as_deref() else {
+        let ns_name = zone.namespace_name();
         tracing::warn!(
+            namespace = ns_name,
             "no Lakekeeper admin token on this deployment: the outside-readers principal \
-             cannot be granted the gold namespace, so outside reading stays off"
+             cannot be granted the {ns_name} namespace, so outside reading stays off"
         );
         return;
     };
-    let namespace = match gold::gold_namespace() {
+    grant_outside_readers_select_with(admin, client, zone).await;
+}
+
+/// Core implementation of [`grant_outside_readers_select`], factored so
+/// unit tests can exercise both `PublishZone::Gold` and
+/// `PublishZone::Silver` against a `wiremock` `Lakekeeper` without
+/// spinning up a full [`AppState`].
+async fn grant_outside_readers_select_with(
+    admin: &lakehouse_auth::openfga::LakekeeperAdminClient,
+    client: &IcebergClient,
+    zone: PublishZone,
+) {
+    let ns_name = zone.namespace_name();
+    let namespace = match zone.namespace() {
         Ok(namespace) => namespace,
         Err(err) => {
-            tracing::warn!(%err, "the gold namespace's name could not be built");
+            tracing::warn!(%err, namespace = ns_name, "the {ns_name} namespace's name could not be built");
             return;
         }
     };
@@ -1256,13 +1267,14 @@ async fn grant_outside_readers_select(state: &AppState, client: &IcebergClient) 
     let namespace = match client.as_catalog().get_namespace(&namespace).await {
         Ok(namespace) => namespace,
         Err(err) => {
-            tracing::warn!(%err, "the gold namespace could not be read from the catalog");
+            tracing::warn!(%err, namespace = ns_name, "the {ns_name} namespace could not be read from the catalog");
             return;
         }
     };
     let Some(namespace_id) = namespace.properties().get("namespace_id") else {
         tracing::warn!(
-            "the catalog's gold namespace carries no namespace_id: the outside-readers \
+            namespace = ns_name,
+            "the catalog's {ns_name} namespace carries no namespace_id: the outside-readers \
              principal cannot be granted the namespace, so outside reading stays off"
         );
         return;
@@ -1276,7 +1288,8 @@ async fn grant_outside_readers_select(state: &AppState, client: &IcebergClient) 
     {
         tracing::warn!(
             %err,
-            "the outside-readers principal could not be granted select on the gold namespace; \
+            namespace = ns_name,
+            "the outside-readers principal could not be granted select on the {ns_name} namespace; \
              outside reading stays off until a later export grants it"
         );
     }
@@ -2013,5 +2026,88 @@ mod export_batch_sql_enforcement {
 
         assert!(matches!(err, super::GoldExportError::PolicyRefused(_)));
         Ok(())
+    }
+
+    /// DATA-4 / ADR 0016 addendum: `grant_outside_readers_select_with`
+    /// grants `select` on the `silver` namespace for `PublishZone::Silver`
+    /// and on the `gold` namespace for `PublishZone::Gold`.
+    #[tokio::test]
+    async fn grant_outside_readers_select_targets_the_published_zones_namespace() {
+        use lakehouse_auth::Secret;
+        use lakehouse_auth::openfga::LakekeeperAdminClient;
+        use lakehouse_core::secret::SecretValue;
+        use lakehouse_iceberg::gold::PublishZone;
+        use lakehouse_iceberg::{IcebergClient, IcebergClientConfig};
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let prefix = "wh-test-prefix";
+
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "overrides": {},
+                "defaults": { "prefix": prefix },
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/{prefix}/namespaces/silver")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespace": ["silver"],
+                "properties": { "namespace_id": "ns-silver-id" },
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/{prefix}/namespaces/gold")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespace": ["gold"],
+                "properties": { "namespace_id": "ns-gold-id" },
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/management/v1/permissions/namespace/ns-silver-id/assignments",
+            ))
+            .and(body_json(serde_json::json!({
+                "writes": [{ "type": "select", "user": "oidc~outside-readers" }],
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/management/v1/permissions/namespace/ns-gold-id/assignments",
+            ))
+            .and(body_json(serde_json::json!({
+                "writes": [{ "type": "select", "user": "oidc~outside-readers" }],
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let iceberg_cfg = IcebergClientConfig {
+            catalog_uri: server.uri(),
+            warehouse: "default".to_owned(),
+            catalog_credential: None,
+            catalog_token: Some(SecretValue::new("test-catalog-token")),
+        };
+        let client = IcebergClient::connect(&iceberg_cfg)
+            .await
+            .expect("connect to mock catalog");
+        let admin = LakekeeperAdminClient::new(server.uri(), Secret::new("test-admin-token"));
+
+        super::grant_outside_readers_select_with(&admin, &client, PublishZone::Silver).await;
+        super::grant_outside_readers_select_with(&admin, &client, PublishZone::Gold).await;
+        // `expect(1)` on both mocks verifies each zone targeted its own namespace_id.
     }
 }

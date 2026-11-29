@@ -433,7 +433,7 @@ export function OpenFormatCard({ assetId }: { assetId: string }) {
   // DATA-65: a Silver asset publishes to the `silver` Iceberg namespace;
   // every other asset (Gold `serving.*`) keeps the old gold behavior.
   const zone: GoldZone = assetId.startsWith("silver.") ? "silver" : "gold"
-  const mart = trimmedMart(assetId).replace(/^silver\./, "")
+  const mart = trimmedMart(assetId)
   const pub = useService<GoldPublication>(
     (signal) => goldService.getPublication(mart, signal, zone),
     [mart, zone]

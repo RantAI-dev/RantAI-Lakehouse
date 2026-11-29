@@ -78,3 +78,53 @@ The API is the only door for outside readers.
   cannot give.
 - **Per-tool principals in `oidc-mock`.** That would build on a development stand-in.
 - **A storage audit webhook (option C).** It counts files, not reads.
+
+## Addendum (2026-11-29): serve `silver` alongside `gold` (`DATA-4`)
+
+Product Owner decision (2026-11-29) for `DATA-4` ("Publish Silver tables in open format").
+
+### Context
+
+`DATA-65` (#717) and `DATA-66` (#742) extended open-format Iceberg publishing to Silver
+tables (`silver.<table_name>` and its `_latest` companion in the `silver` namespace), with
+the same per-table switch, fingerprinting, trim, masking, row limit, and sync modes as Gold.
+However, `/api/iceberg/v1` and the `outside-readers` `select` grant remained scoped to `gold`
+only, so outside tools could not read published Silver tables through the API door or have
+their reads counted under `GET /api/gold/export/{mart}/consumers?zone=silver`.
+
+### Decision
+
+Widen the API door and its `outside-readers` namespace grant to serve both `gold` and
+`silver`:
+
+1. **Served namespaces.** `/api/iceberg/v1` serves `gold` and `silver` only.
+   - `GET /api/iceberg/v1/{prefix}/namespaces` filters Lakekeeper's list to `gold` and `silver`
+     (whichever exist in the warehouse; never fabricated).
+   - `GET`/`HEAD` on namespace, table list, table load (`silver.<table>` and
+     `silver.<table>_latest`), and credentials are allowed for `gold` and `silver`.
+   - `bronze` and every other namespace remain refused with the 403 Iceberg error shape.
+   - Path-traversal and table-name validation remain unchanged.
+2. **Unchanged security posture.** The door stays read-only and service-principal-only
+   (`iceberg:read`). Browser sessions and write methods remain refused (403).
+3. **Namespace-scoped grants.** `outside-readers` holds `describe` on the warehouse and
+   `select` on `gold` and `silver` namespaces only — granted idempotently by the export path
+   (`grant_outside_readers_select`) when publishing to each zone's namespace. `bronze` and
+   any other namespace remain ungranted at Lakekeeper.
+4. **Per-namespace read counting.** Table loads through the door record the actual served
+   namespace (`"gold"` or `"silver"`) in `outside_table_read_day`, so Silver and Gold
+   consumer counts stay isolated (`GET /api/gold/export/{mart}/consumers?zone=silver` vs
+   `gold`).
+
+### Consequences
+
+- Outside tools (DuckDB, PyIceberg, Spark) can read published Silver tables through
+  `/api/iceberg/v1` with the same `iceberg:read` service token and `OUTSIDE_S3_ENDPOINT`
+  setup as Gold, and the Console Connect dialog offers Iceberg REST snippets for published
+  Silver assets.
+- `bronze` remains inaccessible to outside readers at both the API door and Lakekeeper.
+
+### Verification
+
+Verified by unit and HTTP integration tests in `lakehouse-api` (`routes::iceberg_door`,
+`gold_export::grant_outside_readers_select`, `tests/iceberg_door.rs`) and console unit tests
+(`asset-connect-snippets.test.ts`, `asset-connect-dialog.test.tsx`, `open-format-card.test.tsx`).
