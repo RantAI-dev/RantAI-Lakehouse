@@ -677,6 +677,30 @@ fn data_map_access(principal: Option<&Principal>) -> MapAccess {
     }
 }
 
+/// The two Build-only rule toggles packed into one byte. `OfferedRules` keeps
+/// `asking` and `sql_help` as booleans; a fourth boolean for the connector
+/// rule would trip `clippy`'s `struct_excessive_bools`, so lineage and
+/// connector flow are independent bits of this newtype instead.
+#[derive(Clone, Copy)]
+struct RuleFlags(u8);
+
+impl RuleFlags {
+    const LINEAGE: Self = Self(0b0001);
+    const CONNECTOR_FLOW: Self = Self(0b0010);
+
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    const fn with(self, flag: Self) -> Self {
+        Self(self.0 | flag.0)
+    }
+
+    fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+}
+
 /// The optional rule blocks a chat's prompt carries, read from the tool list
 /// the chat offers (`AI-11`). Grouped so `system_prompt` keeps a short
 /// parameter list.
@@ -686,8 +710,8 @@ struct OfferedRules {
     asking: bool,
     /// `propose_sql` is offered: the SQL help rules.
     sql_help: bool,
-    /// `get_lineage` is offered: the lineage rule, in Build.
-    lineage: bool,
+    /// Build-only rule bits: `get_lineage` and connector-building tools.
+    flags: RuleFlags,
 }
 
 /// The system prompt: the rules for the mode, the rules for asking (when
@@ -824,7 +848,7 @@ async fn system_prompt_with_mentions(
     let OfferedRules {
         asking,
         sql_help,
-        lineage,
+        flags,
     } = offered;
     let latest_user = user_messages.last().copied().unwrap_or_default();
     // `BI-44` slice 3: a `bi-only` install has no lakehouse DATA MAP, and
@@ -904,8 +928,13 @@ async fn system_prompt_with_mentions(
     }
     // `AI-13`: Build carries the lineage rule only where the tool
     // is offered, so a viewer without `lineage:read` gets the prompt it had.
-    if is_build && lineage {
+    if is_build && flags.contains(RuleFlags::LINEAGE) {
         rules.push_str(prompt::LINEAGE_RULE);
+    }
+    // `AI-16`: the connector flow rule follows the tools that can build one.
+    // Write tools are filtered out of Ask, so `offered` is already false there.
+    if flags.contains(RuleFlags::CONNECTOR_FLOW) {
+        rules.push_str(prompt::CONNECTOR_FLOW_RULE);
     }
     let words = prompt::user_words_section(&terms);
     let mentioned = match (&pieces, principal) {
@@ -1029,10 +1058,17 @@ fn offered_rules(tools: &[Value]) -> OfferedRules {
             .iter()
             .any(|t| t["function"]["name"].as_str() == Some(name))
     };
+    let mut flags = RuleFlags::empty();
+    if offers("get_lineage") {
+        flags = flags.with(RuleFlags::LINEAGE);
+    }
+    if offers("create_connector") || offers("set_ingest_spec") {
+        flags = flags.with(RuleFlags::CONNECTOR_FLOW);
+    }
     OfferedRules {
         asking: offers(registry::ASK_USER),
         sql_help: offers(registry::PROPOSE_SQL),
-        lineage: offers("get_lineage"),
+        flags,
     }
 }
 
@@ -3411,7 +3447,7 @@ mod tests {
     const NO_RULES: OfferedRules = OfferedRules {
         asking: false,
         sql_help: false,
-        lineage: false,
+        flags: RuleFlags::empty(),
     };
 
     /// A state over the test database, with the semantic-layer switch set.
@@ -3665,7 +3701,7 @@ mod tests {
                 OfferedRules {
                     asking,
                     sql_help: false,
-                    lineage: false,
+                    flags: RuleFlags::empty(),
                 },
             )
             .await;
@@ -3687,7 +3723,7 @@ mod tests {
                 OfferedRules {
                     asking,
                     sql_help: false,
-                    lineage: false,
+                    flags: RuleFlags::empty(),
                 },
             )
             .await;
@@ -3716,7 +3752,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -3754,7 +3790,7 @@ mod tests {
                 OfferedRules {
                     asking: true,
                     sql_help: false,
-                    lineage: false,
+                    flags: RuleFlags::empty(),
                 },
             )
             .await;
@@ -3776,7 +3812,7 @@ mod tests {
                 OfferedRules {
                     asking: true,
                     sql_help: false,
-                    lineage: false,
+                    flags: RuleFlags::empty(),
                 },
             )
             .await;
@@ -3889,7 +3925,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -3922,7 +3958,7 @@ mod tests {
             OfferedRules {
                 asking: false,
                 sql_help: false,
-                lineage: true,
+                flags: RuleFlags::empty().with(RuleFlags::LINEAGE),
             },
         )
         .await;
@@ -3942,6 +3978,77 @@ mod tests {
             "{without}"
         );
         assert_eq!(with.replacen(prompt::LINEAGE_RULE, "", 1), without);
+    }
+
+    #[tokio::test]
+    async fn the_connector_flow_rule_reaches_a_chat_that_offers_a_connector_tool() {
+        // `AI-16` decision 2: the rule travels with `create_connector` or
+        // `set_ingest_spec`. A chat that offers neither keeps its prompt. The
+        // rule carries no secret: the console is where values are entered
+        // (`SEC-14`).
+        let state = state_with_ask_back_and_layer("false", "false");
+        let headers = axum::http::HeaderMap::new();
+        let with = system_prompt(
+            &state,
+            None,
+            &headers,
+            true,
+            "",
+            &[FIXED_QUESTION],
+            OfferedRules {
+                asking: false,
+                sql_help: false,
+                flags: RuleFlags::empty().with(RuleFlags::CONNECTOR_FLOW),
+            },
+        )
+        .await;
+        let without = system_prompt(
+            &state,
+            None,
+            &headers,
+            true,
+            "",
+            &[FIXED_QUESTION],
+            NO_RULES,
+        )
+        .await;
+        assert!(
+            with.contains(prompt::CONNECTOR_FLOW_RULE.trim_start()),
+            "{with}"
+        );
+        assert!(
+            !without.contains("To build a connector: create_connector"),
+            "{without}"
+        );
+        assert_eq!(with.replacen(prompt::CONNECTOR_FLOW_RULE, "", 1), without);
+    }
+
+    #[test]
+    fn a_connector_building_tool_in_the_list_turns_on_the_connector_flow_rule() {
+        // A real chat reaches the rule through `offered_rules`, which reads
+        // tool names. Calling `system_prompt` with a hand-built `OfferedRules`
+        // would stay green even if that wiring were deleted, so exercise the
+        // seam a chat actually uses here.
+        let create = vec![json!({ "function": { "name": "create_connector" } })];
+        let ingest = vec![json!({ "function": { "name": "set_ingest_spec" } })];
+        let read_only = vec![json!({ "function": { "name": "list_connectors" } })];
+
+        assert!(
+            offered_rules(&create)
+                .flags
+                .contains(RuleFlags::CONNECTOR_FLOW)
+        );
+        assert!(
+            offered_rules(&ingest)
+                .flags
+                .contains(RuleFlags::CONNECTOR_FLOW)
+        );
+        assert!(
+            !offered_rules(&read_only)
+                .flags
+                .contains(RuleFlags::CONNECTOR_FLOW)
+        );
+        assert!(!offered_rules(&[]).flags.contains(RuleFlags::CONNECTOR_FLOW));
     }
 
     #[tokio::test]
@@ -4357,7 +4464,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -4375,7 +4482,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -4391,7 +4498,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -4415,7 +4522,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -4440,7 +4547,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -4471,7 +4578,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
@@ -4527,7 +4634,7 @@ mod tests {
             OfferedRules {
                 asking: true,
                 sql_help: false,
-                lineage: false,
+                flags: RuleFlags::empty(),
             },
         )
         .await;
