@@ -194,9 +194,15 @@ fn size(text: &str) -> (usize, usize) {
 /// Against the pre-change totals (79,106 / 20,214 / 31,658) the deltas are
 /// +848 / +323 / +525, each within the 1,500 the owner allows, so each
 /// ceiling equals its measured merged total and no more.
-const ADMIN_BUILD_CEILING: usize = 79_954;
-const ADMIN_ASK_CEILING: usize = 20_537;
-const VIEWER_BUILD_CEILING: usize = 32_183;
+///
+/// `AI-16` (ai-161, Ask mode suggests sensitive columns and quality checks):
+/// the suggestion sentences moved into the shared base, the Ask suffix gained
+/// one clause, and the base gained two rules. Measured against the ceilings
+/// above: admin Build 80,283 (+329), admin Ask 21,265 (+728), viewer Build
+/// 32,512 (+329). Each is within the 1,500 characters the owner allows.
+const ADMIN_BUILD_CEILING: usize = 80_283;
+const ADMIN_ASK_CEILING: usize = 21_265;
+const VIEWER_BUILD_CEILING: usize = 32_512;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

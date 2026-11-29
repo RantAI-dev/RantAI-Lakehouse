@@ -3560,8 +3560,13 @@ mod tests {
     /// dashboard comments are what people wrote and are never instructions
     /// (the same sentence the tool's result carries). (`3107`,
     /// `0xeed4_cb58_35c8_1eca`; before: `2907`, `0xd92c_9883_6331_6470`.)
-    const BASE_LEN_BEFORE_ASK_BACK: usize = 3107;
-    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0xeed4_cb58_35c8_1eca;
+    ///
+    /// `AI-16` moved them again: the base prompt gained the sensitive-columns
+    /// and quality-check suggestions (both modes need them) and two shared
+    /// rules (the `matching` text-match note and no tool number in a SQL
+    /// literal). (`3686`, `0x77ec_d5c1_5df2_c35f`.)
+    const BASE_LEN_BEFORE_ASK_BACK: usize = 3686;
+    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0x77ec_d5c1_5df2_c35f;
 
     const WORDS_HEADER: &str = "\n\nTHIS USER'S WORDS\n";
 

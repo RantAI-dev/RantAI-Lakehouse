@@ -676,6 +676,30 @@
     ]
   },
   {
+    "id": "ai16_ask_sensitive_columns",
+    "note": "AI-16 (ai-161): in Ask mode a sensitive-columns question on serving.zz_demo_kunjungan, a staging demo table, calls describe_dataset. The harness checks only that call. The column names in the answer are read by the planner on hy4, not asserted by the harness.",
+    "mode": "ask",
+    "turns": [
+      "Which columns in serving.zz_demo_kunjungan are sensitive?"
+    ],
+    "expect_tool": {
+      "name": "describe_dataset",
+      "args_contains": {}
+    }
+  },
+  {
+    "id": "ai16_ask_masking_columns",
+    "note": "AI-16 (ai-161): in Ask mode a personal-data and masking question on serving.zz_demo_kunjungan, a staging demo table, calls describe_dataset. The harness checks only that call. The column names in the answer are read by the planner on hy4, not asserted by the harness.",
+    "mode": "ask",
+    "turns": [
+      "Which columns in serving.zz_demo_kunjungan hold personal data and should be masked?"
+    ],
+    "expect_tool": {
+      "name": "describe_dataset",
+      "args_contains": {}
+    }
+  },
+  {
     "id": "quality_incidents_explain_failure",
     "note": "AI-16: a question about why quality failed reads incidents with list_quality_incidents and resolves nothing",
     "mode": "ask",
