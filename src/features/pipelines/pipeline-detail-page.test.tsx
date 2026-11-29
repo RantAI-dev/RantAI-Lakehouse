@@ -476,6 +476,51 @@ describe("the pipeline page's flow of inputs and steps (BLD-1 part 1)", () => {
   })
 })
 
+// BLD-17 S2-T6: the read view shows the published tables and the column
+// choice with the output, and draws each published table.
+describe("the pipeline page's published steps (BLD-17)", () => {
+  const withPublished: PipelineDetail = {
+    ...PIPELINE,
+    definition: {
+      ...PIPELINE.definition!,
+      inputs: [{ name: "orders", zone: "bronze", table: "northwind_orders" }],
+      steps: [
+        { name: "paid", kind: "transform", reads: "orders", transforms: ["filter(status = 'paid')"] },
+        { name: "by_country", kind: "sql", sql: "SELECT country, count() AS n FROM paid GROUP BY country" },
+      ],
+      published: [{ step: "paid", zone: "silver", table: "orders_paid" }],
+      onColumnChange: "fail",
+    },
+  }
+
+  it("draws the published table and shows both tables and the choice on the output's panel", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: withPublished })
+    renderPage()
+
+    const chart = await screen.findByRole("group", { name: "Pipeline flowchart" })
+    expect(within(chart).getByText("silver.orders_paid")).toBeTruthy()
+    within(chart).getByText("silver.northwind_orders").closest("button")?.click()
+    expect(await screen.findByText("Output table")).toBeTruthy()
+    const list = screen.getByRole("list", { name: "Published steps" })
+    expect(list.textContent).toBe("paid → silver.orders_paid")
+    expect(screen.getByText("Stop the run")).toBeTruthy()
+
+    within(chart).getByText("silver.orders_paid").closest("button")?.click()
+    expect(await screen.findByText("Published table")).toBeTruthy()
+  })
+
+  it("says a pipeline stored before BLD-17 publishes nothing and takes the new columns", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: PIPELINE })
+    renderPage()
+    const chart = await screen.findByRole("group", { name: "Pipeline flowchart" })
+    within(chart).getAllByRole("button").at(-1)?.click()
+    expect(await screen.findByText("None: only the output table is written.")).toBeTruthy()
+    expect(screen.getByText("Take the new columns")).toBeTruthy()
+  })
+})
+
 // WEB-3 S3-D9: a pipeline that names its target table opens that table's
 // Lineage tab; one that names none keeps the Lineage page.
 describe("the pipeline page's lineage link (WEB-3 S3-D9)", () => {

@@ -674,6 +674,33 @@ export function droppedPublished(stored: readonly PublishedStep[] | undefined, n
 }
 
 /**
+ * BLD-17 P9: what a run does when the columns of a table it writes change,
+ * in the words the Output pane and the read view both use.
+ */
+export const COLUMN_CHANGE_CHOICES = [
+  {
+    value: "fail",
+    label: "Stop the run",
+    line: "Any added, removed or retyped column stops the run; the table keeps its last version.",
+  },
+  {
+    value: "add",
+    label: "Allow new columns",
+    line: "New columns are added; a removed or retyped column stops the run.",
+  },
+  {
+    value: "replace",
+    label: "Take the new columns",
+    line: "The table takes whatever the last step returns; a dashboard that reads a removed column breaks.",
+  },
+] as const
+
+/** A choice's label, or the value itself for one this console does not know (`| string`). */
+export function columnChangeLabel(value: string): string {
+  return COLUMN_CHANGE_CHOICES.find((choice) => choice.value === value)?.label ?? value
+}
+
+/**
  * BLD-17 P10: the column choice the page opens on. A new pipeline starts on
  * `add`; a stored one on what the API reports, and `replace` when the API
  * reports none (a pipeline stored before migration `0163` runs as it always

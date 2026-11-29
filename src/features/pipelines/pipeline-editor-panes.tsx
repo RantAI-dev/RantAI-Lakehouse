@@ -15,6 +15,7 @@ import { Switch } from "@/components/ui/switch"
 import { createSqlCompletionSource, sqlCompletionExtension } from "@/features/queries/sql-completion-source"
 import { useService } from "@/hooks/use-service"
 import {
+  COLUMN_CHANGE_CHOICES,
   MAX_SQL_CHARS,
   formColumns,
   joinOutputColumns,
@@ -1619,28 +1620,6 @@ export function UnknownStepPane({
     </div>
   )
 }
-
-/**
- * BLD-17 P9: what a run does when the columns of a table it writes change,
- * in the words of the plan's S2-T4.
- */
-const COLUMN_CHANGE_CHOICES = [
-  {
-    value: "fail",
-    label: "Stop the run",
-    line: "Any added, removed or retyped column stops the run; the table keeps its last version.",
-  },
-  {
-    value: "add",
-    label: "Allow new columns",
-    line: "New columns are added; a removed or retyped column stops the run.",
-  },
-  {
-    value: "replace",
-    label: "Take the new columns",
-    line: "The table takes whatever the last step returns; a dashboard that reads a removed column breaks.",
-  },
-] as const
 
 /** BLD-17 P13: the blocking rules as the page read them, for the Output pane to show. */
 export type BlockingRules =
