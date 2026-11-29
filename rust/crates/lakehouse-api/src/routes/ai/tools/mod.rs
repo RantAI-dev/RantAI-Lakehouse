@@ -68,6 +68,7 @@ pub(in crate::routes) use reports::{approval_args, report_audience};
 // AI-11 decision 6: the move_chart elevation fact, loaded before the gate.
 pub(in crate::routes) use boards::move_widens;
 mod tabs;
+mod undo;
 mod written;
 
 use axum::response::{IntoResponse, Response};
@@ -229,6 +230,8 @@ pub(in crate::routes) async fn run_tool(
         | "move_chart"
         | "set_board_view_filters"
         | "save_board_filters" => boards::run(state, principal, name, args).await,
+        // AI-21: the undo goes through the version history, not the board tools.
+        "undo_last_change" => undo::undo_last_change(state, principal, args).await,
         n if calc_fields::handles(n) => calc_fields::run(state, principal, name, args).await,
         "list_alert_rules" => alerts::list_alert_rules(state, principal).await,
         "create_alert_rule" => alerts::create_alert_rule(state, principal, args).await,
@@ -375,6 +378,31 @@ pub(in crate::routes) async fn dashboard_anywhere(
 /// whenever `result` is `Err`.
 pub(super) fn api_error_reply<T>(result: Result<T, lakehouse_core::ApiError>) -> Result<T, Value> {
     result.map_err(|err| json!({ "error": err.to_string() }))
+}
+
+/// The sentence an approved replay answers with when the approver does not
+/// manage the board (`AI-11` follow-up, PR 0): the card under the approval
+/// already says the action ran and failed, so the reason must be a sentence
+/// a person can act on, never the `permission_denied: …` code the route
+/// guard's `ApiError` prints. Only the manage refusal maps here, matched by
+/// the typed variant and its payload — not by raw text — and every other
+/// refusal keeps the route's own sentence. The sentence is written in this
+/// repository, so SEC-11 holds either way; the default arm goes through
+/// [`api_error_reply`], the one reviewed spot, rather than stringifying the
+/// error again here.
+pub(super) const APPROVAL_COULD_NOT_RUN: &str = "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request.";
+
+pub(super) fn api_error_reply_on_replay<T>(
+    result: Result<T, lakehouse_core::ApiError>,
+) -> Result<T, Value> {
+    match result {
+        Err(lakehouse_core::ApiError::PermissionDenied(message))
+            if message.contains("manage on this dashboard") =>
+        {
+            Err(json!({ "error": APPROVAL_COULD_NOT_RUN }))
+        }
+        other => api_error_reply(other),
+    }
 }
 
 /// Who a dashboard tool reads as: the caller's viewer after their rules, the
@@ -543,7 +571,7 @@ pub(crate) async fn check_before_approval(
 ) -> Result<(), Value> {
     match name {
         "enable_embed" => {
-            let board = managed_embed_board(state, principal, args).await?;
+            let board = managed_embed_board(state, principal, args, false).await?;
             embed_configured(state)?;
             let sites = arg_string_list(args, "sites")?;
             let sites = lakehouse_bi::embed_access::validate_origins(&sites)
@@ -557,7 +585,7 @@ pub(crate) async fn check_before_approval(
             require_another_approver(state, principal, name, args, embed::NO_OTHER_APPROVER).await
         }
         "set_embed_filter_modes" => {
-            let board = managed_embed_board(state, principal, args).await?;
+            let board = managed_embed_board(state, principal, args, false).await?;
             embed_configured(state)?;
             let modes = arg_filter_modes(args)?;
             crate::routes::embed::check_filter_modes(&board, &modes)
@@ -653,10 +681,17 @@ async fn another_approver_exists(
 /// The dashboard an embed tool acts on: the caller must manage it, by the one
 /// guard the embed settings route uses (`BI-26` review fix R6). A call with no
 /// signed-in person is refused: the embed settings are managed as somebody.
+/// `replay` is set only for the two tools an approval replays
+/// (`enable_embed`, `set_embed_filter_modes`): the approver, not the
+/// requester, is the caller then, and a manage refusal is answered with the
+/// sentence a person can act on instead of the guard's code
+/// ([`api_error_reply_on_replay`]). The pre-approval checks and the other
+/// two embed tools keep the guard's own sentence.
 async fn managed_embed_board(
     state: &AppState,
     principal: Option<&Principal>,
     args: &Map<String, Value>,
+    replay: bool,
 ) -> Result<lakehouse_bi::store::Board, Value> {
     let Some(principal) = principal else {
         return Err(json!({
@@ -664,9 +699,12 @@ async fn managed_embed_board(
         }));
     };
     let board = arg_str(args, "board");
-    crate::routes::public_links::managed_board(state, principal, Some(&board))
-        .await
-        .map_err(|err| json!({ "error": err.to_string() }))
+    let result = crate::routes::public_links::managed_board(state, principal, Some(&board)).await;
+    if replay {
+        api_error_reply_on_replay(result)
+    } else {
+        api_error_reply(result)
+    }
 }
 
 /// `SEC-12` D4: signed embedding cannot work without `EMBED_SECRET`, so every

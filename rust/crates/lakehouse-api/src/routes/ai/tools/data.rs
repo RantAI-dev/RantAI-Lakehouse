@@ -2,17 +2,20 @@
 //! `describe_dataset`, `get_lineage`, `get_quality`, `describe_mart`.
 //! Moved out of `ai.rs` unchanged (T0.1 registry refactor).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use lakehouse_auth::Principal;
 use lakehouse_clickhouse::ChClient;
 use lakehouse_core::ApiError;
 use lakehouse_core::ident::SqlLiteral;
+use lakehouse_store::chat_term::ChatTerm;
 use serde_json::{Map, Value, json};
 
 use super::{api_result_to_value, arg_str};
 use crate::error::ApiResult;
 use crate::json::ApiJson;
+use crate::routes::ai::data_map::Notes;
 use crate::routes::catalog::{NOT_IN_PRIMARY, apply_serving_certification};
 use crate::routes::support::{is_numeric_type, strip_non_ident};
 use crate::state::AppState;
@@ -812,17 +815,38 @@ pub(super) async fn list_datasets(
         Ok(reach) => reach,
         Err(refusal) => return refusal,
     };
-    list_datasets_with(&state.clickhouse, &access, Some(reach), args).await
+    // `AI-16`: the semantic layer and the person's own terms are read only for
+    // a query, so a listing without one reads nothing more than before.
+    let (notes, terms) = if arg_str(args, "query").trim().is_empty() {
+        (Notes::default(), Vec::new())
+    } else {
+        (
+            crate::routes::ai::semantic_notes(state).await,
+            crate::routes::ai::users_terms(state, Some(principal)).await,
+        )
+    };
+    list_datasets_with(
+        &state.clickhouse,
+        &access,
+        Some(reach),
+        args,
+        &notes,
+        &terms,
+    )
+    .await
 }
 
 /// [`list_datasets`] over an already resolved access rule and tenant reach —
 /// the body the tests drive without a `Principal`. `reach` is `None` for a
-/// caller that narrows nothing.
+/// caller that narrows nothing. `notes` and `terms` are read only for a
+/// `query`, and a query matches nothing outside `reach`.
 pub(super) async fn list_datasets_with(
     ch: &ChClient,
     access: &crate::table_access::TableAccess,
     reach: Option<RegistryReach<'_>>,
     args: &Map<String, Value>,
+    notes: &Notes,
+    terms: &[ChatTerm],
 ) -> Value {
     let Ok(rows) = ch
         .rows(
@@ -849,7 +873,13 @@ pub(super) async fn list_datasets_with(
         }
     })
     .to_owned();
-    let hits: Vec<Value> = rows
+    // A query that is given but holds only stop words finds nothing: it is not
+    // a listing without a query, so `has_query` stays true for it.
+    let query_text = arg_str(args, "query");
+    let has_query = !query_text.trim().is_empty();
+    let query = query_words(&query_text);
+    let active_terms = terms_the_query_uses(terms, &query);
+    let mut hits: Vec<(usize, u8, Value)> = rows
         .iter()
         .filter(|r| {
             let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
@@ -870,18 +900,172 @@ pub(super) async fn list_datasets_with(
             let slug = r.get("slug").and_then(Value::as_str).unwrap_or("");
             format!("{title} {slug}").to_lowercase().contains(&term)
         })
-        .take(40)
-        .map(|r| {
+        .filter_map(|r| {
             let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
-            json!({
+            let title = r.get("title").and_then(Value::as_str).unwrap_or("");
+            let slug = r.get("slug").and_then(Value::as_str).unwrap_or("");
+            let (score, rank, matched) = if has_query {
+                let (score, rank, label) =
+                    best_match(notes, table, title, slug, &query, &active_terms)?;
+                (score, rank, Some(label))
+            } else {
+                (0, 0, None)
+            };
+            let mut row = json!({
                 "slug": r.get("slug"),
                 "title": r.get("title"),
                 "sourceKind": source_kind(r.get("tier").and_then(Value::as_str).unwrap_or("")),
                 "goldTable": if table.is_empty() { Value::Null } else { json!(format!("serving.{table}")) },
-            })
+            });
+            if let Some(label) = matched {
+                row["matched"] = json!(label);
+            }
+            Some((score, rank, row))
         })
         .collect();
-    json!({ "total": hits.len(), "datasets": hits })
+    // Best matches first: the most fields matched, then the best kind of field.
+    // The sort is stable, so without a query the registry's order holds.
+    hits.sort_by_key(|(score, rank, _)| (std::cmp::Reverse(*score), *rank));
+    let hits: Vec<Value> = hits.into_iter().take(40).map(|(_, _, row)| row).collect();
+    if !has_query {
+        return json!({ "total": hits.len(), "datasets": hits });
+    }
+    let note = text_match_note(&searched_fields(notes, terms));
+    json!({ "total": hits.len(), "datasets": hits, "matching": note })
+}
+
+/// Function words a `query` drops before it matches (`AI-16`). A question's
+/// own words, such as "which tables are about", would match nearly every
+/// table's text. They are dropped from the query only, never from a title,
+/// a meaning or a synonym.
+const QUERY_STOP_WORDS: [&str; 21] = [
+    "a", "about", "and", "are", "in", "is", "of", "the", "which", "table", "tables", "apa", "dan",
+    "di", "dari", "ini", "itu", "ke", "tabel", "tentang", "yang",
+];
+
+/// The words of a `query`: [`search_words`] less [`QUERY_STOP_WORDS`].
+fn query_words(text: &str) -> HashSet<String> {
+    let mut words = search_words(text);
+    words.retain(|word| !QUERY_STOP_WORDS.contains(&word.as_str()));
+    words
+}
+
+/// What a `query` answer says it matched (`AI-16`): a plain word match over
+/// the fields `fields` names, never a meaning-based search. The note names
+/// the fields, so a reader can tell what was searched.
+fn text_match_note(fields: &str) -> String {
+    format!("a text match: the query's words in {fields}; not a semantic search")
+}
+
+/// The fields a `query` searched, in the words of [`text_match_note`]: the
+/// titles and slugs always, the confirmed meanings and synonyms when the
+/// semantic layer holds a confirmed entry, and the person's own terms when
+/// the caller has any.
+fn searched_fields(notes: &Notes, terms: &[ChatTerm]) -> String {
+    let mut fields = vec!["titles and slugs"];
+    if notes.has_confirmed_entries() {
+        fields.push("confirmed meanings and synonyms of tables and columns");
+    }
+    if !terms.is_empty() {
+        fields.push("the person's own terms");
+    }
+    match fields.split_last() {
+        Some((only, [])) => format!("{only} only"),
+        Some((last, rest)) => format!("{}, and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// The words of `text` for a `query` match: lower-cased, accents folded, and
+/// split at every character that is not a letter or a digit.
+fn search_words(text: &str) -> HashSet<String> {
+    fold_accents(&text.to_lowercase())
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `text` with the accents of the Latin letters that Indonesian and European
+/// names use removed, so a query for `tamu` finds `tamú`.
+fn fold_accents(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'ö' | 'õ' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        })
+        .collect()
+}
+
+/// The person's terms a `query` uses: a term is used when every one of its
+/// words is in the query, the rule the chat's own question words follow. Each
+/// comes with the words of its meaning, which a table can then match. Both
+/// sides drop the stop words ([`query_words`]), so a meaning such as "number
+/// of visitors" matches on "number" and "visitors", never on "of".
+fn terms_the_query_uses<'a>(
+    terms: &'a [ChatTerm],
+    query: &HashSet<String>,
+) -> Vec<(&'a str, HashSet<String>)> {
+    terms
+        .iter()
+        .filter_map(|t| {
+            let words = query_words(&t.term);
+            (!words.is_empty() && words.is_subset(query))
+                .then(|| (t.term.as_str(), query_words(&t.meaning)))
+        })
+        .collect()
+}
+
+/// How one table matches a `query`: the number of its fields the query
+/// reaches, the rank of the best of them, and the label that names the best
+/// one in the result. The ranks are 0 for the title or slug, 1 for a
+/// confirmed meaning, 2 for a confirmed synonym and 3 for one of the person's
+/// terms. `None` when no field matches.
+///
+/// `notes` holds only confirmed entries (`AI-16`), so a draft
+/// never makes a table match. The caller has already checked that the table
+/// is in reach, so the fields read here are the ones the person may see.
+fn best_match(
+    notes: &Notes,
+    table: &str,
+    title: &str,
+    slug: &str,
+    query: &HashSet<String>,
+    terms: &[(&str, HashSet<String>)],
+) -> Option<(usize, u8, String)> {
+    let mut fields: Vec<(u8, String, HashSet<String>)> = vec![
+        (0, "title".to_owned(), search_words(title)),
+        (0, "slug".to_owned(), search_words(slug)),
+    ];
+    if !table.is_empty() {
+        for (label, text) in notes.confirmed_search_fields(&format!("serving.{table}")) {
+            let rank = if label.starts_with("synonym") { 2 } else { 1 };
+            fields.push((rank, label, search_words(&text)));
+        }
+    }
+    let mut matches: Vec<(u8, String)> = fields
+        .iter()
+        .filter(|(_, _, words)| !words.is_disjoint(query))
+        .map(|(rank, label, _)| (*rank, label.clone()))
+        .collect();
+    for (term, meaning) in terms {
+        if fields
+            .iter()
+            .any(|(_, _, words)| !words.is_disjoint(meaning))
+        {
+            matches.push((3, format!("your term `{term}`")));
+        }
+    }
+    matches.sort();
+    let (rank, label) = matches.first()?.clone();
+    Some((matches.len(), rank, label))
 }
 
 pub(super) async fn describe_dataset(

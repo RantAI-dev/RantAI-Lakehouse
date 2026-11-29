@@ -333,3 +333,36 @@ async fn the_list_is_newest_first_and_holds_only_the_callers() {
         "the list holds only the caller's conversations: {ids:?}"
     );
 }
+
+/// SEC-20 follow-up (console internal tables, finding 2026-11-28): the
+/// classifier now refuses `console.chat_session` for user SQL. The server's
+/// OWN conversation store reads that same table directly through `ClickHouse`
+/// (`ai::sessions`), never through the classifier, so its list and get still
+/// return the owner's data. This test pins that decision.
+#[tokio::test]
+async fn the_servers_chat_session_list_and_get_still_read_the_console_table() {
+    let (app, owner, _other, _owner_id, _other_id) = app_with_two_users().await;
+    let text = "Percakapan yang masih bisa dibaca";
+    let id = save(&app.router, &owner, text).await;
+
+    let (status, listed) = send(&app.router, "GET", SESSIONS, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "list answered {listed}");
+    let listed_ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .expect("sessions is a list")
+        .iter()
+        .map(|s| s["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(listed_ids, [id.as_str()], "{listed}");
+
+    let (status, opened) = send(
+        &app.router,
+        "GET",
+        &format!("{SESSIONS}?id={id}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "get answered {opened}");
+    assert_eq!(opened["session"]["messages"][0]["content"], json!(text));
+}
