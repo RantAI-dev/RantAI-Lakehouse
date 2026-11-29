@@ -30,6 +30,7 @@ import {
   canAddInput,
   canAddStep,
   canPublish,
+  blockingRulesFor,
   columnsRead,
   definitionBody,
   definitionChanged,
@@ -40,6 +41,7 @@ import {
   errorItemId,
   errorTarget,
   hasProblems,
+  initialColumnChange,
   saveBlockers,
   moveStep,
   noStepLine,
@@ -63,6 +65,7 @@ import {
   updateInput,
   updatePublished,
   updateStep,
+  writtenTables,
   type Column,
   type EditorSelection,
   type EditorState,
@@ -70,7 +73,7 @@ import {
   type SaveBlocker,
 } from "@/lib/pipeline-editor"
 import { cn } from "@/lib/utils"
-import { assetService, connectorService, lakehouseService, pipelineService } from "@/services"
+import { assetService, connectorService, governanceService, lakehouseService, pipelineService } from "@/services"
 import type {
   Pipeline,
   PipelineDetail,
@@ -90,6 +93,7 @@ import {
   PANE_REFUSAL_ID,
   PaneProblem,
   PublishSection,
+  type BlockingRules,
   SqlStepPane,
   TransformStepPane,
   UnknownStepPane,
@@ -186,6 +190,11 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     def?.partitionGranularity === "month" ? "month" : "day"
   )
   const [lookbackHours, setLookbackHours] = React.useState(String(def?.lookbackHours ?? 0))
+  // BLD-17 P9, P10: what a run does when the columns change.
+  const [columnChange, setColumnChange] = React.useState(() => initialColumnChange(def?.onColumnChange, !existing))
+  // BLD-17 P13: the rules a run will check before publishing, read once;
+  // which of them apply follows the tables as they are edited.
+  const qualityRules = useService((signal) => governanceService.listQuality(signal), [])
 
   const connectors = useService((signal) => connectorService.listConnectors(signal), [])
   // BLD-7 decision 5: the connector's ingest targets, from the read the
@@ -393,6 +402,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                 partitionGranularity,
                 lookbackHours: Number(lookbackHours) || 0,
                 ...body.definition,
+                onColumnChange: body.onColumnChange,
                 fbicEnabled,
                 targetZone: body.targetZone,
                 targetTable: body.targetTable,
@@ -416,6 +426,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                 partitionGranularity,
                 lookbackHours: Number(lookbackHours) || 0,
                 ...body.definition,
+                onColumnChange: body.onColumnChange,
                 fbicEnabled,
                 targetZone: body.targetZone,
                 targetTable: body.targetTable,
@@ -436,6 +447,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
       definition: definitionBody(inputs, editor.steps, editor.published),
       targetZone: targetZone.trim(),
       targetTable: targetTable.trim(),
+      onColumnChange: columnChange,
       schedule: schedule.trim(),
       description: description.trim(),
       dependsOn: dependsOnFor(firstZone),
@@ -738,6 +750,15 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     }
   }
   if (pane === null) {
+    const blocking: BlockingRules =
+      qualityRules.status === "loading"
+        ? { status: "loading" }
+        : qualityRules.status === "error"
+          ? { status: "error", message: qualityRules.error.message }
+          : {
+              status: "ready",
+              rules: blockingRulesFor(qualityRules.data, writtenTables({ targetZone, targetTable }, editor.published)),
+            }
     pane = (
       <OutputPane
         targetZone={targetZone}
@@ -750,6 +771,10 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
         problem={problems.output ? <PaneProblem id="problem-output" message={problems.output.message} tone="hint" /> : null}
         invalid={problems.output ? { field: problems.output.field, describedBy: "problem-output" } : null}
         notPublished={droppedPublished(def?.published, definitionBody(inputs, editor.steps, editor.published).published ?? [])}
+        columnChange={columnChange}
+        blocking={blocking}
+        incremental={kind === "incremental"}
+        onColumnChange={setColumnChange}
         onZone={setTargetZone}
         onTable={setTargetTable}
         onPlainCopy={setPlainCopy}

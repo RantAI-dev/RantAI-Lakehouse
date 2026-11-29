@@ -29,6 +29,7 @@ import {
   type ProblemField,
   type StepRead,
 } from "@/lib/pipeline-editor"
+import type { QualityRule } from "@/services/contracts/governance"
 import type {
   PipelineJoinColumn,
   PipelineJoinPair,
@@ -1620,6 +1621,34 @@ export function UnknownStepPane({
 }
 
 /**
+ * BLD-17 P9: what a run does when the columns of a table it writes change,
+ * in the words of the plan's S2-T4.
+ */
+const COLUMN_CHANGE_CHOICES = [
+  {
+    value: "fail",
+    label: "Stop the run",
+    line: "Any added, removed or retyped column stops the run; the table keeps its last version.",
+  },
+  {
+    value: "add",
+    label: "Allow new columns",
+    line: "New columns are added; a removed or retyped column stops the run.",
+  },
+  {
+    value: "replace",
+    label: "Take the new columns",
+    line: "The table takes whatever the last step returns; a dashboard that reads a removed column breaks.",
+  },
+] as const
+
+/** BLD-17 P13: the blocking rules as the page read them, for the Output pane to show. */
+export type BlockingRules =
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; rules: QualityRule[] }
+
+/**
  * The output table. Every run rebuilds it (decision 8: the user does not
  * choose how it is refreshed), and with no step it is a copy of the one
  * input, which is chosen here on purpose (BLD-10 D2) rather than falling out
@@ -1636,6 +1665,10 @@ export function OutputPane({
   problem,
   invalid,
   notPublished,
+  columnChange,
+  blocking,
+  incremental,
+  onColumnChange,
   onZone,
   onTable,
   onPlainCopy,
@@ -1656,6 +1689,13 @@ export function OutputPane({
   invalid?: Invalid
   /** BLD-17 P7: the stored published tables this save stops refreshing (`droppedPublished`). */
   notPublished?: readonly string[]
+  /** BLD-17 P9, P10: the stored choice, or `add` for a new pipeline (`initialColumnChange`). */
+  columnChange: string
+  /** BLD-17 P11, P13: the rules a run checks before publishing (`blockingRulesFor`). */
+  blocking: BlockingRules
+  /** BLD-12: the output is written incrementally, so a rule sees only the staged rows (P16). */
+  incremental: boolean
+  onColumnChange: (choice: string) => void
   onZone: (zone: string) => void
   onTable: (table: string) => void
   onPlainCopy: (on: boolean) => void
@@ -1707,6 +1747,61 @@ export function OutputPane({
           aria-describedby={tie(invalid, "plain-copy")["aria-describedby"]}
         />
       </div>
+      <fieldset className="flex flex-col gap-2">
+        <legend className="text-sm font-medium">When the columns change</legend>
+        <p className="text-xs text-muted-foreground">
+          For the output and every published table. A table&apos;s first run never stops.
+        </p>
+        {COLUMN_CHANGE_CHOICES.map((choice) => (
+          <div key={choice.value}>
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="radio"
+                name="pipeline-column-change"
+                value={choice.value}
+                checked={columnChange === choice.value}
+                onChange={() => onColumnChange(choice.value)}
+              />
+              {choice.label}
+            </label>
+            <p className="ml-6 text-xs text-muted-foreground">{choice.line}</p>
+          </div>
+        ))}
+      </fieldset>
+      <section aria-label="Checked before publishing" className="flex flex-col gap-2">
+        <p className="text-sm font-medium">Checked before publishing</p>
+        {blocking.status === "loading" ? (
+          <p className="text-xs text-muted-foreground">Reading the quality rules…</p>
+        ) : blocking.status === "error" ? (
+          <p className="text-xs text-muted-foreground">The quality rules could not be read: {blocking.message}</p>
+        ) : blocking.rules.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            No rule stops this pipeline from publishing.{" "}
+            <Link href="/governance/data-quality/rules/new" className="text-primary underline-offset-2 hover:underline">
+              Add a quality rule
+            </Link>
+          </p>
+        ) : (
+          <ul aria-label="Rules checked before publishing" className="flex flex-col gap-1">
+            {blocking.rules.map((rule) => (
+              <li key={rule.id} className="flex flex-wrap items-baseline gap-x-2 text-sm">
+                <span className="font-medium">{rule.name}</span>
+                <span className="font-mono text-xs text-muted-foreground">{rule.asset}</span>
+                <span className="font-mono text-xs">{rule.threshold}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="text-xs text-muted-foreground">
+          A failed rule stops the run, and every table it writes keeps its last version.
+        </p>
+        {incremental ? (
+          <p className="text-xs text-muted-foreground">
+            An incremental run checks only the rows it adds or replaces, so a rule on the whole table&apos;s row
+            count holds only on a full rebuild.
+          </p>
+        ) : null}
+      </section>
       {notPublished && notPublished.length > 0 ? (
         // P7: a step turned off or removed leaves its table where it is; the
         // pane says so once for all of them, since a removed step has no pane.

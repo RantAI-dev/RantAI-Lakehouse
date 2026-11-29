@@ -13,6 +13,7 @@ import {
   addStep,
   canAddInput,
   canAddStep,
+  blockingRulesFor,
   canPublish,
   columnsRead,
   definitionBody,
@@ -25,6 +26,7 @@ import {
   errorTarget,
   formColumns,
   hasProblems,
+  initialColumnChange,
   isUsableName,
   MAX_NAME_CHARS,
   joinOutputColumns,
@@ -56,6 +58,7 @@ import {
   updateInput,
   updatePublished,
   updateStep,
+  writtenTables,
   type EditorState,
   type OutputSettings,
 } from "./pipeline-editor"
@@ -962,5 +965,52 @@ describe("published steps (BLD-17)", () => {
   it("a change to the published steps alone does not move the reader (D10 compares inputs and steps)", () => {
     const state = publishStep(stored(), "step-3", OUTPUT)
     expect(definitionChanged(state.inputs, state.steps, STORED)).toBe(false)
+  })
+})
+
+// BLD-17 S2-T4 (P10, P11, P13): the choice a page opens on and the rules a
+// run checks before it publishes.
+describe("the column choice and the blocking rules (BLD-17)", () => {
+  const rule = (id: string, asset: string, blocksPublish?: boolean) => ({
+    id,
+    name: id,
+    asset,
+    dimension: "volume",
+    threshold: "rows >= 1",
+    severity: "high" as const,
+    lastStatus: null,
+    lastRunAt: null,
+    blocksPublish,
+  })
+
+  it("a new pipeline opens on add, a stored one on its choice, and on replace when the API sent none", () => {
+    expect(initialColumnChange(undefined, true)).toBe("add")
+    expect(initialColumnChange("fail", false)).toBe("fail")
+    expect(initialColumnChange(undefined, false)).toBe("replace")
+  })
+
+  it("lists the output first, then each published table, leaving out an unfinished one", () => {
+    expect(
+      writtenTables({ targetZone: "silver", targetTable: "orders" }, [
+        { zone: "serving", table: "orders_paid" },
+        { zone: "silver", table: " " },
+      ])
+    ).toEqual(["silver.orders", "serving.orders_paid"])
+  })
+
+  it("keeps only blocking rules of the written tables, matched as the API matches them, output first", () => {
+    const rules = [
+      rule("published", "serving.orders_paid", true),
+      rule("not-blocking", "silver.orders", false),
+      rule("no-field", "silver.orders"),
+      rule("elsewhere", "silver.other", true),
+      rule("output", " Silver.Orders ", true),
+      rule("legacy-gold", "gold.orders_paid", true),
+    ]
+    expect(blockingRulesFor(rules, ["silver.orders", "serving.orders_paid"]).map((r) => r.id)).toEqual([
+      "output",
+      "published",
+      "legacy-gold",
+    ])
   })
 })

@@ -79,6 +79,8 @@ let ordersRawSchema: { name: string; type: string }[] | null = null
  */
 let catalogAssets: { id: string; name: string; namespace: string }[] = []
 let catalogSchemas: Record<string, { name: string; dataType: string }[]> = {}
+/** BLD-17: what `GET /api/governance/quality` lists. */
+let qualityRules: Record<string, unknown>[] = []
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -115,6 +117,7 @@ beforeEach(() => {
   ordersRawSchema = null
   catalogAssets = []
   catalogSchemas = {}
+  qualityRules = []
   ingestTargets = [
     { name: "public.orders", target: "orders" },
     { name: "public.customers", target: "customers" },
@@ -199,6 +202,9 @@ beforeEach(() => {
       const schema = catalogSchemas[id]
       if (!schema) return jsonResponse({ error: "asset not found" }, 404)
       return jsonResponse({ id, schema })
+    }
+    if (url === "/api/governance/quality" && method === "GET") {
+      return jsonResponse({ quality: qualityRules })
     }
     if (url.startsWith("/api/pipelines/preview")) {
       return jsonResponse(previewAnswer.body, previewAnswer.status)
@@ -1726,5 +1732,98 @@ describe("publishing a step as a table (BLD-17)", () => {
     fireEvent.change(await screen.findByLabelText("Name in this pipeline"), { target: { value: "deduped" } })
     const body = await saveAndRead("PUT")
     expect(body.published).toEqual([{ step: "deduped", zone: "silver", table: "orders_paid" }])
+  })
+})
+
+// BLD-17 S2-T4 (P9, P10, P11, P13, P16): the Output pane says what a run
+// does when the columns change, and which rules it checks before publishing.
+describe("the column choice and the rules checked before publishing (BLD-17)", () => {
+  const rule = (over: Record<string, unknown>) => ({
+    id: "r1",
+    name: "has rows",
+    asset: "silver.orders_clean",
+    dimension: "volume",
+    threshold: "rows >= 1",
+    severity: "high",
+    lastStatus: null,
+    lastRunAt: null,
+    blocksPublish: true,
+    ...over,
+  })
+
+  it("a new pipeline starts on Allow new columns and sends the choice made", async () => {
+    renderEditor()
+    await fillNewPipeline()
+    selectOutput()
+    const allow = screen.getByRole("radio", { name: "Allow new columns" }) as HTMLInputElement
+    expect(allow.checked).toBe(true)
+    let body = await saveAndRead("POST")
+    expect(body.onColumnChange).toBe("add")
+    for (const [label, value] of [
+      ["Stop the run", "fail"],
+      ["Take the new columns", "replace"],
+    ] as const) {
+      sent.length = 0
+      fireEvent.click(screen.getByRole("radio", { name: label }))
+      body = await saveAndRead("POST")
+      expect(body.onColumnChange).toBe(value)
+    }
+  })
+
+  it("an existing pipeline shows its stored choice, and replace when the API reports none (P10)", async () => {
+    renderEditor(existing({ definition: { ...existing().definition!, onColumnChange: "fail" } }))
+    selectOutput()
+    expect((screen.getByRole("radio", { name: "Stop the run" }) as HTMLInputElement).checked).toBe(true)
+    cleanup()
+    renderEditor(existing())
+    selectOutput()
+    expect((screen.getByRole("radio", { name: "Take the new columns" }) as HTMLInputElement).checked).toBe(true)
+    const body = await saveAndRead("PUT")
+    expect(body.onColumnChange).toBe("replace")
+  })
+
+  it("lists only the blocking rules of the tables this pipeline writes", async () => {
+    qualityRules = [
+      rule({ id: "r1", name: "has rows" }),
+      rule({ id: "r2", name: "not blocking", blocksPublish: false }),
+      rule({ id: "r3", name: "other table", asset: "silver.elsewhere" }),
+      rule({ id: "r4", name: "published one", asset: "silver.orders_paid", threshold: "rows >= 10" }),
+    ]
+    const base = existing()
+    renderEditor({
+      ...base,
+      definition: {
+        ...base.definition!,
+        steps: [
+          { name: "transformed", kind: "transform", reads: "orders_raw", transforms: ["dedupe(id)"] },
+          { name: "final", kind: "sql", sql: "SELECT * FROM transformed" },
+        ],
+        published: [{ step: "transformed", zone: "silver", table: "orders_paid" }],
+      },
+    })
+    selectOutput()
+    const list = await screen.findByRole("list", { name: "Rules checked before publishing" })
+    const items = within(list).getAllByRole("listitem").map((item) => item.textContent)
+    expect(items).toEqual(["has rowssilver.orders_cleanrows >= 1", "published onesilver.orders_paidrows >= 10"])
+  })
+
+  it("says no rule stops the pipeline and links to a new rule when none applies", async () => {
+    qualityRules = [rule({ blocksPublish: false })]
+    renderEditor(existing())
+    selectOutput()
+    expect(await screen.findByText(/No rule stops this pipeline from publishing\./)).toBeTruthy()
+    expect(screen.getByRole("link", { name: "Add a quality rule" }).getAttribute("href")).toBe(
+      "/governance/data-quality/rules/new"
+    )
+  })
+
+  it("says an incremental run checks only the rows it adds or replaces", async () => {
+    renderEditor(existing({ kind: "incremental" }))
+    selectOutput()
+    expect(screen.getByText(/An incremental run checks only the rows it adds or replaces/)).toBeTruthy()
+    cleanup()
+    renderEditor(existing())
+    selectOutput()
+    expect(screen.queryByText(/An incremental run checks only the rows it adds or replaces/)).toBeNull()
   })
 })

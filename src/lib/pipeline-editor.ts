@@ -29,6 +29,7 @@
 import type { ColumnState, CompletionTable } from "./sql-completion"
 import { tokenizeSql } from "./sql-text"
 import type { DataLayer } from "./status"
+import type { QualityRule } from "@/services/contracts/governance"
 import type {
   AuthoredDefinition,
   PipelineAggregateStep,
@@ -670,6 +671,51 @@ export function droppedPublished(stored: readonly PublishedStep[] | undefined, n
   return (stored ?? [])
     .filter((entry) => !kept.has(tableKey(entry.zone, entry.table)))
     .map((entry) => `${entry.zone}.${entry.table}`)
+}
+
+/**
+ * BLD-17 P10: the column choice the page opens on. A new pipeline starts on
+ * `add`; a stored one on what the API reports, and `replace` when the API
+ * reports none (a pipeline stored before migration `0163` runs as it always
+ * did, `BLD-1-AC9`), never a guessed one.
+ */
+export function initialColumnChange(stored: string | undefined, isNew: boolean): string {
+  if (stored !== undefined) return stored
+  return isNew ? "add" : "replace"
+}
+
+/**
+ * The `zone.table` of every table a run writes, output first, then each
+ * published step in list order, as the API derives them (D5).
+ */
+export function writtenTables(
+  output: Pick<OutputSettings, "targetZone" | "targetTable">,
+  published: readonly Pick<EditorPublished, "zone" | "table">[]
+): string[] {
+  return [output, ...published.map((entry) => ({ targetZone: entry.zone, targetTable: entry.table }))]
+    .filter((table) => table.targetZone.trim() !== "" && table.targetTable.trim() !== "")
+    .map((table) => `${table.targetZone.trim()}.${table.targetTable.trim()}`)
+}
+
+/**
+ * A rule's asset or a written table as the publish check matches them:
+ * trimmed, lower-cased, Gold as `serving` (`zone_key`, P11, S1-T6).
+ */
+function ruleKey(asset: string): string {
+  const key = asset.trim().toLowerCase()
+  return key.startsWith("gold.") ? `serving.${key.slice("gold.".length)}` : key
+}
+
+/**
+ * P11, P13: the quality rules a run checks before it publishes — those
+ * marked `blocksPublish` whose table is one this pipeline writes — in the
+ * order of the tables, then of the list.
+ */
+export function blockingRulesFor(rules: readonly QualityRule[], tables: readonly string[]): QualityRule[] {
+  const keys = tables.map(ruleKey)
+  return rules
+    .filter((rule) => rule.blocksPublish === true && keys.includes(ruleKey(rule.asset)))
+    .sort((a, b) => keys.indexOf(ruleKey(a.asset)) - keys.indexOf(ruleKey(b.asset)))
 }
 
 // ── the connector (BLD-7 decision 5, D12) ────────────────────────────────
