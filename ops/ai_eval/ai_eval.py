@@ -960,6 +960,11 @@ def run_cleanup(cfg: Config, session: requests.Session, created: list[dict[str, 
             if obj["kind"] in PATH_ID_KINDS
             else f"{cfg.api_url}{route}?id={obj['id']}"
         )
+        # AI-16: without `force=true` the connector delete dials the source to
+        # deprovision it, so an unreachable source answers 409 and the
+        # connector stays behind, which breaks the next run's setup.
+        if obj["kind"] == "connector":
+            url += "?force=true"
         try:
             resp = session.delete(url, timeout=60)
         except requests.RequestException as err:

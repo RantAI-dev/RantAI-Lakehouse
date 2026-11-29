@@ -75,6 +75,7 @@ mod ai_sessions;
 mod ai_sql_help;
 mod ai_terms;
 mod ai_tool;
+mod ai_undo_last_change;
 mod ai_written_tools;
 mod alert_targets_hidden;
 mod alert_test_route;

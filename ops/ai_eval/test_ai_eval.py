@@ -580,11 +580,14 @@ class CleanupPlanTests(unittest.TestCase):
         session.calls.clear()
         created.append({"kind": "chart", "id": "c1"})
         self.assertEqual(m.run_cleanup(cfg, session, created), [])
+        # Without `force=true` the delete dials the source to deprovision it,
+        # and a source that does not resolve answers 409, so the cleanup
+        # must send the force flag.
         self.assertEqual(
             [url for _, url, _ in session.calls],
             [
                 "http://api.test/api/dashboard/specs?id=c1",
-                "http://api.test/api/connectors/cn-1",
+                "http://api.test/api/connectors/cn-1?force=true",
             ],
         )
 

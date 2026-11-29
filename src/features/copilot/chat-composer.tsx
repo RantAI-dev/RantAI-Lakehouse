@@ -160,7 +160,12 @@ export function ToolsMenu({
  * The Ask/Build switch. Shared by the composer and Home's prompt so both
  * drive the same `useCopilot` mode.
  */
-export function ModeToggle({ mode, setMode }: { mode: Mode; setMode: (m: Mode) => void }) {
+export function ModeToggle({ mode, setMode, chooseMode }: {
+  mode: Mode;
+  setMode: (m: Mode) => void;
+  /** The person's own pick, saved for the next start (AI-21 follow-up). Without it the pick is not saved. */
+  chooseMode?: (m: Mode) => void;
+}) {
   // Micro-interaction audit 2026-11-14 (emil): the raised fill is one pill that slides between Ask and
   // Build, so the switch reads as a switch; each side gives a little under the press.
   const { listRef, indicatorRef } = useSlidingIndicator<HTMLDivElement>(mode, { box: true });
@@ -174,7 +179,7 @@ export function ModeToggle({ mode, setMode }: { mode: Mode; setMode: (m: Mode) =
           type="button"
           aria-pressed={mode === m}
           title={m === "ask" ? "Ask: answers questions, changes nothing" : "Build: can create and change things, asking you first"}
-          onClick={() => setMode(m)}
+          onClick={() => (chooseMode ?? setMode)(m)}
           data-indicator-item
           data-indicator-active={mode === m || undefined}
           className={cn(
@@ -203,12 +208,14 @@ export type ChatComposerHandle = {
  * dock and /copilot.
  */
 export function ChatComposer({
-  ref, mode, setMode, onSend, onStop, busy, placeholder, autoFocus, rows = 2,
+  ref, mode, setMode, chooseMode, onSend, onStop, busy, placeholder, autoFocus, rows = 2,
   enabledCaps, toggleCap, onFocus, glass, compact, solid, examples, footer, value, onValueChange,
 }: {
   ref?: React.Ref<ChatComposerHandle>;
   mode: Mode;
   setMode: (m: Mode) => void;
+  /** The toggle's pick, saved for the next start (AI-21 follow-up). */
+  chooseMode?: (m: Mode) => void;
   onSend: (text: string, mentions?: TableMention[]) => void;
   /** Stop the answer in flight; the send button becomes Stop while busy. */
   onStop?: () => void;
@@ -421,7 +428,7 @@ export function ChatComposer({
         />
       ) : null}
       <div className="flex items-center gap-1.5 px-1 pb-0.5">
-        <ModeToggle mode={mode} setMode={setMode} />
+        <ModeToggle mode={mode} setMode={setMode} chooseMode={chooseMode} />
 
         {enabledCaps && toggleCap ? (
           <ToolsMenu mode={mode} enabledCaps={enabledCaps} toggleCap={toggleCap} />
