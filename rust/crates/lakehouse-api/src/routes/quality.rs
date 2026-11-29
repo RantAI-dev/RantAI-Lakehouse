@@ -1459,6 +1459,10 @@ pub async fn update_rule(
             .dimension
             .map(|d| d.trim().to_owned())
             .filter(|d| !d.is_empty()),
+        // BLD-17 S1-T1: compiles against the new store field; the body's
+        // `blocksPublish` is wired in S1-T6. `None` is today's behaviour —
+        // an edit leaves the stored switch alone.
+        blocks_publish: None,
     };
     if input.asset.is_empty() || input.threshold.is_empty() || input.severity.is_empty() {
         return Err(ApiError::BadRequest(

@@ -3403,6 +3403,11 @@ pub async fn create(
         transforms: form.legacy_transforms.unwrap_or_default(),
         inputs: form.inputs,
         steps: form.steps,
+        // BLD-17 S1-T1: compiles against the new store fields. S1-T3 wires
+        // the body's `published`/`onColumnChange` (and the `add` default);
+        // until then a create behaves as today — publishes nothing, replaces.
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
         fbic_enabled: body.fbic_enabled,
         target_zone: body.target_zone,
         target_table: body.target_table,
@@ -3661,6 +3666,11 @@ pub async fn generate(
         lookback_hours: materialization.lookback_hours,
         inputs: form.inputs,
         steps: form.steps,
+        // BLD-17 S1-T1: compiles against the new store fields; a generated
+        // draft publishes nothing and replaces, as it does today. S1-T3
+        // names the function that carries a draft's values through.
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
         name,
         kind,
         // BLD-13: the source is the form's first input (the legacy shape

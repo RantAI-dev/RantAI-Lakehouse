@@ -1352,6 +1352,11 @@ fn update_input_from_body(
         transforms: form.legacy_transforms.clone().unwrap_or_default(),
         inputs: form.inputs.clone(),
         steps: form.steps.clone(),
+        // BLD-17 S1-T1: compiles against the new store fields. S1-T3 wires
+        // the body's `published`/`onColumnChange`; `None` here is today's
+        // behaviour — an edit keeps what the row stores.
+        published: None,
+        on_column_change: None,
         fbic_enabled: body.fbic_enabled,
         target_zone: body.target_zone.clone(),
         target_table: body.target_table.clone(),
@@ -2907,6 +2912,11 @@ pub async fn restore_version(
         transforms: snapshot.transforms,
         inputs: restored_inputs,
         steps: restored_steps,
+        // BLD-17 S1-T1: compiles against the new fields; S1-T3 makes a
+        // restore replay the snapshot's `published` and `onColumnChange`.
+        // Today's behaviour leaves both columns as they are.
+        published: None,
+        on_column_change: None,
         fbic_enabled: snapshot.fbic_enabled,
         target_zone: snapshot.target_zone,
         target_table: snapshot.target_table,

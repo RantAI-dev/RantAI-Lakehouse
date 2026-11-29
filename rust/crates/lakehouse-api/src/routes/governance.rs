@@ -2307,6 +2307,10 @@ pub async fn create_quality_rule(
         dimension: body.dimension,
         threshold: body.threshold,
         severity: body.severity,
+        // BLD-17 S1-T1: the field exists so the store can carry it; the
+        // route's `blocksPublish` body field lands in S1-T6, so until then a
+        // created rule keeps today's value (never blocking).
+        blocks_publish: false,
     };
     let created = governance::create_quality_rule(pool(&state)?, &input).await?;
     Ok((StatusCode::CREATED, ApiJson(created)))

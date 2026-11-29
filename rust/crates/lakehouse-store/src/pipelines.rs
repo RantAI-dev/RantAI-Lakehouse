@@ -100,6 +100,16 @@ pub struct Pipeline {
     /// with their names, and this column is the readers' internal answer.
     #[serde(skip)]
     pub input_tables: Vec<String>,
+    /// BLD-17 P8 / D1: every `"<zone>.<table>"` location this pipeline writes
+    /// besides its target — one per published step (migration `0163`), derived
+    /// by [`definition_columns`]. This is what the readers that ask "which
+    /// pipeline writes this table" match, the way [`Self::input_tables`]
+    /// answers the reads; the plan's P8 makes a published table an output
+    /// everywhere the product asks that question.
+    ///
+    /// On the wire as `publishedTables`, always present (an empty list when no
+    /// step is published) so a client reads one shape on every row.
+    pub published_tables: Vec<String>,
     /// Target location.
     pub target: String,
     /// Ingress connector id, if any.
@@ -279,6 +289,91 @@ impl PipelineInput {
     pub fn location(&self) -> String {
         format!("{}.{}", self.zone, self.table)
     }
+}
+
+/// BLD-17 D1/D2: one step of this pipeline that is also written as a table of
+/// its own — `{step, zone, table}` on the wire, stored as the `published`
+/// JSONB column (migration `0163`).
+///
+/// Every field is a plain string with `#[serde(default)]`, the same posture
+/// [`PipelineStep`]'s fields take: the store holds what the route sent, and
+/// the **compiler** (`lakehouse-api`'s `pipeline_compile::check_published`)
+/// names the field at fault (`published[i].step`, `published[i].table`), so a
+/// missing one is a 400 with a path, never serde's "body JSON is invalid".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedStep {
+    /// The name of the step this table is the result of (P1: any step except
+    /// the last — the last one is the output table already).
+    #[serde(default)]
+    pub step: String,
+    /// Zone the table lives in (`silver`, or `gold` stored as `serving` —
+    /// `BLD-19`). Checked by the route with `validate_target_zone`.
+    #[serde(default)]
+    pub zone: String,
+    /// Table inside the zone. Checked by the compiler with the output's own
+    /// name rule (`BLD-21`'s `validate_target_table`).
+    #[serde(default)]
+    pub table: String,
+}
+
+impl PublishedStep {
+    /// The `"<zone>.<table>"` location, the form `published_tables` entries
+    /// take — the same shape as [`PipelineInput::location`].
+    #[must_use]
+    pub fn location(&self) -> String {
+        format!("{}.{}", self.zone, self.table)
+    }
+}
+
+/// BLD-17 P9: what a run does when a table's columns differ from the ones the
+/// live table has. Stored per pipeline as `on_column_change` (migration
+/// `0163`) and applied to every table the pipeline writes.
+///
+/// The wire spelling is the stored spelling (`fail`, `add`, `replace`); the
+/// route parses it with [`Self::parse`] and refuses anything else with the
+/// plan's D6 sentence, so this enum is the one place the vocabulary lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnColumnChange {
+    /// Any added, removed or retyped column stops the run.
+    Fail,
+    /// Added columns are fine; a removed or retyped one stops the run.
+    Add,
+    /// The table takes whatever the last step returns — the behaviour before
+    /// `BLD-17`, and the stored default for every older row (P10).
+    Replace,
+}
+
+impl OnColumnChange {
+    /// The stored/wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fail => "fail",
+            Self::Add => "add",
+            Self::Replace => "replace",
+        }
+    }
+
+    /// Parse a stored/wire spelling; `None` for anything else, which the
+    /// route turns into its 400.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fail" => Some(Self::Fail),
+            "add" => Some(Self::Add),
+            "replace" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
+
+/// BLD-17 P10: the stored `on_column_change` of a row (or a version snapshot)
+/// written before migration `0163` — the full-rebuild behaviour it had.
+#[must_use]
+fn default_on_column_change() -> String {
+    OnColumnChange::Replace.as_str().to_owned()
 }
 
 /// BLD-1 part 1 / D1: one named step. A step is a table, and a later step
@@ -509,18 +604,28 @@ pub struct DefinitionColumns {
     /// `pipeline_definition.input_tables`: every input's location, in order
     /// (D11, the target-lag readers).
     pub input_tables: Vec<String>,
+    /// BLD-17 D1: `pipeline_definition.published_tables`: every published
+    /// step's location, in the order the steps are published (P8's readers).
+    pub published_tables: Vec<String>,
 }
 
 /// BLD-1 part 1 / D3 + D13: the ONE place `source`, `transforms` and
-/// `input_tables` are derived from a definition.
+/// `input_tables` are derived from a definition — and, since `BLD-17` D1,
+/// `published_tables` from the published list.
 ///
 /// Every write path calls this, so the legacy columns cannot describe a
-/// different pipeline than `inputs`/`steps` do. `transforms` is deliberately
-/// narrow (one input, at most one `transform` step): it is the field the
-/// pre-BLD-1 console and orchestrator read, and a wrong non-empty value there
-/// would make them run part of a multi-step pipeline as if it were the whole.
+/// different pipeline than `inputs`/`steps` do, and `published_tables` cannot
+/// describe a different set of tables than `published` does. `transforms` is
+/// deliberately narrow (one input, at most one `transform` step): it is the
+/// field the pre-BLD-1 console and orchestrator read, and a wrong non-empty
+/// value there would make them run part of a multi-step pipeline as if it were
+/// the whole.
 #[must_use]
-pub fn definition_columns(inputs: &[PipelineInput], steps: &[PipelineStep]) -> DefinitionColumns {
+pub fn definition_columns(
+    inputs: &[PipelineInput],
+    steps: &[PipelineStep],
+    published: &[PublishedStep],
+) -> DefinitionColumns {
     let source = inputs
         .first()
         .map(PipelineInput::location)
@@ -534,6 +639,7 @@ pub fn definition_columns(inputs: &[PipelineInput], steps: &[PipelineStep]) -> D
         source,
         transforms,
         input_tables: inputs.iter().map(PipelineInput::location).collect(),
+        published_tables: published.iter().map(PublishedStep::location).collect(),
     }
 }
 
@@ -627,6 +733,13 @@ pub struct AuthoredDefinition {
     /// BLD-1 part 1 / D1: the named steps, in the order they run; the last
     /// one is the output.
     pub steps: Vec<PipelineStep>,
+    /// BLD-17 D2: the steps this pipeline also writes as tables of their own
+    /// (migration `0163`), in the order the route stored them.
+    pub published: Vec<PublishedStep>,
+    /// BLD-17 P9/D2: `"fail"`, `"add"` or `"replace"` — what a run does when
+    /// a table's columns change. Read verbatim from the column, whose CHECK
+    /// keeps it one of the three.
+    pub on_column_change: String,
     /// Source zone (e.g. `"bronze"`). The first input's, kept for every
     /// caller that predates `inputs` (D3).
     pub source_zone: String,
@@ -705,6 +818,10 @@ struct PipelineRow {
     /// BLD-1 part 1 / D11: every input's location, read for the target-lag
     /// readers.
     input_tables: Vec<String>,
+    /// BLD-17 P8: every published step's location (migration `0163`), read
+    /// for the same readers so a pipeline reading a published table is
+    /// downstream of the pipeline that writes it.
+    published_tables: Vec<String>,
     /// BLD-1 / D1: `pipeline_definition.run_as` (migration `0076`), read
     /// here so the `runnable`/`compile` paths can decide whether this
     /// pipeline has an author at all without a separate read.
@@ -730,6 +847,11 @@ struct DefinitionRow {
     /// row that predates the columns and was not backfilled for some reason.
     inputs: serde_json::Value,
     steps: serde_json::Value,
+    /// BLD-17 D1/D2: the published list and the column-change choice
+    /// (migration `0163`), read so the definition the console, the compiler
+    /// and the orchestrator share one stored answer.
+    published: serde_json::Value,
+    on_column_change: String,
     fbic_enabled: bool,
     connector_id: Option<String>,
     max_retries: i16,
@@ -749,6 +871,7 @@ impl From<PipelineRow> for Pipeline {
             owner: row.owner,
             source: row.source,
             input_tables: row.input_tables,
+            published_tables: row.published_tables,
             target: row.target,
             connector_id: row.connector_id,
             source_asset_id: row.source_asset_id,
@@ -789,19 +912,21 @@ const PIPELINE_COLUMNS: &str = "id, name, kind, status, owner, source, target, c
      source_asset_id, target_asset_id, schedule, last_run_at, next_run_at, \
 freshness_lag_seconds, max_retries, description, depends_on, tenant_id, \
      target_lag_seconds, target_lag_downstream, input_tables, run_as, \
-     incremental_column, incremental_strategy, partition_granularity, lookback_hours";
+     incremental_column, incremental_strategy, partition_granularity, lookback_hours, \
+     published_tables";
 
 /// `RETURNING` clause for the transactional `create_pipeline` /
 /// `update_pipeline` / `delete_pipeline`-read paths. Wider than
 /// [`PIPELINE_COLUMNS`] so the snapshot (`incremental_column` /
-/// `transforms` / `fbic_enabled`) can be built from the same row that
-/// the `Pipeline` result is built from, keeping the two shapes from
-/// drifting.
+/// `transforms` / `fbic_enabled` / `published` / `on_column_change`) can be
+/// built from the same row that the `Pipeline` result is built from, keeping
+/// the two shapes from drifting.
 const FULL_PIPELINE_COLUMNS: &str = "id, name, kind, status, owner, source, target, connector_id, \
      source_asset_id, target_asset_id, schedule, last_run_at, next_run_at, \
 freshness_lag_seconds, max_retries, description, depends_on, incremental_column, \
      transforms, inputs, steps, fbic_enabled, tenant_id, target_lag_seconds, \
-     target_lag_downstream, input_tables, run_as, \
+     target_lag_downstream, input_tables, published_tables, published, \
+     on_column_change, run_as, \
      incremental_strategy, partition_granularity, lookback_hours";
 
 /// The full editable state of a pipeline at one point in time. Persisted
@@ -831,6 +956,18 @@ pub struct PipelineDefinitionSnapshot {
     /// [`Self::inputs`], and for the same reason.
     #[serde(default)]
     pub steps: Vec<PipelineStep>,
+    /// BLD-17 D1/D3: the published steps this version wrote as tables of
+    /// their own. `#[serde(default)]` so a snapshot written before migration
+    /// `0163` restores to "publishes nothing", which is what that version
+    /// did.
+    #[serde(default)]
+    pub published: Vec<PublishedStep>,
+    /// BLD-17 P9/D3: the column-change choice of this version.
+    /// `#[serde(default = "default_on_column_change")]` — `"replace"`, the
+    /// behaviour before `0163`, never `""`: an old snapshot restores to the
+    /// run-as-before choice (P10).
+    #[serde(default = "default_on_column_change")]
+    pub on_column_change: String,
     /// `pipeline_definition.source` split on the first `.`.
     pub source_zone: String,
     /// `pipeline_definition.source` split on the first `.`.
@@ -1059,6 +1196,17 @@ struct FullPipelineRow {
     target_lag_downstream: bool,
     /// BLD-1 part 1 / D11: every input's location (migration `0140`).
     input_tables: Vec<String>,
+    /// BLD-17 P8: every published step's location (migration `0163`), on the
+    /// `RETURNING` row so the public `Pipeline` and the version snapshot both
+    /// read the set the write just stored.
+    published_tables: Vec<String>,
+    /// BLD-17 D1: the `published` list itself, read here so the version
+    /// snapshot carries it (a restore replays what that version published)
+    /// and so `Pipeline::from` has nothing to guess.
+    published: serde_json::Value,
+    /// BLD-17 P9: the stored `on_column_change`; the snapshot needs it too,
+    /// for the same reason as [`Self::published`].
+    on_column_change: String,
     /// BLD-1 / D1: `pipeline_definition.run_as` (migration `0076`), read
     /// here so the create path can return the author it actually stored
     /// from the same `RETURNING` that built the `Pipeline`, instead of
@@ -1080,6 +1228,7 @@ impl From<FullPipelineRow> for Pipeline {
             owner: row.owner,
             source: row.source,
             input_tables: row.input_tables,
+            published_tables: row.published_tables,
             target: row.target,
             connector_id: row.connector_id,
             source_asset_id: row.source_asset_id,
@@ -1130,10 +1279,17 @@ impl TryFrom<&FullPipelineRow> for PipelineDefinitionSnapshot {
             .map_err(|_| StoreError::CorruptDefinition)?;
         let steps: Vec<PipelineStep> =
             serde_json::from_value(row.steps.clone()).map_err(|_| StoreError::CorruptDefinition)?;
+        // BLD-17 D1: the snapshot carries the published list too, decoded from
+        // the same row that produced everything else — a version a restore
+        // replays publishes exactly what that version published.
+        let published: Vec<PublishedStep> = serde_json::from_value(row.published.clone())
+            .map_err(|_| StoreError::CorruptDefinition)?;
         Ok(Self {
             kind: row.kind.clone(),
             inputs,
             steps,
+            published,
+            on_column_change: row.on_column_change.clone(),
             source_zone,
             source_table,
             incremental_column: row.incremental_column.clone(),
@@ -1305,7 +1461,8 @@ pub async fn get_definition(
 ) -> Result<Option<AuthoredDefinition>, StoreError> {
     let row: Option<DefinitionRow> = sqlx::query_as(
         "SELECT source, target, incremental_column, incremental_strategy, \
-         partition_granularity, lookback_hours, transforms, inputs, steps, fbic_enabled, \
+         partition_granularity, lookback_hours, transforms, inputs, steps, published, \
+         on_column_change, fbic_enabled, \
          connector_id, max_retries FROM pipeline_definition WHERE id = $1",
     )
     .bind(id)
@@ -1328,6 +1485,11 @@ pub async fn get_definition(
             serde_json::from_value(row.inputs).map_err(|_| StoreError::CorruptDefinition)?;
         let steps: Vec<PipelineStep> =
             serde_json::from_value(row.steps).map_err(|_| StoreError::CorruptDefinition)?;
+        // BLD-17 D1: the published list is read the same fail-closed way — a
+        // column this crate wrote and cannot read refuses the definition
+        // rather than silently publishing nothing.
+        let published: Vec<PublishedStep> =
+            serde_json::from_value(row.published).map_err(|_| StoreError::CorruptDefinition)?;
         let (inputs, steps) = if inputs.is_empty() {
             legacy_definition(&source_zone, &source_table, &transforms)
         } else {
@@ -1336,6 +1498,8 @@ pub async fn get_definition(
         Ok(AuthoredDefinition {
             inputs,
             steps,
+            published,
+            on_column_change: row.on_column_change,
             source_zone,
             source_table,
             incremental_column: row.incremental_column,
@@ -1420,8 +1584,29 @@ fn output_table_conflict(key: &str) -> StoreError {
     ))
 }
 
-/// Refuse the save when another live pipeline already claims this output
-/// table. MUST be called inside the caller's transaction, before the
+/// The SQL expression that normalizes a stored `"<zone>.<table>"` location the
+/// way [`normalize_output_table`] does: the zone's `gold` spelling folded to
+/// `serving` (`BLD-19`), both halves trimmed and lowercased, joined by `.`.
+///
+/// `location` is a SQL *expression* naming a column — `"p.target"`, or the
+/// `unnest(...)` alias `"pt"` — never a value, which is what makes the
+/// `format!`s that use it safe: the caller's own values stay bound.
+fn normalized_location_sql(location: &str) -> String {
+    format!(
+        "CASE LOWER(TRIM(split_part({location}, '.', 1))) \
+             WHEN 'gold' THEN 'serving' \
+             ELSE LOWER(TRIM(split_part({location}, '.', 1))) \
+         END || '.' || \
+         LOWER(TRIM(substring({location} FROM position('.' IN {location}) + 1)))"
+    )
+}
+
+/// Refuse the save when another live pipeline already claims one of the tables
+/// this one writes — its output, or any step it publishes (`BLD-17` P3, which
+/// generalises `BLD-20`'s one-pipeline-per-output rule to every table a
+/// pipeline writes).
+///
+/// MUST be called inside the caller's transaction, before the
 /// `INSERT`/`UPDATE`, so the check and the write are one atomic unit.
 ///
 /// Two layers make it race-free without a schema change:
@@ -1431,49 +1616,56 @@ fn output_table_conflict(key: &str) -> StoreError {
 ///    only at the caller's commit/rollback — so a concurrent save waits here
 ///    and then runs its `SELECT` against the first save's committed row (or
 ///    sees none if the first rolled back). Without it, two saves could both
-///    see "free" and both commit, reintroducing the overwrite.
+///    see "free" and both commit, reintroducing the overwrite. The keys are
+///    locked in sorted order (`BLD-17` P3): two saves that claim the same two
+///    tables in opposite orders must not deadlock.
 /// 2. The `SELECT` excludes `exclude_id`, so a pipeline updating itself with
-///    its OWN existing `(target_zone, target_table)` never conflicts with
-///    itself. Create passes `None` (every row is "another"); update and
-///    restore pass `Some(id)`.
+///    its OWN existing tables never conflicts with itself. Create passes
+///    `None` (every row is "another"); update and restore pass `Some(id)`.
 ///
-/// Stored targets are compared through the same normalization as
-/// [`normalize_output_table`]: `split_part(target, '.', 1)` is the zone and
-/// the remainder after the first `.` is the table (matching
-/// [`split_zone_table`]), both `LOWER(TRIM(...))`d. The stored zone is also
-/// canonicalized (`gold` -> `serving`, BLD-19) in SQL so a legacy `gold.foo`
-/// row collides with a new `serving.foo` save — and the incoming zone is
-/// canonicalized before binding. No tenant filter, per the global scope above.
-async fn assert_output_table_unclaimed(
+/// Stored locations are compared through [`normalized_location_sql`], the SQL
+/// twin of [`normalize_output_table`]: the row's `target` and every entry of
+/// its `published_tables` are folded the same way the incoming key was, so a
+/// legacy `gold.foo` row collides with a new `serving.foo` save on either
+/// side. No tenant filter, per the global scope above.
+async fn assert_tables_unclaimed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     exclude_id: Option<&str>,
-    target_zone: &str,
-    target_table: &str,
+    tables: &[(String, String)],
 ) -> Result<(), StoreError> {
-    let key = normalize_output_table(target_zone, target_table);
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(&key)
-        .execute(&mut **tx)
-        .await?;
-    let taken: bool = sqlx::query_scalar(
+    let mut keys: Vec<String> = tables
+        .iter()
+        .map(|(zone, table)| normalize_output_table(zone, table))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for key in &keys {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+    }
+    let sql = format!(
         "SELECT EXISTS ( \
-             SELECT 1 FROM pipeline_definition \
-             WHERE ($1::text IS NULL OR id <> $1) \
-               AND CASE LOWER(TRIM(split_part(target, '.', 1))) \
-                       WHEN 'gold' THEN 'serving' \
-                       ELSE LOWER(TRIM(split_part(target, '.', 1))) \
-                   END = LOWER(TRIM($2)) \
-               AND LOWER(TRIM(substring(target FROM position('.' IN target) + 1))) = \
-                   LOWER(TRIM($3)) \
+             SELECT 1 FROM pipeline_definition p \
+             WHERE ($1::text IS NULL OR p.id <> $1) \
+               AND ( {target} = $2 \
+                     OR EXISTS ( SELECT 1 FROM unnest(p.published_tables) AS pt \
+                                 WHERE {published} = $2 ) ) \
          )",
-    )
-    .bind(exclude_id)
-    .bind(canonical_output_zone(target_zone))
-    .bind(target_table)
-    .fetch_one(&mut **tx)
-    .await?;
-    if taken {
-        return Err(output_table_conflict(&key));
+        target = normalized_location_sql("p.target"),
+        published = normalized_location_sql("pt"),
+    );
+    for key in &keys {
+        // safe: only constant SQL expressions are formatted in; values are bound.
+        let taken: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(exclude_id)
+            .bind(key)
+            .fetch_one(&mut **tx)
+            .await?;
+        if taken {
+            return Err(output_table_conflict(key));
+        }
     }
     Ok(())
 }
@@ -1567,6 +1759,14 @@ pub struct CreatePipelineInput {
     /// BLD-1 part 1 / D1: the definition's steps. Used as given when
     /// [`Self::inputs`] is non-empty.
     pub steps: Vec<PipelineStep>,
+    /// BLD-17 D1/P1: the steps this pipeline also writes as tables of their
+    /// own, as the route checked them (P1, P3, `check_published`). Empty means
+    /// none; `published_tables` is derived from it by [`definition_columns`].
+    pub published: Vec<PublishedStep>,
+    /// BLD-17 P9/P10: `"fail"`, `"add"` or `"replace"`. The route defaults an
+    /// absent `onColumnChange` to `"add"` on create and refuses any other
+    /// spelling; the column CHECK is the database-level backstop.
+    pub on_column_change: String,
     /// Whether file-based incremental capture is enabled (migration 0036).
     pub fbic_enabled: bool,
     /// Target zone.
@@ -1659,7 +1859,7 @@ pub async fn create_pipeline(
     } else {
         (input.inputs.clone(), input.steps.clone())
     };
-    let columns = definition_columns(&definition_inputs, &definition_steps);
+    let columns = definition_columns(&definition_inputs, &definition_steps, &input.published);
     let source = columns.source;
     let target = format!("{}.{}", input.target_zone, input.target_table);
     let owner = input.owner.as_deref().unwrap_or(DEFAULT_OWNER);
@@ -1677,6 +1877,10 @@ pub async fn create_pipeline(
     // the same `definition_*` values the legacy columns came from.
     let inputs_json = serde_json::to_value(&definition_inputs)?;
     let steps_json = serde_json::to_value(&definition_steps)?;
+    // BLD-17 D1: the published list is stored as sent (the route canonicalised
+    // its zones), and `published_tables` is derived from the same list by
+    // `definition_columns`, so the two columns cannot disagree.
+    let published_json = serde_json::to_value(&input.published)?;
     // `max_retries` (migration 0051): a present input is bound as-is; an
     // absent input resolves to the migration's `DEFAULT 2` here so the
     // row carries the same value either way (the column has no other
@@ -1693,17 +1897,25 @@ schedule, description, incremental_column, fbic_enabled, transforms, \
          inputs, steps, input_tables, \
          max_retries, tenant_id, depends_on, connector_id, target_lag_seconds, \
          target_lag_downstream, run_as, \
-         incremental_strategy, partition_granularity, lookback_hours) \
+         incremental_strategy, partition_granularity, lookback_hours, \
+         published, published_tables, on_column_change) \
          VALUES ($1, $2, $3, 'draft', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-         $16, $17, $18, $19, $20, $21, $22, $23, $24) \
+         $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) \
          RETURNING {FULL_PIPELINE_COLUMNS}"
     );
     let mut tx = pool.begin().await?;
-    // BLD-20: claim the output table in this same transaction, before the
-    // INSERT. The advisory lock serializes concurrent claims of this key and
-    // the SELECT refuses a second live writer (409 FieldConflict). `None`
-    // excludes no row: every existing pipeline is "another" at create time.
-    assert_output_table_unclaimed(&mut tx, None, &input.target_zone, &input.target_table).await?;
+    // BLD-20, generalised by BLD-17 P3: claim every table this save writes —
+    // the output, then each published step's — in this same transaction,
+    // before the INSERT. The advisory locks serialize concurrent claims of
+    // these keys and the SELECT refuses a second live writer (409
+    // FieldConflict). `None` excludes no row: every existing pipeline is
+    // "another" at create time.
+    let mut claimed: Vec<(String, String)> =
+        vec![(input.target_zone.clone(), input.target_table.clone())];
+    for published in &input.published {
+        claimed.push((published.zone.clone(), published.table.clone()));
+    }
+    assert_tables_unclaimed(&mut tx, None, &claimed).await?;
     // safe: only the constant `FULL_PIPELINE_COLUMNS` is formatted in; values are bound.
     let row: FullPipelineRow = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
@@ -1733,6 +1945,9 @@ schedule, description, incremental_column, fbic_enabled, transforms, \
         .bind(&input.incremental_strategy)
         .bind(&input.partition_granularity)
         .bind(input.lookback_hours)
+        .bind(&published_json)
+        .bind(&columns.published_tables)
+        .bind(&input.on_column_change)
         .fetch_one(&mut *tx)
         .await?;
     let snapshot = PipelineDefinitionSnapshot::try_from(&row)?;
@@ -1795,6 +2010,15 @@ pub struct UpdatePipelineInput {
     pub inputs: Vec<PipelineInput>,
     /// BLD-1 part 1 / D1: the definition's steps.
     pub steps: Vec<PipelineStep>,
+    /// BLD-17 D3/P3: the published list this edit writes, or `None` to keep
+    /// the stored one (`COALESCE($n, published)`) — a console that does not
+    /// know `published` yet must not silently unpublish a step. The route
+    /// still checks the stored list against the new steps (a renamed or
+    /// removed step is refused, not left dangling).
+    pub published: Option<Vec<PublishedStep>>,
+    /// BLD-17 P9/D3: `"fail"`, `"add"` or `"replace"`, or `None` to keep the
+    /// stored choice — the same "absent keeps" rule as [`Self::published`].
+    pub on_column_change: Option<String>,
     /// Whether file-based incremental capture is enabled.
     pub fbic_enabled: bool,
     /// Target zone.
@@ -1948,6 +2172,43 @@ pub async fn restore_pipeline(
     update_pipeline_with_event(pool, id, input, changed_by, "restored").await
 }
 
+/// BLD-17 P3: every table an update (or restore) writes, as `(zone, table)`
+/// pairs — the output first, then each published entry. When the body does
+/// not send `published`, the STORED `published_tables` are claimed too: they
+/// are still tables this pipeline writes, and a save that leaves them alone
+/// must not take over a table another pipeline has claimed since.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] when the stored locations cannot be read.
+async fn claimed_tables_for_update(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: &str,
+    input: &UpdatePipelineInput,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut claimed: Vec<(String, String)> =
+        vec![(input.target_zone.clone(), input.target_table.clone())];
+    if let Some(published) = &input.published {
+        claimed.extend(
+            published
+                .iter()
+                .map(|entry| (entry.zone.clone(), entry.table.clone())),
+        );
+    } else {
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT published_tables FROM pipeline_definition WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .unwrap_or_default();
+        claimed.extend(stored.iter().map(|location| {
+            let (zone, table) = split_zone_table(location);
+            (zone, table)
+        }));
+    }
+    Ok(claimed)
+}
+
 /// Shared implementation behind [`update_pipeline`] (event `"updated"`)
 /// and [`restore_pipeline`] (event `"restored"`). `event` is bound
 /// verbatim into the new `pipeline_definition_version` row's `event`
@@ -1969,12 +2230,25 @@ async fn update_pipeline_with_event(
     } else {
         (input.inputs.clone(), input.steps.clone())
     };
-    let columns = definition_columns(&definition_inputs, &definition_steps);
+    let columns = definition_columns(&definition_inputs, &definition_steps, &[]);
     let source = columns.source;
     let target = format!("{}.{}", input.target_zone, input.target_table);
     let transforms = serde_json::to_value(&columns.transforms)?;
     let inputs_json = serde_json::to_value(&definition_inputs)?;
     let steps_json = serde_json::to_value(&definition_steps)?;
+    // BLD-17 D3: both new columns follow the same "absent keeps the stored
+    // value" rule `depends_on`/`owner` use. `published_tables` is derived from
+    // the list this write actually sets — never recomputed from an absent
+    // `published`, which would clear the locations of the tables the pipeline
+    // still publishes.
+    let published_json = input
+        .published
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()?;
+    let published_tables = input.published.as_ref().map(|published| {
+        definition_columns(&definition_inputs, &definition_steps, published).published_tables
+    });
     // `max_retries` (migration 0051): `COALESCE($N, max_retries)` —
     // the route layer rejects out-of-range values with 400 first, so
     // the CHECK constraint here is defense in depth for whatever
@@ -1994,7 +2268,10 @@ owner = COALESCE($10, owner), max_retries = COALESCE($11, max_retries), \
          connector_id = CASE WHEN $13 THEN $14 ELSE connector_id END, \
          inputs = $15, steps = $16, input_tables = $17, \
          run_as = CASE WHEN $18 THEN $19 ELSE run_as END, \
-         incremental_strategy = $20, partition_granularity = $21, lookback_hours = $22 \
+         incremental_strategy = $20, partition_granularity = $21, lookback_hours = $22, \
+         published = COALESCE($23, published), \
+         published_tables = COALESCE($24, published_tables), \
+         on_column_change = COALESCE($25, on_column_change) \
          WHERE id = $1 RETURNING {FULL_PIPELINE_COLUMNS}"
     );
     // BLD-9 / decision 7: `connector_id` cannot use the `COALESCE` shape
@@ -2010,13 +2287,14 @@ owner = COALESCE($10, owner), max_retries = COALESCE($11, max_retries), \
         ConnectorChange::Set(connector_id) => (true, Some(connector_id.clone())),
     };
     let mut tx = pool.begin().await?;
-    // BLD-20: claim the output table in this same transaction, before the
-    // UPDATE. Excluding `id` lets a pipeline keep its OWN output table on an
-    // unrelated edit (and on a version restore) while still refusing to
+    // BLD-20, generalised by BLD-17 P3: claim every table this save writes —
+    // the output, then each published step's — in this same transaction,
+    // before the UPDATE. Excluding `id` lets a pipeline keep its OWN tables on
+    // an unrelated edit (and on a version restore) while still refusing to
     // steal another pipeline's — including when restore replays a snapshot
     // that names a table now owned by someone else.
-    assert_output_table_unclaimed(&mut tx, Some(id), &input.target_zone, &input.target_table)
-        .await?;
+    let claimed_owned = claimed_tables_for_update(&mut tx, id, input).await?;
+    assert_tables_unclaimed(&mut tx, Some(id), &claimed_owned).await?;
     // safe: only the constant `FULL_PIPELINE_COLUMNS` is formatted in; values are bound.
     let row: Option<FullPipelineRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
@@ -2052,6 +2330,9 @@ owner = COALESCE($10, owner), max_retries = COALESCE($11, max_retries), \
         .bind(&input.incremental_strategy)
         .bind(&input.partition_granularity)
         .bind(input.lookback_hours)
+        .bind(&published_json)
+        .bind(&published_tables)
+        .bind(&input.on_column_change)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else {
@@ -3408,6 +3689,7 @@ mod tests {
             owner: "o".to_owned(),
             source: "s".to_owned(),
             input_tables: vec!["s".to_owned()],
+            published_tables: Vec::new(),
             target: "t".to_owned(),
             connector_id: None,
             source_asset_id: None,
@@ -3481,6 +3763,7 @@ mod tests {
             owner: "o".to_owned(),
             source: "s".to_owned(),
             input_tables: vec!["s".to_owned()],
+            published_tables: Vec::new(),
             target: "t".to_owned(),
             connector_id: None,
             source_asset_id: None,
@@ -3531,6 +3814,7 @@ mod tests {
             owner: "o".to_owned(),
             source: "s".to_owned(),
             input_tables: vec!["s".to_owned()],
+            published_tables: Vec::new(),
             target: "t".to_owned(),
             connector_id: None,
             source_asset_id: None,
@@ -3585,6 +3869,7 @@ mod tests {
             owner: "o".to_owned(),
             source: "s".to_owned(),
             input_tables: vec!["s".to_owned()],
+            published_tables: Vec::new(),
             target: "t".to_owned(),
             connector_id: None,
             source_asset_id: None,

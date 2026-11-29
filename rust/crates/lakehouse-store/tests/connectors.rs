@@ -174,6 +174,8 @@ async fn dependent_pipelines_are_derived_from_pipeline_definition(
     let pipeline = create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,
