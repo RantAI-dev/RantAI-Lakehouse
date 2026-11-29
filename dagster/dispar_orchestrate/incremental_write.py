@@ -43,6 +43,30 @@ into a table with the wrong shape.
 No fabricated metrics: ``rows`` is the real delta between the before/after
 count, and ``partitions_replaced`` is the count of partition ids actually
 replaced, not a guessed number.
+
+# Two phases, so a check can run before anything is published (BLD-17 P6)
+
+``write_incrementally`` is now a thin composition of two halves:
+
+* ``prepare_write`` runs every decision and every statement up to and
+  including the staging ``INSERT`` — including, for ``partition_replace``,
+  the ``system.parts`` read that decides which partitions a commit would
+  replace. Nothing it does is visible to a reader: the live table keeps its
+  rows and, on a first run, the live table is not created yet (F4).
+* ``commit_write`` runs the one set of statements that makes the staged rows
+  live (``EXCHANGE TABLES`` for a full rebuild, the ``INSERT ... SELECT`` for
+  an append, the ``REPLACE PARTITION`` statements for a partition replace),
+  reads the after-count/watermark, and drops the staging table.
+* ``abort_write`` drops the staging table and leaves the live one untouched.
+
+The orchestrator's op between the two is the API's ``publish-check`` (BLD-17
+D5): it compares the staged columns with the live ones and runs the blocking
+quality rules, and only a ``publish: true`` answer reaches ``commit_write``.
+P6's limit is honest: the commits are one per table, so a crash between two
+commits can leave one table new and another old — ClickHouse has no
+multi-table transaction. ``write_incrementally`` keeps its one-call shape (and
+every existing caller and test) by composing the two halves and aborting on
+an exception.
 """
 
 from __future__ import annotations
@@ -138,6 +162,39 @@ class MaterializationResult:
         if self.watermark_after is not None:
             out["watermark_after"] = self.watermark_after
         return out
+
+
+@dataclass(frozen=True)
+class PreparedWrite:
+    """Everything one table's write needs between its staging and its commit.
+
+    ``prepare_write`` fills this after the staging table holds the run's new
+    rows; ``commit_write`` reads it and runs ``commit_statements`` (already
+    built with validated identifiers and typed literals); ``abort_write``
+    only needs the zone/table. ``rows`` is the STAGED row count, which is
+    what ``partition_replace``/``append`` publish and what the API's
+    publish-check uses to skip an empty batch (BLD-17 P16).
+    """
+
+    zone: str
+    table: str
+    staging: str
+    #: ``full``, ``append`` or ``partition_replace`` — the strategy this run
+    #: ends with, after every fallback above it.
+    mode: str
+    #: Why a full rebuild ran, for ``MaterializationResult.full_reason``.
+    full_reason: str | None
+    rows: int
+    #: The cursor column the result reports, or ``None``.
+    result_column: str | None
+    #: The live row count before this run touched it.
+    before: int
+    #: The live watermark before this run, when it is meaningful.
+    watermark_before: Any
+    #: The statements ``commit_write`` runs, in order.
+    commit_statements: tuple[str, ...]
+    #: The partition ids ``partition_replace`` replaces (in order).
+    partitions: tuple[str, ...] = ()
 
 
 def _helpers() -> tuple[type[RuntimeError], Any, Any, Any]:
@@ -340,7 +397,7 @@ def _watermark(
     return rows[0]["wm"] if rows else None
 
 
-def _full_rebuild(
+def _prepare_full(
     target: ClickHouseTarget,
     zone: str,
     table: str,
@@ -349,116 +406,108 @@ def _full_rebuild(
     config: IncrementalConfig,
     column: str | None,
     reason: str,
-) -> MaterializationResult:
-    """The original atomic staging + `EXCHANGE TABLES`, with the engine clause
-    the target actually needs. This is both the batch path and the fallback
-    for every shape that cannot be safely materialized incrementally."""
+) -> PreparedWrite:
+    """Stage a full rebuild. The LIVE table's creation is deliberately not
+    here: it is the first statement ``commit_write`` runs (BLD-17 F4), so a
+    first run that fails its checks publishes no empty table."""
     _, _, _reading, _ = _helpers()
     staging = _staging_name(table)
     clause = _engine_clause(config, column) if column is not None else _engine_clause(config, "")
-    # Keep the target-creation sequence the pre-BLD-12 op used: the database
-    # and the target's zero-row shape exist before the staging swap, so a
-    # reader that looks the target up mid-run still sees the right table.
+    # The database is not a published object: create it here so a first run
+    # into a brand-new zone can stage at all.
     _ch_exec(target, f"CREATE DATABASE IF NOT EXISTS {zone}")
+    exists = _table_exists(target, zone, table)
+    before = _count(target, zone, table) if exists else 0
+    # The BEFORE watermark must be read while the live table still holds the
+    # old rows; a first run, a schema change or an empty target has no
+    # meaningful old cursor (and may not even have the column yet).
+    watermark_before = (
+        _watermark(target, zone, table, column)
+        if column is not None
+        and before > 0
+        and reason not in ("first_run", "schema_changed", "empty_target")
+        else None
+    )
+    _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
     _ch_exec(
         target,
         _reading(
             reads_iceberg,
-            f"CREATE TABLE IF NOT EXISTS {zone}.`{table}` {clause} AS {select_sql} LIMIT 0",
+            f"CREATE TABLE {zone}.`{staging}` {clause} AS {select_sql} LIMIT 0",
         ),
     )
-    _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
-    try:
-        _ch_exec(
-            target,
+    _ch_exec(
+        target,
+        _reading(reads_iceberg, f"INSERT INTO {zone}.`{staging}` {select_sql}"),
+    )
+    return PreparedWrite(
+        zone=zone,
+        table=table,
+        staging=staging,
+        mode="full",
+        full_reason=reason,
+        rows=_count(target, zone, staging),
+        result_column=column if config.kind == "incremental" else None,
+        before=before,
+        watermark_before=watermark_before,
+        commit_statements=(
             _reading(
                 reads_iceberg,
-                f"CREATE TABLE {zone}.`{staging}` {clause} AS {select_sql} LIMIT 0",
+                f"CREATE TABLE IF NOT EXISTS {zone}.`{table}` {clause} "
+                f"AS {select_sql} LIMIT 0",
             ),
-        )
-        before = _count(target, zone, table)
-        # The BEFORE watermark must be read while the live table still holds
-        # the old rows; reading it after EXCHANGE would always equal AFTER.
-        # A first run, a schema change or an empty target has no meaningful
-        # old cursor (and may not even have the column yet).
-        watermark_before = (
-            _watermark(target, zone, table, column)
-            if column is not None
-            and before > 0
-            and reason not in ("first_run", "schema_changed", "empty_target")
-            else None
-        )
-        _ch_exec(
-            target,
-            _reading(reads_iceberg, f"INSERT INTO {zone}.`{staging}` {select_sql}"),
-        )
-        _ch_exec(
-            target,
             f"EXCHANGE TABLES {zone}.`{table}` AND {zone}.`{staging}`",
-        )
-        after = _count(target, zone, table)
-        watermark_after = _watermark(target, zone, table, column) if column is not None else None
-    finally:
-        _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
-    return MaterializationResult(
-        rows=after - before,
-        materialization_mode="full",
-        full_reason=reason,
-        incremental_column=column if config.kind == "incremental" else None,
-        watermark_before=watermark_before,
-        watermark_after=watermark_after,
+        ),
     )
 
 
-def _append(
+def _prepare_append(
     target: ClickHouseTarget,
     zone: str,
     table: str,
     select_sql: str,
     reads_iceberg: bool,
-    config: IncrementalConfig,
     column: str,
     column_type: str,
     watermark: Any,
-) -> MaterializationResult:
-    """Watermark append: stage rows newer than the live max and insert only
-    those. A failed source read leaves the live target untouched."""
+) -> PreparedWrite:
+    """Stage only rows newer than the live watermark. The live insert is the
+    commit, and an empty batch commits nothing."""
     _, _, _reading, _ = _helpers()
     staging = _staging_name(table)
     wm_expr = _literal(watermark, column_type)
     _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
-    try:
-        _ch_exec(
-            target,
-            _reading(
-                reads_iceberg,
-                f"CREATE TABLE {zone}.`{staging}` ENGINE = MergeTree ORDER BY tuple() "
-                f"AS {select_sql} LIMIT 0",
-            ),
-        )
-        _ch_exec(
-            target,
-            _reading(
-                reads_iceberg,
-                f"INSERT INTO {zone}.`{staging}` SELECT * FROM ({select_sql}) "
-                f"AS __bld12_src WHERE `{column}` > {wm_expr}",
-            ),
-        )
-        delta = _count(target, zone, staging)
-        if delta > 0:
-            _ch_exec(
-                target,
-                f"INSERT INTO {zone}.`{table}` SELECT * FROM {zone}.`{staging}`",
-            )
-        after = _watermark(target, zone, table, column)
-    finally:
-        _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
-    return MaterializationResult(
+    _ch_exec(
+        target,
+        _reading(
+            reads_iceberg,
+            f"CREATE TABLE {zone}.`{staging}` ENGINE = MergeTree ORDER BY tuple() "
+            f"AS {select_sql} LIMIT 0",
+        ),
+    )
+    _ch_exec(
+        target,
+        _reading(
+            reads_iceberg,
+            f"INSERT INTO {zone}.`{staging}` SELECT * FROM ({select_sql}) "
+            f"AS __bld12_src WHERE `{column}` > {wm_expr}",
+        ),
+    )
+    delta = _count(target, zone, staging)
+    statements: tuple[str, ...] = ()
+    if delta > 0:
+        statements = (f"INSERT INTO {zone}.`{table}` SELECT * FROM {zone}.`{staging}`",)
+    return PreparedWrite(
+        zone=zone,
+        table=table,
+        staging=staging,
+        mode="append",
+        full_reason=None,
         rows=delta,
-        materialization_mode="incremental_append",
-        incremental_column=column,
+        result_column=column,
+        before=_count(target, zone, table),
         watermark_before=watermark,
-        watermark_after=after,
+        commit_statements=statements,
     )
 
 
@@ -470,7 +519,7 @@ def _window_start_expr(watermark: Any, column_type: str, config: IncrementalConf
     return f"{function}({wm_expr} - INTERVAL {config.lookback_hours} HOUR)"
 
 
-def _partition_replace(
+def _prepare_partition_replace(
     target: ClickHouseTarget,
     zone: str,
     table: str,
@@ -480,80 +529,82 @@ def _partition_replace(
     column: str,
     column_type: str,
     watermark: Any,
-) -> MaterializationResult:
-    """Replace only the partitions the staged window touched. `system.parts`
-    is the source of truth for which partitions that is — no guessing from
-    the watermark's own value (a late row can change the answer)."""
+) -> PreparedWrite:
+    """Stage the window and read which partitions it touched. `system.parts`
+    is the source of truth for that — no guessing from the watermark's own
+    value (a late row can change the answer). The REPLACE statements are the
+    commit."""
     _, _, _reading, _ = _helpers()
     staging = _staging_name(table)
     window_start = _window_start_expr(watermark, column_type, config)
     clause = _engine_clause(config, column)
     _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
-    try:
-        _ch_exec(
-            target,
-            _reading(
-                reads_iceberg,
-                f"CREATE TABLE {zone}.`{staging}` {clause} AS {select_sql} LIMIT 0",
-            ),
-        )
-        _ch_exec(
-            target,
-            _reading(
-                reads_iceberg,
-                f"INSERT INTO {zone}.`{staging}` SELECT * FROM ({select_sql}) "
-                f"AS __bld12_src WHERE `{column}` >= {window_start}",
-            ),
-        )
-        before = _count(target, zone, table)
-        partitions = _ch_query_json(
-            target,
-            "SELECT DISTINCT partition_id FROM system.parts WHERE database = "
-            f"{_sql_string_literal(zone)} AND table = {_sql_string_literal(staging)} "
-            "AND active = 1 ORDER BY partition_id",
-        )
-        replaced: list[str] = []
-        for row in partitions:
-            partition_id = str(row["partition_id"])
-            if not PARTITION_ID_SAFE.fullmatch(partition_id):
-                raise _refuse("an unsafe ClickHouse partition id was returned by the staging table")
-            _ch_exec(
-                target,
-                f"ALTER TABLE {zone}.`{table}` REPLACE PARTITION ID "
-                f"{_sql_string_literal(partition_id)} FROM {zone}.`{staging}`",
-            )
-            replaced.append(partition_id)
-        after = _count(target, zone, table)
-        watermark_after = _watermark(target, zone, table, column)
-    finally:
-        _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
-    return MaterializationResult(
-        rows=after - before,
-        materialization_mode="incremental_partition_replace",
-        incremental_column=column,
+    _ch_exec(
+        target,
+        _reading(
+            reads_iceberg,
+            f"CREATE TABLE {zone}.`{staging}` {clause} AS {select_sql} LIMIT 0",
+        ),
+    )
+    _ch_exec(
+        target,
+        _reading(
+            reads_iceberg,
+            f"INSERT INTO {zone}.`{staging}` SELECT * FROM ({select_sql}) "
+            f"AS __bld12_src WHERE `{column}` >= {window_start}",
+        ),
+    )
+    rows = _ch_query_json(
+        target,
+        "SELECT DISTINCT partition_id FROM system.parts WHERE database = "
+        f"{_sql_string_literal(zone)} AND table = {_sql_string_literal(staging)} "
+        "AND active = 1 ORDER BY partition_id",
+    )
+    replaced: list[str] = []
+    for row in rows:
+        partition_id = str(row["partition_id"])
+        if not PARTITION_ID_SAFE.fullmatch(partition_id):
+            raise _refuse("an unsafe ClickHouse partition id was returned by the staging table")
+        replaced.append(partition_id)
+    return PreparedWrite(
+        zone=zone,
+        table=table,
+        staging=staging,
+        mode="partition_replace",
+        full_reason=None,
+        rows=_count(target, zone, staging),
+        result_column=column,
+        before=_count(target, zone, table),
         watermark_before=watermark,
-        watermark_after=watermark_after,
-        partitions_replaced=len(replaced),
+        commit_statements=tuple(
+            f"ALTER TABLE {zone}.`{table}` REPLACE PARTITION ID "
+            f"{_sql_string_literal(partition_id)} FROM {zone}.`{staging}`"
+            for partition_id in replaced
+        ),
+        partitions=tuple(replaced),
     )
 
 
-def write_incrementally(
+def prepare_write(
     target: ClickHouseTarget,
     target_zone: str,
     target_table: str,
     select_sql: str,
     reads_iceberg: bool,
     config: IncrementalConfig,
-) -> MaterializationResult:
-    """Materialize `select_sql` into `target_zone.target_table` as configured.
+) -> PreparedWrite:
+    """Stage one table's rows and decide how the commit will publish them.
+
+    Every statement up to and including the staging ``INSERT`` runs here; the
+    live table is untouched (and, on a first run, not created). See the module
+    docstring for the two phases and P6's limit.
 
     # Errors
 
     `AuthoredJobError` for a cursor that is unsafe, absent from the compiled
     SELECT, or not a Date/DateTime under `partition_replace`, and for an
     out-of-range lookback. Transport and engine failures propagate as before
-    (they may succeed on retry); a config refusal is wrapped in a
-    non-retryable Dagster `Failure` by the calling op.
+    (they may succeed on retry).
     """
     _, is_safe, _, canonical_zone = _helpers()
     # BLD-19: a stored definition can still say `gold`; canonicalise before
@@ -593,31 +644,59 @@ def write_incrementally(
     else:
         column_type = ""
 
+    staging = _staging_name(target_table)
+    try:
+        return _prepare_with_decisions(
+            target, zone, target_table, select_sql, reads_iceberg, config,
+            column, column_type, compiled,
+        )
+    except BaseException:
+        # The staging table may have been created before the failure (a
+        # refused partition id, a source read that timed out): drop it, so the
+        # next attempt's DROP IF EXISTS has nothing stale to trip over. The
+        # live table was never touched.
+        _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
+        raise
+
+
+def _prepare_with_decisions(
+    target: ClickHouseTarget,
+    zone: str,
+    target_table: str,
+    select_sql: str,
+    reads_iceberg: bool,
+    config: IncrementalConfig,
+    column: str | None,
+    column_type: str,
+    compiled: list[tuple[str, str]],
+) -> PreparedWrite:
+    """The strategy decisions of ``prepare_write``, split out so its staging
+    cleanup wraps every one of them."""
     if config.kind != "incremental":
-        return _full_rebuild(
+        return _prepare_full(
             target, zone, target_table, select_sql, reads_iceberg, config,
             None, "configured_batch",
         )
     if column is None:
         raise _refuse("the incremental cursor column is missing")
     if config.full_refresh:
-        return _full_rebuild(
+        return _prepare_full(
             target, zone, target_table, select_sql, reads_iceberg, config,
             column, "requested",
         )
     exists = _table_exists(target, zone, target_table)
     if not exists:
-        return _full_rebuild(
+        return _prepare_full(
             target, zone, target_table, select_sql, reads_iceberg, config,
             column, "first_run",
         )
     if _live_columns(target, zone, target_table) != compiled:
-        return _full_rebuild(
+        return _prepare_full(
             target, zone, target_table, select_sql, reads_iceberg, config,
             column, "schema_changed",
         )
     if _live_partition_key(target, zone, target_table) != _expected_partition_key(config, column):
-        return _full_rebuild(
+        return _prepare_full(
             target, zone, target_table, select_sql, reads_iceberg, config,
             column, "partition_key_changed",
         )
@@ -628,17 +707,116 @@ def write_incrementally(
         f"SELECT count() AS n, max(`{column}`) AS wm FROM {zone}.`{target_table}`",
     )
     if not state or int(state[0]["n"]) == 0 or state[0]["wm"] is None:
-        return _full_rebuild(
+        return _prepare_full(
             target, zone, target_table, select_sql, reads_iceberg, config,
             column, "empty_target",
         )
     wm = state[0]["wm"]
     if config.strategy == "append":
-        return _append(
+        return _prepare_append(
             target, zone, target_table, select_sql, reads_iceberg,
-            config, column, column_type, wm,
+            column, column_type, wm,
         )
-    return _partition_replace(
+    return _prepare_partition_replace(
         target, zone, target_table, select_sql, reads_iceberg,
         config, column, column_type, wm,
     )
+
+
+def commit_write(
+    target: ClickHouseTarget,
+    prepared: PreparedWrite,
+) -> MaterializationResult:
+    """Publish one prepared table's staged rows, and drop the staging table.
+
+    Runs only the statements ``prepare_write`` decided; reads the after-count
+    and watermark for the result. The staging table is dropped whatever
+    happens, so a failed commit leaves nothing behind for the next run to
+    trip over.
+
+    # Errors
+
+    Whatever the engine raises; the staging table is still dropped.
+    """
+    zone, table, staging = prepared.zone, prepared.table, prepared.staging
+    try:
+        if prepared.mode == "append":
+            for statement in prepared.commit_statements:
+                _ch_exec(target, statement)
+            after = (
+                _watermark(target, zone, table, prepared.result_column)
+                if prepared.result_column is not None
+                else None
+            )
+            return MaterializationResult(
+                rows=prepared.rows,
+                materialization_mode="incremental_append",
+                incremental_column=prepared.result_column,
+                watermark_before=prepared.watermark_before,
+                watermark_after=after,
+            )
+        for statement in prepared.commit_statements:
+            _ch_exec(target, statement)
+        after_count = _count(target, zone, table)
+        watermark_after = (
+            _watermark(target, zone, table, prepared.result_column)
+            if prepared.result_column is not None
+            else None
+        )
+        if prepared.mode == "full":
+            return MaterializationResult(
+                rows=after_count - prepared.before,
+                materialization_mode="full",
+                full_reason=prepared.full_reason,
+                incremental_column=prepared.result_column,
+                watermark_before=prepared.watermark_before,
+                watermark_after=watermark_after,
+            )
+        return MaterializationResult(
+            rows=after_count - prepared.before,
+            materialization_mode="incremental_partition_replace",
+            incremental_column=prepared.result_column,
+            watermark_before=prepared.watermark_before,
+            watermark_after=watermark_after,
+            partitions_replaced=len(prepared.partitions),
+        )
+    finally:
+        _ch_exec(target, f"DROP TABLE IF EXISTS {zone}.`{staging}`")
+
+
+def abort_write(target: ClickHouseTarget, prepared: PreparedWrite) -> None:
+    """Drop a prepared (but never committed) staging table.
+
+    The live table is untouched by ``prepare_write``, so this is all a refused
+    or failed run has to undo.
+    """
+    _ch_exec(target, f"DROP TABLE IF EXISTS {prepared.zone}.`{prepared.staging}`")
+
+
+def write_incrementally(
+    target: ClickHouseTarget,
+    target_zone: str,
+    target_table: str,
+    select_sql: str,
+    reads_iceberg: bool,
+    config: IncrementalConfig,
+) -> MaterializationResult:
+    """Materialize `select_sql` into `target_zone.target_table` as configured.
+
+    The one-call composition of ``prepare_write`` and ``commit_write``, kept
+    for every caller that has no check to run between them (and every existing
+    test). A failure anywhere aborts the staging table before re-raising.
+
+    # Errors
+
+    `AuthoredJobError` for a config this build cannot execute (see
+    ``prepare_write``); transport and engine failures propagate as before.
+    """
+    prepared = prepare_write(
+        target, target_zone, target_table, select_sql, reads_iceberg, config
+    )
+    try:
+        return commit_write(target, prepared)
+    except BaseException:
+        abort_write(target, prepared)
+        raise

@@ -22,6 +22,10 @@ from dispar_orchestrate.incremental_write import (
     _is_date_type,
     _is_nullable,
     _literal,
+    _staging_name,
+    abort_write,
+    commit_write,
+    prepare_write,
     write_incrementally,
 )
 
@@ -164,7 +168,12 @@ class TestWriteIncrementally(unittest.TestCase):
         return router
 
     def test_batch_runs_an_atomic_full_rebuild_with_the_plain_engine(self) -> None:
-        counts = iter([0, 3])
+        # BLD-17 S1-T9: three counts now — the live table BEFORE the run, the
+        # staged rows (`PreparedWrite.rows`, which the publish check sends),
+        # and the live table after the commit. The live table's CREATE moved
+        # to the commit on purpose (F4): a first run that fails its checks
+        # publishes no empty table.
+        counts = iter([0, 3, 3])
         result = self._run(_BATCH, lambda s: [{"n": next(counts)}])
         self.assertEqual(result.materialization_mode, "full")
         self.assertEqual(result.full_reason, "configured_batch")
@@ -179,12 +188,15 @@ class TestWriteIncrementally(unittest.TestCase):
 
     def test_full_refresh_of_an_incremental_pipeline_is_reported_as_requested(self) -> None:
         config = IncrementalConfig("incremental", "event_time", "append", "day", 0, True)
-        counts = iter([5, 9])
+        # BLD-17 S1-T9: before, staged, after — see the batch test above.
+        counts = iter([5, 9, 9])
         watermarks = iter(["2026-01-02 03:00:00", "2026-01-02 05:00:00"])
 
         base = self._incremental_router()
 
         def router(statement: str) -> list[dict]:
+            if "system.tables" in statement:
+                return base(statement)
             if statement.startswith("SELECT max("):
                 return [{"wm": next(watermarks)}]
             if statement.startswith("SELECT count() AS n"):
@@ -373,8 +385,82 @@ class TestWriteIncrementally(unittest.TestCase):
             self._run(_APPEND, self._incremental_router(columns=[{"name": "other", "type": "Date"}]))
 
 
+    # ── BLD-17 S1-T9: the two phases ────────────────────────────────────
+
+    def _two_phase(
+        self, config: IncrementalConfig, router: Callable[[str], list[dict]]
+    ) -> tuple[Any, list[str]]:
+        """`prepare_write` then `commit_write` on a fresh stub."""
+        stub = _ChStub(router)
+        with mock.patch("dispar_orchestrate.incremental_write._ch_exec", side_effect=stub.execute), \
+             mock.patch("dispar_orchestrate.incremental_write._ch_query_json", side_effect=stub.query):
+            prepared = prepare_write(TARGET, ZONE, TABLE, SELECT, False, config)
+            result = commit_write(TARGET, prepared)
+        return result, stub.statements
+
+    def test_prepare_then_commit_equals_the_one_call_write_for_each_strategy(self) -> None:
+        partitions = [{"partition_id": "20260102"}]
+        cases = [
+            (_BATCH, self._incremental_router(count=10)),
+            (_APPEND, self._incremental_router(count=10)),
+            (
+                _REPLACE_DAY,
+                self._incremental_router(
+                    partitions=partitions, partition_key="toYYYYMMDD(event_time)"
+                ),
+            ),
+        ]
+        for config, router in cases:
+            with self.subTest(config=config):
+                one_call = self._run(config, router)
+                statements_one = list(self.ch.statements)
+                self.ch.statements.clear()
+                two_phase, statements_two = self._two_phase(config, router)
+                self.assertEqual(one_call, two_phase)
+                self.assertEqual(statements_one, statements_two)
+
+    def test_abort_drops_staging_and_leaves_the_live_table_untouched(self) -> None:
+        stub = _ChStub(self._incremental_router())
+        with mock.patch("dispar_orchestrate.incremental_write._ch_exec", side_effect=stub.execute), \
+             mock.patch("dispar_orchestrate.incremental_write._ch_query_json", side_effect=stub.query):
+            prepared = prepare_write(TARGET, ZONE, TABLE, SELECT, False, _APPEND)
+            abort_write(TARGET, prepared)
+        self.assertEqual(
+            stub.statements[-1], f"DROP TABLE IF EXISTS {ZONE}.`__staging_{TABLE}`"
+        )
+        self.assertFalse(
+            any(s.startswith("INSERT INTO") and f"`{TABLE}`" in s for s in stub.statements)
+        )
+        self.assertFalse(any(s.startswith("EXCHANGE TABLES") for s in stub.statements))
+        self.assertFalse(any(s.startswith("ALTER TABLE") for s in stub.statements))
+
+    def test_the_first_full_run_creates_the_live_table_only_at_commit(self) -> None:
+        # F4: a first run that fails its checks must not publish an empty
+        # table, so the live table's creation is the commit's first statement.
+        self.ch.router = lambda s: [{"n": 0}] if "FROM system.tables" in s else [{"n": 0}]
+        with mock.patch("dispar_orchestrate.incremental_write._ch_exec", side_effect=self.ch.execute), \
+             mock.patch("dispar_orchestrate.incremental_write._ch_query_json", side_effect=self.ch.query):
+            prepared = prepare_write(TARGET, ZONE, TABLE, SELECT, False, _BATCH)
+            live_create = "CREATE TABLE IF NOT EXISTS " + ZONE + ".`" + TABLE + "`"
+            self.assertFalse(
+                any(s.startswith(live_create) for s in self.ch.statements),
+                "the live table must not exist before the commit",
+            )
+            commit_write(TARGET, prepared)
+        live = [s for s in self.ch.statements if s.startswith(live_create)]
+        self.assertEqual(len(live), 1, self.ch.statements)
+        self.assertTrue(any(s.startswith("EXCHANGE TABLES") for s in self.ch.statements))
+
+    def test_the_staging_prefix_is_the_apis(self) -> None:
+        # The API's `pipeline_publish::STAGING_PREFIX` is the same text; its
+        # own test (`the_staging_prefix_is_the_orchestrators`) pins the other
+        # side, so a change here cannot silently hide the staged table from
+        # the publish check.
+        self.assertEqual(_staging_name("orders"), "__staging_orders")
+
     def test_a_legacy_gold_target_zone_is_canonicalized_to_serving_in_every_statement(self) -> None:
-        counts = iter([0, 3])
+        # BLD-17 S1-T9: before, staged, after — see the batch test above.
+        counts = iter([0, 3, 3])
         self.ch.router = lambda s: [{"n": next(counts)}]
         with mock.patch("dispar_orchestrate.incremental_write._ch_exec", side_effect=self.ch.execute), \
              mock.patch("dispar_orchestrate.incremental_write._ch_query_json", side_effect=self.ch.query):

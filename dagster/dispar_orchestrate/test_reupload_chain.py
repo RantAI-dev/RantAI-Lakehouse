@@ -66,6 +66,26 @@ def graph_for(*pipelines: dict) -> dict:
     return reupload_chain_graph(list(pipelines))
 
 
+def test_a_downstream_pipeline_reading_a_published_table_follows_it_in_the_reupload_chain() -> None:
+    """BLD-17 P8: a pipeline reading another's PUBLISHED table is downstream
+    of it in the re-upload chain, exactly as if it read its target."""
+    publisher = first_pipeline("pl-publisher")
+    publisher["definition"]["published"] = [
+        {"step": "paid", "zone": "silver", "table": "orders_paid"},
+    ]
+    reader = pipeline(
+        "pl-reader",
+        target="silver.reader_out",
+        inputs=[("silver", "orders_paid")],
+    )
+
+    graph = graph_for(reader, publisher)
+
+    entry = graph["pl-reader"]["orders"]
+    assert entry.parents == ("pl-publisher",), entry
+    assert entry.ancestors == ("pl-publisher",), entry
+
+
 def test_a_gold_pipeline_reading_a_silver_output_is_after_it() -> None:
     silver = first_pipeline("pl-silver")
     gold = pipeline("pl-gold", target="gold.orders_daily", inputs=[("silver", "orders_clean")])

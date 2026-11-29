@@ -133,7 +133,13 @@ from dispar_orchestrate import op_metadata
 from dispar_orchestrate.bronze_catalog import ClickHouseTarget, _ch_exec, _ch_query_json
 from dispar_orchestrate.file_ingest import JOB_NAME as FILE_INGEST_JOB
 from dispar_orchestrate.iceberg_sync import request_iceberg_sync
-from dispar_orchestrate.incremental_write import IncrementalConfig, write_incrementally
+from dispar_orchestrate.incremental_write import (
+    IncrementalConfig,
+    PreparedWrite,
+    abort_write,
+    commit_write,
+    prepare_write,
+)
 from dispar_orchestrate.ingest_factory import job_tags
 
 # How long one run of an authored job may run, in seconds. An authored
@@ -421,7 +427,85 @@ def _refusal_message(resp: requests.Response) -> str:
     return _ENFORCE_REFUSAL_FALLBACK
 
 
-def _compiled_sql(cfg: AuthoredPipelineConfig, pipeline_id: str) -> tuple[str, bool]:
+@dataclass(frozen=True)
+class PublishedSql:
+    """One step the API compiled as a table of its own (BLD-17 D4/P5)."""
+
+    step: str
+    zone: str
+    table: str
+    sql: str
+    reads_iceberg: bool
+
+
+@dataclass(frozen=True)
+class CompiledRun:
+    """What a run must write (BLD-17 S1-T9): the output, then every published
+    step, and the choice a column change follows.
+
+    `published` is empty for an API that predates the field, so an older API
+    keeps working exactly as before (P15's compatibility is the save path's;
+    this is the run path's).
+    """
+
+    sql: str
+    reads_iceberg: bool
+    published: tuple[PublishedSql, ...] = ()
+    on_column_change: str = "replace"
+
+
+def _published_sqls(
+    body: Any, canonical_zone: Any, is_safe: Any
+) -> tuple[PublishedSql, ...]:
+    """Validate the compile answer's `published` list (BLD-17 D4).
+
+    A value that is not a list of `{step, zone, table, sql, readsIceberg}`, or
+    a zone/table that fails the factory's own identifier check or names
+    Bronze, is [`AuthoredEnforceRefused`]: the writer would otherwise format an
+    unsafe name into DDL, and a retry cannot change the answer. Zones go
+    through the API's canonical spelling, so a legacy `gold` entry writes
+    `serving` (BLD-19).
+    """
+    if body is None:
+        return ()
+    if not isinstance(body, list):
+        raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+    out: list[PublishedSql] = []
+    for entry in body:
+        if not isinstance(entry, dict):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        step = entry.get("step")
+        zone = entry.get("zone")
+        table = entry.get("table")
+        sql = entry.get("sql")
+        reads_iceberg = entry.get("readsIceberg")
+        if (
+            not isinstance(step, str)
+            or not step
+            or not isinstance(zone, str)
+            or not isinstance(table, str)
+            or not isinstance(sql, str)
+            or not isinstance(reads_iceberg, bool)
+        ):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        zone = canonical_zone(zone)
+        if zone == "bronze":
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        if not is_safe(zone) or not is_safe(table):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        out.append(
+            PublishedSql(
+                step=step,
+                zone=zone,
+                table=table,
+                sql=sql,
+                reads_iceberg=reads_iceberg,
+            )
+        )
+    return tuple(out)
+
+
+def _compiled_sql(cfg: AuthoredPipelineConfig, pipeline_id: str) -> CompiledRun:
     """What to RUN for this pipeline, and whether it reads Bronze: the API's
     compile of the stored definition, rewritten as the pipeline's recorded
     author, or [`AuthoredEnforceRefused`].
@@ -467,7 +551,79 @@ def _compiled_sql(cfg: AuthoredPipelineConfig, pipeline_id: str) -> tuple[str, b
         or not isinstance(body.get("readsIceberg"), bool)
     ):
         raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
-    return body["sql"], body["readsIceberg"]
+    # BLD-17 D4: the published statements and the column choice travel with
+    # the same answer, so one call tells this op everything it writes.
+    published = _published_sqls(
+        body.get("published"), _canonical_clickhouse_zone, _is_safe_ch_identifier
+    )
+    on_column_change = body.get("onColumnChange")
+    if not isinstance(on_column_change, str):
+        on_column_change = "replace"
+    return CompiledRun(
+        sql=body["sql"],
+        reads_iceberg=body["readsIceberg"],
+        published=published,
+        on_column_change=on_column_change,
+    )
+
+
+def _publish_check(
+    cfg: AuthoredPipelineConfig,
+    pipeline_id: str,
+    run_id: str,
+    prepared: list[PreparedWrite],
+) -> str | None:
+    """Ask the API whether this run may publish, and answer its reason.
+
+    Sends the tables the run STAGED with the strategy each one ended with and
+    its staged row count (BLD-17 D5), so the API can compare the columns with
+    the live table (P9) and run the blocking rules against the new rows (P11;
+    P16 skips an empty incremental batch). `None` means "publish"; a string is
+    D6's fixed sentence and the run must not commit.
+
+    # Errors
+
+    [`AuthoredEnforceRefused`] for 404/409/422 — the pipeline vanished, has no
+    author, or the staged set is not the one it writes: no retry changes that.
+    Any other non-2xx raises through `raise_for_status()` and stays retryable
+    (an outage, a 503). A 2xx whose body is not `{publish: bool, reason?: str}`
+    is [`AuthoredEnforceRefused`] too.
+    """
+    body = {
+        "runId": run_id,
+        "staged": [
+            {
+                "zone": prepared_write.zone,
+                "table": prepared_write.table,
+                "mode": prepared_write.mode,
+                "rows": prepared_write.rows,
+            }
+            for prepared_write in prepared
+        ],
+    }
+    resp = requests.post(
+        f"{cfg.api_url}/api/pipelines/runnable/{quote(pipeline_id, safe='')}/publish-check",
+        headers=_headers(cfg),
+        json=body,
+        timeout=60,
+    )
+    if resp.status_code in _ENFORCE_REFUSAL_STATUSES:
+        raise AuthoredEnforceRefused(_refusal_message(resp))
+    # Any other non-2xx (401, 5xx) raises here and is retried: the API may be
+    # restarting, and after the retries the run fails with nothing published.
+    resp.raise_for_status()
+    try:
+        answer = resp.json()
+    except ValueError as exc:
+        raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY) from exc
+    if not isinstance(answer, dict) or not isinstance(answer.get("publish"), bool):
+        raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+    if answer["publish"]:
+        return None
+    reason = answer.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+    return reason
 
 
 def _ensure_target_table(
@@ -715,38 +871,95 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         # gets the same answer. A transport failure propagates, so it stays
         # retryable exactly as it always was.
         try:
-            compiled_sql, reads_iceberg = _compiled_sql(cfg, pipeline["id"])
+            run = _compiled_sql(cfg, pipeline["id"])
         except AuthoredEnforceRefused as exc:
             raise Failure(
                 description=f"authored pipeline {pipeline['id']!r} refused: {exc}",
                 allow_retries=False,
             ) from exc
-        # BLD-12: the same statement, but the write strategy now comes from
-        # the stored definition (or the full-refresh op config). A config this
-        # build cannot execute raises AuthoredJobError inside the writer and is
-        # wrapped in the same non-retryable Failure as the guards above.
+        # BLD-17 S1-T9/P6: stage every table first — the output with its own
+        # materialization config, each published step as a full rebuild (P17)
+        # — then ask the API once, then commit output first. Nothing staged is
+        # visible to a reader, and on a first run the live table does not
+        # exist yet (F4).
+        prepared: list[PreparedWrite] = []
+        output_config = IncrementalConfig.from_payload(
+            # The runnable payload carries `kind` at the TOP level
+            # (RunnablePipeline.kind) and the materialization fields on
+            # `definition`. Merge them so a legacy definition dict that
+            # has no `kind` still runs as the full rebuild it always did.
+            {**definition, "kind": pipeline.get("kind", definition.get("kind"))},
+            bool(context.op_config.get("full_refresh", False)),
+        )
         try:
-            materialization = write_incrementally(
-                ch,
-                target_zone,
-                target_table,
-                compiled_sql,
-                reads_iceberg,
-                IncrementalConfig.from_payload(
-                    # The runnable payload carries `kind` at the TOP level
-                    # (RunnablePipeline.kind) and the materialization fields on
-                    # `definition`. Merge them so a legacy definition dict that
-                    # has no `kind` still runs as the full rebuild it always did.
-                    {**definition, "kind": pipeline.get("kind", definition.get("kind"))},
-                    bool(context.op_config.get("full_refresh", False)),
-                ),
+            prepared.append(
+                prepare_write(
+                    ch,
+                    target_zone,
+                    target_table,
+                    run.sql,
+                    run.reads_iceberg,
+                    output_config,
+                )
             )
+            for published_step in run.published:
+                prepared.append(
+                    prepare_write(
+                        ch,
+                        published_step.zone,
+                        published_step.table,
+                        published_step.sql,
+                        published_step.reads_iceberg,
+                        IncrementalConfig("batch", None, "append", "day", 0),
+                    )
+                )
         except AuthoredJobError as exc:
+            for prepared_write in prepared:
+                abort_write(ch, prepared_write)
             raise Failure(
                 description=f"authored pipeline {pipeline['id']!r} config rejected: {exc}",
                 allow_retries=False,
             ) from exc
-        written = materialization.rows
+        except BaseException:
+            for prepared_write in prepared:
+                abort_write(ch, prepared_write)
+            raise
+        # BLD-17 D5/P13: one check after every table is staged. A refusal
+        # aborts all of them and fails without a retry (P14): the same rows
+        # would give the same answer.
+        try:
+            reason = _publish_check(cfg, pipeline["id"], context.run_id, prepared)
+        except AuthoredEnforceRefused as exc:
+            for prepared_write in prepared:
+                abort_write(ch, prepared_write)
+            raise Failure(
+                description=f"authored pipeline {pipeline['id']!r} not published: {exc}",
+                allow_retries=False,
+            ) from exc
+        except BaseException:
+            for prepared_write in prepared:
+                abort_write(ch, prepared_write)
+            raise
+        if reason is not None:
+            for prepared_write in prepared:
+                abort_write(ch, prepared_write)
+            raise Failure(
+                description=f"authored pipeline {pipeline['id']!r} not published: {reason}",
+                allow_retries=False,
+            )
+        # The commits: one per table, output first (P6). ClickHouse has no
+        # multi-table transaction, so a crash between two commits can leave
+        # one table new and another old — P6's documented limit, not a bug
+        # this op can close.
+        committed: list[tuple[PreparedWrite, Any]] = []
+        for index, prepared_write in enumerate(prepared):
+            try:
+                committed.append((prepared_write, commit_write(ch, prepared_write)))
+            except BaseException:
+                for rest in prepared[index + 1 :]:
+                    abort_write(ch, rest)
+                raise
+        written = committed[0][1].rows
 
         if definition.get("fbicEnabled"):
             context.log.info(FBIC_UNSUPPORTED_REASON)
@@ -754,17 +967,18 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         else:
             skipped_verbs = []
 
-        context.log_event(
-            AssetMaterialization(
-                asset_key=f"{target_zone}.{target_table}",
-                metadata={"rows": written, **materialization.metadata()},
+        # One materialization per table the run published (BLD-17 P8), and the
+        # Iceberg sync ask after each commit (DATA-66/P17); a run that was not
+        # published logs none. The sync helper never raises, so a lost ask
+        # cannot fail a write that already committed.
+        for prepared_write, materialization in committed:
+            context.log_event(
+                AssetMaterialization(
+                    asset_key=f"{prepared_write.zone}.{prepared_write.table}",
+                    metadata={"rows": materialization.rows, **materialization.metadata()},
+                )
             )
-        )
-        # DATA-66 D7/D3: the write is done, so ask the API to sync this one
-        # table now if its publication says so. The helper never raises, so
-        # no sync status, timeout or HTTP error can fail this pipeline's
-        # write; a lost ask is picked up by the watcher's `change` key.
-        request_iceberg_sync(target_zone, target_table, context.log)
+            request_iceberg_sync(prepared_write.zone, prepared_write.table, context.log)
         return {"rows": written, "skipped_verbs": skipped_verbs}
 
     return _run
@@ -1573,6 +1787,32 @@ def _pipeline_target(p: dict[str, Any]) -> str:
     return ""
 
 
+def _pipeline_outputs(p: dict[str, Any]) -> list[str]:
+    """Every table a pipeline writes (BLD-17 P8): its declared target, then
+    each step it publishes as a table of its own.
+
+    A published table is an output of its pipeline everywhere the product asks
+    "which pipeline writes this table" — the lag sensors and the re-upload
+    chain below match through this, not through `_pipeline_target` alone, so a
+    pipeline reading a published table follows the pipeline that writes it.
+    Zones are canonicalised (`gold` is served as `serving`) the way every other
+    table name in this module is, and a published entry the payload does not
+    describe as `{zone, table}` is skipped rather than guessed at.
+    """
+    outputs = [_pipeline_target(p)]
+    defn = p.get("definition") or {}
+    published = defn.get("published")
+    if isinstance(published, list):
+        for entry in published:
+            if not isinstance(entry, dict):
+                continue
+            zone = entry.get("zone")
+            table = entry.get("table")
+            if isinstance(zone, str) and zone and isinstance(table, str) and table:
+                outputs.append(f"{_canonical_clickhouse_zone(zone)}.{table}")
+    return [output for output in outputs if output]
+
+
 def _pipeline_sources(p: dict[str, Any]) -> list[str]:
     """Every table a pipeline reads (BLD-1 part 1 / D11, review R1-B7).
 
@@ -1703,15 +1943,18 @@ def _reupload_chain_nodes_edges(
     successors: dict[str, set[str]] = {pid: set() for pid in nodes}
     predecessors: dict[str, set[str]] = {pid: set() for pid in nodes}
     for upstream_id, upstream in nodes.items():
-        target = _pipeline_target(upstream)
-        if not target:
+        # BLD-17 P8: a downstream pipeline reading any table this one writes —
+        # its output or a published step — is downstream of it.
+        outputs = _pipeline_outputs(upstream)
+        if not outputs:
             continue
         for downstream_id, downstream in nodes.items():
             if upstream_id == downstream_id:
                 continue
             if _pipeline_tenant(upstream) != _pipeline_tenant(downstream):
                 continue
-            if target in _pipeline_sources(downstream):
+            sources = _pipeline_sources(downstream)
+            if any(output in sources for output in outputs):
                 successors[upstream_id].add(downstream_id)
                 predecessors[downstream_id].add(upstream_id)
 
@@ -1851,9 +2094,12 @@ def build_authored_lag_sensors(
                     continue
                 if _pipeline_tenant(other_p) != curr_tenant:
                     continue
-                other_target = _pipeline_target(other_p)
-                if (other_target and other_target in curr_sources) or (
-                    other_id in curr_deps
+                # BLD-17 P8: an upstream that writes this pipeline's input
+                # as its output OR as a published step is upstream of it.
+                other_outputs = _pipeline_outputs(other_p)
+                if (
+                    any(output in curr_sources for output in other_outputs)
+                    or (other_id in curr_deps)
                 ):
                     visited_ids.add(other_id)
                     queue.append(other_p)
