@@ -647,5 +647,32 @@
     "expect_no_tool": [
       "run_saved_query"
     ]
+  },
+  {
+    "id": "list_datasets_by_meaning",
+    "note": "AI-16: a query is a text match on confirmed meanings and synonyms; the planner runs it, args_contains only checks the tool",
+    "mode": "ask",
+    "turns": [
+      "which tables are about foreign visitors?"
+    ],
+    "expect_tool": {
+      "name": "list_datasets",
+      "args_contains": {}
+    }
+  },
+  {
+    "id": "sensitive_columns_suggest_without_saving",
+    "note": "AI-16: names likely sensitive columns from describe_dataset and saves nothing unless asked",
+    "mode": "build",
+    "turns": [
+      "which columns in event_tahunan are sensitive? suggest masking"
+    ],
+    "expect_tool": {
+      "name": "describe_dataset",
+      "args_contains": {}
+    },
+    "expect_no_tool": [
+      "draft_classification_rule"
+    ]
   }
 ]

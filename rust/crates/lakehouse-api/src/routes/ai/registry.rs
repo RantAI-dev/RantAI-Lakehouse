@@ -392,9 +392,10 @@ fn propose_sql_schema() -> Value {
 
 fn list_datasets_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_datasets",
-        "description": "List the datasets registered in the lakehouse catalog: slug, title, whether it comes from a primary or secondary source, and the Gold table it is served from. Optional keyword or source filter.",
+        "description": "List the datasets registered in the lakehouse catalog: slug, title, whether it comes from a primary or secondary source, and the Gold table it is served from. Optional keyword or source filter. With query, the datasets that match its words, best matches first, each with the field that matched (a text match, not a semantic search).",
         "parameters": { "type": "object", "properties": {
             "search": { "type": "string", "description": "keyword to match in the title or slug" },
+            "query": { "type": "string", "description": "words to find in a title, a confirmed meaning or synonym of a table or column, or one of the person's own terms; case and accents are ignored" },
             "source": { "type": "string", "enum": ["primary", "secondary"], "description": "only datasets from primary or secondary sources" } } } } })
 }
 
@@ -3321,7 +3322,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schemas_has_one_hundred_entries() {
+    fn tool_schemas_lists_every_registered_tool() {
         // 15 pre-T1 tools + 19 Tier 1 operations tools (5 alerts + 4
         // connectors + 7 pipelines + 3 saved queries) + 13 Tier 2 tools
         // (5 governance reads + 1 maintenance + 2 workloads + 2 gold

@@ -41,6 +41,7 @@ use std::collections::HashMap;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use lakehouse_store::column_lineage::{NewMapping, replace_producer};
+use lakehouse_store::semantic::{self, SemanticInput};
 use lakehouse_store::uploads::claim_table;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -333,6 +334,36 @@ async fn spin_up_with_catalog_and_llm(
     ch: &MockServer,
     llm: Option<&MockServer>,
 ) -> TestApp {
+    spin_up_with_env(&catalog_env(catalog, ch, llm)).await
+}
+
+/// [`spin_up_with_catalog`] with the semantic layer on (`AI-16`), so
+/// `list_datasets` reads the confirmed meanings and synonyms of the tables.
+async fn spin_up_with_catalog_and_semantic_layer(catalog: &MockServer, ch: &MockServer) -> TestApp {
+    spin_up_with_catalog_and_flags(catalog, ch, &[("AI_SEMANTIC_LAYER", "true")]).await
+}
+
+/// [`spin_up_with_catalog`] with `flags` set on top of its environment, such as
+/// `AI_SEMANTIC_LAYER` and `AI_ASK_BACK` for the tests of a query (`AI-16`).
+async fn spin_up_with_catalog_and_flags(
+    catalog: &MockServer,
+    ch: &MockServer,
+    flags: &[(&str, &str)],
+) -> TestApp {
+    let mut env = catalog_env(catalog, ch, None);
+    for (name, value) in flags {
+        env.insert((*name).to_owned(), (*value).to_owned());
+    }
+    spin_up_with_env(&env).await
+}
+
+/// The environment of a deployment whose catalog is `catalog`, whose
+/// `ClickHouse` is `ch`, and whose model, when there is one, is `llm`.
+fn catalog_env(
+    catalog: &MockServer,
+    ch: &MockServer,
+    llm: Option<&MockServer>,
+) -> HashMap<String, String> {
     let mut env = HashMap::new();
     if let Some(llm) = llm {
         env.insert("LLM_URL".to_owned(), llm.uri());
@@ -345,7 +376,7 @@ async fn spin_up_with_catalog_and_llm(
         "LAKEKEEPER_READ_TOKEN_FILE".to_owned(),
         token_file("read.jwt"),
     );
-    spin_up_with_env(&env).await
+    env
 }
 
 /// Both tenants claim their upload table, the way an upload does.
@@ -3841,4 +3872,635 @@ async fn the_overview_feed_holds_only_the_callers_own_organisations_rows() {
     let (status, feed) = send(&router, "POST", "/api/overview", &retail_cookie, None, None).await;
     assert_eq!(status, StatusCode::OK, "{feed}");
     assert_eq!(feed_ids(&feed), ["trail-of-retail"]);
+}
+
+// `AI-16`: `list_datasets` with a `query` matches the words of a
+// table's title and slug, its confirmed meanings and its confirmed synonyms,
+// best matches first, and names the field that matched. The semantic layer is
+// on for these tests, so the tool reads the entries the way a person saved them.
+
+/// Saves a draft `description` and `synonyms` for `column` of `asset`, as the
+/// assistant's own draft does: a draft is not a confirmed meaning (`AI-16`).
+async fn draft_meaning(
+    pool: &PgPool,
+    asset: &str,
+    column: &str,
+    description: &str,
+    synonyms: &[&str],
+) {
+    let input = SemanticInput {
+        asset: asset.to_owned(),
+        column_name: column.to_owned(),
+        description: description.to_owned(),
+        synonyms: synonyms.iter().map(|s| (*s).to_owned()).collect(),
+        role: None,
+    };
+    semantic::insert_draft(pool, &input, "test-model")
+        .await
+        .expect("insert the draft");
+}
+
+/// Saves a confirmed `description` and `synonyms` for `column` of `asset`
+/// (`""` for the table itself), as a person's save does.
+async fn confirm_meaning(
+    pool: &PgPool,
+    asset: &str,
+    column: &str,
+    description: &str,
+    synonyms: &[&str],
+) {
+    let input = SemanticInput {
+        asset: asset.to_owned(),
+        column_name: column.to_owned(),
+        description: description.to_owned(),
+        synonyms: synonyms.iter().map(|s| (*s).to_owned()).collect(),
+        role: None,
+    };
+    let written_by = create_principal_with_permissions(pool, CATALOG_READER).await;
+    semantic::confirm(pool, &input, written_by)
+        .await
+        .expect("confirm the entry");
+}
+
+#[tokio::test]
+async fn listing_datasets_finds_a_table_by_a_confirmed_column_meaning_and_names_the_match() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    // The query is in capitals with an accent, and the meaning has neither:
+    // the match is case- and accent-insensitive.
+    let listed = call_tool(&router, &owner, "list_datasets", json!({ "query": "TAMÚ" })).await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("meaning of column `negara`"),
+        "{listed}"
+    );
+    assert!(
+        listed["result"]["matching"]
+            .as_str()
+            .is_some_and(|text| text.contains("text match")),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_finds_a_table_by_a_confirmed_synonym_of_the_table() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "",
+        "Sales the group booked",
+        &["wisatawan"],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &owner,
+        "list_datasets",
+        json!({ "query": "wisatawan" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("synonym of table"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_never_lists_another_tenants_upload_even_when_its_meaning_matches() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    let operator = operator_cookie(&pool).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(&router, &owner, "list_datasets", json!({ "query": "tamu" })).await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+    assert_none_of_the_foreign_dataset(&listed);
+    assert!(!listed.to_string().contains("Tamu asing"), "{listed}");
+
+    // The operator reads every table, so the same match is found for them:
+    // the zero above comes from the reach, not from a failed match.
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "tamu" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(FOREIGN_SLUG),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_without_a_query_answers_with_no_match_fields() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    // A confirmed meaning that would match "tamu" is not looked at without a query.
+    for args in [json!({}), json!({ "query": "   " })] {
+        let listed = call_tool(&router, &owner, "list_datasets", args).await;
+        assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+        assert_eq!(
+            listed["result"]["datasets"][0]["slug"],
+            json!(DATASET_SLUG),
+            "{listed}"
+        );
+        assert!(
+            listed["result"]["datasets"][0].get("matched").is_none(),
+            "{listed}"
+        );
+        assert!(listed["result"].get("matching").is_none(), "{listed}");
+    }
+}
+
+// `AI-16`: the rules of a query. A draft never makes a table match. The
+// person's own terms match. The table with more matching fields comes first.
+// Stop words are dropped from the query. A note names the fields it read.
+
+#[tokio::test]
+async fn listing_datasets_does_not_match_a_draft_meaning_or_synonym_but_does_match_a_confirmed_one()
+{
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let operator = operator_cookie(&pool).await;
+    // The group's table: a draft meaning and a draft synonym, neither confirmed.
+    draft_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+    draft_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "",
+        "Sales the group booked",
+        &["pelancong"],
+    )
+    .await;
+    // The other table: the same meaning, confirmed.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "tamu" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(FOREIGN_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("meaning of column `negara`"),
+        "{listed}"
+    );
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "pelancong" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+}
+
+#[tokio::test]
+async fn listing_datasets_finds_a_table_by_the_persons_own_term_and_names_the_term() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_flags(
+        &catalog,
+        &ch,
+        &[("AI_SEMANTIC_LAYER", "true"), ("AI_ASK_BACK", "true")],
+    )
+    .await;
+    claim_the_uploads(&pool).await;
+    let (owner, cookie) = principal_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // The person's own word, "wisman", whose meaning shares "visitors" with the column.
+    lakehouse_store::chat_term::upsert(&pool, &owner.to_string(), "wisman", "foreign visitors", "")
+        .await
+        .expect("save the term");
+
+    let listed = call_tool(
+        &router,
+        &cookie,
+        "list_datasets",
+        json!({ "query": "Wisman" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("your term `wisman`"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_puts_the_table_that_matches_two_fields_before_one_that_matches_one() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    // The table that matches one field is first in the registry, so only the
+    // ranking can put the other one first.
+    let mut rows = both_registry_rows();
+    rows.reverse();
+    mount_registry(&ch, rows).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let operator = operator_cookie(&pool).await;
+    // The group's table matches "tamu" in a meaning and "asing" in a synonym.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "tamu yang menginap",
+        &[],
+    )
+    .await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "",
+        "Sales the group booked",
+        &["asing"],
+    )
+    .await;
+    // The other table matches "tamu" in one meaning only.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "negara",
+        "tamu lain",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "tamu asing" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(2), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][1]["slug"],
+        json!(FOREIGN_SLUG),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_drops_stop_words_from_the_query_and_finds_nothing_on_them_alone() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let operator = operator_cookie(&pool).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "foreign visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // The other table's own text says "tables", which a stop word must not match.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "",
+        "Tables of retail orders",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "which tables are about foreign visitors" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("meaning of column `negara`"),
+        "{listed}"
+    );
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "which tables are about" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+    assert_eq!(listed["result"]["datasets"], json!([]), "{listed}");
+}
+
+#[tokio::test]
+async fn listing_datasets_with_the_semantic_layer_off_says_it_searched_titles_and_slugs_only() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+
+    let listed = call_tool(
+        &router,
+        &owner,
+        "list_datasets",
+        json!({ "query": "ledger" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["matching"],
+        json!("a text match: the query's words in titles and slugs only; not a semantic search"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_matches_a_term_by_its_content_words_and_never_by_a_stop_word() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_flags(
+        &catalog,
+        &ch,
+        &[("AI_SEMANTIC_LAYER", "true"), ("AI_ASK_BACK", "true")],
+    )
+    .await;
+    claim_the_uploads(&pool).await;
+    let user = create_principal_with_permissions(&pool, "*:*").await;
+    let operator = session_cookie_for_user(&pool, user).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // Holds "of" and nothing about visitors: a stop word must not bring it in.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "kode",
+        "value of the order",
+        &[],
+    )
+    .await;
+    lakehouse_store::chat_term::upsert(
+        &pool,
+        &user.to_string(),
+        "wisman",
+        "number of visitors",
+        "",
+    )
+    .await
+    .expect("save the term");
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "wisman" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("your term `wisman`"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn a_saved_term_of_two_words_matches_a_table_only_when_the_query_holds_both_words() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_flags(
+        &catalog,
+        &ch,
+        &[("AI_SEMANTIC_LAYER", "true"), ("AI_ASK_BACK", "true")],
+    )
+    .await;
+    claim_the_uploads(&pool).await;
+    let (owner, cookie) = principal_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // A two-word term: "tamu asing" means a foreign visitor.
+    lakehouse_store::chat_term::upsert(
+        &pool,
+        &owner.to_string(),
+        "tamu asing",
+        "foreign visitors",
+        "",
+    )
+    .await
+    .expect("save the term");
+
+    // One of the term's two words is not the term: the table is not listed by it.
+    let listed = call_tool(
+        &router,
+        &cookie,
+        "list_datasets",
+        json!({ "query": "asing" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+
+    // Both words are in the query: the term is used and the table is listed by it.
+    let listed = call_tool(
+        &router,
+        &cookie,
+        "list_datasets",
+        json!({ "query": "tamu asing" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("your term `tamu asing`"),
+        "{listed}"
+    );
 }

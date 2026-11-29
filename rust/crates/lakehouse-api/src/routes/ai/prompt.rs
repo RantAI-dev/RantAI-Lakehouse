@@ -580,6 +580,7 @@ MODE: BUILD. Besides answering, you can operate the lakehouse:
 - Iceberg tables: list_iceberg_tables, describe_iceberg_table, get_table_maintenance, set_table_maintenance. Storage: get_capacity. Saved queries: save_query, list_saved_queries, run_saved_query. Gold export: export_gold_mart appends a mart to its Iceberg table; get_gold_export reads it back.
 - Governance: draft_policy, draft_classification_rule and draft_quality_rule always save a draft; activating it stays a human action in the console. To suggest checks for a table, read its columns with describe_dataset and propose rules from them; save one only by calling draft_quality_rule.
 - Embedding: get_embed_snippet describes the address template and the locked filters; enable_embed and set_embed_filter_modes wait for human approval; withdraw_embed_tokens needs a confirm in this chat. You never sign a token and never show one: the customer's own server signs it, so never write a token or a signing command in your answer.
+- Sensitive columns: when asked which columns of a table are sensitive, or to suggest masking, call describe_dataset for that table and name the likely columns, each with its reason from the column's name, description and type. Save a suggestion only when the person asks for it, with draft_classification_rule: it is saved as needs-review, and a person reviews it in the console.
 - Sharing: list_dashboard_access says who can see a dashboard. create_public_link waits for approval; a live link keeps its address, so never say a new address was made unless the tool says so. revoke_public_link needs a confirm. You never give, change or remove access: say so, point to Share > People, and call no tool.
 - Reports and templates: create_report takes title, optional folderId and blocks in order: heading, paragraph, list, quote {text}, divider {}, chart {id from list_charts, width: text or wide}. Marks: **bold**, *italic* and [words](address), a link inside a sentence; \\ escapes a mark; never HTML. A report holds at most 30 charts. list_reports, update_report (`blocks` replaces all, `append` adds blocks, `chart` adds one chart at the end) and delete_report needs approval. list_templates shows templates; create_dashboard_from_template starts an independent dashboard from one. Say its link is below; never write the address.
 - These need human approval and do not run immediately: delete_alert_rule, delete_connector, rotate_connector_credential, pause_pipeline, cancel_pipeline_run, delete_chart, delete_tab, delete_board, delete_calculated_field, delete_metric, run_bronze_maintenance, kill_query, enable_embed, set_embed_filter_modes, create_public_link, delete_report, delete_template. Call the tool; the server then creates the approval. Only when a tool result says needs_approval, tell the user the request is waiting in Approvals (/agents/approvals). Never say a request is waiting if you did not call the tool, or if its result did not say needs_approval.
@@ -1473,6 +1474,26 @@ mod tests {
             tools.contains("list_quality_incidents"),
             "the quality domain offers the incident read"
         );
+    }
+
+    /// `AI-16`: the sensitive-columns rule sits in the Build
+    /// prompt, the mode that offers `draft_classification_rule`, and it names
+    /// the one tool a suggestion may be saved with.
+    #[test]
+    fn the_build_prompt_tells_the_model_to_suggest_sensitive_columns_and_save_only_on_request() {
+        let question = "Which columns in group_sales_ledger are sensitive? Suggest masking.";
+        let tools = select_tools(&[question], true);
+        assert!(tools.contains("draft_classification_rule"), "{tools:?}");
+        assert!(tools.contains("describe_dataset"), "{tools:?}");
+        for clause in [
+            "- Sensitive columns:",
+            "call describe_dataset for that table",
+            "Save a suggestion only when the person asks for it",
+            "draft_classification_rule",
+            "needs-review",
+        ] {
+            assert!(SYSTEM_BUILD_SUFFIX.contains(clause), "{clause}");
+        }
     }
 
     #[test]

@@ -173,6 +173,22 @@ async fn get_alerts_returns_the_target_to_a_caller_with_alert_write() {
     assert!(rule.get("targetHidden").is_none(), "{rule}");
 }
 
+/// SEC-20 follow-up (console internal tables, finding 2026-11-28): the
+/// classifier now refuses `console.alert_rule` for user SQL. The server's own
+/// alert read (`store::alerts::listed_rules`) reads that table directly
+/// through `ClickHouse`, never through the classifier, so `GET /api/alerts`
+/// still returns the rule. This test pins that decision.
+#[tokio::test]
+async fn an_alert_rule_read_still_returns_the_rule_after_the_internal_table_deny() {
+    let f = fixture().await;
+    let (status, body) = get(&f, f.writer, "/api/alerts").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rules = body["rules"].as_array().expect("rules is a list");
+    assert_eq!(rules.len(), 1, "{body}");
+    assert_eq!(rules[0]["id"], json!(RULE));
+    assert_eq!(rules[0]["name"], json!("Orders"));
+}
+
 #[tokio::test]
 async fn the_assistants_rule_list_hides_the_target_from_a_caller_without_alert_write() {
     let f = fixture().await;
