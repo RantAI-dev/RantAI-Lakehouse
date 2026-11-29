@@ -2,11 +2,14 @@
 
 import * as React from "react"
 import Link from "next/link"
-import { ChevronDownIcon, FileCode2Icon, InfoIcon } from "lucide-react"
+import { ChevronDownIcon, CopyIcon, FileCode2Icon, InfoIcon } from "lucide-react"
 import { CodeView } from "@/components/patterns/code-view"
 import { EmptyState, ErrorState, LoadingSkeleton } from "@/components/patterns/page-states"
+import { Button } from "@/components/ui/button"
 import { useService } from "@/hooks/use-service"
+import { copyTextWithToast } from "@/lib/copy-text"
 import { columnChangeLabel, initialColumnChange, knownStep } from "@/lib/pipeline-editor"
+import { pipelineText, storedPipelineValues } from "@/lib/pipeline-text"
 import { describeTransform } from "@/lib/transform-draft"
 import { cn } from "@/lib/utils"
 import { pipelineService } from "@/services"
@@ -248,6 +251,9 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
   const def = pipeline.definition
   const [selected, setSelected] = React.useState<string>("input:0")
   const flow = React.useMemo(() => (def ? authoredFlow(def, describeTransform) : null), [def])
+  // Plan X6: the stored definition as the pipeline text, the same text the
+  // editor's Text tab writes, in place of the API's JSON.
+  const text = React.useMemo(() => (def ? pipelineText(storedPipelineValues(pipeline, def)) : ""), [pipeline, def])
   if (!def || !flow) {
     return <EmptyState title="No definition stored" description="This authored pipeline has no stored definition to show." />
   }
@@ -490,16 +496,23 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
           </dl>
         </section>
         <section className="flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card p-4">
-          <div className="flex items-center gap-2">
-            <FileCode2Icon className="size-4 text-primary" aria-hidden />
-            <PanelTitle>Stored definition</PanelTitle>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FileCode2Icon className="size-4 text-primary" aria-hidden />
+              <PanelTitle>Stored definition</PanelTitle>
+            </div>
+            <Button type="button" variant="outline" size="sm" onClick={() => void copyTextWithToast(text, "Pipeline text copied")}>
+              <CopyIcon aria-hidden />
+              Copy
+            </Button>
           </div>
           <p className="text-xs text-muted-foreground">
-            The record a run is made from. An authored pipeline has no code of its own: before each run the
-            orchestrator asks the API to compile this record into one statement, checked as the person the
-            pipeline reads as, and runs that statement.
+            The record a run is made from, as the pipeline text: paste it into a new pipeline&apos;s Text tab to make
+            one like it. An authored pipeline has no code of its own: before each run the orchestrator asks the API to
+            compile this record into one statement, checked as the person the pipeline reads as, and runs that
+            statement.
           </p>
-          <CodeView text={JSON.stringify(def, null, 2)} language="plain" />
+          <CodeView text={text} language="plain" />
         </section>
       </div>
     </div>

@@ -33,9 +33,10 @@
  */
 
 import { Document, LineCounter, Scalar, isAlias, isNode, isScalar, parseAllDocuments, visit, type Node } from "yaml"
-import { knownStep } from "./pipeline-editor"
+import { initialColumnChange, knownStep } from "./pipeline-editor"
 import type {
   OnColumnChange,
+  PipelineDetail,
   PartitionGranularity,
   PipelineInput,
   PipelineStep,
@@ -239,6 +240,42 @@ function topLevelLine(text: string, key: string): number | null {
   const contents = docs[0].contents as { items?: { key?: unknown }[] } | null
   const pair = contents?.items?.find((item) => isScalar(item.key) && item.key.value === key)
   return pair && isScalar(pair.key) && pair.key.range ? lines.linePos(pair.key.range[0]).line : null
+}
+
+/**
+ * Plan X6: the values of a stored pipeline, for the read view's text. The
+ * materialization keys are the ones the editor opens a stored pipeline with
+ * (`pipeline-editor.tsx`), and the column choice is the one the API reports,
+ * `replace` when it reports none (X8, P10), so the read view and the
+ * editor's Text tab write the same text for an unchanged pipeline.
+ */
+export function storedPipelineValues(
+  pipeline: Pick<PipelineDetail, "name" | "description" | "kind" | "schedule" | "targetLag">,
+  def: NonNullable<PipelineDetail["definition"]>
+): PipelineTextValues {
+  const materialization: PipelineTextMaterialization =
+    pipeline.kind !== "incremental"
+      ? { kind: "batch" }
+      : def.incrementalStrategy === "partition_replace"
+        ? {
+            kind: "incremental",
+            strategy: "partition_replace",
+            cursor: def.incrementalColumn ?? "",
+            partitionBy: def.partitionGranularity === "month" ? "month" : "day",
+            lookbackHours: def.lookbackHours ?? 0,
+          }
+        : { kind: "incremental", strategy: "append", cursor: def.incrementalColumn ?? "" }
+  return {
+    name: pipeline.name,
+    description: pipeline.description ?? "",
+    inputs: def.inputs,
+    steps: def.steps,
+    published: def.published ?? [],
+    output: { zone: def.targetZone, table: def.targetTable, onColumnChange: initialColumnChange(def.onColumnChange, false) },
+    materialization,
+    schedule: pipeline.schedule,
+    targetLag: pipeline.targetLag ?? null,
+  }
 }
 
 // ── reading ─────────────────────────────────────────────────────────────

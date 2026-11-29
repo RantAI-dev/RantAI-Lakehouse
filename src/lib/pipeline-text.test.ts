@@ -2,7 +2,15 @@
 // then reading gives the same values, reading then writing a text this
 // module wrote gives the same text, and every problem names its path.
 import { describe, expect, it } from "bun:test"
-import { editTextProblems, parsePipelineText, pipelineText, problemLine, sameTargetLag, type PipelineTextValues } from "./pipeline-text"
+import {
+  editTextProblems,
+  parsePipelineText,
+  pipelineText,
+  problemLine,
+  sameTargetLag,
+  storedPipelineValues,
+  type PipelineTextValues,
+} from "./pipeline-text"
 
 /** Plan X2's example, as values. */
 const X2: PipelineTextValues = {
@@ -396,5 +404,43 @@ describe("editTextProblems", () => {
     expect(sameTargetLag({ kind: "future-kind" }, null)).toBe(true)
     expect(sameTargetLag({ kind: "lag", minutes: 5 }, { kind: "lag", minutes: 5 })).toBe(true)
     expect(sameTargetLag({ kind: "downstream" }, { kind: "lag", minutes: 5 })).toBe(false)
+  })
+})
+
+// Plan X6: the read view's text of a stored pipeline.
+describe("storedPipelineValues", () => {
+  const def = {
+    inputs: ONE_STEP.inputs,
+    steps: ONE_STEP.steps,
+    sourceZone: "bronze",
+    sourceTable: "orders_raw",
+    incrementalColumn: "updated_at",
+    transforms: [],
+    fbicEnabled: false,
+    targetZone: "silver",
+    targetTable: "orders_clean",
+    connectorId: null,
+  }
+  const pipeline = { name: "orders_clean", description: null, kind: "batch", schedule: "0 * * * *", targetLag: null }
+
+  it("reads a pipeline stored before BLD-17 as no published step and replace (X8)", () => {
+    expect(storedPipelineValues(pipeline, def)).toEqual({
+      ...ONE_STEP,
+      output: { ...ONE_STEP.output, onColumnChange: "replace" },
+    })
+  })
+
+  it("reads an incremental pipeline's stored strategy and the keys it takes", () => {
+    expect(storedPipelineValues({ ...pipeline, kind: "incremental" }, def).materialization).toEqual({
+      kind: "incremental",
+      strategy: "append",
+      cursor: "updated_at",
+    })
+    expect(
+      storedPipelineValues(
+        { ...pipeline, kind: "incremental" },
+        { ...def, incrementalStrategy: "partition_replace", partitionGranularity: "month", lookbackHours: 6 }
+      ).materialization
+    ).toEqual({ kind: "incremental", strategy: "partition_replace", cursor: "updated_at", partitionBy: "month", lookbackHours: 6 })
   })
 })
