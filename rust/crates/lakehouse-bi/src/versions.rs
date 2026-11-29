@@ -485,16 +485,20 @@ pub enum NoUndo {
 ///
 /// # Errors
 ///
-/// [`NoUndo::NotTheAssistants`] when the first other version is not the
-/// requester's assistant change, [`NoUndo::Nothing`] when no version is left.
+/// [`NoUndo::Nothing`] when no kept version is the requester's assistant change
+/// still open to undo, [`NoUndo::NotTheAssistants`] when such a change exists
+/// but the first other version is not it.
 pub fn undo_target(stamps: &[Stamp], requester: &str) -> Result<u32, NoUndo> {
+    // Checked over every kept version, before the walk: a board with no open
+    // assistant change of the requester's has nothing to undo, and the walk
+    // would otherwise call a manual edit or someone else's change "not the
+    // assistants'" (AI-21).
+    if !has_open_assistant_change(stamps, requester) {
+        return Err(NoUndo::Nothing);
+    }
     let mut undone: HashSet<u32> = HashSet::new();
     for stamp in stamps {
-        if let Some(named) = stamp
-            .label
-            .strip_prefix(ASSISTANT_UNDO_PREFIX)
-            .and_then(|n| n.parse::<u32>().ok())
-        {
+        if let Some(named) = undo_names(&stamp.label) {
             if stamp.author_id != requester {
                 return Err(NoUndo::NotTheAssistants);
             }
@@ -510,6 +514,29 @@ pub fn undo_target(stamps: &[Stamp], requester: &str) -> Result<u32, NoUndo> {
         return Err(NoUndo::NotTheAssistants);
     }
     Err(NoUndo::Nothing)
+}
+
+/// The version an `Assistant undo of v<n>` label names, if `label` is one.
+fn undo_names(label: &str) -> Option<u32> {
+    label
+        .strip_prefix(ASSISTANT_UNDO_PREFIX)
+        .and_then(|n| n.parse::<u32>().ok())
+}
+
+/// Whether the requester has an assistant change that an undo could still take
+/// back: a version labelled [`ASSISTANT_MARK`], authored by the requester, and
+/// not named by one of the requester's own undo labels.
+fn has_open_assistant_change(stamps: &[Stamp], requester: &str) -> bool {
+    let undone: HashSet<u32> = stamps
+        .iter()
+        .filter(|s| s.author_id == requester)
+        .filter_map(|s| undo_names(&s.label))
+        .collect();
+    stamps.iter().any(|s| {
+        s.author_id == requester
+            && s.label.starts_with(ASSISTANT_MARK)
+            && !undone.contains(&s.version)
+    })
 }
 
 /// The version just before `version` in `stamps` (newest first): the one an
@@ -584,15 +611,28 @@ mod undo_tests {
     }
 
     #[test]
-    fn an_old_unmarked_version_is_refused() {
+    fn a_manual_only_board_has_nothing_to_undo() {
         let stamps = [s(2, ME, ""), s(1, ME, "Created")];
-        assert_eq!(undo_target(&stamps, ME), Err(NoUndo::NotTheAssistants));
+        assert_eq!(undo_target(&stamps, ME), Err(NoUndo::Nothing));
     }
 
     #[test]
-    fn an_assistant_change_by_another_principal_is_not_undone_by_this_requester() {
+    fn a_board_whose_only_marks_are_another_persons_has_nothing_to_undo() {
         let stamps = [s(2, "other", "Assistant: layout")];
-        assert_eq!(undo_target(&stamps, ME), Err(NoUndo::NotTheAssistants));
+        assert_eq!(undo_target(&stamps, ME), Err(NoUndo::Nothing));
+    }
+
+    #[test]
+    fn a_marked_change_already_undone_under_a_manual_edit_has_nothing_to_undo() {
+        // v2 was the assistant's; the requester's undo wrote v3 back to v1, and
+        // a manual edit (v4) sits on top. Nothing of the requester's is open.
+        let stamps = [
+            s(4, ME, ""),
+            s(3, ME, "Assistant undo of v2"),
+            s(2, ME, "Assistant: layout"),
+            s(1, ME, "Created"),
+        ];
+        assert_eq!(undo_target(&stamps, ME), Err(NoUndo::Nothing));
     }
 
     #[test]

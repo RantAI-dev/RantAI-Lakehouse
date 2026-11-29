@@ -248,6 +248,36 @@ async fn an_unconfirmed_undo_with_no_assistant_change_is_refused_with_no_card() 
     );
 }
 
+/// A board with only the requester's own manual edits has nothing to undo. The
+/// refusal is the nothing sentence, not the "someone else" one (`AI-21`).
+#[tokio::test]
+async fn an_unconfirmed_undo_on_a_manual_only_board_says_nothing_to_undo() {
+    let f = fixture().await;
+    let (user, cookie) = writer(&f.app).await;
+    *f.history.lock().unwrap() = vec![stamp(2, user, ""), stamp(1, user, "Created")];
+
+    let body = call(
+        &f.app,
+        &cookie,
+        "undo_last_change",
+        json!({ "board": "b1" }),
+    )
+    .await;
+
+    assert_eq!(body["outcome"], "failed", "{body}");
+    assert!(
+        body["result"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains(NOTHING_TO_UNDO)),
+        "{body}"
+    );
+    assert!(body["result"].get("needs_confirmation").is_none(), "{body}");
+    assert!(
+        inserts(&f.ch).await.is_empty(),
+        "the dry check wrote a version"
+    );
+}
+
 /// After an assistant change that can be undone, the unconfirmed call still
 /// draws its card and the dry check wrote nothing; the Confirm then restores
 /// and labels the restore as it did before this fix.
