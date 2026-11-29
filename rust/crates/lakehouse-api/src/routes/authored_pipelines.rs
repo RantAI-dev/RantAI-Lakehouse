@@ -73,7 +73,7 @@ use lakehouse_auth::{Principal, PrincipalId};
 use lakehouse_core::ApiError;
 use lakehouse_core::ident::Ident;
 use lakehouse_store::PgPool;
-use lakehouse_store::pipelines::{self, ConnectorChange, UpdatePipelineInput};
+use lakehouse_store::pipelines::{self, ConnectorChange, PublishedStep, UpdatePipelineInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1352,11 +1352,11 @@ fn update_input_from_body(
         transforms: form.legacy_transforms.clone().unwrap_or_default(),
         inputs: form.inputs.clone(),
         steps: form.steps.clone(),
-        // BLD-17 S1-T1: compiles against the new store fields. S1-T3 wires
-        // the body's `published`/`onColumnChange`; `None` here is today's
-        // behaviour — an edit keeps what the row stores.
-        published: None,
-        on_column_change: None,
+        // BLD-17 S1-T3 / D3: `None` keeps what the row stores (the store's
+        // `COALESCE`), `Some` replaces it; the route already checked the
+        // effective list against this save's steps.
+        published: body.published.clone(),
+        on_column_change: body.on_column_change.clone(),
         fbic_enabled: body.fbic_enabled,
         target_zone: body.target_zone.clone(),
         target_table: body.target_table.clone(),
@@ -1684,7 +1684,10 @@ fn gate_message(err: &ApiError) -> Option<String> {
 /// # Errors
 ///
 /// [`ApiRejection`] (422) with `<inputs[i]|steps[i]>: <fixed sentence>` when
-/// the gate or the rewrite refuses.
+/// the gate or the rewrite refuses. `path` names the item instead when the
+/// caller is checking a statement that is not the output (a published step,
+/// which the pipeline does not name in `inputs`/`steps` but under
+/// `published[i]`).
 pub(crate) async fn save_check_compiled(
     state: &AppState,
     tenant_id: Option<Uuid>,
@@ -1692,6 +1695,7 @@ pub(crate) async fn save_check_compiled(
     inputs: &[lakehouse_store::pipelines::PipelineInput],
     steps: &[lakehouse_store::pipelines::PipelineStep],
     compiled: &str,
+    path: Option<&str>,
 ) -> Result<(), ApiRejection> {
     let actor = pipeline_actor(crate::routes::pipelines::pool(state)?, run_as).await?;
     let PipelineActor::Author(author) = actor else {
@@ -1721,7 +1725,10 @@ pub(crate) async fn save_check_compiled(
             )
         }
     };
-    let path = refusal_path(inputs, steps, table, &message);
+    let path = path.map_or_else(
+        || refusal_path(inputs, steps, table, &message),
+        str::to_owned,
+    );
     Err(ApiError::Unprocessable(format!("{path}: {message}")).into())
 }
 
@@ -1785,8 +1792,172 @@ pub(crate) async fn compile_and_save_check(
         catalog_db(state),
     )
     .map_err(|err| definition_rejection(&err))?;
-    save_check_compiled(state, tenant_id, run_as, inputs, steps, &compiled).await?;
+    save_check_compiled(state, tenant_id, run_as, inputs, steps, &compiled, None).await?;
     Ok(compiled)
+}
+
+/// BLD-17 D6: the one refusal an `onColumnChange` outside the three choices
+/// gets on every save — the same sentence on create, update and restore.
+pub(crate) const ON_COLUMN_CHANGE_REFUSED: &str = "onColumnChange must be fail, add or replace";
+
+/// BLD-17 D3/P9: parse a wire `onColumnChange` into its stored spelling.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) with [`ON_COLUMN_CHANGE_REFUSED`] for anything else.
+pub(crate) fn parse_on_column_change(value: &str) -> Result<String, ApiRejection> {
+    lakehouse_store::pipelines::OnColumnChange::parse(value)
+        .map(|choice| choice.as_str().to_owned())
+        .ok_or_else(|| ApiError::BadRequest(ON_COLUMN_CHANGE_REFUSED.to_owned()).into())
+}
+
+/// BLD-17 S1-T3 / D3 + P3: the published list's save-time half, shared by
+/// create, update, restore, generate and `draft -> ready` so every save
+/// answers the same sentences.
+///
+/// 1. Each zone is canonicalised (`BLD-19`: `gold` → `serving`) and refused
+///    with [`validate_target_zone`] — one zone rule, as for the output.
+/// 2. [`crate::pipeline_compile::check_published`] applies P1/P3's rules and
+///    names `published[i].step` / `published[i].table`.
+/// 3. Each published statement (the pipeline up to that step, D4) is compiled
+///    and put through the SAME gate and rewrite as the output, through
+///    [`save_check_compiled`] with the path `published[i]` — a masked column
+///    of the author is masked there too (D4, security rule 1).
+///
+/// Returns the canonicalised list, which is what the caller stores.
+///
+/// # Errors
+///
+/// [`ApiRejection`] 400 for a rule of [`crate::pipeline_compile`], 422 for a
+/// gate or rewrite refusal, and the zone sentence for a Bronze entry.
+pub(crate) async fn check_published_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    target: (&str, &str),
+    published: &[PublishedStep],
+) -> Result<Vec<PublishedStep>, ApiRejection> {
+    let mut canonical: Vec<PublishedStep> = Vec::with_capacity(published.len());
+    for (index, entry) in published.iter().enumerate() {
+        let zone = canonical_clickhouse_zone(&entry.zone).to_owned();
+        validate_target_zone(&zone).map_err(|rejection| match rejection.0 {
+            ApiError::BadRequest(message) => ApiRejection(ApiError::BadRequest(format!(
+                "published[{index}].zone: {message}"
+            ))),
+            other => ApiRejection(other),
+        })?;
+        canonical.push(PublishedStep {
+            zone,
+            ..entry.clone()
+        });
+    }
+    crate::pipeline_compile::check_published(inputs, steps, target, &canonical)
+        .map_err(|err| definition_rejection(&err))?;
+    let statements =
+        crate::pipeline_compile::compile_published(inputs, steps, &canonical, catalog_db(state))
+            .map_err(|err| definition_rejection(&err))?;
+    for (index, statement) in statements.iter().enumerate() {
+        save_check_compiled(
+            state,
+            tenant_id,
+            run_as,
+            inputs,
+            steps,
+            statement,
+            Some(&format!("published[{index}]")),
+        )
+        .await?;
+    }
+    Ok(canonical)
+}
+
+/// BLD-17 S1-T3: a NEW pipeline's save-time checks — the published list
+/// (canonicalised, P1/P3-checked, gated as the author) and the output's own
+/// compile/gate/rewrite, plus the parsed column choice.
+///
+/// `published` absent is "none" and `on_column_change` absent is P10's
+/// `add`, the choice a new pipeline starts with. One function so `create`
+/// and the assistant's `generate` route cannot check one and skip the other
+/// (`BLD-13`).
+///
+/// # Errors
+///
+/// [`ApiRejection`] from [`check_published_definition`],
+/// [`compile_and_save_check`] or [`parse_on_column_change`].
+pub(crate) async fn check_new_pipeline_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    target: (&str, &str),
+    published: &[PublishedStep],
+    on_column_change: Option<&str>,
+) -> Result<(Vec<PublishedStep>, String), ApiRejection> {
+    let published =
+        check_published_definition(state, tenant_id, run_as, inputs, steps, target, published)
+            .await?;
+    compile_and_save_check(state, tenant_id, run_as, inputs, steps, target).await?;
+    let choice = parse_on_column_change(
+        on_column_change.unwrap_or(lakehouse_store::pipelines::OnColumnChange::Add.as_str()),
+    )?;
+    Ok((published, choice))
+}
+
+/// BLD-17 S1-T3/D3: an EDIT's save-time checks — the published list this save
+/// ENDS with (the body's when it sent one, the stored list otherwise) checked
+/// against this save's steps, the output's compile/gate/rewrite, and the
+/// parsed column choice (`None` keeps the stored one).
+///
+/// A client that does not know `published` and renames a published step is
+/// refused at `published[i].step` instead of leaving the entry dangling.
+///
+/// # Errors
+///
+/// [`ApiRejection`] from the three checks named in
+/// [`check_new_pipeline_definition`].
+pub(crate) async fn check_edited_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    body: &mut UpdateBody,
+    stored_published: &[PublishedStep],
+) -> Result<(), ApiRejection> {
+    let target = (body.target_zone.clone(), body.target_table.clone());
+    let effective = body
+        .published
+        .clone()
+        .unwrap_or_else(|| stored_published.to_vec());
+    let canonical = check_published_definition(
+        state,
+        tenant_id,
+        run_as,
+        inputs,
+        steps,
+        (&target.0, &target.1),
+        &effective,
+    )
+    .await?;
+    compile_and_save_check(
+        state,
+        tenant_id,
+        run_as,
+        inputs,
+        steps,
+        (&target.0, &target.1),
+    )
+    .await?;
+    if body.published.is_some() {
+        body.published = Some(canonical);
+    }
+    if let Some(text) = body.on_column_change.clone() {
+        body.on_column_change = Some(parse_on_column_change(&text)?);
+    }
+    Ok(())
 }
 
 /// The author the pipeline has AFTER this write, for the save-time check
@@ -1829,6 +2000,33 @@ pub(crate) fn author_after_edit(
         None if caller_is_unrestricted => RunAsChange::Keep,
         None => RunAsChange::Clear,
     }
+}
+
+/// The `create` side of [`check_connector_for_definition`]: a body that names
+/// a connector has that connector checked against the tenant and the first
+/// input; a body without one has nothing to check.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) from [`check_connector_for_definition`].
+pub(crate) async fn check_named_connector(
+    state: &AppState,
+    connector_id: Option<&str>,
+    tenant_id: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+) -> Result<(), ApiRejection> {
+    let Some(connector_id) = connector_id else {
+        return Ok(());
+    };
+    let pool = crate::routes::pipelines::pool(state)?;
+    check_connector_for_definition(
+        pool,
+        &ConnectorChange::Set(connector_id.to_owned()),
+        None,
+        tenant_id,
+        inputs,
+    )
+    .await
 }
 
 /// BLD-1 part 1 / D12 + BLD-9 decision 7: a connector names the one Bronze
@@ -2405,6 +2603,17 @@ pub struct UpdateBody {
     /// BLD-1 part 1 / D1: the definition's steps, the new form.
     #[serde(default)]
     steps: Option<Vec<lakehouse_store::pipelines::PipelineStep>>,
+    /// BLD-17 D2/D3: the steps this save publishes as their own tables.
+    /// Absent keeps the stored list (a console or script that does not know
+    /// the field cannot unpublish a step by saving); the stored list is
+    /// still checked against this save's steps, so a rename or a removal is
+    /// refused at `published[i].step` rather than left dangling.
+    #[serde(default)]
+    published: Option<Vec<lakehouse_store::pipelines::PublishedStep>>,
+    /// BLD-17 P9/D3: `fail`, `add` or `replace`. Absent keeps the stored
+    /// choice; an unknown spelling is a 400 with D6's sentence.
+    #[serde(default)]
+    on_column_change: Option<String>,
     #[serde(default)]
     fbic_enabled: bool,
     target_zone: String,
@@ -2594,13 +2803,15 @@ pub async fn update(
     );
     // BLD-1 part 1 / D2–D6 and D9: compiled, gated and rewritten as the
     // person the pipeline will read as after this edit.
-    compile_and_save_check(
+    let effective_author = effective_run_as(new_run_as, current.run_as);
+    check_edited_definition(
         &state,
         current.tenant_id,
-        effective_run_as(new_run_as, current.run_as),
+        effective_author,
         &form.inputs,
         &form.steps,
-        (&body.target_zone, &body.target_table),
+        &mut body,
+        &stored.published,
     )
     .await?;
     let input = update_input_from_body(&form, &first, &body, connector_change, new_run_as)?;
@@ -2883,14 +3094,19 @@ pub async fn restore_version(
         inputs_changed,
     );
     // BLD-1 part 1 / D2–D6 and D9: the same compile, gate and rewrite
-    // `create` and `update` run.
-    compile_and_save_check(
+    // `create` and `update` run. BLD-17 D3: the version's published list and
+    // column choice are replayed and checked here too — zones canonicalised,
+    // statements gated as the author, a published step the version's own
+    // steps no longer hold refused rather than restored.
+    let (restored_published, restored_on_column_change) = check_new_pipeline_definition(
         &state,
         current.tenant_id,
         effective_run_as(new_run_as, current.run_as),
         &restored_inputs,
         &restored_steps,
         (&snapshot.target_zone, &snapshot.target_table),
+        &snapshot.published,
+        Some(&snapshot.on_column_change),
     )
     .await?;
     // Rebuild an `UpdatePipelineInput` from the snapshot. `name` and
@@ -2912,11 +3128,10 @@ pub async fn restore_version(
         transforms: snapshot.transforms,
         inputs: restored_inputs,
         steps: restored_steps,
-        // BLD-17 S1-T1: compiles against the new fields; S1-T3 makes a
-        // restore replay the snapshot's `published` and `onColumnChange`.
-        // Today's behaviour leaves both columns as they are.
-        published: None,
-        on_column_change: None,
+        // BLD-17 D3: a restore replays the version's published list (zones
+        // canonicalised, statements checked above) and its column choice.
+        published: Some(restored_published),
+        on_column_change: Some(restored_on_column_change),
         fbic_enabled: snapshot.fbic_enabled,
         target_zone: snapshot.target_zone,
         target_table: snapshot.target_table,

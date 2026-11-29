@@ -1328,3 +1328,446 @@ async fn restoring_a_version_that_claims_a_taken_output_table_is_409() {
     .await;
     assert_output_conflict(status, &refused, "silver.restore_shared");
 }
+
+// ── BLD-17 S1-T3: create, update and restore take `published` and
+// `onColumnChange` ──────────────────────────────────────────────────────
+//
+// The route's half of D3 and P3: the list is stored as sent (zones
+// canonicalised), an absent field keeps what is stored, and every entry is
+// checked by `pipeline_compile::check_published` and gated as the author
+// before anything is written.
+
+/// A two-step pipeline (so `paid` is not the last step) with the given
+/// published list and column choice.
+fn published_body(name: &str, published: Value, on_column_change: Option<&str>) -> Value {
+    let target_table = format!("{}_out", name.replace('-', "_"));
+    let mut body = json!({
+        "name": name,
+        "kind": "batch",
+        "inputs": [{"name": "orders", "zone": "silver", "table": "orders"}],
+        "steps": [
+            {"name": "paid", "kind": "sql", "sql": "SELECT id, total FROM orders"},
+            {"name": "by_country", "kind": "sql", "sql": "SELECT id FROM paid"},
+        ],
+        "targetZone": "silver",
+        "targetTable": target_table,
+        "schedule": "manual",
+    });
+    body["published"] = published;
+    if let Some(choice) = on_column_change {
+        body["onColumnChange"] = json!(choice);
+    }
+    body
+}
+
+async fn detail_of(router: &axum::Router, cookie: &str, id: &str) -> Value {
+    let (status, detail) = send(
+        router,
+        request(
+            "GET",
+            &format!("/api/pipelines/{id}"),
+            cookie,
+            Some(GROUP_TENANT),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    detail
+}
+
+/// D2/D3: both fields are stored on create and read back on the row and in
+/// the definition.
+#[tokio::test]
+async fn a_pipeline_is_created_with_a_published_step_and_reads_it_back() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body(
+                "bld17-create",
+                json!([{"step": "paid", "zone": "silver", "table": "bld17_create_paid"}]),
+                Some("fail"),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created["publishedTables"],
+        json!(["silver.bld17_create_paid"]),
+        "the row carries the locations the readers match"
+    );
+
+    let detail = detail_of(&router, &cookie, &id).await;
+    assert_eq!(
+        detail["definition"]["published"],
+        json!([{"step": "paid", "zone": "silver", "table": "bld17_create_paid"}])
+    );
+    assert_eq!(detail["definition"]["onColumnChange"], "fail");
+}
+
+/// P10: a new pipeline that does not name a choice starts on `add`.
+#[tokio::test]
+async fn a_create_without_on_column_change_stores_add() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body("bld17-default", json!([]), None)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let detail = detail_of(&router, &cookie, &id).await;
+    assert_eq!(detail["definition"]["onColumnChange"], "add");
+    assert_eq!(detail["definition"]["published"], json!([]));
+}
+
+/// D3: an update that sends neither field keeps both stored values — a
+/// console that does not know them cannot unpublish a step by saving.
+#[tokio::test]
+async fn an_update_without_the_new_fields_keeps_them() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body(
+                "bld17-keep",
+                json!([{"step": "paid", "zone": "silver", "table": "bld17_keep_paid"}]),
+                Some("fail"),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let mut update = published_body("bld17-keep", json!([]), None);
+    update.as_object_mut().unwrap().remove("published");
+    update["schedule"] = json!("0 3 * * *");
+    let (status, updated) = send(
+        &router,
+        request(
+            "PUT",
+            &format!("/api/pipelines/{id}"),
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(update),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let detail = detail_of(&router, &cookie, &id).await;
+    assert_eq!(
+        detail["definition"]["published"],
+        json!([{"step": "paid", "zone": "silver", "table": "bld17_keep_paid"}]),
+        "an update without `published` keeps the stored list"
+    );
+    assert_eq!(detail["definition"]["onColumnChange"], "fail");
+    assert_eq!(detail["schedule"], "0 3 * * *");
+}
+
+/// P3/BLD-20: another pipeline's output table is not free to publish into.
+#[tokio::test]
+async fn a_published_table_another_pipeline_writes_is_refused_with_409() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, first) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(body_with_target("bld17-a", "silver", "bld17_shared")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+
+    let (status, refused) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body(
+                "bld17-b",
+                json!([{"step": "paid", "zone": "silver", "table": "bld17_shared"}]),
+                Some("add"),
+            )),
+        ),
+    )
+    .await;
+    assert_output_conflict(status, &refused, "silver.bld17_shared");
+}
+
+/// P3: a published table cannot be the pipeline's own output — it already
+/// writes it, and one run would fill it twice.
+#[tokio::test]
+async fn a_published_table_equal_to_the_output_is_refused() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, refused) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body(
+                "bld17-self",
+                json!([{"step": "paid", "zone": "silver", "table": "bld17_self_out"}]),
+                Some("add"),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let message = refused["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        message,
+        "published[0].table: this table is already the output or an input of this pipeline"
+    );
+}
+
+/// BLD-19: a legacy `gold` published zone is stored as `serving`, the way
+/// the target is.
+#[tokio::test]
+async fn a_gold_published_zone_is_stored_as_serving() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body(
+                "bld17-gold",
+                json!([{"step": "paid", "zone": "gold", "table": "bld17_gold_paid"}]),
+                Some("add"),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created["publishedTables"],
+        json!(["serving.bld17_gold_paid"])
+    );
+    let detail = detail_of(&router, &cookie, &id).await;
+    assert_eq!(detail["definition"]["published"][0]["zone"], "serving");
+}
+
+/// BLD-3/D4: Bronze is written by ingestion, so it is refused as a published
+/// zone with the same sentence the target gets.
+#[tokio::test]
+async fn a_bronze_published_zone_is_refused() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, refused) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body(
+                "bld17-bronze",
+                json!([{"step": "paid", "zone": "bronze", "table": "bld17_bronze_paid"}]),
+                Some("add"),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let message = refused["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        message,
+        "published[0].zone: a pipeline cannot write to bronze; bronze is written by ingestion"
+    );
+}
+
+/// D3: a client that does not know `published` and renames the published
+/// step is refused at the entry, not left with a dangling name.
+#[tokio::test]
+async fn renaming_a_published_step_without_sending_published_is_refused_at_published_0_step() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body(
+                "bld17-rename",
+                json!([{"step": "paid", "zone": "silver", "table": "bld17_rename_paid"}]),
+                Some("add"),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let mut update = published_body("bld17-rename", json!([]), None);
+    update.as_object_mut().unwrap().remove("published");
+    update["steps"][0]["name"] = json!("settled");
+    let (status, refused) = send(
+        &router,
+        request(
+            "PUT",
+            &format!("/api/pipelines/{id}"),
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(update),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let message = refused["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        message,
+        "published[0].step: this names no step of this pipeline"
+    );
+}
+
+/// D4/security rule 1: a published statement is gated as the author too — a
+/// save that adds a published step does not bypass the read check.
+#[tokio::test]
+async fn a_published_step_reading_a_table_the_author_may_not_read_is_refused_at_save() {
+    let (router, pool, _ch) = app().await;
+    let user = create_principal_with_permissions(&pool, "pipeline:write, query:read").await;
+    sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
+        .bind(user)
+        .bind(Uuid::parse_str(GROUP_TENANT).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let role: Uuid = sqlx::query_scalar("SELECT role_id FROM app_user_role WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE role SET read_scope = 'listed' WHERE id = $1")
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, 'silver', 'allowed')",
+    )
+    .bind(role)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_user(&pool, user).await;
+
+    let mut body = published_body(
+        "bld17-governed",
+        json!([{"step": "paid", "zone": "silver", "table": "bld17_governed_paid"}]),
+        Some("add"),
+    );
+    body["inputs"] = json!([{"name": "hidden", "zone": "silver", "table": "orders"}]);
+    body["steps"] = json!([
+        {"name": "paid", "kind": "sql", "sql": "SELECT id FROM hidden"},
+        {"name": "by_country", "kind": "sql", "sql": "SELECT id FROM paid"},
+    ]);
+    let (status, refused) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(body),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let message = refused["error"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("published[0]: "),
+        "the published statement's refusal must name the entry: {message}"
+    );
+}
+
+/// D6/P9: an `onColumnChange` outside the three choices is a 400 with the
+/// fixed sentence, on create and on update.
+#[tokio::test]
+async fn an_unknown_on_column_change_is_a_400() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let (status, refused) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body("bld17-choice", json!([]), Some("merge"))),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["error"],
+        "onColumnChange must be fail, add or replace"
+    );
+
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(published_body("bld17-choice-2", json!([]), None)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let mut update = published_body("bld17-choice-2", json!([]), None);
+    update["onColumnChange"] = json!("merge");
+    let (status, refused) = send(
+        &router,
+        request(
+            "PUT",
+            &format!("/api/pipelines/{id}"),
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(update),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["error"],
+        "onColumnChange must be fail, add or replace"
+    );
+}
