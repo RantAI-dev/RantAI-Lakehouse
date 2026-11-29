@@ -30,10 +30,18 @@ use axum::Router;
 /// its own.
 pub(crate) fn pipeline_compile_router() -> Router<AppState> {
     // A single orchestrator-only door, kept beside its authored-pipeline siblings instead of in the person-facing pipeline router.
-    Router::new().route(
-        "/api/pipelines/runnable/{id}/compile",
-        axum::routing::post(super::authored_pipelines::compile_pipeline),
-    )
+    Router::new()
+        .route(
+            "/api/pipelines/runnable/{id}/compile",
+            axum::routing::post(super::authored_pipelines::compile_pipeline),
+        )
+        // BLD-17 D5: the same door's pre-publish question. Same caller
+        // narrowing (one helper, `runnable_pipeline_as_author`) and the same
+        // `pipeline:read` floor as `compile`.
+        .route(
+            "/api/pipelines/runnable/{id}/publish-check",
+            axum::routing::post(super::pipeline_publish::publish_check),
+        )
 }
 
 /// The authored-pipeline (orchestrator-only) routes: the definitions the

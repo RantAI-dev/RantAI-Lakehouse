@@ -1498,6 +1498,7 @@ mod tests {
     #[test]
     fn an_unevaluated_rule_has_no_status() {
         let rule = QualityRule {
+            blocks_publish: false,
             id: "r1".to_owned(),
             name: "orders_uniqueness".to_owned(),
             asset: "silver.orders".to_owned(),
@@ -1531,6 +1532,7 @@ mod tests {
     #[test]
     fn a_rule_in_prose_is_marked_not_evaluable() {
         let rule = QualityRule {
+            blocks_publish: false,
             id: "r2".to_owned(),
             name: "email_verified_completeness".to_owned(),
             asset: "serving.mart_customer_segment".to_owned(),

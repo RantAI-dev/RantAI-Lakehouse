@@ -111,6 +111,7 @@ async fn rule_on(pool: &PgPool, name: &str, asset: &str, threshold: &str) -> Str
     create_quality_rule(
         pool,
         &CreateQualityRuleInput {
+            blocks_publish: false,
             name: name.to_owned(),
             asset: asset.to_owned(),
             dimension: "completeness".to_owned(),

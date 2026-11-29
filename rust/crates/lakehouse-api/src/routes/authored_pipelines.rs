@@ -73,7 +73,7 @@ use lakehouse_auth::{Principal, PrincipalId};
 use lakehouse_core::ApiError;
 use lakehouse_core::ident::Ident;
 use lakehouse_store::PgPool;
-use lakehouse_store::pipelines::{self, ConnectorChange, UpdatePipelineInput};
+use lakehouse_store::pipelines::{self, ConnectorChange, PublishedStep, UpdatePipelineInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1352,6 +1352,11 @@ fn update_input_from_body(
         transforms: form.legacy_transforms.clone().unwrap_or_default(),
         inputs: form.inputs.clone(),
         steps: form.steps.clone(),
+        // BLD-17 S1-T3 / D3: `None` keeps what the row stores (the store's
+        // `COALESCE`), `Some` replaces it; the route already checked the
+        // effective list against this save's steps.
+        published: body.published.clone(),
+        on_column_change: body.on_column_change.clone(),
         fbic_enabled: body.fbic_enabled,
         target_zone: body.target_zone.clone(),
         target_table: body.target_table.clone(),
@@ -1679,7 +1684,10 @@ fn gate_message(err: &ApiError) -> Option<String> {
 /// # Errors
 ///
 /// [`ApiRejection`] (422) with `<inputs[i]|steps[i]>: <fixed sentence>` when
-/// the gate or the rewrite refuses.
+/// the gate or the rewrite refuses. `path` names the item instead when the
+/// caller is checking a statement that is not the output (a published step,
+/// which the pipeline does not name in `inputs`/`steps` but under
+/// `published[i]`).
 pub(crate) async fn save_check_compiled(
     state: &AppState,
     tenant_id: Option<Uuid>,
@@ -1687,6 +1695,7 @@ pub(crate) async fn save_check_compiled(
     inputs: &[lakehouse_store::pipelines::PipelineInput],
     steps: &[lakehouse_store::pipelines::PipelineStep],
     compiled: &str,
+    path: Option<&str>,
 ) -> Result<(), ApiRejection> {
     let actor = pipeline_actor(crate::routes::pipelines::pool(state)?, run_as).await?;
     let PipelineActor::Author(author) = actor else {
@@ -1716,7 +1725,10 @@ pub(crate) async fn save_check_compiled(
             )
         }
     };
-    let path = refusal_path(inputs, steps, table, &message);
+    let path = path.map_or_else(
+        || refusal_path(inputs, steps, table, &message),
+        str::to_owned,
+    );
     Err(ApiError::Unprocessable(format!("{path}: {message}")).into())
 }
 
@@ -1780,8 +1792,172 @@ pub(crate) async fn compile_and_save_check(
         catalog_db(state),
     )
     .map_err(|err| definition_rejection(&err))?;
-    save_check_compiled(state, tenant_id, run_as, inputs, steps, &compiled).await?;
+    save_check_compiled(state, tenant_id, run_as, inputs, steps, &compiled, None).await?;
     Ok(compiled)
+}
+
+/// BLD-17 D6: the one refusal an `onColumnChange` outside the three choices
+/// gets on every save — the same sentence on create, update and restore.
+pub(crate) const ON_COLUMN_CHANGE_REFUSED: &str = "onColumnChange must be fail, add or replace";
+
+/// BLD-17 D3/P9: parse a wire `onColumnChange` into its stored spelling.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) with [`ON_COLUMN_CHANGE_REFUSED`] for anything else.
+pub(crate) fn parse_on_column_change(value: &str) -> Result<String, ApiRejection> {
+    lakehouse_store::pipelines::OnColumnChange::parse(value)
+        .map(|choice| choice.as_str().to_owned())
+        .ok_or_else(|| ApiError::BadRequest(ON_COLUMN_CHANGE_REFUSED.to_owned()).into())
+}
+
+/// BLD-17 S1-T3 / D3 + P3: the published list's save-time half, shared by
+/// create, update, restore, generate and `draft -> ready` so every save
+/// answers the same sentences.
+///
+/// 1. Each zone is canonicalised (`BLD-19`: `gold` → `serving`) and refused
+///    with [`validate_target_zone`] — one zone rule, as for the output.
+/// 2. [`crate::pipeline_compile::check_published`] applies P1/P3's rules and
+///    names `published[i].step` / `published[i].table`.
+/// 3. Each published statement (the pipeline up to that step, D4) is compiled
+///    and put through the SAME gate and rewrite as the output, through
+///    [`save_check_compiled`] with the path `published[i]` — a masked column
+///    of the author is masked there too (D4, security rule 1).
+///
+/// Returns the canonicalised list, which is what the caller stores.
+///
+/// # Errors
+///
+/// [`ApiRejection`] 400 for a rule of [`crate::pipeline_compile`], 422 for a
+/// gate or rewrite refusal, and the zone sentence for a Bronze entry.
+pub(crate) async fn check_published_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    target: (&str, &str),
+    published: &[PublishedStep],
+) -> Result<Vec<PublishedStep>, ApiRejection> {
+    let mut canonical: Vec<PublishedStep> = Vec::with_capacity(published.len());
+    for (index, entry) in published.iter().enumerate() {
+        let zone = canonical_clickhouse_zone(&entry.zone).to_owned();
+        validate_target_zone(&zone).map_err(|rejection| match rejection.0 {
+            ApiError::BadRequest(message) => ApiRejection(ApiError::BadRequest(format!(
+                "published[{index}].zone: {message}"
+            ))),
+            other => ApiRejection(other),
+        })?;
+        canonical.push(PublishedStep {
+            zone,
+            ..entry.clone()
+        });
+    }
+    crate::pipeline_compile::check_published(inputs, steps, target, &canonical)
+        .map_err(|err| definition_rejection(&err))?;
+    let statements =
+        crate::pipeline_compile::compile_published(inputs, steps, &canonical, catalog_db(state))
+            .map_err(|err| definition_rejection(&err))?;
+    for (index, statement) in statements.iter().enumerate() {
+        save_check_compiled(
+            state,
+            tenant_id,
+            run_as,
+            inputs,
+            steps,
+            statement,
+            Some(&format!("published[{index}]")),
+        )
+        .await?;
+    }
+    Ok(canonical)
+}
+
+/// BLD-17 S1-T3: a NEW pipeline's save-time checks — the published list
+/// (canonicalised, P1/P3-checked, gated as the author) and the output's own
+/// compile/gate/rewrite, plus the parsed column choice.
+///
+/// `published` absent is "none" and `on_column_change` absent is P10's
+/// `add`, the choice a new pipeline starts with. One function so `create`
+/// and the assistant's `generate` route cannot check one and skip the other
+/// (`BLD-13`).
+///
+/// # Errors
+///
+/// [`ApiRejection`] from [`check_published_definition`],
+/// [`compile_and_save_check`] or [`parse_on_column_change`].
+pub(crate) async fn check_new_pipeline_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    target: (&str, &str),
+    published: &[PublishedStep],
+    on_column_change: Option<&str>,
+) -> Result<(Vec<PublishedStep>, String), ApiRejection> {
+    let published =
+        check_published_definition(state, tenant_id, run_as, inputs, steps, target, published)
+            .await?;
+    compile_and_save_check(state, tenant_id, run_as, inputs, steps, target).await?;
+    let choice = parse_on_column_change(
+        on_column_change.unwrap_or(lakehouse_store::pipelines::OnColumnChange::Add.as_str()),
+    )?;
+    Ok((published, choice))
+}
+
+/// BLD-17 S1-T3/D3: an EDIT's save-time checks — the published list this save
+/// ENDS with (the body's when it sent one, the stored list otherwise) checked
+/// against this save's steps, the output's compile/gate/rewrite, and the
+/// parsed column choice (`None` keeps the stored one).
+///
+/// A client that does not know `published` and renames a published step is
+/// refused at `published[i].step` instead of leaving the entry dangling.
+///
+/// # Errors
+///
+/// [`ApiRejection`] from the three checks named in
+/// [`check_new_pipeline_definition`].
+pub(crate) async fn check_edited_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    body: &mut UpdateBody,
+    stored_published: &[PublishedStep],
+) -> Result<(), ApiRejection> {
+    let target = (body.target_zone.clone(), body.target_table.clone());
+    let effective = body
+        .published
+        .clone()
+        .unwrap_or_else(|| stored_published.to_vec());
+    let canonical = check_published_definition(
+        state,
+        tenant_id,
+        run_as,
+        inputs,
+        steps,
+        (&target.0, &target.1),
+        &effective,
+    )
+    .await?;
+    compile_and_save_check(
+        state,
+        tenant_id,
+        run_as,
+        inputs,
+        steps,
+        (&target.0, &target.1),
+    )
+    .await?;
+    if body.published.is_some() {
+        body.published = Some(canonical);
+    }
+    if let Some(text) = body.on_column_change.clone() {
+        body.on_column_change = Some(parse_on_column_change(&text)?);
+    }
+    Ok(())
 }
 
 /// The author the pipeline has AFTER this write, for the save-time check
@@ -1824,6 +2000,33 @@ pub(crate) fn author_after_edit(
         None if caller_is_unrestricted => RunAsChange::Keep,
         None => RunAsChange::Clear,
     }
+}
+
+/// The `create` side of [`check_connector_for_definition`]: a body that names
+/// a connector has that connector checked against the tenant and the first
+/// input; a body without one has nothing to check.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) from [`check_connector_for_definition`].
+pub(crate) async fn check_named_connector(
+    state: &AppState,
+    connector_id: Option<&str>,
+    tenant_id: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+) -> Result<(), ApiRejection> {
+    let Some(connector_id) = connector_id else {
+        return Ok(());
+    };
+    let pool = crate::routes::pipelines::pool(state)?;
+    check_connector_for_definition(
+        pool,
+        &ConnectorChange::Set(connector_id.to_owned()),
+        None,
+        tenant_id,
+        inputs,
+    )
+    .await
 }
 
 /// BLD-1 part 1 / D12 + BLD-9 decision 7: a connector names the one Bronze
@@ -2193,6 +2396,58 @@ pub const NO_AUTHOR_REASON: &str =
 /// final and what to do about it.
 pub const NO_TENANT_REASON: &str = "This pipeline belongs to no tenant. An administrator assigns one with PUT /api/pipelines/{id}/tenant.";
 
+/// BLD-17 S1-T7 (security rule 2) + BLD-1 part 1 / D8: the caller narrowing
+/// and author resolution `compile_pipeline` and the publish check share —
+/// moved into one helper so the two doors cannot admit different callers
+/// (rule 4).
+///
+/// Only the orchestrator's service identity or a Platform Admin reaches
+/// either route (`pipeline:read` alone is not enough: the answers reveal how a
+/// governed table rewrites and whether a pipeline's rules pass). The pipeline
+/// must then have an author to read as (D2, fail closed) and, unless that
+/// author is unrestricted, a tenant (SEC-50 R3).
+///
+/// # Errors
+///
+/// `403` for a caller who is neither a service identity nor an admin, `404`
+/// for an unknown pipeline, `409` for no usable author or no tenant.
+pub(crate) async fn runnable_pipeline_as_author(
+    state: &AppState,
+    principal: &Principal,
+    id: &str,
+) -> Result<(pipelines::Pipeline, Principal), ApiError> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity compiles or checks a pipeline's queries"
+                .to_owned(),
+        ));
+    }
+    let pool = crate::routes::pipelines::pool(state)?;
+    let pipeline = pipelines::get_pipeline(pool, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    // D2, fail closed: no author, or an author who cannot log in any more.
+    // Both refuse rather than run the query unrewritten, and neither is
+    // retryable from the orchestrator's side -- what changes the answer is an
+    // administrator assigning an author, not another attempt.
+    //
+    // BLD-1 part 1 / D9: this is the same resolution the save path runs
+    // (`pipeline_actor`), so "who reads" has one implementation.
+    let PipelineActor::Author(author) = pipeline_actor(pool, pipeline.run_as).await? else {
+        return Err(ApiError::Conflict(NO_AUTHOR_REASON.to_owned()));
+    };
+    // SEC-50 R3: a pipeline in NO tenant is refused with its own sentence
+    // before the gate, because the gate's table sentence would blame a table
+    // for a pipeline that was never assigned a tenant. An unrestricted author
+    // is exempt (R1), which keeps the G7 harness's admin pipelines runnable.
+    if pipeline.tenant_id.is_none() && !crate::routes::catalog::is_unrestricted(&author) {
+        return Err(ApiError::Conflict(NO_TENANT_REASON.to_owned()));
+    }
+    Ok((pipeline, *author))
+}
+
 /// `SEC-50` R2: a tenant-gate refusal on this route answers **422**, not
 /// 404.
 ///
@@ -2285,35 +2540,8 @@ pub async fn compile_pipeline(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    if !matches!(principal.id, PrincipalId::Service(_))
-        && !crate::routes::catalog::is_unrestricted(&principal)
-    {
-        return Err(ApiError::PermissionDenied(
-            "only the orchestrator's service identity compiles a pipeline's queries".to_owned(),
-        )
-        .into());
-    }
+    let (pipeline, author) = runnable_pipeline_as_author(&state, &principal, &id).await?;
     let pool = crate::routes::pipelines::pool(&state)?;
-    let pipeline = pipelines::get_pipeline(pool, &id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
-    // D2, fail closed: no author, or an author who cannot log in any more.
-    // Both refuse rather than run the query unrewritten, and neither is
-    // retryable from the orchestrator's side -- what changes the answer is an
-    // administrator assigning an author, not another attempt.
-    //
-    // BLD-1 part 1 / D9: this is the same resolution the save path runs
-    // (`pipeline_actor`), so "who reads" has one implementation.
-    let PipelineActor::Author(author) = pipeline_actor(pool, pipeline.run_as).await? else {
-        return Err(ApiError::Conflict(NO_AUTHOR_REASON.to_owned()).into());
-    };
-    // SEC-50 R3: a pipeline in NO tenant is refused with its own sentence
-    // before the gate, because the gate's table sentence would blame a table
-    // for a pipeline that was never assigned a tenant. An unrestricted author
-    // is exempt (R1), which keeps the G7 harness's admin pipelines runnable.
-    if pipeline.tenant_id.is_none() && !crate::routes::catalog::is_unrestricted(&author) {
-        return Err(ApiError::Conflict(NO_TENANT_REASON.to_owned()).into());
-    }
     let definition = pipelines::get_definition(pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
@@ -2354,11 +2582,46 @@ pub async fn compile_pipeline(
     // and filter steps all yield mappings; anything it cannot prove is stored
     // as a partial row with its reason, never a guessed edge.
     super::lineage::columns::note_pipeline_sql(pool, &id, &compiled).await;
+    // BLD-17 D4/P5: each published step is the pipeline up to that step, put
+    // through the same gate and rewrite as the output — the text the
+    // orchestrator runs for that table. A refusal of any of them refuses the
+    // whole compile, naming the entry. Published statements are deliberately
+    // NOT noted for column lineage (P8): a published table's columns are a
+    // follow-up to `DATA-57`.
+    let published_statements = crate::pipeline_compile::compile_published(
+        &definition.inputs,
+        &definition.steps,
+        &definition.published,
+        catalog_db(&state),
+    )
+    .map_err(|err| ApiError::Unprocessable(definition_message(&err)))?;
+    let mut published = Vec::with_capacity(published_statements.len());
+    for (index, statement) in published_statements.iter().enumerate() {
+        let rewritten_published = check_and_rewrite(&state, &author, pipeline.tenant_id, statement)
+            .await
+            .map_err(|refusal| published_refusal(index, statement, refusal))?;
+        let entry = &definition.published[index];
+        published.push(json!({
+            "step": entry.step,
+            "zone": entry.zone,
+            "table": entry.table,
+            "sql": rewritten_published,
+            // D4: whether any input THIS statement reads is Bronze. The
+            // compiler emits every input into every statement's `WITH`, so
+            // today this is the output's answer; computing it from the
+            // statement's own inputs keeps the field honest if the compiler
+            // ever prunes them.
+            "readsIceberg": statement_reads_bronze(&definition.inputs, statement),
+        }));
+    }
     Ok(ApiJson(json!({
         "sql": rewritten,
         // D8: whether any input is Bronze decides `allow_database_iceberg` on
         // the statements the orchestrator runs.
         "readsIceberg": definition.inputs.iter().any(|input| input.zone == "bronze"),
+        // BLD-17 D4: one entry per published step, in the stored order.
+        "published": published,
+        "onColumnChange": definition.on_column_change,
         // BLD-12: the materialization config travels with the compiled SQL
         // so the orchestrator needs only one call to know HOW to write.
         "kind": pipeline.kind,
@@ -2367,6 +2630,37 @@ pub async fn compile_pipeline(
         "partitionGranularity": definition.partition_granularity,
         "lookbackHours": definition.lookback_hours,
     })))
+}
+
+/// BLD-17 D4: whether the `ClickHouse` statement reads a Bronze input —
+/// decided from the statement's own text, so a published statement that does
+/// not carry a Bronze input's CTE answers `false` while the output's answer is
+/// `true`.
+fn statement_reads_bronze(
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    statement: &str,
+) -> bool {
+    inputs.iter().any(|input| {
+        input.zone == "bronze" && statement.contains(&format!("`{}` AS (", input.name))
+    })
+}
+
+/// BLD-17 D4: a gate or rewrite refusal for `published[i]`, named at the
+/// entry and otherwise answered exactly as the output's is (`gate_refusal_as_unprocessable`
+/// for the gate, `enforcement_refusal` for the rewrite).
+fn published_refusal(index: usize, statement: &str, refusal: EnforcementRefusal) -> ApiError {
+    let err = match refusal {
+        EnforcementRefusal::Gate(err) => gate_refusal_as_unprocessable(err),
+        EnforcementRefusal::Rewrite(err) => {
+            crate::routes::support::enforcement_refusal(statement, &err)
+        }
+    };
+    match err {
+        ApiError::Unprocessable(message) => {
+            ApiError::Unprocessable(format!("published[{index}]: {message}"))
+        }
+        other => other,
+    }
 }
 
 /// `PUT /api/pipelines/{id}` body: an authored pipeline's editable fields.
@@ -2400,6 +2694,17 @@ pub struct UpdateBody {
     /// BLD-1 part 1 / D1: the definition's steps, the new form.
     #[serde(default)]
     steps: Option<Vec<lakehouse_store::pipelines::PipelineStep>>,
+    /// BLD-17 D2/D3: the steps this save publishes as their own tables.
+    /// Absent keeps the stored list (a console or script that does not know
+    /// the field cannot unpublish a step by saving); the stored list is
+    /// still checked against this save's steps, so a rename or a removal is
+    /// refused at `published[i].step` rather than left dangling.
+    #[serde(default)]
+    published: Option<Vec<lakehouse_store::pipelines::PublishedStep>>,
+    /// BLD-17 P9/D3: `fail`, `add` or `replace`. Absent keeps the stored
+    /// choice; an unknown spelling is a 400 with D6's sentence.
+    #[serde(default)]
+    on_column_change: Option<String>,
     #[serde(default)]
     fbic_enabled: bool,
     target_zone: String,
@@ -2589,13 +2894,15 @@ pub async fn update(
     );
     // BLD-1 part 1 / D2–D6 and D9: compiled, gated and rewritten as the
     // person the pipeline will read as after this edit.
-    compile_and_save_check(
+    let effective_author = effective_run_as(new_run_as, current.run_as);
+    check_edited_definition(
         &state,
         current.tenant_id,
-        effective_run_as(new_run_as, current.run_as),
+        effective_author,
         &form.inputs,
         &form.steps,
-        (&body.target_zone, &body.target_table),
+        &mut body,
+        &stored.published,
     )
     .await?;
     let input = update_input_from_body(&form, &first, &body, connector_change, new_run_as)?;
@@ -2878,14 +3185,19 @@ pub async fn restore_version(
         inputs_changed,
     );
     // BLD-1 part 1 / D2–D6 and D9: the same compile, gate and rewrite
-    // `create` and `update` run.
-    compile_and_save_check(
+    // `create` and `update` run. BLD-17 D3: the version's published list and
+    // column choice are replayed and checked here too — zones canonicalised,
+    // statements gated as the author, a published step the version's own
+    // steps no longer hold refused rather than restored.
+    let (restored_published, restored_on_column_change) = check_new_pipeline_definition(
         &state,
         current.tenant_id,
         effective_run_as(new_run_as, current.run_as),
         &restored_inputs,
         &restored_steps,
         (&snapshot.target_zone, &snapshot.target_table),
+        &snapshot.published,
+        Some(&snapshot.on_column_change),
     )
     .await?;
     // Rebuild an `UpdatePipelineInput` from the snapshot. `name` and
@@ -2907,6 +3219,10 @@ pub async fn restore_version(
         transforms: snapshot.transforms,
         inputs: restored_inputs,
         steps: restored_steps,
+        // BLD-17 D3: a restore replays the version's published list (zones
+        // canonicalised, statements checked above) and its column choice.
+        published: Some(restored_published),
+        on_column_change: Some(restored_on_column_change),
         fbic_enabled: snapshot.fbic_enabled,
         target_zone: snapshot.target_zone,
         target_table: snapshot.target_table,
@@ -3813,6 +4129,8 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -4225,6 +4543,8 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -4581,6 +4901,8 @@ mod tests {
         use lakehouse_store::pipelines::PipelineStep;
 
         let stored = lakehouse_store::pipelines::AuthoredDefinition {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             inputs: vec![lakehouse_store::pipelines::PipelineInput {
                 name: "orders".to_owned(),
                 zone: "silver".to_owned(),
@@ -4847,6 +5169,8 @@ mod tests {
         /// default (`NULL`) so the `*:*` principal passes `in_scope`.
         fn pipeline_input(name: &str, target_zone: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5032,6 +5356,8 @@ mod tests {
             connector_id: Option<&str>,
         ) -> pipelines::Pipeline {
             let input = CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5388,6 +5714,8 @@ mod tests {
         /// zone is the only field D2 reads, and `silver` is the refusal.
         fn pipeline_input(name: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5507,6 +5835,8 @@ mod tests {
             // through the store because the create and update ROUTES now
             // refuse that body itself.
             let pre_refusal = UpdatePipelineInput {
+                published: None,
+                on_column_change: None,
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5569,6 +5899,8 @@ mod tests {
             .await
             .expect("seed the row the refused restore would rewrite");
             let pre_refusal = UpdatePipelineInput {
+                published: None,
+                on_column_change: None,
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5689,6 +6021,8 @@ mod tests {
 
         fn create_input(name: &str, tenant_id: uuid::Uuid) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5897,6 +6231,8 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -6047,6 +6383,8 @@ mod tests {
             tenant_id: Option<uuid::Uuid>,
         ) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -6496,6 +6834,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6597,6 +6937,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6657,6 +6999,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6721,6 +7065,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6786,6 +7132,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,

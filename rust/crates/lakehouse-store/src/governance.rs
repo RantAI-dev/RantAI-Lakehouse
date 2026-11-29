@@ -153,7 +153,7 @@ const POLICY_COLUMNS: &str =
 /// Returns [`StoreError::Database`] if the query fails.
 pub async fn list_quality_rules(pool: &PgPool) -> Result<Vec<QualityRule>, StoreError> {
     let rows: Vec<QualityRuleRow> = sqlx::query_as(
-        "SELECT id, name, asset, dimension, threshold, severity \
+        "SELECT id, name, asset, dimension, threshold, severity, blocks_publish \
          FROM quality_rule ORDER BY created_at DESC",
     )
     .fetch_all(pool)
@@ -338,6 +338,11 @@ pub struct QualityRule {
     pub threshold: String,
     /// Severity if the rule fails.
     pub severity: String,
+    /// BLD-17 P11: "Stop pipelines from publishing this table when this check
+    /// fails" (migration `0163`). Off by default; only a failed verdict
+    /// blocks, and only a rule whose threshold the evaluator can read can be
+    /// marked blocking (refused at the route). Serializes as `blocksPublish`.
+    pub blocks_publish: bool,
     /// Most recent verdict, or `None` if the rule has never been
     /// evaluated. Always `None` today (WS1 finding J18): no evaluator
     /// exists anywhere in the workspace, so `quality_rule.last_status`'s
@@ -359,6 +364,9 @@ struct QualityRuleRow {
     dimension: String,
     threshold: String,
     severity: String,
+    /// BLD-17 P11 (migration `0163`): read on every rule select so the list
+    /// and detail payloads carry it.
+    blocks_publish: bool,
 }
 
 impl From<QualityRuleRow> for QualityRule {
@@ -370,6 +378,7 @@ impl From<QualityRuleRow> for QualityRule {
             dimension: row.dimension,
             threshold: row.threshold,
             severity: row.severity,
+            blocks_publish: row.blocks_publish,
             // No evaluator writes `last_status`/`last_run_at` anywhere in
             // the workspace, so the NOT NULL column defaults are never a
             // real verdict or run time — report both honestly as unknown.
@@ -392,6 +401,10 @@ pub struct CreateQualityRuleInput {
     pub threshold: String,
     /// Severity if the rule fails.
     pub severity: String,
+    /// BLD-17 P11: whether this rule stops a pipeline from publishing the
+    /// table when it fails. Off by default; the route refuses `true` for a
+    /// rule whose threshold the evaluator cannot read, or on a Bronze table.
+    pub blocks_publish: bool,
 }
 
 /// Create a quality rule. The row lands with the schema's `'warning'`/
@@ -408,15 +421,16 @@ pub async fn create_quality_rule(
     input: &CreateQualityRuleInput,
 ) -> Result<QualityRule, StoreError> {
     let row: QualityRuleRow = sqlx::query_as(
-        "INSERT INTO quality_rule (name, asset, dimension, threshold, severity) \
-         VALUES ($1, $2, $3, $4, $5) \
-         RETURNING id, name, asset, dimension, threshold, severity",
+        "INSERT INTO quality_rule (name, asset, dimension, threshold, severity, blocks_publish) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         RETURNING id, name, asset, dimension, threshold, severity, blocks_publish",
     )
     .bind(&input.name)
     .bind(&input.asset)
     .bind(&input.dimension)
     .bind(&input.threshold)
     .bind(&input.severity)
+    .bind(input.blocks_publish)
     .fetch_one(pool)
     .await?;
     Ok(row.into())
@@ -434,6 +448,10 @@ pub struct UpdateQualityRuleInput {
     pub severity: String,
     /// The quality dimension; `None` keeps the one it has.
     pub dimension: Option<String>,
+    /// BLD-17 P11: the new `blocksPublish`; `None` keeps the stored value —
+    /// the same "absent keeps" rule as [`Self::dimension`], so an editor that
+    /// does not send the switch cannot silently turn blocking off.
+    pub blocks_publish: Option<bool>,
 }
 
 /// Rewrite the quality rule `id`, returning it as it now reads — or `None`
@@ -452,15 +470,17 @@ pub async fn update_quality_rule(
     };
     let row: Option<QualityRuleRow> = sqlx::query_as(
         "UPDATE quality_rule \
-         SET asset = $2, threshold = $3, severity = $4, dimension = COALESCE($5, dimension) \
+         SET asset = $2, threshold = $3, severity = $4, dimension = COALESCE($5, dimension), \
+             blocks_publish = COALESCE($6, blocks_publish) \
          WHERE id = $1 \
-         RETURNING id, name, asset, dimension, threshold, severity",
+         RETURNING id, name, asset, dimension, threshold, severity, blocks_publish",
     )
     .bind(id)
     .bind(&input.asset)
     .bind(&input.threshold)
     .bind(&input.severity)
     .bind(input.dimension.as_deref())
+    .bind(input.blocks_publish)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(QualityRule::from))
@@ -482,7 +502,7 @@ pub async fn delete_quality_rule(
     };
     let row: Option<QualityRuleRow> = sqlx::query_as(
         "DELETE FROM quality_rule WHERE id = $1 \
-         RETURNING id, name, asset, dimension, threshold, severity",
+         RETURNING id, name, asset, dimension, threshold, severity, blocks_publish",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -900,6 +920,7 @@ mod tests {
             dimension: "d".to_owned(),
             threshold: "t".to_owned(),
             severity: "high".to_owned(),
+            blocks_publish: false,
             last_status: None,
             last_run_at: None,
         };
@@ -962,6 +983,7 @@ mod tests {
             dimension: "d".to_owned(),
             threshold: "t".to_owned(),
             severity: "high".to_owned(),
+            blocks_publish: false,
         };
         let quality = QualityRule::from(row);
         assert_eq!(quality.last_status, None);

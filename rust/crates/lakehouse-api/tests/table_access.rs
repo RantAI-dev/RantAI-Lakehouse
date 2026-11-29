@@ -1614,6 +1614,8 @@ async fn an_authored_pipeline_compile_call_for_a_narrowed_author_is_not_found() 
     let pipeline = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,

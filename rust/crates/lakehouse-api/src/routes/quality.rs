@@ -1262,15 +1262,35 @@ enum RunError {
 /// Runs `rule` against its table now and appends the verdict to
 /// `console.quality_run`, as run by `run_by`.
 async fn evaluate(state: &AppState, rule: &QualityRule, run_by: &str) -> Result<Verdict, RunError> {
-    let check =
-        parse_threshold(&rule.threshold).map_err(|hint| RunError::NotRunnable(hint.to_owned()))?;
-    let source = resolve(state, &rule.asset).await.ok_or_else(|| {
+    let source = resolve_rule_source(state, rule).await?;
+    evaluate_on(state, rule, &source, run_by).await
+}
+
+/// The table `rule` checks, resolved for a run — the first half of
+/// [`evaluate`], split out by BLD-17 S1-T6 so the publish gate can hand
+/// [`evaluate_on`] the STAGING table instead (the rows a run is about to make
+/// live) while the scheduled and by-hand passes keep resolving the live one.
+async fn resolve_rule_source(state: &AppState, rule: &QualityRule) -> Result<ReadSource, RunError> {
+    resolve(state, &rule.asset).await.ok_or_else(|| {
         RunError::NotRunnable(format!(
             "\"{}\" is not a table this can read. Name the asset as silver.<table>, \
              serving.<table> or bronze.<table>.",
             rule.asset
         ))
-    })?;
+    })
+}
+
+/// The second half of [`evaluate`]: run one rule's check against `source`
+/// (the live table, or a pipeline's staging table before publishing), record
+/// the verdict as `run_by`, and open/close its incidents.
+async fn evaluate_on(
+    state: &AppState,
+    rule: &QualityRule,
+    source: &ReadSource,
+    run_by: &str,
+) -> Result<Verdict, RunError> {
+    let check =
+        parse_threshold(&rule.threshold).map_err(|hint| RunError::NotRunnable(hint.to_owned()))?;
     if let Some(column) = check.column()
         && !source
             .columns
@@ -1285,7 +1305,7 @@ async fn evaluate(state: &AppState, rule: &QualityRule, run_by: &str) -> Result<
 
     let rows = state
         .clickhouse
-        .rows(&check_sql(&check, &source.from, keeps_loads(&source)), None)
+        .rows(&check_sql(&check, &source.from, keeps_loads(source)), None)
         .await
         .map_err(|err| {
             tracing::warn!(?err, rule = %rule.name, "quality: check query failed");
@@ -1313,6 +1333,129 @@ async fn evaluate(state: &AppState, rule: &QualityRule, run_by: &str) -> Result<
         crate::routes::quality_incidents::mark_stale_for_passed_run(state, rule).await;
     }
     Ok(verdict)
+}
+
+/// BLD-17 P12: why a rule could not decide the publish.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "its only caller is `routes::pipeline_publish`'s handler, which lands in BLD-17 S1-T7"
+)]
+pub(crate) enum PublishCheckError {
+    /// The rules or a check could not be read/run — an outage, not a
+    /// verdict. The route answers 503 and the orchestrator retries.
+    Unavailable,
+}
+
+/// BLD-17 P11/P12/P16: run the BLOCKING rules of `table_key` against the rows
+/// a run staged, and answer the D6 sentence of the first one that stops it.
+///
+/// `staging` is the staged table resolved as a read source (`__staging_<t>`),
+/// `table_key` the `zone.table` the rules name (canonicalised by the caller),
+/// and `run_by` who the verdicts are recorded as
+/// (`"pipeline <name>, before publishing"`).
+///
+/// A rule whose check cannot run (its column is missing from the new rows, its
+/// threshold does not parse) blocks with [`not_published_unchecked`] — fail
+/// closed (P12). A query or store failure is [`PublishCheckError::Unavailable`],
+/// never a publish. Only a `failed` verdict blocks; a warning does not (P11).
+///
+/// The caller skips this entirely for an empty incremental batch (P16): there
+/// are no new rows to judge.
+///
+/// # Errors
+///
+/// [`PublishCheckError::Unavailable`] when the rules or a check cannot be
+/// read. (Its product caller is `routes::pipeline_publish`'s handler,
+/// BLD-17 S1-T7; the tests below exercise it directly.)
+#[allow(
+    dead_code,
+    reason = "its only product caller is the BLD-17 S1-T7 publish-check route"
+)]
+pub(crate) async fn check_before_publish(
+    state: &AppState,
+    table_key: &str,
+    staging: &ReadSource,
+    run_by: &str,
+) -> Result<Option<String>, PublishCheckError> {
+    let rules = lakehouse_store::governance::list_quality_rules(
+        pool(state).map_err(|_| PublishCheckError::Unavailable)?,
+    )
+    .await
+    .map_err(|err| {
+        tracing::warn!(?err, table = %table_key, "publish gate: rules could not be read");
+        PublishCheckError::Unavailable
+    })?;
+    let wanted = crate::routes::lineage::columns::zone_key(&table_key.trim().to_lowercase());
+    let Some((zone, table)) = table_key.split_once('.') else {
+        return Ok(None);
+    };
+    for rule in rules.iter().filter(|rule| rule.blocks_publish) {
+        let Some(rule_key) =
+            crate::routes::lineage::columns::zone_key(&rule.asset.trim().to_lowercase())
+        else {
+            continue;
+        };
+        if Some(rule_key) != wanted {
+            continue;
+        }
+        match evaluate_on(state, rule, staging, run_by).await {
+            Ok(verdict) if verdict.status == "failed" => {
+                return Ok(Some(crate::pipeline_publish::not_published_rule(
+                    zone,
+                    table,
+                    &rule.name,
+                    &verdict.value,
+                    &rule.threshold,
+                )));
+            }
+            Ok(_) => {}
+            Err(RunError::NotRunnable(_)) => {
+                return Ok(Some(crate::pipeline_publish::not_published_unchecked(
+                    zone, table, &rule.name,
+                )));
+            }
+            Err(RunError::Failed(_)) => return Err(PublishCheckError::Unavailable),
+        }
+    }
+    Ok(None)
+}
+
+/// BLD-17 P12/D6: refuse `blocksPublish` on a rule whose threshold the
+/// evaluator cannot read, or on a Bronze table — the two checks that could
+/// never run before a publish, so the switch would either fail closed on every
+/// run or silently promise a gate it cannot keep.
+///
+/// Turning it OFF is always allowed, so a rule left blocking by a later edit
+/// can be fixed.
+///
+/// # Errors
+///
+/// [`ApiError::BadRequest`] with D6's sentence.
+pub(crate) fn check_blocks_publish(
+    asset: &str,
+    threshold: &str,
+    blocks_publish: bool,
+) -> Result<(), ApiError> {
+    if !blocks_publish {
+        return Ok(());
+    }
+    if parse_threshold(threshold).is_err() {
+        return Err(ApiError::BadRequest(
+            "only a check with a threshold the evaluator can read can stop a pipeline from publishing"
+                .to_owned(),
+        ));
+    }
+    if asset
+        .trim()
+        .split_once('.')
+        .is_some_and(|(zone, _)| zone.eq_ignore_ascii_case("bronze"))
+    {
+        return Err(ApiError::BadRequest(
+            "a Bronze table's rule cannot stop a pipeline from publishing".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// `POST /api/governance/quality/{id}/run` — evaluate one authored rule
@@ -1417,6 +1560,11 @@ pub struct UpdateRuleBody {
     severity: String,
     #[serde(default)]
     dimension: Option<String>,
+    /// BLD-17 P11/P12: "Stop pipelines from publishing this table when this
+    /// check fails". Absent keeps the stored switch; `true` is refused when
+    /// the threshold is not readable or the asset is Bronze (D6).
+    #[serde(default)]
+    blocks_publish: Option<bool>,
 }
 
 /// `PUT /api/governance/quality/{id}` — rewrite an authored rule: the
@@ -1451,6 +1599,11 @@ pub async fn update_rule(
     let access = quality_table_access(&state, Some(&principal), &headers).await?;
     let body: UpdateRuleBody = serde_json::from_slice(&body)
         .map_err(|err| ApiError::BadRequest(format!("Invalid request body: {err}")))?;
+    // BLD-17 P11/P12/D6: the switch this edit ends with — sent, or the stored
+    // one — must be one the gate could keep: an unreadable threshold or a
+    // Bronze table is refused before the write, and turning it off is always
+    // allowed. Checked after the rule is read (below), because an edit that
+    // does not send the field keeps it.
     let input = lakehouse_store::governance::UpdateQualityRuleInput {
         asset: body.asset.trim().to_owned(),
         threshold: body.threshold.trim().to_owned(),
@@ -1459,6 +1612,10 @@ pub async fn update_rule(
             .dimension
             .map(|d| d.trim().to_owned())
             .filter(|d| !d.is_empty()),
+        // BLD-17 P11: absent keeps the stored switch (`COALESCE` in the
+        // store), so an editor that does not know the field cannot turn a
+        // blocking rule off by saving.
+        blocks_publish: body.blocks_publish,
     };
     if input.asset.is_empty() || input.threshold.is_empty() || input.severity.is_empty() {
         return Err(ApiError::BadRequest(
@@ -1482,6 +1639,14 @@ pub async fn update_rule(
     if !quality_key_in_reach(&state, Some(&principal), &headers, before.asset.trim()).await? {
         return Err(ApiError::NotFound("Quality rule not found".to_owned()).into());
     }
+    // BLD-17 P11/P12/D6: the switch this edit ends with — sent, or the stored
+    // one (absent keeps it). Refused before the write when the gate could not
+    // keep it; turning it off is always allowed.
+    check_blocks_publish(
+        &input.asset,
+        &input.threshold,
+        body.blocks_publish.unwrap_or(before.blocks_publish),
+    )?;
     // A rewrite that keeps the table is not checked, so a rule whose table
     // has since been dropped can still be edited or loosened (QA
     // `LH-DATA-14-01` F2, `DATA-54`). A rewrite that changes it gets the same
@@ -2125,6 +2290,7 @@ mod tests {
 
     fn rule(id: &str, threshold: &str) -> QualityRule {
         QualityRule {
+            blocks_publish: false,
             id: id.to_owned(),
             name: format!("rule_{id}"),
             asset: "silver.orders".to_owned(),
@@ -2810,5 +2976,280 @@ mod tests {
             err,
             crate::error::ApiRejection(ApiError::PermissionDenied(_))
         ));
+    }
+
+    // ── BLD-17 S1-T6: the gate that holds a publish ─────────────────────
+    //
+    // `check_before_publish` takes an already-resolved `ReadSource` (the
+    // route resolves the staging table; these tests build it), so a real
+    // per-test Postgres for the rules and a `wiremock` stand-in for
+    // `ClickHouse` for the check and its recorded verdict are all it needs
+    // (the harness `quality_on_load.rs` uses, at the unit seam).
+
+    mod publish_gate {
+        use lakehouse_store::governance::{CreateQualityRuleInput, create_quality_rule};
+
+        use super::*;
+        use lakehouse_test_support as _;
+
+        fn database_url_for(pool: &sqlx::PgPool) -> String {
+            let options = pool.connect_options();
+            format!(
+                "postgres://{}:postgres@{}:{}/{}",
+                options.get_username(),
+                options.get_host(),
+                options.get_port(),
+                options
+                    .get_database()
+                    .expect("#[sqlx::test] always targets a named database"),
+            )
+        }
+
+        fn state_for(pool: &sqlx::PgPool, ch: &wiremock::MockServer) -> AppState {
+            let mut env = std::collections::HashMap::new();
+            env.insert("DATABASE_URL".to_owned(), database_url_for(pool));
+            env.insert("CH_URL".to_owned(), ch.uri());
+            AppState::new(crate::config::Config::from_map(&env).expect("a valid test Config"))
+        }
+
+        /// The stand-in engine: every query answers `data`, so one mount
+        /// covers the check, `console.quality_run`'s DDL/INSERT and the
+        /// incident bookkeeping a failed verdict triggers.
+        async fn engine(data: Value) -> wiremock::MockServer {
+            use wiremock::matchers::method;
+            use wiremock::{Mock, ResponseTemplate};
+            let ch = wiremock::MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "meta": [], "rows": data.as_array().map_or(0, Vec::len), "data": data,
+                })))
+                .mount(&ch)
+                .await;
+            ch
+        }
+
+        /// The rows a run staged, as the route resolves `__staging_<table>`.
+        fn staged(columns: &[(&str, &str)]) -> ReadSource {
+            ReadSource {
+                from: "silver.`__staging_orders`".to_owned(),
+                policy_key: "silver.__staging_orders".to_owned(),
+                kind: SourceKind::ClickHouse,
+                columns: columns
+                    .iter()
+                    .map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned()))
+                    .collect(),
+            }
+        }
+
+        async fn rule(pool: &sqlx::PgPool, name: &str, asset: &str, threshold: &str, blocks: bool) {
+            create_quality_rule(
+                pool,
+                &CreateQualityRuleInput {
+                    blocks_publish: blocks,
+                    name: name.to_owned(),
+                    asset: asset.to_owned(),
+                    dimension: "completeness".to_owned(),
+                    threshold: threshold.to_owned(),
+                    severity: "high".to_owned(),
+                },
+            )
+            .await
+            .expect("seed the rule");
+        }
+
+        async fn recorded(ch: &wiremock::MockServer) -> Vec<String> {
+            ch.received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+                .filter(|body| body.contains("INSERT INTO console.quality_run"))
+                .collect()
+        }
+
+        const RUN_BY: &str = "pipeline orders_hourly, before publishing";
+
+        /// P11/P13: a failed blocking rule answers D6's sentence and its
+        /// verdict is kept in the rule's run history, as run by the pipeline.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_failed_blocking_rule_returns_its_sentence_and_is_recorded_as_run_by_the_pipeline(
+            pool: sqlx::PgPool,
+        ) {
+            let ch = engine(json!([{"n": "5"}])).await;
+            let state = state_for(&pool, &ch);
+            rule(&pool, "rows_filled", "silver.orders", "rows >= 1000", true).await;
+
+            let sentence = check_before_publish(
+                &state,
+                "silver.orders",
+                &staged(&[("id", "UInt64")]),
+                RUN_BY,
+            )
+            .await
+            .expect("a failed rule is a verdict, not an outage");
+            assert_eq!(
+                sentence.as_deref(),
+                Some(
+                    "silver.orders was not published: quality rule \"rows_filled\" failed (5 rows; \
+                     expected rows >= 1000). It keeps its last version."
+                )
+            );
+            let inserts = recorded(&ch).await;
+            assert!(
+                inserts.iter().any(|body| body.contains(RUN_BY)),
+                "the verdict must be recorded as the pipeline's: {inserts:?}"
+            );
+        }
+
+        /// P11: "Only a failed verdict blocks; a warning does not."
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_warning_does_not_block(pool: sqlx::PgPool) {
+            let ch = engine(json!([{"n": "0", "k": "0"}])).await;
+            let state = state_for(&pool, &ch);
+            // A column check over no rows is a warning, never a failure.
+            rule(
+                &pool,
+                "email_filled",
+                "silver.orders",
+                "email not null >= 95%",
+                true,
+            )
+            .await;
+
+            let sentence = check_before_publish(
+                &state,
+                "silver.orders",
+                &staged(&[("email", "String")]),
+                RUN_BY,
+            )
+            .await
+            .expect("a warning is not an outage");
+            assert_eq!(sentence, None);
+        }
+
+        /// P11: only a rule the user marked blocking is consulted.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_rule_without_blocks_publish_is_not_run_before_publishing(pool: sqlx::PgPool) {
+            let ch = engine(json!([{"n": "5"}])).await;
+            let state = state_for(&pool, &ch);
+            rule(&pool, "rows_filled", "silver.orders", "rows >= 1000", false).await;
+
+            let sentence = check_before_publish(
+                &state,
+                "silver.orders",
+                &staged(&[("id", "UInt64")]),
+                RUN_BY,
+            )
+            .await
+            .expect("nothing to check");
+            assert_eq!(sentence, None);
+            assert!(
+                recorded(&ch).await.is_empty(),
+                "a rule that does not block is not run before publishing"
+            );
+        }
+
+        /// P12: a blocking rule the evaluator cannot run stops the publish
+        /// (fail closed) with the unchecked sentence.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_blocking_rule_whose_column_is_missing_from_the_new_rows_blocks(
+            pool: sqlx::PgPool,
+        ) {
+            let ch = engine(json!([{"n": "5"}])).await;
+            let state = state_for(&pool, &ch);
+            rule(
+                &pool,
+                "email_filled",
+                "silver.orders",
+                "email not null >= 95%",
+                true,
+            )
+            .await;
+
+            let sentence = check_before_publish(
+                &state,
+                "silver.orders",
+                &staged(&[("id", "UInt64")]),
+                RUN_BY,
+            )
+            .await
+            .expect("an unreadable rule is a refusal, not an outage");
+            assert_eq!(
+                sentence.as_deref(),
+                Some(
+                    "silver.orders was not published: quality rule \"email_filled\" could not be \
+                     checked against the new rows. It keeps its last version."
+                )
+            );
+        }
+
+        /// P11: a rule on another table is not consulted, even when it fails.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_rule_on_another_table_is_not_run(pool: sqlx::PgPool) {
+            let ch = engine(json!([{"n": "5"}])).await;
+            let state = state_for(&pool, &ch);
+            rule(
+                &pool,
+                "customers_filled",
+                "silver.customers",
+                "rows >= 1000",
+                true,
+            )
+            .await;
+
+            let sentence = check_before_publish(
+                &state,
+                "silver.orders",
+                &staged(&[("id", "UInt64")]),
+                RUN_BY,
+            )
+            .await
+            .expect("nothing to check");
+            assert_eq!(sentence, None);
+        }
+
+        /// BLD-19's folding, on the rule side: a rule stored as `gold.x`
+        /// checks `serving.x`, and a blocking rule there is found.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_gold_rule_checks_the_serving_table(pool: sqlx::PgPool) {
+            let ch = engine(json!([{"n": "5"}])).await;
+            let state = state_for(&pool, &ch);
+            rule(&pool, "rows_filled", "Gold.orders", "rows >= 1000", true).await;
+
+            let sentence = check_before_publish(
+                &state,
+                "serving.orders",
+                &staged(&[("id", "UInt64")]),
+                RUN_BY,
+            )
+            .await
+            .expect("a verdict");
+            assert!(
+                sentence
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("serving.orders was not published")),
+                "{sentence:?}"
+            );
+        }
+
+        /// P12/D6: the two switches a rule may not carry.
+        #[test]
+        fn an_unreadable_threshold_or_a_bronze_table_cannot_block() {
+            assert_eq!(
+                check_blocks_publish("silver.orders", ">= 95%", true)
+                    .unwrap_err()
+                    .to_string(),
+                "only a check with a threshold the evaluator can read can stop a pipeline from publishing"
+            );
+            assert_eq!(
+                check_blocks_publish("bronze.orders", "rows >= 1", true)
+                    .unwrap_err()
+                    .to_string(),
+                "a Bronze table's rule cannot stop a pipeline from publishing"
+            );
+            // Turning it off is always allowed, whatever the rule reads.
+            assert!(check_blocks_publish("bronze.orders", ">= 95%", false).is_ok());
+            assert!(check_blocks_publish("silver.orders", "rows >= 1", true).is_ok());
+        }
     }
 }

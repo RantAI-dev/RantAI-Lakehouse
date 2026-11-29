@@ -247,6 +247,8 @@ async fn seed_pipeline_reading(
     let created = pipelines::create_pipeline(
         pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,
@@ -944,6 +946,8 @@ async fn a_join_of_two_governed_inputs_comes_back_with_both_rewritten() {
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,
@@ -1254,6 +1258,8 @@ async fn a_join_of_two_governed_inputs_through_a_join_step_comes_back_with_both_
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,
@@ -1347,5 +1353,208 @@ async fn a_form_step_pipeline_is_noted_for_column_lineage() {
     assert_eq!(
         noted, 1,
         "every compiled statement is noted for column lineage (DATA-57 D9)"
+    );
+}
+
+// ── BLD-17 S1-T4: the compile answer carries the published statements ───
+
+fn published_step(step: &str, zone: &str, table: &str) -> pipelines::PublishedStep {
+    pipelines::PublishedStep {
+        step: step.to_owned(),
+        zone: zone.to_owned(),
+        table: table.to_owned(),
+    }
+}
+
+/// Two steps over one input, so `paid` is not the last step and can be
+/// published (P1).
+fn published_fixture_steps() -> Vec<pipelines::PipelineStep> {
+    vec![
+        pipelines::PipelineStep::Transform {
+            name: "paid".to_owned(),
+            reads: "source".to_owned(),
+            transforms: vec!["select(email)".to_owned()],
+        },
+        pipelines::PipelineStep::Transform {
+            name: "final".to_owned(),
+            reads: "paid".to_owned(),
+            transforms: vec!["select(email)".to_owned()],
+        },
+    ]
+}
+
+/// A stored pipeline with a published step, seeded through the store (the
+/// save route is `pipeline_definition_save.rs`'s subject; these tests are
+/// about what the compile answer says for a stored definition).
+async fn seed_published_pipeline(
+    pool: &PgPool,
+    run_as: Option<Uuid>,
+    tenant_id: Option<Uuid>,
+    reads: (&str, &str),
+    published: Vec<pipelines::PublishedStep>,
+    on_column_change: &str,
+) -> String {
+    let name = format!("compile-published-{}", Uuid::new_v4());
+    let created = pipelines::create_pipeline(
+        pool,
+        &CreatePipelineInput {
+            published,
+            on_column_change: on_column_change.to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: vec![pipelines::PipelineInput {
+                name: "source".to_owned(),
+                zone: reads.0.to_owned(),
+                table: reads.1.to_owned(),
+            }],
+            steps: published_fixture_steps(),
+            name: name.clone(),
+            kind: "batch".to_owned(),
+            source_zone: reads.0.to_owned(),
+            source_table: reads.1.to_owned(),
+            target_zone: "silver".to_owned(),
+            target_table: safe_test_target_table(&name),
+            schedule: "0 3 * * *".to_owned(),
+            description: None,
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            max_retries: None,
+            owner: None,
+            tenant_id,
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: None,
+            run_as,
+            target_lag: None,
+        },
+        run_as,
+    )
+    .await
+    .unwrap();
+    created.id
+}
+
+/// D4: the answer lists each published step with its own statement, and that
+/// statement is rewritten as the author — the mask that governs the input is
+/// in the published SQL too, so the table cannot hold the clear value.
+#[tokio::test]
+async fn the_compile_answer_lists_each_published_step_rewritten_as_the_author() {
+    let (router, pool, cookie, _engine) = app().await;
+    seed_mask(&pool, "Analyst").await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "rina@meridian.example").await),
+        Some(first_tenant_of(&pool, "rina@meridian.example").await),
+        READS,
+        vec![published_step("paid", "silver", "compile_published_paid")],
+        "add",
+    )
+    .await;
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let published = body["published"].as_array().expect("a published list");
+    assert_eq!(published.len(), 1, "{body}");
+    assert_eq!(published[0]["step"], "paid");
+    assert_eq!(published[0]["zone"], "silver");
+    assert_eq!(published[0]["table"], "compile_published_paid");
+    let sql = published[0]["sql"].as_str().expect("a published sql");
+    assert!(
+        sql.contains("replaceRegexpOne(toString(`email`)"),
+        "the published statement must carry the author's mask: {sql}"
+    );
+    assert!(
+        !sql.contains(SQL),
+        "the unmasked statement survived in the published sql: {sql}"
+    );
+    // P5: the statement stops at its step — the later `final` step is not in
+    // it, so the table holds `paid`'s rows.
+    assert!(
+        !sql.contains("`final`"),
+        "the published statement must stop at its step: {sql}"
+    );
+}
+
+/// D4: a pipeline with no published step answers an empty list and its stored
+/// column choice.
+#[tokio::test]
+async fn a_pipeline_with_no_published_step_answers_an_empty_list_and_its_choice() {
+    let (router, pool, cookie, _engine) = app().await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(first_tenant_of(&pool, "fajar@meridian.example").await),
+        READS,
+        Vec::new(),
+        "fail",
+    )
+    .await;
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["published"], json!([]), "{body}");
+    assert_eq!(body["onColumnChange"], "fail", "{body}");
+}
+
+/// D4: `readsIceberg` is per entry — a published step over a Silver input
+/// says `false` even when the output's own answer is the same.
+#[tokio::test]
+async fn a_published_step_that_reads_no_bronze_input_says_reads_iceberg_false() {
+    let (router, pool, cookie, _engine) = app().await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(first_tenant_of(&pool, "fajar@meridian.example").await),
+        READS,
+        vec![published_step(
+            "paid",
+            "silver",
+            "compile_published_serving",
+        )],
+        "add",
+    )
+    .await;
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["readsIceberg"], false, "{body}");
+    assert_eq!(body["published"][0]["readsIceberg"], false, "{body}");
+}
+
+/// D4: a stored published step that no longer compiles refuses the whole
+/// answer with 422, naming the entry.
+#[tokio::test]
+async fn a_published_step_that_no_longer_compiles_refuses_the_whole_compile_with_422() {
+    let (router, pool, cookie, _engine) = app().await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(first_tenant_of(&pool, "fajar@meridian.example").await),
+        READS,
+        vec![published_step("paid", "silver", "compile_published_stale")],
+        "add",
+    )
+    .await;
+    // A row an older API (or a direct write) left behind: the entry names a
+    // step the definition no longer holds.
+    sqlx::query("UPDATE pipeline_definition SET published = $1::jsonb WHERE id = $2")
+        .bind(
+            json!([{"step": "missing", "zone": "silver", "table": "compile_published_stale"}])
+                .to_string(),
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // The compile refuses at the entry, with the compiler's own sentence for
+    // a name it cannot stop at — never the engine's text.
+    assert_eq!(
+        body["error"], "published[0]: upTo must name an input or a step of this pipeline",
+        "{body}"
     );
 }

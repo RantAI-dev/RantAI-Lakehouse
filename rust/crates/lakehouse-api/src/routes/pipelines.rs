@@ -3211,6 +3211,16 @@ pub struct CreatePipelineBody {
     /// BLD-1 part 1 / D1: the definition's steps, the new form.
     #[serde(default)]
     steps: Option<Vec<lakehouse_store::pipelines::PipelineStep>>,
+    /// BLD-17 D2/D3/P1: the steps this pipeline also writes as their own
+    /// tables. Absent means none; the route canonicalises the zones and
+    /// checks every entry before the store's cross-pipeline claim.
+    #[serde(default)]
+    published: Vec<lakehouse_store::pipelines::PublishedStep>,
+    /// BLD-17 P9/P10: `fail`, `add` or `replace`; absent means `add`, the
+    /// choice a new pipeline starts with. An unknown spelling is a 400 with
+    /// D6's sentence.
+    #[serde(default)]
+    on_column_change: Option<String>,
     #[serde(default)]
     fbic_enabled: bool,
     #[serde(default)]
@@ -3328,20 +3338,17 @@ pub async fn create(
     // The first input is the one the per-table upstreams and the connector
     // watch (D12); the compiler has already refused a definition with none.
     let first = crate::routes::authored_pipelines::first_input(&form)?;
-    // DATA-19 / D2 + BLD-4 / D2: `file_ingest_job` and `ingest_job` are
-    // only upstreams of a pipeline that reads a Bronze table, so the create
-    // route applies the same guard `authored_pipelines::update` and
-    // `restore_version` run — one rule, one message per job, three call
-    // sites. D12: the FIRST input is the one such a job loads.
+    // DATA-19 / D2 + BLD-4 / D2: `file_ingest_job` and `ingest_job` are only
+    // upstreams of a pipeline that reads a Bronze table, so the create route
+    // applies the same guard `update` and `restore_version` run. D12: the
+    // FIRST input is the one such a job loads.
     crate::routes::authored_pipelines::validate_per_table_upstream(
         &first.zone,
         Some(&body.depends_on),
     )?;
-    // Plan 1c: validate `max_retries` against the same `0..=5` the
-    // column CHECK enforces (migration 0051). Catching it here means a
-    // bad value returns a 400 with the field name, not a 500 from the
-    // database constraint violation. The error message does not echo
-    // the caller's value back.
+    // Plan 1c: validate `max_retries` against the same `0..=5` the column
+    // CHECK enforces (migration 0051), so a bad value is a 400 with the field
+    // name, not a 500 from the constraint. The caller's value is not echoed.
     if let Some(value) = body.max_retries
         && !(0..=5).contains(&value)
     {
@@ -3360,37 +3367,34 @@ pub async fn create(
         .connector_id
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty());
-    if let Some(connector_id) = connector_id.as_deref() {
-        // BLD-7 / decision 2 + DEC-15 + BLD-1 part 1 / D12: a pipeline that
-        // names a connector reads one of that connector's Bronze tables --
-        // exactly one input, the table its ingest writes. The tenant check
-        // runs first, so an out-of-tenant connector keeps answering "not a
-        // connector in your tenant" whatever the input says.
-        crate::routes::authored_pipelines::check_connector_for_definition(
-            pool(&state)?,
-            &lakehouse_store::pipelines::ConnectorChange::Set(connector_id.to_owned()),
-            None,
-            tenant_id,
-            &form.inputs,
-        )
-        .await?;
-    }
-    // BLD-1 part 1 / D2–D6 and D9 (F1): compiled, gated and rewritten as the
-    // person the pipeline will read as, before anything is stored.
-    crate::routes::authored_pipelines::compile_and_save_check(
+    // BLD-7 / decision 2 + DEC-15 + BLD-1 part 1 / D12: a pipeline with a
+    // connector reads exactly one Bronze input, the table its ingest writes;
+    // the tenant check runs first, so an out-of-tenant connector keeps
+    // answering "not a connector in your tenant" whatever the input says.
+    crate::routes::authored_pipelines::check_named_connector(
         &state,
+        connector_id.as_deref(),
         tenant_id,
-        author_id(&principal),
         &form.inputs,
-        &form.steps,
-        (&body.target_zone, &body.target_table),
     )
     .await?;
-    // BLD-1 / D1: the creator is the author, so a pipeline reads as the
-    // person who made it. Only a HUMAN principal gets an author: a service
-    // identity has no `app_user` row, so it stores `None` and does not run
-    // until an admin assigns one (D2).
+    // BLD-1 part 1 / D2–D6, D9 (F1) and D1: compiled, gated and rewritten as
+    // the person the pipeline will read as, before anything is stored. Only a
+    // HUMAN principal gets an author: a service identity has no `app_user`
+    // row, so it stores `None` and does not run until an admin assigns one.
     let run_as = author_id(&principal);
+    let (published, on_column_change) =
+        crate::routes::authored_pipelines::check_new_pipeline_definition(
+            &state,
+            tenant_id,
+            run_as,
+            &form.inputs,
+            &form.steps,
+            (&body.target_zone, &body.target_table),
+            &body.published,
+            body.on_column_change.as_deref(),
+        )
+        .await?;
     let input = CreatePipelineInput {
         incremental_strategy: materialization.incremental_strategy,
         partition_granularity: materialization.partition_granularity,
@@ -3403,6 +3407,8 @@ pub async fn create(
         transforms: form.legacy_transforms.unwrap_or_default(),
         inputs: form.inputs,
         steps: form.steps,
+        published,
+        on_column_change,
         fbic_enabled: body.fbic_enabled,
         target_zone: body.target_zone,
         target_table: body.target_table,
@@ -3646,21 +3652,29 @@ pub async fn generate(
     // BLD-13: compile, gate and rewrite as the author BEFORE the row exists,
     // exactly as `create` does. A model that names a table its author may
     // not read is refused now, not when someone tries to run the draft.
-    crate::routes::authored_pipelines::compile_and_save_check(
-        &state,
-        tenant_id,
-        author_id(&principal),
-        &form.inputs,
-        &form.steps,
-        (&database, &target_table),
-    )
-    .await?;
+    // BLD-17 S1-T3: a generated draft publishes nothing, and being a NEW
+    // pipeline it starts on P10's `add`; this is `create`'s own helper, so
+    // the two routes cannot drift (BLD-13).
+    let (published, on_column_change) =
+        crate::routes::authored_pipelines::check_new_pipeline_definition(
+            &state,
+            tenant_id,
+            author_id(&principal),
+            &form.inputs,
+            &form.steps,
+            (&database, &target_table),
+            &[],
+            None,
+        )
+        .await?;
     let input = CreatePipelineInput {
         incremental_strategy: materialization.incremental_strategy,
         partition_granularity: materialization.partition_granularity,
         lookback_hours: materialization.lookback_hours,
         inputs: form.inputs,
         steps: form.steps,
+        published,
+        on_column_change,
         name,
         kind,
         // BLD-13: the source is the form's first input (the legacy shape
@@ -4017,6 +4031,25 @@ pub async fn set_status_route(
             (&stored.target_zone, &stored.target_table),
         )
         .await?;
+        // BLD-17 S1-T3: the row that becomes runnable must also hold a
+        // published list that still compiles and passes the gate — the same
+        // published-list check create, update, restore and generate run, so a
+        // draft whose stored published step no longer names a step is refused
+        // here instead of failing on its first run.
+        crate::routes::authored_pipelines::check_published_definition(
+            &state,
+            current.tenant_id,
+            current.run_as,
+            &stored.inputs,
+            &stored.steps,
+            (&stored.target_zone, &stored.target_table),
+            &stored.published,
+        )
+        .await?;
+        // BLD-17 P9: the stored choice must still be one of the three (the
+        // column CHECK guarantees it; this refuses a hand-edited row before
+        // the orchestrator ever reads it).
+        crate::routes::authored_pipelines::parse_on_column_change(&stored.on_column_change)?;
     }
 
     // Only NOW, after both checks pass, does a write happen. A StoreError
@@ -6826,6 +6859,8 @@ mod tests {
             let seeded = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -9514,6 +9549,8 @@ mod tests {
             let pipeline = lakehouse_store::pipelines::create_pipeline(
                 pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     // BLD-12 (migration `0156`) / PR #715 merge: a `batch`
                     // fixture keeps the migration's defaults — full rebuild,
                     // no lookback — so the lag tests exercise BLD-18 only.
@@ -10590,6 +10627,8 @@ mod tests {
             let seeded = create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -11684,6 +11723,8 @@ mod tests {
 
         fn seed_input(name: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -12764,6 +12805,8 @@ mod tests {
             tenant_id: Option<uuid::Uuid>,
         ) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,

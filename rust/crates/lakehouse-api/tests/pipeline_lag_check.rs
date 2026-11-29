@@ -86,6 +86,8 @@ async fn seed_lagged_pipeline(pool: &PgPool, name: &str, minutes: i32) -> String
     let created = pipelines::create_pipeline(
         pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,
@@ -155,6 +157,8 @@ async fn another_tenants_pipeline_and_an_unknown_id_answer_the_same_404() {
     let theirs = pipelines::create_pipeline(
         &app.pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,
@@ -310,6 +314,8 @@ async fn unparseable_source_with_no_target_lag_does_not_persist_state() {
     let created = pipelines::create_pipeline(
         &app.pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,

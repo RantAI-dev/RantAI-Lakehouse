@@ -210,7 +210,7 @@ use usage_ops::USAGE_OPS_ENTRIES;
 // The entry count is pinned here and checked by the const evaluator: a
 // wrong feature length or a wrong total fails the build (`E0080`/`E0308`)
 // rather than silently changing the table the auth gate reads.
-const TOTAL: usize = 431;
+const TOTAL: usize = 432;
 
 const fn joined() -> [(&'static str, &'static str, Policy); TOTAL] {
     #[allow(

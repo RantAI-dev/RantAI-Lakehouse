@@ -207,6 +207,11 @@ const EX_TEST_BUTTON: &str = "Decision 1: a connection, email or notification \"
 /// the alert's own delivery history, not in the trail.
 const EX_ALERT_SCHEDULER: &str = "Decision 1: the alert scheduler runs the rule on its own tick, and no person is behind the run; the rule and its schedule were audited where they were set up, and what the rule delivered is in the alert's own history";
 const EX_MACHINE: &str = "Decision 1: machine callback from an ingestion or orchestrator job; the console user's change it reports is audited where the job was started";
+/// BLD-17 D5: the orchestrator's check before a run's staged rows are made
+/// live. It changes no definition; each verdict it runs is kept in the rule's
+/// run history (`console.quality_run`, `run_by = "pipeline …, before
+/// publishing"`), and the run's own outcome is the orchestrator's history.
+const EX_PUBLISH_CHECK: &str = "the orchestrator's check before a swap; it changes no definition, and each verdict is kept in the rule's run history";
 const EX_PART: &str =
     "Decision 1: one part of a multipart upload; the finished upload is audited by `upload.create`";
 const EX_UI_STATE: &str = "Personal UI state: favourites, recent items, home layout, chat session create, rename and delete, and the read marks of mentions (`POST /api/dashboard/comments/mentions/read`) (Decision 1)";
@@ -300,6 +305,7 @@ pub const AUDIT_TABLE: &[(&str, &str, Coverage)] = &[
     ("DELETE", "/api/pipelines/{id}", Coverage::Handler { action: "pipeline.delete", resource_kind: "pipeline" }),
     ("POST", "/api/pipelines/runnable/{id}/lag-check", Coverage::Excluded { reason: EX_LAG_CHECK }),
     ("POST", "/api/pipelines/runnable/{id}/compile", Coverage::Excluded { reason: EX_READ_LIKE }),
+    ("POST", "/api/pipelines/runnable/{id}/publish-check", Coverage::Excluded { reason: EX_PUBLISH_CHECK }),
     ("POST", "/api/pipelines/runnable/{id}/chain-step", Coverage::Excluded { reason: EX_MACHINE }),
     ("POST", "/api/pipelines/{id}/trigger", Coverage::Handler { action: "pipeline.trigger", resource_kind: "pipeline" }),
     ("POST", "/api/pipelines/{id}/status", Coverage::Central { action: "pipeline.status_set", resource_kind: "pipeline", id_param: IdParam::Path("id") }),
