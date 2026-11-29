@@ -355,3 +355,45 @@ describe("QualityRuleCreatePage table and column pickers (WEB-8 D8)", () => {
     expect((screen.getByLabelText("Asset") as HTMLInputElement).value).toBe("silver.orders")
   })
 })
+
+// BLD-17 S2-T5 (P11, P12): a rule can stop pipelines from publishing its
+// table; the switch is off by default and the API's refusal is the form's
+// error.
+describe("QualityRuleCreatePage: stopping pipelines from publishing (BLD-17)", () => {
+  const SWITCH = "Stop pipelines from publishing this table when this check fails"
+
+  it("is off by default and sends nothing; turned on, it sends blocksPublish true", async () => {
+    const writes = stubApi()
+    renderPage()
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "email_filled" } })
+    await pickTable()
+    chooseOption(await screen.findByRole("combobox", { name: "Column" }), "email")
+    const toggle = screen.getByRole("switch", { name: SWITCH })
+    expect(toggle.getAttribute("aria-checked")).toBe("false")
+    fireEvent.click(toggle)
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }))
+    await waitFor(() => expect(writes[0]?.body).toMatchObject({ name: "email_filled", blocksPublish: true }))
+  })
+
+  it("shows the API's refusal of a blocking rule as the form's error", async () => {
+    const refusal = "a Bronze table's rule cannot stop a pipeline from publishing"
+    spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) {
+        return json({ id: "u1", name: "Admin", email: null, roles: [], permissions: ["governance:write"], tenants: [] })
+      }
+      if (path.startsWith("/api/catalog/")) return path.endsWith("/silver.orders") ? json(ORDERS_DETAIL) : json({}, 404)
+      if (path.startsWith("/api/catalog")) return json({ assets: CATALOG, namespaces: [] })
+      if (init?.method === "POST") return json({ error: refusal }, 400)
+      return json({})
+    }) as unknown as typeof fetch)
+    renderPage()
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "email_filled" } })
+    await pickTable()
+    chooseOption(await screen.findByRole("combobox", { name: "Column" }), "email")
+    fireEvent.click(screen.getByRole("switch", { name: SWITCH }))
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }))
+    expect((await screen.findByRole("alert")).textContent).toContain(refusal)
+    expect(pushed).toEqual([])
+  })
+})
