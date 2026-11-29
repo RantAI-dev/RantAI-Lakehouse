@@ -161,3 +161,14 @@ describe("ChatComposer table mentions (AI-26)", () => {
     expect(within(picker).queryByRole("button", { name: /^Mention / })).toBeNull()
   })
 })
+
+describe("ChatComposer Ask/Build toggle (AI-21 follow-up)", () => {
+  it("hands the picked mode to chooseMode, not to setMode, so the choice is saved", () => {
+    const chooseMode = mock()
+    const setMode = mock()
+    const { container } = render(<ChatComposer {...base} setMode={setMode} chooseMode={chooseMode} />)
+    fireEvent.click(within(container).getByRole("button", { name: "Build" }))
+    expect(chooseMode).toHaveBeenCalledWith("build")
+    expect(setMode).not.toHaveBeenCalled()
+  })
+})

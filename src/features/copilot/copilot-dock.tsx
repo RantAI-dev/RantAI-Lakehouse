@@ -305,6 +305,7 @@ export function CopilotDock() {
       compact={compact}
       mode={c.mode}
       setMode={c.setMode}
+      chooseMode={c.chooseMode}
       value={draft}
       onValueChange={(t) => {
         setDraft(t);
