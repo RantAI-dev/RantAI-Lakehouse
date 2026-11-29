@@ -1651,3 +1651,80 @@ describe("BLD-12 materialization in the pipeline editor", () => {
     expect(body.incrementalColumn).toBeUndefined()
   })
 })
+
+// BLD-17 S2-T3 (P1, P2, P7): a step other than the last can be published as
+// its own table; the save sends the list the page shows.
+describe("publishing a step as a table (BLD-17)", () => {
+  /** `existing()` with a second step, so the first is not the output. */
+  function twoStepPipeline(published?: { step: string; zone: string; table: string }[]): PipelineDetail {
+    const base = existing()
+    return {
+      ...base,
+      definition: {
+        ...base.definition!,
+        steps: [
+          { name: "transformed", kind: "transform", reads: "orders_raw", transforms: ["dedupe(id)"] },
+          { name: "final", kind: "sql", sql: "SELECT * FROM transformed" },
+        ],
+        ...(published ? { published, onColumnChange: "add" } : {}),
+      },
+    }
+  }
+  const publishSwitch = () => screen.queryByRole("switch", { name: "Publish this step as a table" })
+
+  it("turning publish on proposes the output's zone and <output>_<step>, and the save carries the entry", async () => {
+    renderEditor(twoStepPipeline())
+    selectRail(/1\. transformed/)
+    const toggle = await waitFor(() => {
+      const found = publishSwitch()
+      expect(found).not.toBeNull()
+      return found!
+    })
+    fireEvent.click(toggle)
+    const table = (await screen.findByLabelText("Published table")) as HTMLInputElement
+    expect(table.value).toBe("orders_clean_transformed")
+    expect(screen.getByRole("combobox", { name: "Published zone" }).textContent).toContain("Silver")
+    const body = await saveAndRead("PUT")
+    expect(body.published).toEqual([{ step: "transformed", zone: "silver", table: "orders_clean_transformed" }])
+  })
+
+  it("shows no publish section on the last step", async () => {
+    renderEditor(twoStepPipeline())
+    selectRail(/2\. final/)
+    await screen.findByRole("button", { name: "Remove step" })
+    expect(publishSwitch()).toBeNull()
+  })
+
+  it("turning a stored one off says the table stays, and the save sends an empty list", async () => {
+    renderEditor(twoStepPipeline([{ step: "transformed", zone: "silver", table: "orders_paid" }]))
+    selectRail(/1\. transformed/)
+    const toggle = await waitFor(() => {
+      const found = publishSwitch()
+      expect(found?.getAttribute("aria-checked")).toBe("true")
+      return found!
+    })
+    fireEvent.click(toggle)
+    const note = await screen.findByText(/will no longer be published/)
+    expect(note.textContent).toContain("silver.orders_paid")
+    expect(note.textContent).toContain("The table stays as it is and stops being refreshed.")
+    const body = await saveAndRead("PUT")
+    expect(body.published).toEqual([])
+  })
+
+  it("removing a published step lists its table on the Output pane", async () => {
+    renderEditor(twoStepPipeline([{ step: "transformed", zone: "silver", table: "orders_paid" }]))
+    selectRail(/1\. transformed/)
+    fireEvent.click(await screen.findByRole("button", { name: "Remove step" }))
+    selectOutput()
+    const status = await screen.findByText("No longer published after this save:")
+    expect(status.parentElement?.textContent).toContain("silver.orders_paid")
+  })
+
+  it("an edit that does not touch publishing sends the stored list back by name after a rename", async () => {
+    renderEditor(twoStepPipeline([{ step: "transformed", zone: "silver", table: "orders_paid" }]))
+    selectRail(/1\. transformed/)
+    fireEvent.change(await screen.findByLabelText("Name in this pipeline"), { target: { value: "deduped" } })
+    const body = await saveAndRead("PUT")
+    expect(body.published).toEqual([{ step: "deduped", zone: "silver", table: "orders_paid" }])
+  })
+})

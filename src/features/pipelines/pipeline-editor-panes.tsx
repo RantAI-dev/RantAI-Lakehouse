@@ -23,6 +23,7 @@ import {
   stepCompletion,
   type Column,
   type EditorInput,
+  type EditorPublished,
   type EditorState,
   type EditorStep,
   type ProblemField,
@@ -395,6 +396,7 @@ export function TransformStepPane({
   onChange,
   onMove,
   onRemove,
+  publish,
 }: {
   step: Extract<EditorStep, { kind: "transform" }>
   index: number
@@ -416,10 +418,13 @@ export function TransformStepPane({
   onChange: (patch: { reads?: StepRead; transforms?: string[] }) => void
   onMove: (delta: -1 | 1) => void
   onRemove: () => void
+  /** BLD-17: the step's publish section (`PublishSection`), or nothing for the last step. */
+  publish?: React.ReactNode
 }) {
   return (
     <div className="flex flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
+      {publish}
       <div className="grid gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
         <div className="space-y-1.5">
@@ -475,6 +480,7 @@ export function SqlStepPane({
   onSql,
   onMove,
   onRemove,
+  publish,
 }: {
   step: Extract<EditorStep, { kind: "sql" }>
   index: number
@@ -490,6 +496,8 @@ export function SqlStepPane({
   onSql: (sql: string) => void
   onMove: (delta: -1 | 1) => void
   onRemove: () => void
+  /** BLD-17: the step's publish section (`PublishSection`), or nothing for the last step. */
+  publish?: React.ReactNode
 }) {
   const completion = React.useMemo(() => stepCompletion(state, index, inputColumns), [state, index, inputColumns])
   // The extension is rebuilt only when what it offers changes: `SqlEditor`
@@ -510,6 +518,7 @@ export function SqlStepPane({
   return (
     <div className="flex flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
+      {publish}
       <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
       <div className="flex flex-col gap-1.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -759,6 +768,7 @@ export function JoinStepPane({
   onPreviewItem,
   onMove,
   onRemove,
+  publish,
 }: {
   step: Extract<EditorStep, { kind: "join" }>
   index: number
@@ -786,6 +796,8 @@ export function JoinStepPane({
   onPreviewItem: (itemId: string) => void
   onMove: (delta: -1 | 1) => void
   onRemove: () => void
+  /** BLD-17: the step's publish section (`PublishSection`), or nothing for the last step. */
+  publish?: React.ReactNode
 }) {
   // J9: a column the API would refuse is not offered, and the pane says why.
   const readItemColumns = (read: StepRead): Column[] | null => readColumns(read, inputColumns, stepColumns)
@@ -844,6 +856,7 @@ export function JoinStepPane({
   return (
     <div className="flex flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
+      {publish}
       <div className="grid gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
         <div className="space-y-1.5">
@@ -1046,6 +1059,7 @@ export function AggregateStepPane({
   onPreviewItem,
   onMove,
   onRemove,
+  publish,
 }: {
   step: Extract<EditorStep, { kind: "aggregate" }>
   index: number
@@ -1070,6 +1084,8 @@ export function AggregateStepPane({
   onPreviewItem: (itemId: string) => void
   onMove: (delta: -1 | 1) => void
   onRemove: () => void
+  /** BLD-17: the step's publish section (`PublishSection`), or nothing for the last step. */
+  publish?: React.ReactNode
 }) {
   // J9: a column the API would refuse is not offered, and the pane says why.
   const offered = formColumns(columns ?? [])
@@ -1101,6 +1117,7 @@ export function AggregateStepPane({
   return (
     <div className="flex flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
+      {publish}
       <div className="grid gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
         <ReadSideField
@@ -1306,6 +1323,7 @@ export function FilterStepPane({
   onPreviewItem,
   onMove,
   onRemove,
+  publish,
 }: {
   step: Extract<EditorStep, { kind: "filter" }>
   index: number
@@ -1324,6 +1342,8 @@ export function FilterStepPane({
   onPreviewItem: (itemId: string) => void
   onMove: (delta: -1 | 1) => void
   onRemove: () => void
+  /** BLD-17: the step's publish section (`PublishSection`), or nothing for the last step. */
+  publish?: React.ReactNode
 }) {
   // J9: a column the API would refuse is not offered, and the pane says why.
   const offered = formColumns(columns ?? [])
@@ -1332,6 +1352,7 @@ export function FilterStepPane({
   return (
     <div className="flex flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
+      {publish}
       <div className="grid gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
         <ReadSideField
@@ -1457,6 +1478,102 @@ export function StepSqlSection({
 }
 
 /**
+ * BLD-17 P1, P2, P7: the switch that publishes a step as its own table,
+ * then the table's zone and name. Shown on every step's pane but the last
+ * one's (the last step is the output table already); a last step that is
+ * still published keeps it, so the switch that turns it off is there next
+ * to the problem that says why. The rules are `lib/pipeline-editor.ts`'s
+ * (`canPublish`, `editorProblems`); this only shows and edits.
+ */
+export function PublishSection({
+  stepId,
+  entry,
+  canTurnOn,
+  offReason,
+  storedTable,
+  zones,
+  zoneLabels,
+  invalid,
+  onToggle,
+  onZone,
+  onTable,
+}: {
+  stepId: string
+  entry: EditorPublished | null
+  /** Whether the switch may be turned on now (`canPublish`); an entry that is on can always be turned off. */
+  canTurnOn: boolean
+  /** Why it cannot be turned on, said under the switch while it cannot. */
+  offReason: string | null
+  /** The `zone.table` the stored definition publishes this step as, so turning it off says what becomes of that table. */
+  storedTable: string | null
+  /** The zones a pipeline writes (never Bronze), as the output's picker offers them. */
+  zones: readonly string[]
+  zoneLabels?: Readonly<Record<string, string>>
+  /** Which control the pane's problem is about (R1-S10). */
+  invalid?: Invalid
+  onToggle: (on: boolean) => void
+  onZone: (zone: string) => void
+  onTable: (table: string) => void
+}) {
+  const title = "Publish this step as a table"
+  return (
+    <section aria-label={title} className="flex flex-col gap-3 rounded-lg border border-border px-3 py-2">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className="text-sm font-medium">{title}</p>
+          <p className="text-xs text-muted-foreground">
+            Other pipelines can read it. Every run rebuilds it in full, with the output; nobody is granted it
+            automatically.
+          </p>
+        </div>
+        <Switch
+          checked={entry !== null}
+          disabled={entry === null && !canTurnOn}
+          onCheckedChange={onToggle}
+          aria-label={title}
+          aria-describedby={tie(invalid, "publish")["aria-describedby"]}
+        />
+      </div>
+      {entry === null && !canTurnOn && offReason ? <p className="text-xs text-muted-foreground">{offReason}</p> : null}
+      {entry !== null ? (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <ZoneField
+            id={`step-publish-zone-${stepId}`}
+            label="Published zone"
+            required
+            value={entry.zone}
+            onChange={onZone}
+            zones={zones}
+            zoneLabels={zoneLabels}
+            describedBy={tie(invalid, "publish-zone")["aria-describedby"]}
+          />
+          <div className="space-y-1.5">
+            <Label htmlFor={`step-publish-table-${stepId}`} required>
+              Published table
+            </Label>
+            <Input
+              id={`step-publish-table-${stepId}`}
+              aria-required
+              value={entry.table}
+              onChange={(e) => onTable(e.target.value)}
+              className="font-mono"
+              spellCheck={false}
+              {...tie(invalid, "publish-table")}
+            />
+          </div>
+        </div>
+      ) : null}
+      {entry === null && storedTable !== null ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          <span className="font-mono text-foreground">{storedTable}</span> will no longer be published. The table
+          stays as it is and stops being refreshed.
+        </p>
+      ) : null}
+    </section>
+  )
+}
+
+/**
  * A step of a kind this console does not know (BLD-1 part 1 S3 review
  * R1-S2; part 2 adds kinds). It is shown, it can be moved or removed as a
  * step of the pipeline, and it is saved back exactly as stored; nothing in
@@ -1473,6 +1590,7 @@ export function UnknownStepPane({
   problem,
   onMove,
   onRemove,
+  publish,
 }: {
   step: EditorStep
   index: number
@@ -1482,12 +1600,15 @@ export function UnknownStepPane({
   invalid?: Invalid
   onMove: (delta: -1 | 1) => void
   onRemove: () => void
+  /** BLD-17: the step's publish section (`PublishSection`), or nothing for the last step. */
+  publish?: React.ReactNode
 }) {
   const stored = step.kind === "unknown" ? step.stored : null
   const kind = step.kind === "unknown" ? step.stored.kind : step.kind
   return (
     <div className="flex flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
+      {publish}
       <p className="text-sm text-muted-foreground">
         This step is of kind <span className="font-mono text-foreground">{kind}</span>, which this console
         cannot edit yet. It is saved back exactly as it is stored.
@@ -1514,6 +1635,7 @@ export function OutputPane({
   plainCopyAllowed,
   problem,
   invalid,
+  notPublished,
   onZone,
   onTable,
   onPlainCopy,
@@ -1532,6 +1654,8 @@ export function OutputPane({
   problem: React.ReactNode
   /** Which control the pane's problem is about (R1-S10). */
   invalid?: Invalid
+  /** BLD-17 P7: the stored published tables this save stops refreshing (`droppedPublished`). */
+  notPublished?: readonly string[]
   onZone: (zone: string) => void
   onTable: (table: string) => void
   onPlainCopy: (on: boolean) => void
@@ -1583,6 +1707,21 @@ export function OutputPane({
           aria-describedby={tie(invalid, "plain-copy")["aria-describedby"]}
         />
       </div>
+      {notPublished && notPublished.length > 0 ? (
+        // P7: a step turned off or removed leaves its table where it is; the
+        // pane says so once for all of them, since a removed step has no pane.
+        <div role="status" className="flex flex-col gap-1 text-xs text-muted-foreground">
+          <p>No longer published after this save:</p>
+          <ul className="flex flex-wrap gap-1.5">
+            {notPublished.map((location) => (
+              <li key={location} className="rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                {location}
+              </li>
+            ))}
+          </ul>
+          <p>Each table stays as it is and stops being refreshed.</p>
+        </div>
+      ) : null}
       {problem}
     </div>
   )

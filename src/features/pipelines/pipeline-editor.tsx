@@ -22,15 +22,18 @@ import { catalogRefusal } from "@/lib/catalog-refusal"
 import { withNotify } from "@/lib/notify"
 import {
   MAX_INPUTS,
+  MAX_PUBLISHED,
   MAX_STEPS,
   READS_AS_YOU_NOTICE,
   addInput,
   addStep,
   canAddInput,
   canAddStep,
+  canPublish,
   columnsRead,
   definitionBody,
   definitionChanged,
+  droppedPublished,
   editorProblems,
   editorStateFrom,
   effectiveInputs,
@@ -44,6 +47,8 @@ import {
   previewAsRecords,
   previewRequest,
   previewKey,
+  publishStep,
+  publishedEntry,
   readColumns,
   readableItems,
   readableNames,
@@ -54,7 +59,9 @@ import {
   renameItem,
   setInputTable,
   switchToSql,
+  unpublishStep,
   updateInput,
+  updatePublished,
   updateStep,
   type Column,
   type EditorSelection,
@@ -82,6 +89,7 @@ import {
   OutputPane,
   PANE_REFUSAL_ID,
   PaneProblem,
+  PublishSection,
   SqlStepPane,
   TransformStepPane,
   UnknownStepPane,
@@ -138,6 +146,10 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   const [name, setName] = React.useState(existing?.name ?? "")
   const [description, setDescription] = React.useState(existing?.description ?? "")
   const [editor, setEditor] = React.useState<EditorState>(() => editorStateFrom(def))
+  // BLD-17 P7: the stored published entries by the ids the editor gave
+  // their steps (`editorStateFrom` hands out the same ids every time), so a
+  // step turned off can say which stored table stops being refreshed.
+  const storedPublished = React.useMemo(() => editorStateFrom(def).published, [def])
   const [selection, setSelection] = React.useState<EditorSelection>(() => {
     const first = editorStateFrom(def).inputs[0]
     return first ? { kind: "input", id: first.id } : { kind: "output" }
@@ -419,7 +431,9 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   function saveBody() {
     return {
       name: name.trim(),
-      definition: definitionBody(inputs, editor.steps),
+      // BLD-17 D3: every save sends the list the page shows, so a step
+      // turned off is unpublished rather than kept by an absent field.
+      definition: definitionBody(inputs, editor.steps, editor.published),
       targetZone: targetZone.trim(),
       targetTable: targetTable.trim(),
       schedule: schedule.trim(),
@@ -562,6 +576,35 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     return { field: saveTarget.field, row: saveTarget.row, message: errorItem === stepId ? saveError : null }
   }
 
+  /**
+   * BLD-17: the publish section of step `index`, or nothing for the last
+   * step unless it is still published (then the switch that turns it off
+   * stands next to the problem that says why, P1).
+   */
+  function publishFor(step: EditorStep, index: number): React.ReactNode {
+    const entry = publishedEntry(editor, step.id)
+    const last = index === editor.steps.length - 1
+    if (last && entry === null) return null
+    const stored = storedPublished.find((candidate) => candidate.stepId === step.id)
+    return (
+      <PublishSection
+        stepId={step.id}
+        entry={entry}
+        canTurnOn={canPublish(editor, step.id)}
+        offReason={`At most ${MAX_PUBLISHED} steps of a pipeline can be published.`}
+        storedTable={stored ? `${stored.zone}.${stored.table}` : null}
+        zones={OUTPUT_ZONE_VALUES}
+        zoneLabels={ZONE_LABELS}
+        invalid={invalidFor(step.id)}
+        onToggle={(on) =>
+          setEditor((prev) => (on ? publishStep(prev, step.id, { targetZone, targetTable }) : unpublishStep(prev, step.id)))
+        }
+        onZone={(zone) => setEditor((prev) => updatePublished(prev, step.id, { zone }))}
+        onTable={(table) => setEditor((prev) => updatePublished(prev, step.id, { table }))}
+      />
+    )
+  }
+
   let pane: React.ReactNode = null
   let paneTitle = "Output"
   if (selection.kind === "input") {
@@ -602,6 +645,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
         onRename: (next: string) => setEditor((prev) => renameItem(prev, step.id, next)),
         onMove: (delta: -1 | 1) => setEditor((prev) => moveStep(prev, step.id, delta)),
         onRemove: () => onRemove(step.id),
+        publish: publishFor(step, index),
       }
       pane =
         step.kind === "transform" ? (
@@ -705,6 +749,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
         plainCopyAllowed={editor.steps.length === 0}
         problem={problems.output ? <PaneProblem id="problem-output" message={problems.output.message} tone="hint" /> : null}
         invalid={problems.output ? { field: problems.output.field, describedBy: "problem-output" } : null}
+        notPublished={droppedPublished(def?.published, definitionBody(inputs, editor.steps, editor.published).published ?? [])}
         onZone={setTargetZone}
         onTable={setTargetTable}
         onPlainCopy={setPlainCopy}
