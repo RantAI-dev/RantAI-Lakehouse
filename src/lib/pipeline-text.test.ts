@@ -2,7 +2,7 @@
 // then reading gives the same values, reading then writing a text this
 // module wrote gives the same text, and every problem names its path.
 import { describe, expect, it } from "bun:test"
-import { parsePipelineText, pipelineText, problemLine, type PipelineTextValues } from "./pipeline-text"
+import { editTextProblems, parsePipelineText, pipelineText, problemLine, sameTargetLag, type PipelineTextValues } from "./pipeline-text"
 
 /** Plan X2's example, as values. */
 const X2: PipelineTextValues = {
@@ -225,6 +225,11 @@ schedule: "0 * * * *"
     roundTrip({ ...ONE_STEP, steps: [unknown] })
   })
 
+  it("writes a step whose fields are not its kind's shape as stored, without failing", () => {
+    const malformed = { name: "joined", kind: "join", left: "orders" }
+    expect(pipelineText({ ...ONE_STEP, steps: [malformed] })).toContain("  - name: joined\n    kind: join\n    left: orders\n")
+  })
+
   it("round-trips published steps and the column choice", () => {
     for (const onColumnChange of ["fail", "add", "replace"]) {
       roundTrip({
@@ -365,5 +370,31 @@ describe("parsePipelineText problems", () => {
     const step = { name: "f", kind: "filter", reads: "orders_raw", conditions: [{ column: "n", operator: "=", value: "100" }] }
     const text = pipelineText({ ...ONE_STEP, steps: [step] }).replace('value: "100"', "value: 100")
     expect(at(text)).toEqual([["steps[0].conditions[0].value", 'must be text; put it in quotes ("100")']])
+  })
+})
+
+// Plan X4, on Edit: the name is fixed once saved, and the target lag is the
+// pipeline page's.
+describe("editTextProblems", () => {
+  const text = pipelineText(ONE_STEP)
+
+  it("finds nothing when the name and target lag are the stored ones", () => {
+    expect(editTextProblems(text, ONE_STEP, { name: "orders_clean", targetLag: null })).toEqual([])
+    expect(editTextProblems(text, ONE_STEP, { name: "orders_clean", targetLag: undefined })).toEqual([])
+  })
+
+  it("refuses another name, on the name's line", () => {
+    expect(editTextProblems(text, ONE_STEP, { name: "other", targetLag: null })).toEqual([
+      { path: "name", line: 2, message: "a saved pipeline keeps its name" },
+    ])
+  })
+
+  it("refuses another target lag, and reads a lag the text cannot hold as none", () => {
+    expect(editTextProblems(text, ONE_STEP, { name: "orders_clean", targetLag: { kind: "lag", minutes: 5 } })).toEqual([
+      { path: "targetLag", line: null, message: "change the target lag on the pipeline page" },
+    ])
+    expect(sameTargetLag({ kind: "future-kind" }, null)).toBe(true)
+    expect(sameTargetLag({ kind: "lag", minutes: 5 }, { kind: "lag", minutes: 5 })).toBe(true)
+    expect(sameTargetLag({ kind: "downstream" }, { kind: "lag", minutes: 5 })).toBe(false)
   })
 })

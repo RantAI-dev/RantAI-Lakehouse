@@ -223,12 +223,17 @@ function nextId(state: EditorState, prefix: "input" | "step"): [string, EditorSt
  * A pipeline made before BLD-1 part 1 needs no case of its own: the API
  * returns it as one input and, when it had transforms, one `transform` step
  * (D3, migration `0140`), so it opens as exactly that (`BLD-1-AC9`).
+ *
+ * `startSeq` is where the ids count from. The Text tab's Apply (plan X4)
+ * passes the state's own `seq`, so an applied text's items never take the
+ * id of an item from before, and with it that item's preview or error.
  */
 export function editorStateFrom(
-  def: (Pick<AuthoredDefinition, "inputs" | "steps"> & Pick<Partial<AuthoredDefinition>, "published">) | null
+  def: (Pick<AuthoredDefinition, "inputs" | "steps"> & Pick<Partial<AuthoredDefinition>, "published">) | null,
+  startSeq = 0
 ): EditorState {
   if (!def) return { inputs: [{ id: "input-1", name: "", zone: "bronze", table: "" }], steps: [], published: [], seq: 1 }
-  let seq = 0
+  let seq = startSeq
   const inputs = def.inputs.map((input) => ({ id: `input-${++seq}`, name: input.name, zone: input.zone, table: input.table }))
   const stepIds = def.steps.map(() => `step-${++seq}`)
   // A stored `reads` names an item exactly (D6a); it is resolved to that
@@ -982,8 +987,11 @@ export function hasProblems(problems: EditorProblems): boolean {
 /** One reason the page cannot save yet, and where to go to fix it. */
 export type SaveBlocker = {
   text: string
-  target: EditorSelection | { kind: "name" } | { kind: "schedule" } | { kind: "materialization" }
+  target: EditorSelection | { kind: "name" } | { kind: "schedule" } | { kind: "materialization" } | { kind: "text" }
 }
+
+/** Plan X4: the blocker while the Text tab holds edits that are not applied. */
+export const TEXT_PENDING_BLOCKER = "Text: apply or discard the text."
 
 /**
  * Why Save is disabled, in the order of the page, each with where to go
@@ -995,7 +1003,7 @@ export type SaveBlocker = {
 export function saveBlockers(
   state: Pick<EditorState, "inputs" | "steps">,
   problems: EditorProblems,
-  page: { name: string; scheduleOk: boolean }
+  page: { name: string; scheduleOk: boolean; textPending?: boolean }
 ): SaveBlocker[] {
   const out: SaveBlocker[] = []
   if (page.name.trim() === "") out.push({ text: "Give the pipeline a name.", target: { kind: "name" } })
@@ -1010,6 +1018,10 @@ export function saveBlockers(
   if (problems.output) out.push({ text: `Output: ${problems.output.message}`, target: { kind: "output" } })
   if (!page.scheduleOk)
     out.push({ text: "Schedule: choose one the orchestrator can run, or On demand only.", target: { kind: "schedule" } })
+  // Plan X4: what is saved is always what the other tabs show, so an edit
+  // of the text that was not applied blocks the save until it is applied or
+  // discarded.
+  if (page.textPending) out.push({ text: TEXT_PENDING_BLOCKER, target: { kind: "text" } })
   return out
 }
 

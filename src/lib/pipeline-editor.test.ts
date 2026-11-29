@@ -9,6 +9,7 @@ import {
   MAX_SQL_CHARS,
   MAX_STEPS,
   READS_AS_YOU_NOTICE,
+  TEXT_PENDING_BLOCKER,
   addInput,
   addStep,
   canAddInput,
@@ -1012,5 +1013,27 @@ describe("the column choice and the blocking rules (BLD-17)", () => {
       "published",
       "legacy-gold",
     ])
+  })
+})
+
+// BLD-1 part 1 text T2 (plan X4): ids of an applied text count on from the
+// state's own, and an unapplied text blocks the save.
+describe("the Text tab's rules in the editor state", () => {
+  it("counts ids on from startSeq, so an applied text takes no old id", () => {
+    const state = editorStateFrom({ ...STORED, published: [{ step: "paid", zone: "silver", table: "p" }] }, 10)
+    expect(state.inputs.map((input) => input.id)).toEqual(["input-11", "input-12"])
+    expect(state.steps.map((step) => step.id)).toEqual(["step-13", "step-14"])
+    expect(state.published).toEqual([{ stepId: "step-13", zone: "silver", table: "p" }])
+    expect(state.seq).toBe(14)
+    expect(state.steps[0]).toMatchObject({ reads: { id: "input-11" } })
+  })
+
+  it("an edit of the text that is not applied blocks the save and leads to the tab", () => {
+    const state = stored()
+    const problems = editorProblems(state, OUTPUT)
+    expect(saveBlockers(state, problems, { name: "p", scheduleOk: true, textPending: true })).toEqual([
+      { text: TEXT_PENDING_BLOCKER, target: { kind: "text" } },
+    ])
+    expect(saveBlockers(state, problems, { name: "p", scheduleOk: true })).toEqual([])
   })
 })

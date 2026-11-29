@@ -33,6 +33,7 @@
  */
 
 import { Document, LineCounter, Scalar, isAlias, isNode, isScalar, parseAllDocuments, visit, type Node } from "yaml"
+import { knownStep } from "./pipeline-editor"
 import type {
   OnColumnChange,
   PartitionGranularity,
@@ -97,6 +98,9 @@ function stepText(step: PipelineStep): Record<string, unknown> {
   // Each known kind's fields in the order its contract lists them (X2);
   // an optional field that is absent stays absent.
   const fields = step as Record<string, unknown>
+  // A step whose fields are not its kind's shape (`knownStep`, BLD-16) is
+  // written as stored, as a kind this console does not know is.
+  if (knownStep(step) === null) return { ...fields }
   const pick = (keys: readonly string[]) =>
     Object.fromEntries(keys.filter((key) => fields[key] !== undefined).map((key) => [key, fields[key]]))
   switch (step.kind) {
@@ -199,6 +203,42 @@ export function pipelineText(values: PipelineTextValues): string {
   })
   // `lineWidth: 0`: no folding, so a long line stays one line.
   return doc.toString({ lineWidth: 0 })
+}
+
+/**
+ * Whether two target lags are the same as the text writes them, so a lag
+ * whose kind the text cannot hold compares equal to none (X4's Edit rule).
+ */
+export function sameTargetLag(a: TargetLag | null | undefined, b: TargetLag | null | undefined): boolean {
+  return JSON.stringify(targetLagText(a ?? null)) === JSON.stringify(targetLagText(b ?? null))
+}
+
+/**
+ * Plan X4, on Edit: what Apply refuses beyond the shape. The name is fixed
+ * once saved (the id and the job derive from it), and the target lag is set
+ * on the pipeline page, not in the editor. Each problem is on its key's line.
+ */
+export function editTextProblems(
+  text: string,
+  values: PipelineTextValues,
+  stored: { name: string; targetLag: TargetLag | null | undefined }
+): PipelineTextProblem[] {
+  const out: PipelineTextProblem[] = []
+  if (values.name !== stored.name)
+    out.push({ path: "name", line: topLevelLine(text, "name"), message: "a saved pipeline keeps its name" })
+  if (!sameTargetLag(values.targetLag, stored.targetLag))
+    out.push({ path: "targetLag", line: topLevelLine(text, "targetLag"), message: "change the target lag on the pipeline page" })
+  return out
+}
+
+/** The line of a top-level key in `text`, or `null` when it is not there. */
+function topLevelLine(text: string, key: string): number | null {
+  const lines = new LineCounter()
+  const docs = parseAllDocuments(text, { lineCounter: lines, prettyErrors: false })
+  if (!Array.isArray(docs) || docs.length !== 1) return null
+  const contents = docs[0].contents as { items?: { key?: unknown }[] } | null
+  const pair = contents?.items?.find((item) => isScalar(item.key) && item.key.value === key)
+  return pair && isScalar(pair.key) && pair.key.range ? lines.linePos(pair.key.range[0]).line : null
 }
 
 // ── reading ─────────────────────────────────────────────────────────────

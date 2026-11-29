@@ -308,8 +308,8 @@ function chooseLastOption(trigger: HTMLElement, optionName: string | RegExp) {
   pickOption(options[options.length - 1])
 }
 
-/** Opens one of the two tabs. */
-async function openTab(name: "Build" | "Schedule and settings") {
+/** Opens one of the editor's tabs. */
+async function openTab(name: "Build" | "Schedule and settings" | "Text") {
   const tab = screen.getByRole("tab", { name })
   fireEvent.click(tab)
   await waitFor(() => expect(tab.getAttribute("aria-selected")).toBe("true"))
@@ -1825,5 +1825,210 @@ describe("the column choice and the rules checked before publishing (BLD-17)", (
     renderEditor(existing())
     selectOutput()
     expect(screen.queryByText(/An incremental run checks only the rows it adds or replaces/)).toBeNull()
+  })
+})
+
+// BLD-1 part 1, the pipeline as text (plan X4, X5; task T2): the Text tab
+// shows the page's state as text, and an applied text fills the page.
+describe("the Text tab (BLD-1 part 1, the pipeline as text)", () => {
+  /** The Text tab's CodeMirror view, once it is mounted. */
+  async function textView(): Promise<EditorView> {
+    const content = await waitFor(() => {
+      const found = screen.getByRole("tabpanel").querySelector(".cm-content")
+      if (!found) throw new Error("no text editor yet")
+      return found as HTMLElement
+    })
+    const view = EditorView.findFromDOM(content)
+    if (!view) throw new Error("no editor view")
+    return view
+  }
+  /** Replaces the text with `text`, as typing would. */
+  async function typeText(text: string) {
+    const view = await textView()
+    act(() => {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
+    })
+  }
+  const shownText = async () => (await textView()).state.doc.toString()
+
+  /** A text the module would read: one input, two steps, a published step. */
+  const TEXT = `version: 1
+name: from_text
+description: Made from a text.
+inputs:
+  - name: stock
+    zone: bronze
+    table: stock_raw
+steps:
+  - name: kept
+    kind: filter
+    reads: stock
+    match: all
+    conditions:
+      - column: status
+        operator: "="
+        value: open
+  - name: final
+    kind: sql
+    sql: |
+      SELECT * FROM kept
+published:
+  - step: kept
+    zone: silver
+    table: from_text_kept
+output:
+  zone: serving
+  table: from_text
+  onColumnChange: fail
+materialization:
+  kind: incremental
+  strategy: partition_replace
+  cursor: updated_at
+  partitionBy: month
+  lookbackHours: 24
+schedule: "0 2 * * *"
+targetLag:
+  minutes: 30
+`
+
+  it("shows the text of the page's state", async () => {
+    renderEditor(existing())
+    await openTab("Text")
+    const text = await shownText()
+    expect(text).toContain("name: orders_clean\n")
+    expect(text).toContain("  - name: transformed\n    kind: transform\n    reads: orders_raw\n")
+    expect(text).toContain("output:\n  zone: silver\n  table: orders_clean\n  onColumnChange: replace\n")
+    expect(text).toContain("published: []\n")
+  })
+
+  it("an edit and Apply change the rail and the Build pane", async () => {
+    renderEditor(existing())
+    await openTab("Text")
+    const text = (await shownText()).replace("name: transformed", "name: deduped")
+    await typeText(text)
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    await openTab("Build")
+    const steps = screen.getByRole("group", { name: /^Steps/ })
+    expect(within(steps).getByRole("button", { name: /1\. deduped/ })).toBeTruthy()
+    selectRail(/1\. deduped/)
+    expect(((await screen.findByLabelText("Name in this pipeline")) as HTMLInputElement).value).toBe("deduped")
+  })
+
+  it("Discard puts the page's text back", async () => {
+    renderEditor(existing())
+    await openTab("Text")
+    const before = await shownText()
+    await typeText("version: 1\n")
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }))
+    await waitFor(async () => expect(await shownText()).toBe(before))
+  })
+
+  it("a text with a problem lists it with its path and line, and replaces nothing", async () => {
+    renderEditor(existing())
+    await openTab("Text")
+    await typeText((await shownText()).replace("kind: transform", "kind: transform\n    color: red"))
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("steps[0].color: this key is not part of an operations step")
+    expect(alert.textContent).toMatch(/line \d+: steps\[0\]\.color/)
+    await openTab("Build")
+    expect(within(screen.getByRole("group", { name: /^Steps/ })).getByRole("button", { name: /1\. transformed/ })).toBeTruthy()
+  })
+
+  it("Save is not offered while an edit is not applied, and the page says why", async () => {
+    renderEditor(existing())
+    await openTab("Text")
+    await typeText((await shownText()).replace("name: transformed", "name: other"))
+    const button = saveButton(/save changes/i)
+    await waitFor(() => expect(button.disabled).toBe(true))
+    const why = screen.getByRole("status", { name: "Why it cannot be saved yet" })
+    expect(within(why).getByRole("button", { name: "Text: apply or discard the text." })).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }))
+    await waitFor(() => expect(button.disabled).toBe(false))
+  })
+
+  it("on Edit, a different name is refused, and so is a different target lag", async () => {
+    renderEditor(existing())
+    await openTab("Text")
+    const text = await shownText()
+    await typeText(text.replace("name: orders_clean", "name: renamed"))
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    expect((await screen.findByRole("alert")).textContent).toContain("line 2: name: a saved pipeline keeps its name")
+    await typeText(`${text}targetLag:\n  minutes: 5\n`)
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("targetLag: change the target lag on the pipeline page")
+    )
+  })
+
+  it("on Create, the name and target lag are taken, and the body carries targetLag, published and onColumnChange", async () => {
+    renderEditor()
+    await openTab("Text")
+    await typeText(TEXT)
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    await waitFor(() => expect((screen.getByLabelText("Pipeline name") as HTMLInputElement).value).toBe("from_text"))
+    const body = await saveAndRead("POST")
+    expect(body.name).toBe("from_text")
+    expect(body.targetLag).toEqual({ kind: "lag", minutes: 30 })
+    expect(body.published).toEqual([{ step: "kept", zone: "silver", table: "from_text_kept" }])
+    expect(body.onColumnChange).toBe("fail")
+    expect(body.inputs).toEqual([{ name: "stock", zone: "bronze", table: "stock_raw" }])
+    expect(body.targetZone).toBe("serving")
+    expect(body.schedule).toBe("0 2 * * *")
+    expect(body.description).toBe("Made from a text.")
+  })
+
+  it("Apply of an incremental text sets the settings tab's fields", async () => {
+    renderEditor()
+    await openTab("Text")
+    await typeText(TEXT)
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    await openTab("Schedule and settings")
+    expect(screen.getByRole("combobox", { name: "Mode" }).textContent).toContain("Incremental")
+    expect(screen.getByRole("combobox", { name: "Strategy" }).textContent).toContain("Replace time partitions")
+    expect((screen.getByLabelText("Cursor column") as HTMLInputElement).value).toBe("updated_at")
+    expect(screen.getByRole("combobox", { name: "Partition by" }).textContent).toContain("Month")
+    expect((screen.getByLabelText("Lookback window (hours)") as HTMLInputElement).value).toBe("24")
+  })
+
+  it("Copy puts the text on the clipboard", async () => {
+    const writeText = mock(async () => {})
+    const before = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
+    try {
+      renderEditor(existing())
+      await openTab("Text")
+      const text = await shownText()
+      fireEvent.click(screen.getByRole("button", { name: "Copy" }))
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(text))
+    } finally {
+      if (before) Object.defineProperty(navigator, "clipboard", before)
+    }
+  })
+
+  it("says the pipeline will read as you after applying changed steps to one that reads as someone else (D17a)", async () => {
+    renderEditor(existing({ runAs: "u-author", runAsName: "Author" }))
+    await waitFor(() => expect(sent.some((c) => c.path === "/api/auth/me")).toBe(true))
+    await act(async () => {})
+    await openTab("Text")
+    expect(screen.queryByText("This pipeline will read as you from now on.")).toBeNull()
+    await typeText((await shownText()).replace("dedupe(id)", "dedupe(status)"))
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    expect(await screen.findByText("This pipeline will read as you from now on.")).toBeTruthy()
+  })
+
+  it("flags a text of two inputs on a pipeline with a connector, as the page flags it", async () => {
+    search = `connectorId=${SEED_CONNECTOR}`
+    renderEditor()
+    await openTab("Text")
+    await typeText(
+      TEXT.replace(
+        "inputs:\n  - name: stock\n    zone: bronze\n    table: stock_raw\n",
+        "inputs:\n  - name: stock\n    zone: bronze\n    table: orders\n  - name: more\n    zone: bronze\n    table: customers\n"
+      )
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    const why = await screen.findByRole("status", { name: "Why it cannot be saved yet" })
+    expect(why.textContent).toContain("A pipeline fed by a connector reads one input: remove this one.")
   })
 })
