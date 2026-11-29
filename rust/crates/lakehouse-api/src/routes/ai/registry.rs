@@ -1753,7 +1753,7 @@ fn get_ingest_spec_schema() -> Value {
 
 fn set_ingest_spec_schema() -> Value {
     json!({ "type": "function", "function": { "name": "set_ingest_spec",
-        "description": "Set what a connector ingests into Bronze. To build a connector: create_connector, then this tool with sourceObjects, then discover_source to check the tables, then get_ingest_spec, then run_ingest. This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Example for a Postgres table: adapter \"sql\", ingestMode \"batch\", sourceObjects [{\"name\":\"public.orders\",\"target\":\"orders\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where a connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again.",
+        "description": "Set what a connector ingests into Bronze. To build a connector: create_connector, then this tool with sourceObjects, then discover_source to check the tables, then get_ingest_spec, then run_ingest. This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Example for a Postgres table: adapter \"sql\", ingestMode \"batch\", dial {\"driver\":\"postgres\",\"host\":\"db.internal\",\"port\":5432,\"database\":\"orders\",\"user\":\"reader\"} (the host, port, database and user there are placeholders: send the connector's own values), sourceObjects [{\"name\":\"public.orders\",\"target\":\"orders\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where a connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again.",
         "parameters": { "type": "object", "properties": {
             "id": { "type": "string", "description": "connector id" },
             "adapter": { "type": "string", "enum": ["sql", "cdc", "files", "rest", "sheets", "mongodb", "kafka", "sftp", "saas"] },
@@ -3720,6 +3720,27 @@ mod tests {
                 "set_ingest_spec must say: {clause}"
             );
         }
+    }
+
+    /// `AI-16` (ai-157 PR 3): the model sent `set_ingest_spec` a dial with no
+    /// `driver` (`dial: {host: ...}`, then `dial: {}`), because the Postgres
+    /// example gave no dial at all. The example dial must parse with the
+    /// server's own parser, so the model copies a shape the server accepts.
+    #[test]
+    fn set_ingest_spec_example_dial_parses_with_the_server_parser() {
+        let schema = (find("set_ingest_spec").expect("registered tool").schema)();
+        let description = schema["function"]["description"]
+            .as_str()
+            .expect("set_ingest_spec has a description");
+        let start = description
+            .find("dial {")
+            .expect("set_ingest_spec's Postgres example names a dial object");
+        let object = &description[start + "dial ".len()..];
+        // The example dial has no nested object, so its first `}` closes it.
+        let end = object.find('}').expect("the example dial object closes") + 1;
+        let dial: Value = serde_json::from_str(&object[..end]).expect("the example dial is JSON");
+        lakehouse_store::ingest_spec::Dial::parse("sql", &dial)
+            .expect("the example dial must parse for the sql adapter");
     }
 
     /// One-off fixture writer, run by hand only after an intentional schema
