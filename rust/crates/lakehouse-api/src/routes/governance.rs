@@ -2277,6 +2277,11 @@ pub struct CreateQualityRuleBody {
     dimension: String,
     threshold: String,
     severity: String,
+    /// BLD-17 P11: "Stop pipelines from publishing this table when this check
+    /// fails". Off by default; refused when the threshold is not readable or
+    /// the asset is Bronze (P12, D6).
+    #[serde(default)]
+    blocks_publish: bool,
 }
 
 /// `POST /api/governance/quality` — author a new data-quality rule. Returns
@@ -2300,6 +2305,14 @@ pub async fn create_quality_rule(
     body: Bytes,
 ) -> ApiResult<(StatusCode, ApiJson<QualityRule>)> {
     let body: CreateQualityRuleBody = parse_body(&body)?;
+    // BLD-17 P11/P12/D6: a rule that stops publishing must be one the
+    // evaluator can run against a pipeline's own tables — a readable
+    // threshold, and not Bronze (which nothing publishes into).
+    crate::routes::quality::check_blocks_publish(
+        &body.asset,
+        &body.threshold,
+        body.blocks_publish,
+    )?;
     crate::routes::quality::ensure_rule_table(&state, actor, headers, &body.asset).await?;
     let input = CreateQualityRuleInput {
         name: body.name,
@@ -2307,10 +2320,7 @@ pub async fn create_quality_rule(
         dimension: body.dimension,
         threshold: body.threshold,
         severity: body.severity,
-        // BLD-17 S1-T1: the field exists so the store can carry it; the
-        // route's `blocksPublish` body field lands in S1-T6, so until then a
-        // created rule keeps today's value (never blocking).
-        blocks_publish: false,
+        blocks_publish: body.blocks_publish,
     };
     let created = governance::create_quality_rule(pool(&state)?, &input).await?;
     Ok((StatusCode::CREATED, ApiJson(created)))

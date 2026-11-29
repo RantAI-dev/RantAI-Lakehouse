@@ -160,6 +160,7 @@ mod public_links;
 mod quality_anomalies;
 mod quality_incidents;
 mod quality_on_load;
+mod quality_publish_gate;
 mod quality_schedules;
 mod query_author_exception;
 mod query_cancel_route;
