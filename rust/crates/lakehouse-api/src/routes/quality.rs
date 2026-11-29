@@ -2129,6 +2129,7 @@ mod tests {
 
     fn rule(id: &str, threshold: &str) -> QualityRule {
         QualityRule {
+            blocks_publish: false,
             id: id.to_owned(),
             name: format!("rule_{id}"),
             asset: "silver.orders".to_owned(),

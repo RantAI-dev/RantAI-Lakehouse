@@ -6836,6 +6836,8 @@ mod tests {
             let seeded = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -9524,6 +9526,8 @@ mod tests {
             let pipeline = lakehouse_store::pipelines::create_pipeline(
                 pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     // BLD-12 (migration `0156`) / PR #715 merge: a `batch`
                     // fixture keeps the migration's defaults — full rebuild,
                     // no lookback — so the lag tests exercise BLD-18 only.
@@ -10600,6 +10604,8 @@ mod tests {
             let seeded = create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -11694,6 +11700,8 @@ mod tests {
 
         fn seed_input(name: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -12774,6 +12782,8 @@ mod tests {
             tenant_id: Option<uuid::Uuid>,
         ) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,

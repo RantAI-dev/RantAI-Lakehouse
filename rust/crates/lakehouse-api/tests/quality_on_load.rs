@@ -151,6 +151,7 @@ impl App {
         create_quality_rule(
             &self.pool,
             &CreateQualityRuleInput {
+                blocks_publish: false,
                 name: name.to_owned(),
                 asset: asset.to_owned(),
                 dimension: "volume".to_owned(),
@@ -225,6 +226,8 @@ async fn seed_pipeline(pool: &PgPool, target_zone: &str, target_table: &str) -> 
     let created = pipelines::create_pipeline(
         pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             incremental_strategy: "append".to_owned(),
             partition_granularity: "day".to_owned(),
             lookback_hours: 0,

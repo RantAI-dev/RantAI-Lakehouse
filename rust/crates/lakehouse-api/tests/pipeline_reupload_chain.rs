@@ -45,6 +45,8 @@ async fn seed_pipeline(pool: &sqlx::PgPool, prefix: &str, tenant_id: Option<uuid
     let created = pipelines::create_pipeline(
         pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             // BLD-12 (migration `0156`) / PR #715 merge: these three fields
             // joined `CreatePipelineInput` after this file was written. A
             // `batch` fixture keeps the migration's defaults — full rebuild,

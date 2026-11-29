@@ -3823,6 +3823,8 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -4235,6 +4237,8 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -4591,6 +4595,8 @@ mod tests {
         use lakehouse_store::pipelines::PipelineStep;
 
         let stored = lakehouse_store::pipelines::AuthoredDefinition {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
             inputs: vec![lakehouse_store::pipelines::PipelineInput {
                 name: "orders".to_owned(),
                 zone: "silver".to_owned(),
@@ -4857,6 +4863,8 @@ mod tests {
         /// default (`NULL`) so the `*:*` principal passes `in_scope`.
         fn pipeline_input(name: &str, target_zone: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5042,6 +5050,8 @@ mod tests {
             connector_id: Option<&str>,
         ) -> pipelines::Pipeline {
             let input = CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5398,6 +5408,8 @@ mod tests {
         /// zone is the only field D2 reads, and `silver` is the refusal.
         fn pipeline_input(name: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5517,6 +5529,8 @@ mod tests {
             // through the store because the create and update ROUTES now
             // refuse that body itself.
             let pre_refusal = UpdatePipelineInput {
+                published: None,
+                on_column_change: None,
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5579,6 +5593,8 @@ mod tests {
             .await
             .expect("seed the row the refused restore would rewrite");
             let pre_refusal = UpdatePipelineInput {
+                published: None,
+                on_column_change: None,
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5699,6 +5715,8 @@ mod tests {
 
         fn create_input(name: &str, tenant_id: uuid::Uuid) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -5907,6 +5925,8 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -6057,6 +6077,8 @@ mod tests {
             tenant_id: Option<uuid::Uuid>,
         ) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
                 incremental_strategy: "append".to_owned(),
                 partition_granularity: "day".to_owned(),
                 lookback_hours: 0,
@@ -6506,6 +6528,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6607,6 +6631,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6667,6 +6693,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6731,6 +6759,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,
@@ -6796,6 +6826,8 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,

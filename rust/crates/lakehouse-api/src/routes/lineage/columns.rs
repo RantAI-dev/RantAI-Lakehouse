@@ -1074,6 +1074,8 @@ mod tests {
             lakehouse_store::pipelines::create_pipeline(
                 pool,
                 &lakehouse_store::pipelines::CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
                     incremental_strategy: "append".to_owned(),
                     partition_granularity: "day".to_owned(),
                     lookback_hours: 0,

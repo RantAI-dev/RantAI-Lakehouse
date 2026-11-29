@@ -68,9 +68,10 @@
 //!    produced by the same functions and cannot differ.
 
 use lakehouse_core::ident::Ident;
-use lakehouse_store::pipelines::{PipelineInput, PipelineStep};
+use lakehouse_store::pipelines::{PipelineInput, PipelineStep, PublishedStep};
 
 use crate::pipeline_forms;
+use crate::routes::authored_pipelines::TARGET_TABLE_REFUSED;
 use crate::sql_guard::check_pipeline_step_sql;
 use crate::transform_grammar::{Transform, parse_transform};
 
@@ -93,6 +94,8 @@ pub fn canonical_clickhouse_zone(zone: &str) -> &str {
 pub const MAX_INPUTS: usize = 5;
 /// At most 20 steps per pipeline (decision 15).
 pub const MAX_STEPS: usize = 20;
+/// BLD-17 P1: at most 5 published steps per pipeline — each to one table.
+pub const MAX_PUBLISHED: usize = 5;
 /// Longest input or step name, in characters (D2).
 pub const MAX_NAME_CHARS: usize = 48;
 
@@ -175,6 +178,14 @@ const UP_TO_UNKNOWN: &str = "upTo must name an input or a step of this pipeline"
 /// this pipeline — an input's name included, because the answer is the body
 /// of a step's `WITH` entry and an input has none.
 const STEP_UNKNOWN: &str = "step must name a step of this pipeline";
+
+// ── BLD-17 P1/P3: the published list's fixed sentences (D6) ────────────
+const TOO_MANY_PUBLISHED: &str = "a pipeline may publish at most 5 steps";
+const PUBLISHED_STEP_UNKNOWN: &str = "this names no step of this pipeline";
+const PUBLISHED_STEP_IS_LAST: &str = "the last step is the output table already";
+const PUBLISHED_STEP_REPEATED: &str = "this step is published already";
+const PUBLISHED_TABLE_IS_IO: &str = "this table is already the output or an input of this pipeline";
+const PUBLISHED_TABLE_REPEATED: &str = "this table is already published by another step";
 
 /// Whether `name` is one D2 allows for an input or a step.
 ///
@@ -337,6 +348,127 @@ pub fn validate_and_compile(
         }
     }
     Ok(compiled)
+}
+
+/// The `"<zone>.<table>"` comparison key, with `BLD-19`'s `gold` → `serving`
+/// folding applied — the same folding [`validate_and_compile`] applies to
+/// `OUTPUT_IS_INPUT`, so a legacy spelling cannot hide one table behind two
+/// names. The table half is compared exactly, like an input's: `ClickHouse`
+/// names tables by exact case.
+fn location_key(zone: &str, table: &str) -> (String, String) {
+    (canonical_clickhouse_zone(zone).to_owned(), table.to_owned())
+}
+
+/// BLD-17 P1/P3: the published list's own rules — every refusal names the
+/// entry and the field at fault, with the fixed text of D6.
+///
+/// - at most [`MAX_PUBLISHED`] entries (P1);
+/// - each `step` names a step of this pipeline EXACTLY, is not the last step
+///   (that one is the output table already), and is named by no other entry
+///   (P1);
+/// - each `table` passes [`valid_name`], the rule
+///   [`crate::routes::authored_pipelines::validate_target_table`] applies
+///   (`BLD-21`), and is neither the output nor an input, nor another entry's
+///   table (P3). Locations are compared through [`location_key`], so
+///   `gold.foo` and `serving.foo` are one table.
+///
+/// The zone is not checked here: the route applies
+/// [`crate::routes::authored_pipelines::validate_target_zone`] to every entry,
+/// because one zone rule is enough (rule 4). The cross-pipeline claim is the
+/// store's (`assert_tables_unclaimed`, `BLD-20` generalised).
+///
+/// # Errors
+///
+/// [`DefinitionError`] at `published` or `published[i].step` /
+/// `published[i].table`.
+pub fn check_published(
+    inputs: &[PipelineInput],
+    steps: &[PipelineStep],
+    target: (&str, &str),
+    published: &[PublishedStep],
+) -> Result<(), DefinitionError> {
+    if published.len() > MAX_PUBLISHED {
+        return Err(DefinitionError::at(
+            "published".to_owned(),
+            TOO_MANY_PUBLISHED,
+        ));
+    }
+    let target_key = location_key(target.0, target.1);
+    let input_keys: Vec<(String, String)> = inputs
+        .iter()
+        .map(|input| location_key(&input.zone, &input.table))
+        .collect();
+    let mut seen_steps: Vec<String> = Vec::with_capacity(published.len());
+    let mut seen_locations: Vec<(String, String)> = Vec::with_capacity(published.len());
+    for (index, entry) in published.iter().enumerate() {
+        let Some(position) = steps.iter().position(|step| step.name() == entry.step) else {
+            return Err(DefinitionError::at(
+                format!("published[{index}].step"),
+                PUBLISHED_STEP_UNKNOWN,
+            ));
+        };
+        if position + 1 == steps.len() {
+            return Err(DefinitionError::at(
+                format!("published[{index}].step"),
+                PUBLISHED_STEP_IS_LAST,
+            ));
+        }
+        if seen_steps.contains(&entry.step) {
+            return Err(DefinitionError::at(
+                format!("published[{index}].step"),
+                PUBLISHED_STEP_REPEATED,
+            ));
+        }
+        if !valid_name(&entry.table) {
+            return Err(DefinitionError::at(
+                format!("published[{index}].table"),
+                TARGET_TABLE_REFUSED,
+            ));
+        }
+        let location = location_key(&entry.zone, &entry.table);
+        if location == target_key || input_keys.contains(&location) {
+            return Err(DefinitionError::at(
+                format!("published[{index}].table"),
+                PUBLISHED_TABLE_IS_IO,
+            ));
+        }
+        if seen_locations.contains(&location) {
+            return Err(DefinitionError::at(
+                format!("published[{index}].table"),
+                PUBLISHED_TABLE_REPEATED,
+            ));
+        }
+        seen_steps.push(entry.step.clone());
+        seen_locations.push(location);
+    }
+    Ok(())
+}
+
+/// BLD-17 D4/P5: each published entry's statement — the pipeline up to that
+/// step, compiled exactly as the output is — in the list's order.
+///
+/// A refusal inside one of them is re-pathed to `published[i]`: the entry is
+/// the thing the caller must fix, and the step it names is already on the
+/// wire.
+///
+/// # Errors
+///
+/// [`DefinitionError`] at `published[i]` for any rule [`compile`] applies to
+/// the prefix it is asked for.
+pub fn compile_published(
+    inputs: &[PipelineInput],
+    steps: &[PipelineStep],
+    published: &[PublishedStep],
+    catalog_db: Option<&str>,
+) -> Result<Vec<String>, DefinitionError> {
+    published
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            compile(inputs, steps, Some(&entry.step), catalog_db)
+                .map_err(|err| DefinitionError::at(format!("published[{index}]"), err.message()))
+        })
+        .collect()
 }
 
 /// Every rule up to the point the compiler needs an answer from: returns how
@@ -916,7 +1048,19 @@ pub fn render_transform_step(from: &str, transforms: &[Transform]) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{DefinitionError, canonical_clickhouse_zone, compile, validate_and_compile};
+    use super::{
+        DefinitionError, canonical_clickhouse_zone, check_published, compile, compile_published,
+        validate_and_compile,
+    };
+    use lakehouse_store::pipelines::PublishedStep;
+
+    fn published_entry(step: &str, zone: &str, table: &str) -> PublishedStep {
+        PublishedStep {
+            step: step.to_owned(),
+            zone: zone.to_owned(),
+            table: table.to_owned(),
+        }
+    }
 
     fn input(name: &str, zone: &str, table: &str) -> lakehouse_store::pipelines::PipelineInput {
         lakehouse_store::pipelines::PipelineInput {
@@ -1929,5 +2073,163 @@ mod tests {
         let err = super::step_sql(&two_inputs(), &steps, "by_country").unwrap_err();
         assert_eq!(err.path(), "steps[0].joinType");
         assert_eq!(err.message(), "a join is inner, left, right or full");
+    }
+
+    /// BLD-17 P1: the last step IS the output table, so publishing it again
+    /// would claim one table twice and write it twice per run.
+    #[test]
+    fn a_published_entry_naming_the_last_step_is_refused_at_published_0_step() {
+        let inputs = one_input();
+        let steps = vec![transform_step(
+            "paid",
+            "orders",
+            &["filter(status = 'paid')"],
+        )];
+        let published = vec![published_entry("paid", "silver", "orders_paid")];
+        let err = check_published(&inputs, &steps, ("silver", "orders_out"), &published)
+            .expect_err("the last step cannot be published");
+        assert_eq!(err.path(), "published[0].step");
+        assert_eq!(err.message(), "the last step is the output table already");
+    }
+
+    /// BLD-17 P1: at most five published steps.
+    #[test]
+    fn six_published_steps_are_refused() {
+        let inputs = one_input();
+        let steps: Vec<_> = (0..6)
+            .map(|n| transform_step(&format!("s{n}"), "orders", &["dedupe(id)"]))
+            .collect();
+        // The sixth is also the last step, so the count must be refused
+        // first, at `published` itself.
+        let published: Vec<_> = (0..6)
+            .map(|n| published_entry(&format!("s{n}"), "silver", &format!("out_{n}")))
+            .collect();
+        let err = check_published(&inputs, &steps, ("silver", "orders_out"), &published)
+            .expect_err("six entries exceed P1's five");
+        assert_eq!(err.path(), "published");
+        assert_eq!(err.message(), "a pipeline may publish at most 5 steps");
+    }
+
+    /// BLD-17 P3: an input is read, not written — a published table cannot be
+    /// one of them.
+    #[test]
+    fn a_published_table_equal_to_an_input_is_refused() {
+        let inputs = one_input();
+        let steps = vec![
+            transform_step("paid", "orders", &["filter(status = 'paid')"]),
+            transform_step("by_country", "paid", &["aggregate(country)"]),
+        ];
+        let published = vec![published_entry("paid", "silver", "orders")];
+        let err = check_published(&inputs, &steps, ("silver", "orders_out"), &published)
+            .expect_err("an input cannot also be published");
+        assert_eq!(err.path(), "published[0].table");
+        assert_eq!(
+            err.message(),
+            "this table is already the output or an input of this pipeline"
+        );
+    }
+
+    /// BLD-17 P3 + BLD-19: the legacy `gold` spelling and `serving` name one
+    /// table, so a published entry cannot hide the output behind `gold`.
+    #[test]
+    fn a_published_table_equal_to_the_output_in_its_gold_spelling_is_refused() {
+        let inputs = one_input();
+        let steps = vec![
+            transform_step("paid", "orders", &["filter(status = 'paid')"]),
+            transform_step("by_country", "paid", &["aggregate(country)"]),
+        ];
+        let published = vec![published_entry("paid", "gold", "orders_out")];
+        let err = check_published(&inputs, &steps, ("serving", "orders_out"), &published)
+            .expect_err("gold.orders_out is serving.orders_out");
+        assert_eq!(err.path(), "published[0].table");
+        assert_eq!(
+            err.message(),
+            "this table is already the output or an input of this pipeline"
+        );
+    }
+
+    /// BLD-17 P3: two steps cannot publish into one table — they would
+    /// overwrite each other in an order the run does not define.
+    #[test]
+    fn two_entries_with_one_table_are_refused_at_the_second() {
+        let inputs = one_input();
+        let steps = vec![
+            transform_step("paid", "orders", &["filter(status = 'paid')"]),
+            transform_step("by_country", "paid", &["aggregate(country)"]),
+            transform_step("final", "by_country", &["dedupe(country)"]),
+        ];
+        let published = vec![
+            published_entry("paid", "silver", "orders_paid"),
+            published_entry("by_country", "silver", "orders_paid"),
+        ];
+        let err = check_published(&inputs, &steps, ("silver", "orders_out"), &published)
+            .expect_err("one table, one writer");
+        assert_eq!(err.path(), "published[1].table");
+        assert_eq!(
+            err.message(),
+            "this table is already published by another step"
+        );
+    }
+
+    /// BLD-17 P1: one step is published at most once.
+    #[test]
+    fn two_entries_naming_one_step_are_refused_at_the_second() {
+        let inputs = one_input();
+        let steps = vec![
+            transform_step("paid", "orders", &["filter(status = 'paid')"]),
+            transform_step("by_country", "paid", &["aggregate(country)"]),
+        ];
+        let published = vec![
+            published_entry("paid", "silver", "orders_paid"),
+            published_entry("paid", "silver", "orders_paid_2"),
+        ];
+        let err = check_published(&inputs, &steps, ("silver", "orders_out"), &published)
+            .expect_err("a step is published once");
+        assert_eq!(err.path(), "published[1].step");
+        assert_eq!(err.message(), "this step is published already");
+    }
+
+    /// BLD-21's rule, applied to a published table: the same refusal the
+    /// output gets, at the entry's own path.
+    #[test]
+    fn a_published_table_named_with_two_leading_underscores_is_refused() {
+        let inputs = one_input();
+        let steps = vec![
+            transform_step("paid", "orders", &["filter(status = 'paid')"]),
+            transform_step("by_country", "paid", &["aggregate(country)"]),
+        ];
+        let published = vec![published_entry("paid", "silver", "__staging_orders")];
+        let err = check_published(&inputs, &steps, ("silver", "orders_out"), &published)
+            .expect_err("the staging prefix is the writer's, not the author's");
+        assert_eq!(err.path(), "published[0].table");
+        assert_eq!(
+            err.message(),
+            crate::routes::authored_pipelines::TARGET_TABLE_REFUSED
+        );
+    }
+
+    /// BLD-17 D4/P5: a published statement is the pipeline STOPPING at that
+    /// step — nothing after it appears, so its table holds the step's rows and
+    /// not the later steps'.
+    #[test]
+    fn compile_published_stops_at_the_named_step() {
+        let inputs = one_input();
+        let steps = vec![
+            transform_step("paid", "orders", &["filter(status = 'paid')"]),
+            transform_step("by_country", "paid", &["aggregate(country)"]),
+        ];
+        let published = vec![published_entry("paid", "silver", "orders_paid")];
+        let statements = compile_published(&inputs, &steps, &published, Some("icecat_api"))
+            .expect("the prefix compiles");
+        assert_eq!(statements.len(), 1);
+        let text = &statements[0];
+        assert!(
+            text.ends_with("SELECT * FROM `paid`"),
+            "the published statement must end at its step, got {text}"
+        );
+        assert!(
+            !text.contains("by_country"),
+            "no step after the published one may appear, got {text}"
+        );
     }
 }
