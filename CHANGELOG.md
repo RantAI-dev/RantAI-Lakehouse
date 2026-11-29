@@ -28,6 +28,7 @@ once a first release is tagged.
 - An approved public-link or embed request whose approver does not manage the dashboard now answers in the chat with "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request." instead of the guard's refusal code (backlog `AI-11` follow-up).
 - Embeds look right on the host page (backlog `BI-64`, from `BI-26-AC2` and `AC5`). With `background=transparent` the frame is transparent: the root layout's `body` background was what stayed opaque, and it is now cleared (with `html`) while the option is on; tiles keep their cards. The height posted to the host page now includes the 8 px padding, so the frame no longer scrolls by 16 px. A year (an integer from 1000 to 9999) in a column named `year`, `tahun`, `yr`, or ending `_year` / `_tahun` prints as "2020", not "2,020", in raw tables and table tiles, in the console too; an explicit thousands setting still wins.
 - The cargo target sweep runs in linear time (backlog `OPS-17`). It now prunes Cargo's per-crate `build/<crate>-<hash>/` directories, and measures each candidate once instead of re-walking the whole target after every deletion.
+- The undo confirm card is no longer offered when the undo cannot run: the assistant refuses first, with the reason. The AI Copilot panel keeps the Ask or Build mode you chose, on this browser (backlog `AI-21`).
 
 ### Added
 

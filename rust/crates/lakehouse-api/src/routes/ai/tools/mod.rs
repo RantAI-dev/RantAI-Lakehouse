@@ -605,6 +605,29 @@ pub(crate) async fn check_before_approval(
     }
 }
 
+/// `AI-21` follow-up: the pre-card hook for a `WriteLow` call that would draft a
+/// Confirm card (`gate::decide_with` returns `needs_confirmation`). It runs
+/// before [`check_draft`], at both dispatch sites, so a call that could never
+/// run is the tool result and no card is offered. Only `undo_last_change` is
+/// checked here: its checks read the version history, which is the one thing
+/// the card would promise. Every other tool is a no-op, and its card is
+/// unchanged. The Confirm runs the undo's checks again.
+///
+/// # Errors
+///
+/// The tool-result JSON the model sees, with the sentence the undo would give.
+pub(crate) async fn check_before_confirm(
+    state: &AppState,
+    principal: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<(), Value> {
+    match name {
+        "undo_last_change" => undo::check_before_confirm(state, principal, args).await,
+        _ => Ok(()),
+    }
+}
+
 /// `AI-11`: a request is refused, with `sentence` and no approval
 /// row, unless somebody other than the requester could decide it and run it
 /// as the approver. The approval route checks the approver's `agent:approve`
@@ -968,6 +991,43 @@ mod tests {
                 "{name}: {error}"
             );
         }
+    }
+
+    /// `AI-21` follow-up: the pre-card hook is a no-op for every tool but the
+    /// undo, so the other `WriteLow` cards are drafted as before.
+    #[tokio::test]
+    async fn check_before_confirm_is_a_no_op_for_every_other_tool() {
+        let state = dispatch_test_state();
+        for spec in registry::TOOLS {
+            if spec.name == "undo_last_change" {
+                continue;
+            }
+            assert!(
+                check_before_confirm(&state, None, spec.name, &Map::new())
+                    .await
+                    .is_ok(),
+                "{} was checked by the pre-card hook",
+                spec.name
+            );
+        }
+    }
+
+    /// `AI-21` follow-up: with nobody signed in the undo has no history to read
+    /// as anybody, so its card is refused with the undo's own sentence.
+    #[tokio::test]
+    async fn check_before_confirm_refuses_an_undo_with_nobody_signed_in() {
+        let state = dispatch_test_state();
+        let mut args = Map::new();
+        args.insert("board".to_owned(), json!("b1"));
+        let error = check_before_confirm(&state, None, "undo_last_change", &args)
+            .await
+            .expect_err("refused");
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("there is none")),
+            "{error}"
+        );
     }
 
     /// A stand-in `ClickHouse` that holds dashboards `b1` and `b2` (unfiled,

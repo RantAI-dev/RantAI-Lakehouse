@@ -1757,18 +1757,7 @@ async fn run_chat(
                 } else {
                     let outcome = gate::outcome_of(&refusal);
                     if outcome == "needs_confirmation" {
-                        match tools::check_draft(
-                            state,
-                            principal,
-                            &call.function.name,
-                            &args,
-                            refusal,
-                        )
-                        .await
-                        {
-                            Ok(draft) => (draft, outcome, None, None),
-                            Err(error) => (error, "failed", None, None),
-                        }
+                        confirm_outcome(state, principal, &call.function.name, &args, refusal).await
                     } else {
                         (refusal, outcome, None, None)
                     }
@@ -2426,11 +2415,7 @@ pub async fn tool_call(
         } else {
             let outcome = gate::outcome_of(&refusal);
             if outcome == "needs_confirmation" {
-                match tools::check_draft(&state, caller, &parsed.tool, &parsed.args, refusal).await
-                {
-                    Ok(draft) => (draft, outcome, None, None),
-                    Err(error) => (error, "failed", None, None),
-                }
+                confirm_outcome(&state, caller, &parsed.tool, &parsed.args, refusal).await
             } else {
                 (refusal, outcome, None, None)
             }
@@ -2481,6 +2466,27 @@ pub async fn tool_call(
         ApiJson(json!({ "tool": parsed.tool, "outcome": outcome, "result": shown })),
     )
         .into_response()
+}
+
+/// The `WriteLow` confirm arm both dispatch sites run, for a call the gate sent
+/// to `needs_confirmation`: the undo's check first (`AI-21` follow-up), then the
+/// card. A refused call is the tool result and no card is drafted, so the card
+/// never promises an undo that cannot run.
+async fn confirm_outcome(
+    state: &AppState,
+    principal: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+    refusal: Value,
+) -> (Value, &'static str, Option<String>, Option<String>) {
+    let drafted = match tools::check_before_confirm(state, principal, name, args).await {
+        Ok(()) => tools::check_draft(state, principal, name, args, refusal).await,
+        Err(error) => Err(error),
+    };
+    match drafted {
+        Ok(draft) => (draft, "needs_confirmation", None, None),
+        Err(error) => (error, "failed", None, None),
+    }
 }
 
 /// The `WriteHigh` arm both dispatch sites run: the requester's own checks

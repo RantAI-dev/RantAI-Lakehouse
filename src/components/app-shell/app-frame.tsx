@@ -70,7 +70,7 @@ function AuthenticatedShell({ children }: Readonly<{ children: React.ReactNode }
 
   if (hasAssistant) {
     return (
-      <CopilotProvider>
+      <CopilotProvider canBuild={hasPermission("assistant:use")}>
         <AuthenticatedFrame hasAssistant={true}>{children}</AuthenticatedFrame>
       </CopilotProvider>
     );
