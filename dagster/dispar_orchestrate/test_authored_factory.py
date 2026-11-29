@@ -3479,6 +3479,38 @@ class PublishCheckTest(unittest.TestCase):
         self.assertFalse(ctx.exception.allow_retries)
         self.assertIn(f"not published: {self.REASON}", str(ctx.exception))
 
+    def test_a_refused_check_logs_the_reason_at_error_level_for_run_logs(self) -> None:
+        # PR #764 CI fix: `GET /api/pipelines/{id}/runs/{runId}/logs` reads
+        # Dagster `MessageEvent`s, where `ExecutionStepFailureEvent.message` is
+        # only `Execution of step "..." failed.`; logging the refusal sentence
+        # at ERROR level ensures the operator and `g7` see why it was refused.
+        from dagster import Failure
+
+        context = build_op_context()
+        error_messages: list[str] = []
+        with mock.patch.object(
+            context.log, "error", side_effect=lambda msg, *_a, **_kw: error_messages.append(str(msg))
+        ), mock.patch.object(
+            authored_factory, "_compiled_sql", return_value=_compiled_run(self.OUTPUT, False)
+        ), mock.patch.object(
+            authored_factory, "_ch_exec", return_value=None
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda _t, s: self._router()(s)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "_publish_check", return_value=self.REASON
+        ):
+            run_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+            with self.assertRaises(Failure):
+                run_fn(context)
+        self.assertTrue(
+            any(self.REASON in msg for msg in error_messages),
+            f"expected refusal reason in ERROR logs, got: {error_messages}",
+        )
+
     def test_a_check_the_api_cannot_answer_is_left_retryable(self) -> None:
         import requests as requests_module
 

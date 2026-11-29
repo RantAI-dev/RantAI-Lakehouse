@@ -105,7 +105,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, NoReturn, Sequence
 from urllib.parse import quote
 
 import requests
@@ -802,6 +802,19 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         ),
     )
     def _run(context) -> dict[str, Any]:
+        def _fail_no_retry(message: str, cause: BaseException | None = None) -> NoReturn:
+            # PR #764 CI fix: Dagster's `ExecutionStepFailureEvent` stores
+            # `Failure.description` in `failureMetadata`, while its
+            # `MessageEvent.message` is only `Execution of step "..." failed.`.
+            # Log the refusal sentence at ERROR level first so the console log
+            # viewer (`GET /api/pipelines/{id}/runs/{runId}/logs`, which reads
+            # `MessageEvent`s) and `g7` show why the run was refused.
+            context.log.error(message)
+            err = Failure(description=message, allow_retries=False)
+            if cause is not None:
+                raise err from cause
+            raise err
+
         # PART D boundary: config-shaped failures raised by this module's
         # own authored-pipeline guard (`AuthoredJobError`, a `RuntimeError`
         # subclass) are wrapped in `Failure(allow_retries=False)` here so
@@ -855,10 +868,7 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
             if target_zone == "bronze":
                 raise AuthoredJobError(BRONZE_TARGET_REFUSED_REASON)
         except AuthoredJobError as exc:
-            raise Failure(
-                description=f"authored pipeline {pipeline['id']!r} config rejected: {exc}",
-                allow_retries=False,
-            ) from exc
+            _fail_no_retry(f"authored pipeline {pipeline['id']!r} config rejected: {exc}", exc)
 
         ch = ClickHouseTarget.from_env()
         cfg = AuthoredPipelineConfig.from_env()
@@ -873,10 +883,7 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         try:
             run = _compiled_sql(cfg, pipeline["id"])
         except AuthoredEnforceRefused as exc:
-            raise Failure(
-                description=f"authored pipeline {pipeline['id']!r} refused: {exc}",
-                allow_retries=False,
-            ) from exc
+            _fail_no_retry(f"authored pipeline {pipeline['id']!r} refused: {exc}", exc)
         # BLD-17 S1-T9/P6: stage every table first — the output with its own
         # materialization config, each published step as a full rebuild (P17)
         # — then ask the API once, then commit output first. Nothing staged is
@@ -916,10 +923,7 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         except AuthoredJobError as exc:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
-            raise Failure(
-                description=f"authored pipeline {pipeline['id']!r} config rejected: {exc}",
-                allow_retries=False,
-            ) from exc
+            _fail_no_retry(f"authored pipeline {pipeline['id']!r} config rejected: {exc}", exc)
         except BaseException:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
@@ -932,10 +936,7 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         except AuthoredEnforceRefused as exc:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
-            raise Failure(
-                description=f"authored pipeline {pipeline['id']!r} not published: {exc}",
-                allow_retries=False,
-            ) from exc
+            _fail_no_retry(f"authored pipeline {pipeline['id']!r} not published: {exc}", exc)
         except BaseException:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
@@ -943,10 +944,7 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         if reason is not None:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
-            raise Failure(
-                description=f"authored pipeline {pipeline['id']!r} not published: {reason}",
-                allow_retries=False,
-            )
+            _fail_no_retry(f"authored pipeline {pipeline['id']!r} not published: {reason}")
         # The commits: one per table, output first (P6). ClickHouse has no
         # multi-table transaction, so a crash between two commits can leave
         # one table new and another old — P6's documented limit, not a bug
