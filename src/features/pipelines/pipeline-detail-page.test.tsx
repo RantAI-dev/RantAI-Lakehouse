@@ -476,6 +476,114 @@ describe("the pipeline page's flow of inputs and steps (BLD-1 part 1)", () => {
   })
 })
 
+// BLD-17 S2-T6: the read view shows the published tables and the column
+// choice with the output, and draws each published table.
+describe("the pipeline page's published steps (BLD-17)", () => {
+  const withPublished: PipelineDetail = {
+    ...PIPELINE,
+    definition: {
+      ...PIPELINE.definition!,
+      inputs: [{ name: "orders", zone: "bronze", table: "northwind_orders" }],
+      steps: [
+        { name: "paid", kind: "transform", reads: "orders", transforms: ["filter(status = 'paid')"] },
+        { name: "by_country", kind: "sql", sql: "SELECT country, count() AS n FROM paid GROUP BY country" },
+      ],
+      published: [{ step: "paid", zone: "silver", table: "orders_paid" }],
+      onColumnChange: "fail",
+    },
+  }
+
+  it("draws the published table and shows both tables and the choice on the output's panel", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: withPublished })
+    renderPage()
+
+    const chart = await screen.findByRole("group", { name: "Pipeline flowchart" })
+    expect(within(chart).getByText("silver.orders_paid")).toBeTruthy()
+    within(chart).getByText("silver.northwind_orders").closest("button")?.click()
+    expect(await screen.findByText("Output table")).toBeTruthy()
+    const list = screen.getByRole("list", { name: "Published steps" })
+    expect(list.textContent).toBe("paid → silver.orders_paid")
+    expect(screen.getByText("Stop the run")).toBeTruthy()
+
+    within(chart).getByText("silver.orders_paid").closest("button")?.click()
+    expect(await screen.findByText("Published table")).toBeTruthy()
+  })
+
+  it("says a pipeline stored before BLD-17 publishes nothing and takes the new columns", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: PIPELINE })
+    renderPage()
+    const chart = await screen.findByRole("group", { name: "Pipeline flowchart" })
+    within(chart).getAllByRole("button").at(-1)?.click()
+    expect(await screen.findByText("None: only the output table is written.")).toBeTruthy()
+    expect(screen.getByText("Take the new columns")).toBeTruthy()
+  })
+})
+
+// BLD-1 part 1, the pipeline as text (plan X6; task T3): the "Stored
+// definition" panel shows the text form, with Copy, in place of the JSON.
+describe("the pipeline page's stored definition as text (BLD-1 part 1)", () => {
+  const twoInputs: PipelineDetail = {
+    ...PIPELINE,
+    definition: {
+      ...PIPELINE.definition!,
+      inputs: [
+        { name: "orders", zone: "bronze", table: "northwind_orders" },
+        { name: "customers", zone: "bronze", table: "northwind_customers" },
+      ],
+      steps: [
+        { name: "paid", kind: "transform", reads: "orders", transforms: ["filter(status = 'paid')"] },
+        {
+          name: "by_country",
+          kind: "sql",
+          sql: "SELECT c.country, count() AS n\nFROM paid AS p\nJOIN customers AS c ON p.customer_id = c.id\nGROUP BY c.country",
+        },
+      ],
+      published: [{ step: "paid", zone: "silver", table: "orders_paid" }],
+      onColumnChange: "add",
+    },
+  }
+
+  /** The text the panel's CodeView holds. */
+  async function panelText(): Promise<string> {
+    const title = await screen.findByText("Stored definition")
+    const panel = title.closest("section") as HTMLElement
+    const content = await waitFor(() => {
+      const found = panel.querySelector(".cm-content")
+      if (!found) throw new Error("no code view yet")
+      return found as HTMLElement
+    })
+    return [...content.querySelectorAll(".cm-line")].map((line) => line.textContent ?? "").join("\n")
+  }
+
+  it("shows the text form of a two-input pipeline with a SQL step and a published step, and copies it", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: twoInputs })
+    const writeText = mock(async () => {})
+    const before = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
+    try {
+      renderPage()
+      const text = await panelText()
+      expect(text.startsWith("version: 1\n")).toBe(true)
+      expect(text).toContain("  - name: customers\n    zone: bronze\n    table: northwind_customers")
+      expect(text).toContain("    sql: |-\n      SELECT c.country, count() AS n\n      FROM paid AS p\n")
+      expect(text).toContain("published:\n  - step: paid\n    zone: silver\n    table: orders_paid")
+      expect(text).toContain("  onColumnChange: add")
+      expect(text).not.toContain("sourceZone")
+      const panel = screen.getByText("Stored definition").closest("section") as HTMLElement
+      fireEvent.click(within(panel).getByRole("button", { name: "Copy" }))
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+      const copied = (writeText.mock.calls[0] as unknown[])[0] as string
+      expect(copied.endsWith("\n")).toBe(true)
+      expect(copied.trimEnd()).toBe(text.trimEnd())
+    } finally {
+      if (before) Object.defineProperty(navigator, "clipboard", before)
+    }
+  })
+})
+
 // WEB-3 S3-D9: a pipeline that names its target table opens that table's
 // Lineage tab; one that names none keeps the Lineage page.
 describe("the pipeline page's lineage link (WEB-3 S3-D9)", () => {

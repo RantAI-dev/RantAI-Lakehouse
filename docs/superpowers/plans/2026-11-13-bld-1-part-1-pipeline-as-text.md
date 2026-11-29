@@ -278,8 +278,107 @@ theme, or *not verified*.
 
 ## 6. Handoff
 
-*(the developer appends)*
+### T1 to T3 — feat/bld-1-console-finish
+
+Developer: Opus developer session (console UI, `AGENTS.md` 2026-11-04), on
+the branch shared with `BLD-17` S2, after S2-T1 to S2-T6. T4 (words, the
+feature page) is the planner's; `docs/core/` is not touched.
+
+Commits, one task each:
+
+- `ee5e4005b` T1 the pipeline as YAML text, written and read in one module
+- `fc501ae4d` T2 the editor's Text tab
+- `ad82aca22` T3 the pipeline page shows the stored definition as text
+
+Dependency: `bun add yaml@2.9.1`. `package.json` gains `"yaml": "2.9.1"`;
+`bun.lock` changes by the one line in the root's dependency list (the
+package entry was already there). No dependency check was run locally;
+CI's is the judge. *Not verified on CI.*
+
+Commands run, in the foreground, on the head commit before this entry
+(local `bun` is 1.4.2; the repo pins `bun@1.3.12`):
+
+- `bun run typecheck`: clean.
+- `bun run lint`: 0 errors, 13 warnings. None is in a file this branch
+  touches (they are in `data-table.tsx`, `sidebar.tsx`, `sso-page.tsx`,
+  `alerts-page.tsx`, `login-page.tsx`, `connector-ingest-panel.test.tsx`,
+  `use-copilot.ts`, `pipeline-detail-page.tsx`, `use-data-table.ts`,
+  `dashboard-specs.ts`, `uploads.test.ts`, `http.ts`).
+- `bun run test`: 5,611 pass, 1 skip, 1 fail, 5,613 tests across 500
+  files. The one failure is
+  `src/features/queries/query-studio-download.test.tsx` > "the elapsed time
+  of a run > ticks every second while the run is in flight"
+  (`ReferenceError: jest is not defined` inside `@testing-library/dom`'s
+  `waitFor` under fake timers). It fails the same way on `origin/main`
+  `dc11cb958`: I ran that file alone in a detached worktree of `dc11cb958`
+  (7 pass, 1 fail). This branch touches nothing under `src/features/queries`.
+  It looks like a local `bun` 1.4.2 against 1.3.12 difference; CI is the
+  judge. *Not verified on CI.*
+- `python3 ops/lint/check_bare_iceberg_count.py`: OK.
+  `python3 ops/lint/check_intra_package_imports.py`: OK.
+- `git status`: clean, nothing generated staged.
+
+Scoped checks per commit: `bun run typecheck` plus `bun test <the touched
+test files>` on every commit; `bun run lint` (or `bun --bun eslint` on the
+touched files) on S2-T6 and on text T2.
+
+Choices made inside the plan's decisions, for the reviewer to check:
+
+- T1: X2's example (comments left out) is pinned byte for byte, both ways.
+  `"on"` and an `operator` value are written double-quoted (a YAML 1.1
+  reader reads a bare `on` as true and `=` as a value token), and so is
+  `schedule`. A filter's `match` and an aggregate's `havingMatch` that the
+  editor holds as `""` (absent when stored) are written absent. A number
+  where text is needed (`value: 100`) is refused with "put it in quotes".
+  A step of a known kind whose fields are not that kind's shape
+  (`knownStep` is null) is written as stored; reading it back is then
+  refused by the shape check, as the API would refuse the step.
+- T1: a target lag whose kind the console does not know has no form in the
+  text and is written as none; `sameTargetLag` compares the written forms,
+  so such a pipeline's text is not refused on Edit for it.
+- T2: X2 says `schedule: ""` is manual only; the page's picker stores
+  manual as `manual` and requires a non-empty schedule, so Apply turns `""`
+  into `manual` (`parseSchedule` reads both the same). The text of a page
+  set to On demand only writes `schedule: "manual"`.
+- T2: applied items get new ids counted on from the state's own `seq`
+  (`editorStateFrom`'s new `startSeq`), so an applied step never shows an
+  old item's preview or refusal. The schedule picker is remounted after
+  Apply, because it keeps its own preset-or-custom mode.
+- T2: Apply and Discard are enabled only while the text differs from the
+  page's text. Save is not offered while it does, with the blocker
+  "Text: apply or discard the text." leading to the tab.
+- T3: `storedPipelineValues` reads a stored pipeline the way the editor
+  opens one, so the read view and the Text tab write the same text for an
+  unchanged pipeline.
+
+*Not verified:*
+
+- How the Text tab looks: *not verified in a browser* (no page opened, in
+  either theme). Copy, Download (`saveBlob`), Apply, Discard and the
+  problem list are proved by component tests only; Download's file was not
+  opened.
 
 ## 7. Review
 
-*(the reviewer appends findings, tagged `BLOCKER` or `SHOULD-FIX`)*
+### Round 1 — planner review, 2026-11-29, at `3210b923c`
+
+Re-ran on a fresh detached worktree of `3210b923c` (`bun install
+--frozen-lockfile`): `bun run typecheck` clean; `bun run lint` 0 errors,
+13 warnings (none in a file this branch touches); `bun run test` 5,611 pass,
+1 skip, 1 fail. The failure is `query-studio-download.test.tsx` ("ticks every
+second while the run is in flight", `jest is not defined`), which the
+developer reports failing on `origin/main` too and which this branch does not
+touch; the local `bun` is 1.4.2 against the pinned 1.3.12, so CI (pinned) is
+the word on it. Not checked in a browser by the reviewer either.
+
+Read against X1–X8: one pure module; aliases, anchors and tags refused before
+`toJS` (so an alias is never expanded) and `maxAliasCount: 0` as a second
+guard; one document only; unknown and inapplicable keys refused with paths and
+lines; every step kind round-trips; Apply replaces nothing on a problem; Save
+waits for Apply or Discard; on Edit a different name or target lag is refused;
+the create body carries `targetLag`, `published` and `onColumnChange`.
+
+No `BLOCKER`, no `SHOULD-FIX`. Accepted deviation, recorded here so the plan
+matches the code: the schedule picker stores "manual only" as `manual`, so the
+text writes `schedule: "manual"` and Apply reads both `""` and `manual` as
+manual only (X2 said `""`).

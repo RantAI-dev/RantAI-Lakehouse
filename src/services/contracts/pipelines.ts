@@ -91,6 +91,13 @@ export type Pipeline = {
    */
   runAsName?: string | null
   /**
+   * BLD-17 D2: the `zone.table` of every step this pipeline publishes
+   * (`pipeline_definition.published_tables`, migration `0163`), the way
+   * `target` names the output. Optional: an API older than BLD-17 S1 sends
+   * none.
+   */
+  publishedTables?: string[]
+  /**
    * The tenant this pipeline belongs to, absent when it has none
    * (`tenant_id` is NULL until one is assigned). Decides whose membership
    * counts when assigning a reader: the author must belong to the
@@ -279,6 +286,23 @@ export type PipelineStep =
   | PipelineOtherStep
 
 /**
+ * BLD-17 D2: a step published as its own table, so other pipelines can read
+ * it. Mirrors `lakehouse_store::pipelines::PublishedStep`. `step` names a
+ * step of the same pipeline exactly, never the last one (P1: that is the
+ * output already); `zone` is `silver` or `serving` (Gold, `BLD-19`), never
+ * Bronze (P2).
+ */
+export type PublishedStep = { step: string; zone: string; table: string }
+
+/**
+ * BLD-17 P9: what a run does when the columns of a table it writes change.
+ * `fail` stops on any change, `add` stops on a removed or retyped column,
+ * `replace` takes whatever the last step returns (the behaviour before
+ * BLD-17). Widened with `| string` because the API owns the list.
+ */
+export type OnColumnChange = "fail" | "add" | "replace" | string
+
+/**
  * An authored pipeline's stored definition, exactly the fields
  * `rust/crates/lakehouse-api/src/routes/pipelines.rs`'s `authored_detail`
  * persists and returns (WS4 item D-series).
@@ -307,6 +331,13 @@ export type AuthoredDefinition = {
   targetZone: string
   targetTable: string
   connectorId: string | null
+  /**
+   * BLD-17 D2 (`pipeline_definition.published`, migration `0163`). Optional:
+   * an API older than BLD-17 S1 sends neither this nor `onColumnChange`.
+   */
+  published?: PublishedStep[]
+  /** BLD-17 P9, P10: a pipeline stored before migration `0163` reads `replace`. */
+  onColumnChange?: OnColumnChange
 }
 
 export type PipelineDetail = Omit<Pipeline, "description"> & {
@@ -420,6 +451,10 @@ export type CreatePipelineInput = {
   dependsOn?: string[]
   /** BLD-2: the freshness promise this pipeline is created with, if any. */
   targetLag?: TargetLag | null
+  /** BLD-17 D3: absent means no published step. */
+  published?: PublishedStep[]
+  /** BLD-17 D3, P10: absent means `add`. */
+  onColumnChange?: OnColumnChange
 }
 
 /**
@@ -478,6 +513,14 @@ export type UpdatePipelineInput = {
    * names the tables to pick.
    */
   connectorId?: string | null
+  /**
+   * BLD-17 D3: absent keeps the stored list. The API still checks the
+   * stored list against the new steps, so a renamed published step is
+   * refused at `published[i].step`, never left dangling.
+   */
+  published?: PublishedStep[]
+  /** BLD-17 D3: absent keeps the stored choice. */
+  onColumnChange?: OnColumnChange
 }
 
 /**

@@ -5,16 +5,21 @@ import { describe, expect, it } from "bun:test"
 import type { AuthoredDefinition } from "@/services/contracts/pipelines"
 import {
   MAX_INPUTS,
+  MAX_PUBLISHED,
   MAX_SQL_CHARS,
   MAX_STEPS,
   READS_AS_YOU_NOTICE,
+  TEXT_PENDING_BLOCKER,
   addInput,
   addStep,
   canAddInput,
   canAddStep,
+  blockingRulesFor,
+  canPublish,
   columnsRead,
   definitionBody,
   definitionChanged,
+  droppedPublished,
   editorProblems,
   editorStateFrom,
   effectiveInputs,
@@ -22,6 +27,7 @@ import {
   errorTarget,
   formColumns,
   hasProblems,
+  initialColumnChange,
   isUsableName,
   MAX_NAME_CHARS,
   joinOutputColumns,
@@ -35,6 +41,8 @@ import {
   previewBody,
   previewKey,
   previewRequest,
+  publishStep,
+  publishedEntry,
   readableNames,
   readsAsYouAfterSave,
   removeItem,
@@ -45,9 +53,13 @@ import {
   sqlStepHint,
   stepCompletion,
   suggestInputName,
+  suggestPublishedName,
   switchToSql,
+  unpublishStep,
   updateInput,
+  updatePublished,
   updateStep,
+  writtenTables,
   type EditorState,
   type OutputSettings,
 } from "./pipeline-editor"
@@ -79,6 +91,7 @@ describe("editorStateFrom", () => {
     expect(editorStateFrom(null)).toEqual({
       inputs: [{ id: "input-1", name: "", zone: "bronze", table: "" }],
       steps: [],
+      published: [],
       seq: 1,
     })
   })
@@ -819,5 +832,208 @@ describe("errors that name a form kind's field (BLD-16, D7)", () => {
       field: "joinType",
       row: null,
     })
+  })
+})
+
+// BLD-17 S2-T2 (P1, P2, P3, P7): a published step is kept by the step's id,
+// so it follows a rename and goes with a removed step, and the page says
+// what the API would refuse before a round trip.
+describe("published steps (BLD-17)", () => {
+  const WITH_PUBLISHED = { ...STORED, published: [{ step: "paid", zone: "silver", table: "orders_paid" }] }
+  const sqlStep = (name: string) => ({ name, kind: "sql", sql: "SELECT * FROM paid" })
+
+  it("reads a stored entry as its step's id and writes it back by name", () => {
+    const state = editorStateFrom(WITH_PUBLISHED)
+    expect(state.published).toEqual([{ stepId: "step-3", zone: "silver", table: "orders_paid" }])
+    expect(definitionBody(state.inputs, state.steps, state.published).published).toEqual(WITH_PUBLISHED.published)
+  })
+
+  it("a pipeline stored before BLD-17 opens with no published step", () => {
+    expect(stored().published).toEqual([])
+  })
+
+  it("a rename keeps the entry and the body names the new name", () => {
+    const state = renameItem(editorStateFrom(WITH_PUBLISHED), "step-3", "paid_orders")
+    expect(definitionBody(state.inputs, state.steps, state.published).published).toEqual([
+      { step: "paid_orders", zone: "silver", table: "orders_paid" },
+    ])
+  })
+
+  it("removing the step drops its entry", () => {
+    expect(removeItem(editorStateFrom(WITH_PUBLISHED), "step-3").published).toEqual([])
+  })
+
+  it("moving a published step last keeps the entry and is a problem on that step", () => {
+    const moved = moveStep(editorStateFrom(WITH_PUBLISHED), "step-3", 1)
+    expect(moved.published).toHaveLength(1)
+    expect(editorProblems(moved, OUTPUT).items["step-3"]).toEqual({
+      message: "The last step is the output table already.",
+      field: "publish",
+    })
+  })
+
+  it("the body carries published only when it is given, so a preview's body keeps its shape", () => {
+    const state = editorStateFrom(WITH_PUBLISHED)
+    expect("published" in definitionBody(state.inputs, state.steps)).toBe(false)
+    expect(definitionBody(state.inputs, state.steps, []).published).toEqual([])
+  })
+
+  it("the suggested name is the output's then the step's, cut to 48 characters", () => {
+    expect(suggestPublishedName("sales_by_country", "paid")).toBe("sales_by_country_paid")
+    expect(suggestPublishedName("", "paid")).toBe("paid")
+    const long = suggestPublishedName("a".repeat(40), "b".repeat(20))
+    expect(long).toHaveLength(MAX_NAME_CHARS)
+    expect(long).toBe(`${"a".repeat(40)}_${"b".repeat(7)}`)
+  })
+
+  it("turning publishing on proposes the output's zone and the suggested name; off removes it", () => {
+    const on = publishStep(stored(), "step-3", { targetZone: "serving", targetTable: "sales" })
+    expect(publishedEntry(on, "step-3")).toEqual({ stepId: "step-3", zone: "serving", table: "sales_paid" })
+    expect(publishStep(on, "step-3", { targetZone: "silver", targetTable: "x" })).toBe(on)
+    expect(unpublishStep(on, "step-3").published).toEqual([])
+    const edited = updatePublished(on, "step-3", { zone: "silver", table: "paid_rows" })
+    expect(publishedEntry(edited, "step-3")).toEqual({ stepId: "step-3", zone: "silver", table: "paid_rows" })
+  })
+
+  it("the last step cannot be published, and no more than five steps can", () => {
+    expect(canPublish(stored(), "step-4")).toBe(false)
+    expect(publishStep(stored(), "step-4", OUTPUT)).toEqual(stored())
+    const steps = Array.from({ length: MAX_PUBLISHED + 2 }, (_, i) => sqlStep(`s${i}`))
+    let state = editorStateFrom({ inputs: STORED.inputs, steps })
+    for (const step of state.steps.slice(0, MAX_PUBLISHED)) state = publishStep(state, step.id, OUTPUT)
+    expect(state.published).toHaveLength(MAX_PUBLISHED)
+    const sixth = state.steps[MAX_PUBLISHED].id
+    expect(canPublish(state, sixth)).toBe(false)
+    expect(publishStep(state, sixth, OUTPUT)).toBe(state)
+    // A step already on stays editable at the limit.
+    expect(canPublish(state, state.steps[0].id)).toBe(true)
+  })
+
+  it("a table that is the output or an input is refused with the API's sentence", () => {
+    const asOutput = updatePublished(publishStep(stored(), "step-3", OUTPUT), "step-3", { table: "sales_by_country" })
+    expect(editorProblems(asOutput, OUTPUT).items["step-3"]).toEqual({
+      message: "This table is already the output or an input of this pipeline.",
+      field: "publish-table",
+    })
+    const asInput = updatePublished(asOutput, "step-3", { zone: "bronze", table: "orders" })
+    expect(editorProblems(asInput, OUTPUT).items["step-3"]?.field).toBe("publish-zone")
+    // Gold's legacy spelling is the same table as `serving`.
+    const gold = { ...OUTPUT, targetZone: "gold" }
+    const asGold = updatePublished(asOutput, "step-3", { zone: "serving", table: "sales_by_country" })
+    expect(editorProblems(asGold, gold).items["step-3"]?.message).toBe(
+      "This table is already the output or an input of this pipeline."
+    )
+  })
+
+  it("two steps published as one table are refused at the second", () => {
+    const steps = [sqlStep("a"), sqlStep("b"), sqlStep("c")]
+    let state = editorStateFrom({ inputs: STORED.inputs, steps })
+    state = publishStep(state, "step-3", OUTPUT)
+    state = publishStep(state, "step-4", OUTPUT)
+    state = updatePublished(state, "step-3", { table: "same" })
+    state = updatePublished(state, "step-4", { table: "same" })
+    const problems = editorProblems(state, OUTPUT)
+    expect(problems.items["step-3"]).toBeUndefined()
+    expect(problems.items["step-4"]).toEqual({ message: "This table is already published by another step.", field: "publish-table" })
+  })
+
+  it("an empty or unusable table name is a problem on the step, and blocks the save", () => {
+    const on = publishStep(stored(), "step-3", OUTPUT)
+    const empty = updatePublished(on, "step-3", { table: " " })
+    expect(editorProblems(empty, OUTPUT).items["step-3"]?.message).toBe("Choose the table this step is published as.")
+    const unusable = updatePublished(on, "step-3", { table: "__paid" })
+    const problems = editorProblems(unusable, OUTPUT)
+    expect(problems.items["step-3"]?.field).toBe("publish-table")
+    expect(hasProblems(problems)).toBe(true)
+    expect(saveBlockers(unusable, problems, { name: "p", scheduleOk: true })[0]?.target).toEqual({
+      kind: "step",
+      id: "step-3",
+    })
+  })
+
+  it("the step's own problem is said before its published entry's", () => {
+    const on = updatePublished(publishStep(stored(), "step-3", OUTPUT), "step-3", { table: "" })
+    const renamed = renameItem(on, "step-3", "")
+    expect(editorProblems(renamed, OUTPUT).items["step-3"]?.field).toBe("name")
+  })
+
+  it("lists the stored tables a save stops refreshing (P7)", () => {
+    expect(droppedPublished(WITH_PUBLISHED.published, [])).toEqual(["silver.orders_paid"])
+    expect(droppedPublished(WITH_PUBLISHED.published, [{ step: "renamed", zone: "silver", table: "orders_paid" }])).toEqual([])
+    expect(droppedPublished(undefined, [])).toEqual([])
+  })
+
+  it("a change to the published steps alone does not move the reader (D10 compares inputs and steps)", () => {
+    const state = publishStep(stored(), "step-3", OUTPUT)
+    expect(definitionChanged(state.inputs, state.steps, STORED)).toBe(false)
+  })
+})
+
+// BLD-17 S2-T4 (P10, P11, P13): the choice a page opens on and the rules a
+// run checks before it publishes.
+describe("the column choice and the blocking rules (BLD-17)", () => {
+  const rule = (id: string, asset: string, blocksPublish?: boolean) => ({
+    id,
+    name: id,
+    asset,
+    dimension: "volume",
+    threshold: "rows >= 1",
+    severity: "high" as const,
+    lastStatus: null,
+    lastRunAt: null,
+    blocksPublish,
+  })
+
+  it("a new pipeline opens on add, a stored one on its choice, and on replace when the API sent none", () => {
+    expect(initialColumnChange(undefined, true)).toBe("add")
+    expect(initialColumnChange("fail", false)).toBe("fail")
+    expect(initialColumnChange(undefined, false)).toBe("replace")
+  })
+
+  it("lists the output first, then each published table, leaving out an unfinished one", () => {
+    expect(
+      writtenTables({ targetZone: "silver", targetTable: "orders" }, [
+        { zone: "serving", table: "orders_paid" },
+        { zone: "silver", table: " " },
+      ])
+    ).toEqual(["silver.orders", "serving.orders_paid"])
+  })
+
+  it("keeps only blocking rules of the written tables, matched as the API matches them, output first", () => {
+    const rules = [
+      rule("published", "serving.orders_paid", true),
+      rule("not-blocking", "silver.orders", false),
+      rule("no-field", "silver.orders"),
+      rule("elsewhere", "silver.other", true),
+      rule("output", " Silver.Orders ", true),
+      rule("legacy-gold", "gold.orders_paid", true),
+    ]
+    expect(blockingRulesFor(rules, ["silver.orders", "serving.orders_paid"]).map((r) => r.id)).toEqual([
+      "output",
+      "published",
+      "legacy-gold",
+    ])
+  })
+})
+
+// BLD-1 part 1 text T2 (plan X4): ids of an applied text count on from the
+// state's own, and an unapplied text blocks the save.
+describe("the Text tab's rules in the editor state", () => {
+  it("counts ids on from startSeq, so an applied text takes no old id", () => {
+    const state = editorStateFrom({ ...STORED, published: [{ step: "paid", zone: "silver", table: "p" }] }, 10)
+    expect(state.inputs.map((input) => input.id)).toEqual(["input-11", "input-12"])
+    expect(state.steps.map((step) => step.id)).toEqual(["step-13", "step-14"])
+    expect(state.published).toEqual([{ stepId: "step-13", zone: "silver", table: "p" }])
+    expect(state.seq).toBe(14)
+    expect(state.steps[0]).toMatchObject({ reads: { id: "input-11" } })
+  })
+
+  it("an edit of the text that is not applied blocks the save and leads to the tab", () => {
+    const state = stored()
+    const problems = editorProblems(state, OUTPUT)
+    expect(saveBlockers(state, problems, { name: "p", scheduleOk: true, textPending: true })).toEqual([
+      { text: TEXT_PENDING_BLOCKER, target: { kind: "text" } },
+    ])
+    expect(saveBlockers(state, problems, { name: "p", scheduleOk: true })).toEqual([])
   })
 })

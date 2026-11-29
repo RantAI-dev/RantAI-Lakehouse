@@ -15,6 +15,7 @@ import { governanceService } from "@/services"
 import { SEVERITY_OPTIONS } from "./data-quality-columns"
 import { CheckFields, ThresholdForms } from "./quality-check-fields"
 import { EMPTY_FORM, KINDS, ruleThreshold, type RuleForm } from "./quality-checks"
+import { BlocksPublishField } from "./quality-rule-edit-dialog"
 import { TablePicker, useTableCatalog, useTableColumns } from "./table-picker"
 
 /**
@@ -43,6 +44,8 @@ export function QualityRuleCreatePage() {
   const finalDimension =
     formDimension.trim() || (typedThreshold ? "" : KINDS[checkForm.kind].dimension)
   const [severity, setSeverity] = React.useState<Severity>("medium")
+  // BLD-17 P11: off by default, so no new rule starts blocking a pipeline.
+  const [blocksPublish, setBlocksPublish] = React.useState(false)
   // WEB-8 D8: the table is picked from the catalog, and its columns come
   // from that table's own schema — so the check's column field is a list
   // too, instead of the free text it had while the table was typed.
@@ -67,6 +70,9 @@ export function QualityRuleCreatePage() {
       dimension: finalDimension,
       threshold: finalThreshold,
       severity,
+      // Sent only when on: off is the API's default, and an API before
+      // BLD-17 S1 is then sent nothing it does not know.
+      ...(blocksPublish ? { blocksPublish: true } : {}),
     })
     if (!result) return
     // QA LH-DATA-14-04 (GOV-10): running a rule by hand needs
@@ -166,6 +172,7 @@ export function QualityRuleCreatePage() {
           onValueChange={(next) => setSeverity(next as Severity)}
         />
       </div>
+      <BlocksPublishField id="qr-blocks-publish" checked={blocksPublish} onChange={setBlocksPublish} />
     </FormPage>
   )
 }

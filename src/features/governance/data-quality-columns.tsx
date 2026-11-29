@@ -16,7 +16,7 @@ import {
 
 import { Copyable } from "@/components/copyable"
 import { DataTableColumnHeader } from "@/components/data-table/data-table-column-header"
-import { CheckBadge, SeverityBadge } from "@/components/patterns/status-badge"
+import { CheckBadge, Pill, SeverityBadge } from "@/components/patterns/status-badge"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -64,6 +64,13 @@ export function getDataQualityColumns({
           >
             {row.original.name}
           </button>
+          {row.original.blocksPublish ? (
+            // BLD-17 P11: said on the row, so a rule that can stop a
+            // pipeline run is seen without opening it.
+            <Pill tone="info" title="A pipeline run that writes this table stops when this check fails">
+              Blocks publishing
+            </Pill>
+          ) : null}
         </div>
       ),
       enableColumnFilter: true,

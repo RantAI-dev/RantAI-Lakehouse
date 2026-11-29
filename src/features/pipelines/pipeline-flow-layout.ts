@@ -163,6 +163,10 @@ export function dagsterFlow(
  * names after `FROM` and `JOIN` (`sqlStepReads`, a drawing aid that leaves
  * out what it cannot place rather than guess). With no step the output is a
  * copy of the one input, and the chart says so (BLD-10 D3).
+ *
+ * BLD-17 P8: a published step's table is an output of the pipeline too, so
+ * it is drawn as a second output node, one column right of its step, with
+ * an edge from that step.
  */
 export function authoredFlow(
   def: AuthoredDefinition,
@@ -267,5 +271,22 @@ export function authoredFlow(
   }
   nodes.push(target)
   if (writer) edges.push({ from: writer.id, to: target.id })
+  for (const [i, entry] of (def.published ?? []).entries()) {
+    // A step is named exactly (D2), the first step of that name as a
+    // `reads` resolves; an entry naming no step has nothing to hang from.
+    const stepIndex = def.steps.findIndex((step) => step.name === entry.step)
+    const from = nodes.find((node) => node.id === `step:${stepIndex}`)
+    if (!from) continue
+    const id = `published:${i}`
+    nodes.push({
+      id,
+      column: from.column + 1,
+      kind: "sink",
+      label: `${entry.zone}.${entry.table}`,
+      sublabel: `published from ${entry.step}`,
+      ref: String(i),
+    })
+    edges.push({ from: from.id, to: id })
+  }
   return { nodes, edges }
 }

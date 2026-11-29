@@ -19,24 +19,36 @@ import { Textarea } from "@/components/ui/textarea"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useService, useServiceAction } from "@/hooks/use-service"
 import { catalogRefusal } from "@/lib/catalog-refusal"
+import {
+  editTextProblems,
+  parsePipelineText,
+  pipelineText,
+  type PipelineTextMaterialization,
+  type PipelineTextProblem,
+} from "@/lib/pipeline-text"
 import { withNotify } from "@/lib/notify"
 import {
   MAX_INPUTS,
+  MAX_PUBLISHED,
   MAX_STEPS,
   READS_AS_YOU_NOTICE,
   addInput,
   addStep,
   canAddInput,
   canAddStep,
+  canPublish,
+  blockingRulesFor,
   columnsRead,
   definitionBody,
   definitionChanged,
+  droppedPublished,
   editorProblems,
   editorStateFrom,
   effectiveInputs,
   errorItemId,
   errorTarget,
   hasProblems,
+  initialColumnChange,
   saveBlockers,
   moveStep,
   noStepLine,
@@ -44,6 +56,8 @@ import {
   previewAsRecords,
   previewRequest,
   previewKey,
+  publishStep,
+  publishedEntry,
   readColumns,
   readableItems,
   readableNames,
@@ -54,8 +68,11 @@ import {
   renameItem,
   setInputTable,
   switchToSql,
+  unpublishStep,
   updateInput,
+  updatePublished,
   updateStep,
+  writtenTables,
   type Column,
   type EditorSelection,
   type EditorState,
@@ -63,7 +80,7 @@ import {
   type SaveBlocker,
 } from "@/lib/pipeline-editor"
 import { cn } from "@/lib/utils"
-import { assetService, connectorService, lakehouseService, pipelineService } from "@/services"
+import { assetService, connectorService, governanceService, lakehouseService, pipelineService } from "@/services"
 import type {
   Pipeline,
   PipelineDetail,
@@ -71,6 +88,7 @@ import type {
   PipelinePreviewInput,
   PipelineStep,
   PipelineStepSqlInput,
+  TargetLag,
 } from "@/services/contracts/pipelines"
 import { connectorLoadTriggerOn, withConnectorLoadTrigger } from "./pipeline-connector-trigger"
 import {
@@ -82,6 +100,8 @@ import {
   OutputPane,
   PANE_REFUSAL_ID,
   PaneProblem,
+  PublishSection,
+  type BlockingRules,
   SqlStepPane,
   TransformStepPane,
   UnknownStepPane,
@@ -90,6 +110,7 @@ import {
   type Invalid,
 } from "./pipeline-editor-panes"
 import { isSchedulable, PipelineScheduleField } from "./pipeline-schedule-field"
+import { PipelineTextTab } from "./pipeline-text-tab"
 import { BRONZE_ZONE, reuploadTriggerOn, showsReuploadSwitch, withReuploadTrigger } from "./pipeline-reupload-trigger"
 import {
   catalogAssetId,
@@ -134,10 +155,14 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   const searchParams = useSearchParams()
   const { user } = useAuth()
   const def = existing?.definition ?? null
-  const [tab, setTab] = React.useState<"build" | "settings">("build")
+  const [tab, setTab] = React.useState<"build" | "settings" | "text">("build")
   const [name, setName] = React.useState(existing?.name ?? "")
   const [description, setDescription] = React.useState(existing?.description ?? "")
   const [editor, setEditor] = React.useState<EditorState>(() => editorStateFrom(def))
+  // BLD-17 P7: the stored published entries by the ids the editor gave
+  // their steps (`editorStateFrom` hands out the same ids every time), so a
+  // step turned off can say which stored table stops being refreshed.
+  const storedPublished = React.useMemo(() => editorStateFrom(def).published, [def])
   const [selection, setSelection] = React.useState<EditorSelection>(() => {
     const first = editorStateFrom(def).inputs[0]
     return first ? { kind: "input", id: first.id } : { kind: "output" }
@@ -174,6 +199,20 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     def?.partitionGranularity === "month" ? "month" : "day"
   )
   const [lookbackHours, setLookbackHours] = React.useState(String(def?.lookbackHours ?? 0))
+  // BLD-17 P9, P10: what a run does when the columns change.
+  const [columnChange, setColumnChange] = React.useState(() => initialColumnChange(def?.onColumnChange, !existing))
+  // BLD-17 P13: the rules a run will check before publishing, read once;
+  // which of them apply follows the tables as they are edited.
+  const qualityRules = useService((signal) => governanceService.listQuality(signal), [])
+  // Plan X5: on Create, the target lag a pasted text carries, sent with the
+  // create body. On Edit the target lag is the pipeline page's (X4).
+  const [textTargetLag, setTextTargetLag] = React.useState<TargetLag | null>(null)
+  // Plan X4: an edit of the text that is not applied yet (`null`: none), the
+  // last Apply's problems, and a counter that remounts the schedule picker
+  // after an Apply (it keeps its own preset-or-custom mode).
+  const [textDraft, setTextDraft] = React.useState<string | null>(null)
+  const [textProblems, setTextProblems] = React.useState<PipelineTextProblem[]>([])
+  const [applied, setApplied] = React.useState(0)
 
   const connectors = useService((signal) => connectorService.listConnectors(signal), [])
   // BLD-7 decision 5: the connector's ingest targets, from the read the
@@ -381,6 +420,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                 partitionGranularity,
                 lookbackHours: Number(lookbackHours) || 0,
                 ...body.definition,
+                onColumnChange: body.onColumnChange,
                 fbicEnabled,
                 targetZone: body.targetZone,
                 targetTable: body.targetTable,
@@ -404,6 +444,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                 partitionGranularity,
                 lookbackHours: Number(lookbackHours) || 0,
                 ...body.definition,
+                onColumnChange: body.onColumnChange,
                 fbicEnabled,
                 targetZone: body.targetZone,
                 targetTable: body.targetTable,
@@ -411,6 +452,8 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                 connectorId: connectorId.trim() || undefined,
                 description: body.description || undefined,
                 dependsOn: body.dependsOn,
+                // Plan X5: a pipeline made from a text keeps its target lag.
+                ...(textTargetLag !== null ? { targetLag: textTargetLag } : {}),
               },
               signal
             )
@@ -419,9 +462,12 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   function saveBody() {
     return {
       name: name.trim(),
-      definition: definitionBody(inputs, editor.steps),
+      // BLD-17 D3: every save sends the list the page shows, so a step
+      // turned off is unpublished rather than kept by an absent field.
+      definition: definitionBody(inputs, editor.steps, editor.published),
       targetZone: targetZone.trim(),
       targetTable: targetTable.trim(),
+      onColumnChange: columnChange,
       schedule: schedule.trim(),
       description: description.trim(),
       dependsOn: dependsOnFor(firstZone),
@@ -476,8 +522,90 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     : lookbackInvalid
       ? "Lookback hours must be a whole number between 0 and 720."
       : null
-  const canSubmit = name.trim() !== "" && !hasProblems(problems) && scheduleOk && materializationProblem === null
-  const blockers = saveBlockers(shownState, problems, { name, scheduleOk })
+  // ── the Text tab (plan X3, X4) ─────────────────────────────────────
+  const materialization: PipelineTextMaterialization =
+    kind === "batch"
+      ? { kind: "batch" }
+      : incrementalStrategy === "append"
+        ? { kind: "incremental", strategy: "append", cursor: incrementalColumn.trim() }
+        : {
+            kind: "incremental",
+            strategy: "partition_replace",
+            cursor: incrementalColumn.trim(),
+            partitionBy: partitionGranularity,
+            lookbackHours: Number(lookbackHours) || 0,
+          }
+  const definitionNow = definitionBody(inputs, editor.steps, editor.published)
+  // The text of the page as it is now: what the other tabs would save.
+  const currentText = pipelineText({
+    name: name.trim(),
+    description: description.trim(),
+    inputs: definitionNow.inputs,
+    steps: definitionNow.steps,
+    published: definitionNow.published ?? [],
+    output: { zone: targetZone.trim(), table: targetTable.trim(), onColumnChange: columnChange },
+    materialization,
+    schedule: schedule.trim(),
+    targetLag: existing ? (existing.targetLag ?? null) : textTargetLag,
+  })
+  const textPending = textDraft !== null && textDraft !== currentText
+  function applyText() {
+    const source = textDraft ?? currentText
+    const result = parsePipelineText(source)
+    if ("problems" in result) {
+      setTextProblems(result.problems)
+      return
+    }
+    const values = result.values
+    if (existing) {
+      const refused = editTextProblems(source, values, { name: existing.name, targetLag: existing.targetLag })
+      if (refused.length > 0) {
+        setTextProblems(refused)
+        return
+      }
+    }
+    // X4: the inputs, steps, published steps, output, column choice,
+    // materialization, schedule and description are replaced; on Create the
+    // name and the target lag too. New ids count on from the state's own, so
+    // no applied item takes an old item's preview or error.
+    const next = editorStateFrom({ inputs: values.inputs, steps: values.steps, published: values.published }, editor.seq)
+    setEditor(next)
+    setSelection(next.inputs[0] ? { kind: "input", id: next.inputs[0].id } : { kind: "output" })
+    // `BLD-10` D2: `steps: []` is the plain-copy choice.
+    setPlainCopy(values.steps.length === 0)
+    setTargetZone(values.output.zone)
+    setTargetTable(values.output.table)
+    setColumnChange(values.output.onColumnChange)
+    setKind(values.materialization.kind)
+    if (values.materialization.kind === "incremental") {
+      setIncrementalStrategy(values.materialization.strategy)
+      setIncrementalColumn(values.materialization.cursor)
+      if (values.materialization.strategy === "partition_replace") {
+        setPartitionGranularity(values.materialization.partitionBy)
+        setLookbackHours(String(values.materialization.lookbackHours))
+      }
+    }
+    // X2 writes `""` for "manual only"; the page's picker stores that as
+    // `manual` (`pipeline-schedule-field.tsx`), and `parseSchedule` reads
+    // both the same.
+    setSchedule(values.schedule.trim() === "" ? "manual" : values.schedule)
+    setDescription(values.description)
+    if (!existing) {
+      setName(values.name)
+      setTextTargetLag(values.targetLag)
+    }
+    setTextProblems([])
+    setTextDraft(null)
+    setApplied((n) => n + 1)
+  }
+  function discardText() {
+    setTextDraft(null)
+    setTextProblems([])
+  }
+
+  const canSubmit =
+    name.trim() !== "" && !hasProblems(problems) && scheduleOk && materializationProblem === null && !textPending
+  const blockers = saveBlockers(shownState, problems, { name, scheduleOk, textPending })
   if (materializationProblem) blockers.push({ text: materializationProblem, target: { kind: "materialization" } })
   const nameRef = React.useRef<HTMLInputElement>(null)
   function goTo(target: SaveBlocker["target"]) {
@@ -487,6 +615,10 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     }
     if (target.kind === "schedule" || target.kind === "materialization") {
       setTab("settings")
+      return
+    }
+    if (target.kind === "text") {
+      setTab("text")
       return
     }
     setTab("build")
@@ -562,6 +694,35 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     return { field: saveTarget.field, row: saveTarget.row, message: errorItem === stepId ? saveError : null }
   }
 
+  /**
+   * BLD-17: the publish section of step `index`, or nothing for the last
+   * step unless it is still published (then the switch that turns it off
+   * stands next to the problem that says why, P1).
+   */
+  function publishFor(step: EditorStep, index: number): React.ReactNode {
+    const entry = publishedEntry(editor, step.id)
+    const last = index === editor.steps.length - 1
+    if (last && entry === null) return null
+    const stored = storedPublished.find((candidate) => candidate.stepId === step.id)
+    return (
+      <PublishSection
+        stepId={step.id}
+        entry={entry}
+        canTurnOn={canPublish(editor, step.id)}
+        offReason={`At most ${MAX_PUBLISHED} steps of a pipeline can be published.`}
+        storedTable={stored ? `${stored.zone}.${stored.table}` : null}
+        zones={OUTPUT_ZONE_VALUES}
+        zoneLabels={ZONE_LABELS}
+        invalid={invalidFor(step.id)}
+        onToggle={(on) =>
+          setEditor((prev) => (on ? publishStep(prev, step.id, { targetZone, targetTable }) : unpublishStep(prev, step.id)))
+        }
+        onZone={(zone) => setEditor((prev) => updatePublished(prev, step.id, { zone }))}
+        onTable={(table) => setEditor((prev) => updatePublished(prev, step.id, { table }))}
+      />
+    )
+  }
+
   let pane: React.ReactNode = null
   let paneTitle = "Output"
   if (selection.kind === "input") {
@@ -602,6 +763,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
         onRename: (next: string) => setEditor((prev) => renameItem(prev, step.id, next)),
         onMove: (delta: -1 | 1) => setEditor((prev) => moveStep(prev, step.id, delta)),
         onRemove: () => onRemove(step.id),
+        publish: publishFor(step, index),
       }
       pane =
         step.kind === "transform" ? (
@@ -694,6 +856,15 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     }
   }
   if (pane === null) {
+    const blocking: BlockingRules =
+      qualityRules.status === "loading"
+        ? { status: "loading" }
+        : qualityRules.status === "error"
+          ? { status: "error", message: qualityRules.error.message }
+          : {
+              status: "ready",
+              rules: blockingRulesFor(qualityRules.data, writtenTables({ targetZone, targetTable }, editor.published)),
+            }
     pane = (
       <OutputPane
         targetZone={targetZone}
@@ -705,6 +876,11 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
         plainCopyAllowed={editor.steps.length === 0}
         problem={problems.output ? <PaneProblem id="problem-output" message={problems.output.message} tone="hint" /> : null}
         invalid={problems.output ? { field: problems.output.field, describedBy: "problem-output" } : null}
+        notPublished={droppedPublished(def?.published, definitionBody(inputs, editor.steps, editor.published).published ?? [])}
+        columnChange={columnChange}
+        blocking={blocking}
+        incremental={kind === "incremental"}
+        onColumnChange={setColumnChange}
         onZone={setTargetZone}
         onTable={setTargetTable}
         onPlainCopy={setPlainCopy}
@@ -843,10 +1019,14 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           />
         </div>
       </div>
-      <Tabs value={tab} onValueChange={(next) => setTab(next === "settings" ? "settings" : "build")}>
+      <Tabs
+        value={tab}
+        onValueChange={(next) => setTab(next === "settings" ? "settings" : next === "text" ? "text" : "build")}
+      >
         <TabsList variant="line" className="gap-4 border-b border-border pb-1">
           <TabsTrigger value="build">Build</TabsTrigger>
           <TabsTrigger value="settings">Schedule and settings</TabsTrigger>
+          <TabsTrigger value="text">Text</TabsTrigger>
         </TabsList>
         <TabsContent value="build" className="mt-3">
           <div className="grid min-h-[32rem] overflow-hidden rounded-xl border border-border md:grid-cols-[15rem_minmax(0,1fr)]">
@@ -969,7 +1149,12 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
             </div>
             <div className="space-y-1.5">
               <Label>Schedule</Label>
-              <PipelineScheduleField value={schedule} onChange={setSchedule} hasTargetLag={Boolean(existing?.targetLag)} />
+              <PipelineScheduleField
+                key={applied}
+                value={schedule}
+                onChange={setSchedule}
+                hasTargetLag={existing ? Boolean(existing.targetLag) : textTargetLag !== null}
+              />
             </div>
             <section className="space-y-3 rounded-xl border border-border p-3">
               <div>
@@ -1124,6 +1309,17 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
               />
             ) : null}
           </div>
+        </TabsContent>
+        <TabsContent value="text" className="mt-3">
+          <PipelineTextTab
+            text={textDraft ?? currentText}
+            pending={textPending}
+            problems={textProblems}
+            fileName={`${name.trim() || "pipeline"}.pipeline.yml`}
+            onChange={setTextDraft}
+            onApply={applyText}
+            onDiscard={discardText}
+          />
         </TabsContent>
       </Tabs>
       {blockers.length > 0 && save.status !== "pending" ? (

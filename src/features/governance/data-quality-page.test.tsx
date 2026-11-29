@@ -119,6 +119,12 @@ function stubApi(
       writesSeen.push([method, path, init?.body ? JSON.parse(String(init.body)) : null])
       return method === "DELETE" ? new Response(null, { status: 204 }) : json(JSON.parse(String(init?.body)))
     }
+    // BLD-17: a rule's rewrite is recorded and answered as the rule it now is.
+    if (path.includes("/api/governance/quality/") && init?.method === "PUT") {
+      const body = JSON.parse(String(init.body))
+      writesSeen.push(["PUT", path, body])
+      return json({ ...(quality[0] as object), ...body })
+    }
     if (path.includes("/api/governance/quality")) return json({ quality })
     return json({ error: "not stubbed" }, 404)
   }) as unknown as typeof fetch)
@@ -652,5 +658,50 @@ describe("DataQualityPage: Freshness targets tab (WEB-3 S3-D5)", () => {
     expect(await screen.findByText("1 day")).toBeTruthy()
     expect(screen.queryByRole("button", { name: "Add target" })).toBeNull()
     expect(screen.queryByRole("button", { name: /Remove the target/ })).toBeNull()
+  })
+})
+
+// BLD-17 S2-T5 (P11): a blocking rule is marked on its row, and the edit
+// dialog keeps and sends the switch.
+describe("DataQualityPage: rules that block publishing (BLD-17)", () => {
+  const rule = (over: Record<string, unknown>) => ({
+    id: "r1",
+    name: "email_filled",
+    asset: "silver.orders",
+    dimension: "completeness",
+    threshold: "email not null >= 90%",
+    severity: "high",
+    lastStatus: null,
+    lastRunAt: null,
+    evaluable: true,
+    hint: null,
+    ...over,
+  })
+
+  it("marks a blocking rule with Blocks publishing, and no other", async () => {
+    stubApi(["governance:read"], {
+      quality: [rule({ blocksPublish: true }), rule({ id: "r2", name: "plain_rule", blocksPublish: false })],
+    })
+    renderPage()
+    const blocking = (await screen.findByText("email_filled")).closest("tr") as HTMLElement
+    expect(within(blocking).getByText("Blocks publishing")).toBeTruthy()
+    const plain = screen.getByText("plain_rule").closest("tr") as HTMLElement
+    expect(within(plain).queryByText("Blocks publishing")).toBeNull()
+  })
+
+  it("the edit dialog shows the stored switch and sends it when it is turned off", async () => {
+    stubApi(["governance:write"], { quality: [rule({ blocksPublish: true })] })
+    renderPage()
+    fireEvent.click(await screen.findByText("email_filled"))
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rule" }))
+    const toggle = await screen.findByRole("switch", {
+      name: "Stop pipelines from publishing this table when this check fails",
+    })
+    expect(toggle.getAttribute("aria-checked")).toBe("true")
+    fireEvent.click(toggle)
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    await waitFor(() =>
+      expect(writesSeen.some((w) => w[0] === "PUT" && (w[2] as { blocksPublish?: boolean }).blocksPublish === false)).toBe(true)
+    )
   })
 })

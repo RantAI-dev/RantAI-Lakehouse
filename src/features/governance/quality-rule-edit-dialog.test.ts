@@ -29,3 +29,29 @@ describe("ruleRewrite", () => {
     })
   })
 })
+
+// BLD-17 S2-T5 (P11): the switch is sent only when it changed, so a rule
+// whose value the caller does not know keeps the stored one.
+describe("ruleRewrite and blocksPublish (BLD-17)", () => {
+  const known = { ...rule, blocksPublish: false }
+
+  it("sends blocksPublish when the form changed it, alone or with another change", () => {
+    expect(ruleRewrite(known, { asset: rule.asset, threshold: rule.threshold, severity: "high", blocksPublish: true })).toEqual({
+      asset: rule.asset,
+      threshold: rule.threshold,
+      severity: "high",
+      blocksPublish: true,
+    })
+  })
+
+  it("keeps the stored value by sending nothing when it did not change", () => {
+    const rewrite = ruleRewrite(known, { asset: rule.asset, threshold: rule.threshold, severity: "low", blocksPublish: false })
+    expect(rewrite).toEqual({ asset: rule.asset, threshold: rule.threshold, severity: "low" })
+    expect(ruleRewrite(known, { asset: rule.asset, threshold: rule.threshold, severity: "high", blocksPublish: false })).toBeNull()
+  })
+
+  it("never sends it for a rule whose value the caller does not know", () => {
+    const rewrite = ruleRewrite(rule, { asset: rule.asset, threshold: rule.threshold, severity: "low", blocksPublish: false })
+    expect(rewrite && "blocksPublish" in rewrite).toBe(false)
+  })
+})
