@@ -180,9 +180,15 @@ fn size(text: &str) -> (usize, usize) {
 /// 79,106 (+963 against 78,143: the undo sentence and its tool entry, which
 /// the dashboard domain offers), admin Ask 20,214 (+0 against 20,214), viewer
 /// Build 31,658 (+31 against 31,627).
-const ADMIN_BUILD_CEILING: usize = 79_106;
+///
+/// `AI-16` (quality part, decision 3): measured on the PR head against the
+/// previous ceilings: admin Build 79,250 (+144 against 79,106: the
+/// suggestion rule; the incident tool's schema is not offered for the chart
+/// question), admin Ask 20,214 (+0 against 20,214), viewer Build 31,802
+/// (+144 against 31,658: the suggestion rule).
+const ADMIN_BUILD_CEILING: usize = 79_250;
 const ADMIN_ASK_CEILING: usize = 20_214;
-const VIEWER_BUILD_CEILING: usize = 31_658;
+const VIEWER_BUILD_CEILING: usize = 31_802;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

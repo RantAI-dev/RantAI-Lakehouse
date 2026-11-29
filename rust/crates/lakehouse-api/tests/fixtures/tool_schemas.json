@@ -4912,6 +4912,31 @@
   {
     "type": "function",
     "function": {
+      "name": "list_quality_incidents",
+      "description": "Quality incidents: what is failing now, by table — the rule, the measured value against its threshold, and when it opened. Incidents on tables this person may not read are not listed. Read-only.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "asset": {
+            "type": "string",
+            "description": "Narrow to one table, e.g. bronze.orders"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "resolved",
+              "all"
+            ],
+            "description": "Which incidents to list (default open)"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "get_cdc_health",
       "description": "Health of CDC replication slots per connector: status, lag and WAL retained, to catch a stuck slot before it fills the source database's disk.",
       "parameters": {
