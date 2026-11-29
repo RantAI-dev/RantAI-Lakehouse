@@ -842,4 +842,100 @@ writer and factory tests; S2's tests.
 
 ## Handoff
 
+### S2 — feat/bld-1-console-finish
+
+Developer: Opus developer session (console UI, `AGENTS.md` 2026-11-04).
+Branch `feat/bld-1-console-finish` off `b38f020b7` (`origin/main`
+`dc11cb958` plus the plan commit). Console only: no `rust/`, `dagster/`,
+`ops/` or `docs/core/` file changed. Built against D2, D4 and D6 as
+written; S1 is not merged, so nothing was run against a real API.
+
+Commits, one task each:
+
+- `1c6cbadd7` S2-T1 contracts for published steps, the column choice and blocking rules
+- `b8e391fb3` S2-T2 the editor state holds the published steps
+- `2d7621f0e` S2-T3 publish a step from its pane
+- `5434cd812` S2-T4 the column choice and the rules checked before publishing
+- `1d34acdc6` S2-T5 the switch that makes a rule stop a pipeline from publishing
+- `91414cd7f` S2-T6 the read view and the flow show the published tables
+
+The text slice's commits follow on the same branch (see the text plan's
+handoff).
+
+Commands run, in the foreground, on the head commit before this entry
+(local `bun` is 1.4.2; the repo pins `bun@1.3.12`):
+
+- `bun run typecheck`: clean.
+- `bun run lint`: 0 errors, 13 warnings. None is in a file this branch
+  touches (they are in `data-table.tsx`, `sidebar.tsx`, `sso-page.tsx`,
+  `alerts-page.tsx`, `login-page.tsx`, `connector-ingest-panel.test.tsx`,
+  `use-copilot.ts`, `pipeline-detail-page.tsx`, `use-data-table.ts`,
+  `dashboard-specs.ts`, `uploads.test.ts`, `http.ts`).
+- `bun run test`: 5,611 pass, 1 skip, 1 fail, 5,613 tests across 500
+  files. The one failure is
+  `src/features/queries/query-studio-download.test.tsx` > "the elapsed time
+  of a run > ticks every second while the run is in flight"
+  (`ReferenceError: jest is not defined` inside `@testing-library/dom`'s
+  `waitFor` under fake timers). It fails the same way on `origin/main`
+  `dc11cb958`: I ran that file alone in a detached worktree of `dc11cb958`
+  (7 pass, 1 fail). This branch touches nothing under `src/features/queries`.
+  It looks like a local `bun` 1.4.2 against 1.3.12 difference; CI is the
+  judge. *Not verified on CI.*
+- `python3 ops/lint/check_bare_iceberg_count.py`: OK.
+  `python3 ops/lint/check_intra_package_imports.py`: OK.
+- `git status`: clean, nothing generated staged.
+
+Scoped checks per commit: `bun run typecheck` plus `bun test <the touched
+test files>` on every commit; `bun run lint` (or `bun --bun eslint` on the
+touched files) on S2-T6 and on text T2.
+
+**Mismatch with the plan, reported, not improvised (S2-T2).** The plan says
+"`definitionChanged` sees both new fields". `definitionChanged` decides only
+D17a's sentence ("This pipeline will read as you from now on."), and the API
+moves the reader only when `inputs` or `steps` change
+(`routes/authored_pipelines.rs` `update`, `inputs_changed =
+stored.inputs != form.inputs || stored.steps != form.steps`, read at
+`dc11cb958`); S1-T3 does not change that. Counting `published` or
+`onColumnChange` would make the page say the save moves the reader when it
+does not (principle 2). So `definitionChanged` is unchanged, its doc says
+why, and a test pins it
+(`a change to the published steps alone does not move the reader`). If S1
+does move the reader on a change to `published`, this is a one-line change;
+the planner decides.
+
+Choices made inside the plan's decisions, for the reviewer to check:
+
+- S2-T3: the last step shows no publish section, except while it is still
+  published (a published step moved last), so the switch that turns it off
+  stands next to P1's problem. Past five, the switch is shown disabled with
+  "At most 5 steps of a pipeline can be published." Every save sends the
+  list the page shows (an update always carries `published`). P7's note is
+  on the step's pane when a stored one is turned off, and the Output pane
+  lists every stored table a save stops refreshing (`droppedPublished`),
+  because a removed step has no pane.
+- S2-T3: a refusal that names `published[i]` is shown at the page level
+  (the form's error), not on the step's pane: `errorTarget` reads
+  `inputs[i]`/`steps[i]` only. Not in the plan; a follow-up if wanted.
+- S2-T4: an existing pipeline for which the API reports no
+  `onColumnChange` (an API before S1) opens on Take the new columns
+  (`replace`, how such a pipeline runs, P10), and every save sends the
+  choice. The rules list is `GET /api/governance/quality` through
+  `useService`; when it is refused or fails, the pane says the rules could
+  not be read rather than "none". Matching follows S1-T6 (trimmed,
+  lower-cased, `gold.` as `serving.`).
+- S2-T5: the add page sends `blocksPublish` only when on. The edit dialog
+  sends it only when it changed, and shows the switch only when the caller
+  knows the stored value: the catalog asset page's checks do not carry it,
+  and a default `false` there would turn a stored `true` off.
+
+*Not verified:*
+
+- In a browser: *not verified in a browser* (no page was opened in any
+  theme). Everything above is proved by the component tests with a stubbed
+  `fetch`.
+- Against S1: the wire shapes are D2/D4/D6 as written; S1 is not merged.
+  The API's refusal sentences (D6) are shown as the form's error through the
+  existing `apiFetch` mapping; their exact text was not seen from a real
+  API.
+
 ## Review
