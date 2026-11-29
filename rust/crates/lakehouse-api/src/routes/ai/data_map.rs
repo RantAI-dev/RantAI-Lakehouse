@@ -626,6 +626,57 @@ impl Notes {
         let names = self.synonym_names(asset, column);
         (!names.is_empty()).then(|| format!(" (also called: {})", names.join(", ")))
     }
+
+    /// The text `list_datasets` matches a query against for one table
+    /// (`asset`, `serving.<table>`): each confirmed meaning and confirmed
+    /// synonym of the table and of its columns, as a pair of the label that
+    /// names it in a result (for example "meaning of column `negara`") and
+    /// its text.
+    ///
+    /// Only confirmed entries count (`AI-16`): a draft is an
+    /// unreviewed guess, and a search answer must not rest on one. The pairs
+    /// are sorted, so a result does not depend on the map's order.
+    pub(crate) fn confirmed_search_fields(&self, asset: &str) -> Vec<(String, String)> {
+        let mut fields = Vec::new();
+        for ((entry_asset, column), note) in &self.entries {
+            if entry_asset != asset || !note.confirmed {
+                continue;
+            }
+            let of = if column.is_empty() {
+                "table".to_owned()
+            } else {
+                format!("column `{column}`")
+            };
+            let limit = if column.is_empty() {
+                TABLE_TEXT_CHARS
+            } else {
+                COLUMN_TEXT_CHARS
+            };
+            let meaning = one_line(&note.description, limit);
+            if !meaning.is_empty() {
+                fields.push((format!("meaning of {of}"), meaning));
+            }
+            for synonym in note
+                .synonyms
+                .iter()
+                .map(|s| one_line(s, SYNONYM_CHARS))
+                .filter(|s| !s.is_empty())
+                .take(MAX_SYNONYMS)
+            {
+                fields.push((format!("synonym of {of}"), synonym));
+            }
+        }
+        fields.sort();
+        fields
+    }
+
+    /// Whether any confirmed entry is indexed, which is what
+    /// [`Notes::confirmed_search_fields`] reads. A `list_datasets` answer
+    /// names its searched fields from this, so its note never names meanings
+    /// that no confirmed entry could have matched (`AI-16`).
+    pub(crate) fn has_confirmed_entries(&self) -> bool {
+        self.entries.values().any(|note| note.confirmed)
+    }
 }
 
 struct Column {

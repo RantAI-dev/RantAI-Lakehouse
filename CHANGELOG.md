@@ -11,6 +11,7 @@ once a first release is tagged.
 
 ### Added
 
+- The assistant finds a table by its confirmed meanings, synonyms and your own terms, not only its title, and suggests sensitive columns for masking through a draft that a person reviews before it takes effect (backlog `AI-16`). The lookup is a plain word match, not semantic search.
 - The assistant undoes its last change to a dashboard in one step: "undo that" takes the board back to how it was before the assistant's last change, through the dashboard's version history (backlog `AI-21`). The undo is a confirm in chat, and charts added since that version go to the trash. It covers charts, layout, filters, tabs and the theme only; metrics, calculated fields, parameters, alerts and cache rules are not undone. It refuses when someone else changed the dashboard after the assistant, or when you made a manual edit since, and points to Versions in the dashboard menu. Versions written before this release carry no mark from the assistant and cannot be undone by it.
 - The assistant now knows what you confirmed: its chat history names each saved change and each cancelled draft, so "undo that" after a confirm finds the change to undo, and the undo tool is offered for undo words in Indonesian and English (`AI-21`, follow-up after the staging retest).
 - The assistant is offered the saved-query reads in Ask mode, and the connector, ingest, pipeline and maintenance tools in the console: the Tools list the console sends was missing them, so they never reached the model (`AI-21` follow-up).

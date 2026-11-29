@@ -163,10 +163,12 @@ fn size(text: &str) -> (usize, usize) {
 /// model receives them. Each has a ceiling below.
 ///
 /// The owner approved these ceilings (owner, 2026-11-22, via the Auditor).
-/// They sit at or above the totals [`measure`] reports on purpose: the headroom is
-/// reserved for a following change, so no one lowers a ceiling to the
-/// measured total. The admin Build ceiling is above the owner's earlier
-/// target of 68,000, which the sweep did not reach.
+/// Each ceiling equals the total [`measure`] reported for the change that last
+/// moved it (the entries below), so a total above its ceiling means the prompt
+/// grew since then. A change that grows a total raises its ceiling to the new
+/// measured total, and only within the growth the plan allows. The admin Build
+/// ceiling is above the owner's earlier target of 68,000, which the sweep did
+/// not reach.
 ///
 /// `OPS-36` scoped the data-map cache to each `AppState`, so a total is the
 /// same when this file runs alone and when the whole suite runs (`AI-32`).
@@ -180,9 +182,15 @@ fn size(text: &str) -> (usize, usize) {
 /// 79,106 (+963 against 78,143: the undo sentence and its tool entry, which
 /// the dashboard domain offers), admin Ask 20,214 (+0 against 20,214), viewer
 /// Build 31,658 (+31 against 31,627).
-const ADMIN_BUILD_CEILING: usize = 79_106;
-const ADMIN_ASK_CEILING: usize = 20_214;
-const VIEWER_BUILD_CEILING: usize = 31_658;
+/// `AI-16`: the optional `query` of `list_datasets` and the sensitive-columns
+/// rule of the Build prompt moved the measured totals to 79,810 / 20,537 /
+/// 32,039. The deltas against the ceilings above, which are the main baseline
+/// after `AI-21`, are +704 / +323 / +381 characters. Each is within the 1,500
+/// characters the owner allows, so each ceiling rises to its measured total
+/// and no more.
+const ADMIN_BUILD_CEILING: usize = 79_810;
+const ADMIN_ASK_CEILING: usize = 20_537;
+const VIEWER_BUILD_CEILING: usize = 32_039;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

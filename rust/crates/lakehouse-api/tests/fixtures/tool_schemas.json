@@ -26,13 +26,17 @@
     "type": "function",
     "function": {
       "name": "list_datasets",
-      "description": "List the datasets registered in the lakehouse catalog: slug, title, whether it comes from a primary or secondary source, and the Gold table it is served from. Optional keyword or source filter.",
+      "description": "List the datasets registered in the lakehouse catalog: slug, title, whether it comes from a primary or secondary source, and the Gold table it is served from. Optional keyword or source filter. With query, the datasets that match its words, best matches first, each with the field that matched (a text match, not a semantic search).",
       "parameters": {
         "type": "object",
         "properties": {
           "search": {
             "type": "string",
             "description": "keyword to match in the title or slug"
+          },
+          "query": {
+            "type": "string",
+            "description": "words to find in a title, a confirmed meaning or synonym of a table or column, or one of the person's own terms; case and accents are ignored"
           },
           "source": {
             "type": "string",
