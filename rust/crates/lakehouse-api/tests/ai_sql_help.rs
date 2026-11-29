@@ -698,8 +698,10 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 //
 // Updated by hand for PR #735 (`AI-13`): the pin follows the ASK prompt's
 // text, which gained the chart-lineage sentence. (Before: `61ee2789...d159`.)
+//
+// Updated by hand for AI-16 (ai-161): the shared base prompt gained the suggestion and text-match clauses. (Before: `233ecf82...4c8e4`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "233ecf8228edaf1ff021f27e25b0993985ba7d0738d971b125d779e7154e8c4f";
+    "86b08fb31d8888ac3a24a4f8377b60dc238492d1dc35733b8f384eb866e18e00";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;
