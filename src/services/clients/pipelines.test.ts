@@ -306,3 +306,63 @@ describe("dagsterPipelineService.triggerPipeline (BLD-12)", () => {
     expect(calls[1]?.init.body).toBeUndefined()
   })
 })
+
+// BLD-17 S2-T1 (D2, D3): the published steps and the column choice travel on
+// the definition and in both save bodies, and a body without them stays
+// without them (an update without either keeps what is stored).
+describe("dagsterPipelineService published steps and column choice (BLD-17)", () => {
+  const published = [{ step: "paid", zone: "silver", table: "orders_paid" }]
+
+  it("reads published, onColumnChange and publishedTables from the detail", async () => {
+    stubFetch(() =>
+      json({
+        id: "pl-1",
+        name: "orders",
+        publishedTables: ["silver.orders_paid"],
+        definition: { inputs: [], steps: [], published, onColumnChange: "add" },
+      })
+    )
+    const detail = await dagsterPipelineService.getPipeline("pl-1")
+    expect(detail.publishedTables).toEqual(["silver.orders_paid"])
+    expect(detail.definition?.published).toEqual(published)
+    expect(detail.definition?.onColumnChange).toBe("add")
+  })
+
+  it("sends published and onColumnChange in the create body", async () => {
+    const calls = stubFetch(() => json({ id: "pl-1" }))
+    await dagsterPipelineService.createPipeline({
+      name: "orders",
+      kind: "batch",
+      inputs: [{ name: "orders", zone: "bronze", table: "orders" }],
+      steps: [],
+      targetZone: "silver",
+      targetTable: "orders",
+      schedule: "",
+      published,
+      onColumnChange: "fail",
+    })
+    const body = JSON.parse(String(calls[0]?.init.body))
+    expect(body.published).toEqual(published)
+    expect(body.onColumnChange).toBe("fail")
+  })
+
+  it("sends both in the update body when given and neither when absent", async () => {
+    const calls = stubFetch(() => json({ id: "pl-1" }))
+    const base = {
+      kind: "batch",
+      inputs: [{ name: "orders", zone: "bronze", table: "orders" }],
+      steps: [],
+      targetZone: "silver",
+      targetTable: "orders",
+      schedule: "",
+    }
+    await dagsterPipelineService.updatePipeline("pl-1", { ...base, published, onColumnChange: "replace" })
+    await dagsterPipelineService.updatePipeline("pl-1", base)
+    const first = JSON.parse(String(calls[0]?.init.body))
+    expect(first.published).toEqual(published)
+    expect(first.onColumnChange).toBe("replace")
+    const second = JSON.parse(String(calls[1]?.init.body))
+    expect("published" in second).toBe(false)
+    expect("onColumnChange" in second).toBe(false)
+  })
+})
