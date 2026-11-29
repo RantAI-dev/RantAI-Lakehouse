@@ -360,4 +360,25 @@ Choices made inside the plan's decisions, for the reviewer to check:
 
 ## 7. Review
 
-*(the reviewer appends findings, tagged `BLOCKER` or `SHOULD-FIX`)*
+### Round 1 — planner review, 2026-11-29, at `3210b923c`
+
+Re-ran on a fresh detached worktree of `3210b923c` (`bun install
+--frozen-lockfile`): `bun run typecheck` clean; `bun run lint` 0 errors,
+13 warnings (none in a file this branch touches); `bun run test` 5,611 pass,
+1 skip, 1 fail. The failure is `query-studio-download.test.tsx` ("ticks every
+second while the run is in flight", `jest is not defined`), which the
+developer reports failing on `origin/main` too and which this branch does not
+touch; the local `bun` is 1.4.2 against the pinned 1.3.12, so CI (pinned) is
+the word on it. Not checked in a browser by the reviewer either.
+
+Read against X1–X8: one pure module; aliases, anchors and tags refused before
+`toJS` (so an alias is never expanded) and `maxAliasCount: 0` as a second
+guard; one document only; unknown and inapplicable keys refused with paths and
+lines; every step kind round-trips; Apply replaces nothing on a problem; Save
+waits for Apply or Discard; on Edit a different name or target lag is refused;
+the create body carries `targetLag`, `published` and `onColumnChange`.
+
+No `BLOCKER`, no `SHOULD-FIX`. Accepted deviation, recorded here so the plan
+matches the code: the schedule picker stores "manual only" as `manual`, so the
+text writes `schedule: "manual"` and Apply reads both `""` and `manual` as
+manual only (X2 said `""`).

@@ -939,3 +939,23 @@ Choices made inside the plan's decisions, for the reviewer to check:
   API.
 
 ## Review
+
+### S2, round 1 — planner review, 2026-11-29, at `3210b923c`
+
+Verification as in the text plan's round 1 (same branch, same run). Read
+against section 7 and D2/D6: contracts optional on the wire (an API before S1
+sends neither field); published entries keyed by step id, so a rename follows
+and a removal drops the entry; moving a published step last is a problem, not
+a silent drop; every save sends the published list and the column choice the
+page shows; the blocking-rules list reads `listQuality` once and says so when
+it cannot read it; the rule switch is shown in the edit dialog only when the
+stored value is known, so a default of off never erases a stored on.
+
+No `BLOCKER`, no `SHOULD-FIX`. Accepted deviation from S2-T2's wording:
+`definitionChanged` does not count `published` or `onColumnChange`, because it
+only decides the "will read as you" sentence and S1's update moves who the
+pipeline reads as only when its inputs or steps change (a published step reads
+nothing the steps do not). If S1's review finds the API moving it on a
+`published` change, this changes with it.
+
+
