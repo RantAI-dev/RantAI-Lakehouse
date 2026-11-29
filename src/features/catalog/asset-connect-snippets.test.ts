@@ -10,6 +10,7 @@ import {
   martFromAssetId,
   QUERY_RUN_PATH,
   SERVICE_IDENTITIES_HREF,
+  SILVER_NAMESPACE,
 } from "./asset-connect-snippets"
 
 describe("governedSqlIdentifier", () => {
@@ -86,6 +87,31 @@ describe("buildIcebergSnippets", () => {
     expect(snippets.spark).toContain('"default"')
   })
 
+  it("builds Silver snippets targeting the silver namespace and _latest companion", () => {
+    expect(SILVER_NAMESPACE).toBe("silver")
+    const silver = buildIcebergSnippets({ namespace: SILVER_NAMESPACE, table: "orders_clean" })
+    expect(silver.pyiceberg).toContain('uri="<lakehouse-url>/api/iceberg"')
+    expect(silver.pyiceberg).toContain('catalog.load_table(("silver", "orders_clean"))')
+    expect(silver.duckdb).toContain("SELECT count(*) FROM cat.silver.orders_clean;")
+    expect(silver.spark).toContain("lakehouse.silver.orders_clean")
+
+    const silverLatest = buildIcebergSnippets({
+      namespace: SILVER_NAMESPACE,
+      table: "orders_clean_latest",
+    })
+    expect(silverLatest.pyiceberg).toContain('catalog.load_table(("silver", "orders_clean_latest"))')
+    expect(silverLatest.duckdb).toContain("SELECT count(*) FROM cat.silver.orders_clean_latest;")
+    expect(silverLatest.spark).toContain("lakehouse.silver.orders_clean_latest")
+
+    for (const snippet of [...Object.values(silver), ...Object.values(silverLatest)]) {
+      expect(snippet).toContain(ICEBERG_REST_PATH)
+      expect(snippet).toContain("iceberg:read")
+      expect(snippet).not.toContain(":8123")
+      expect(snippet).not.toContain(":9000")
+      expect(snippet.toLowerCase()).not.toContain("jdbc")
+    }
+  })
+
   it("never offers a raw ClickHouse JDBC or native connection", () => {
     for (const snippet of [...Object.values(snippets), buildRestApiSnippet({ qualifiedTable: "gold.mart_a" })]) {
       expect(snippet).not.toContain(":8123")
@@ -96,8 +122,9 @@ describe("buildIcebergSnippets", () => {
 })
 
 describe("martFromAssetId", () => {
-  it("strips the catalog's serving prefix", () => {
+  it("strips the catalog's serving and silver prefixes", () => {
     expect(martFromAssetId("serving.mart_a")).toBe("mart_a")
+    expect(martFromAssetId("silver.orders_clean")).toBe("orders_clean")
   })
 
   it("leaves an already-trimmed mart alone", () => {
