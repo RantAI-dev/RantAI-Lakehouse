@@ -280,8 +280,8 @@ pub(in crate::routes) async fn run_tool(
         "get_ingest_spec" => ingest::get_ingest_spec(state, principal, args).await,
         "set_ingest_spec" => ingest::set_ingest_spec(state, principal, args).await,
         "discover_source" => ingest::discover_source(state, principal, args).await,
-        "run_ingest" => ingest::run_ingest(state, args).await,
-        "list_ingest_runs" => ingest::list_ingest_runs(state, args).await,
+        "run_ingest" => ingest::run_ingest(state, principal, args).await,
+        "list_ingest_runs" => ingest::list_ingest_runs(state, principal, args).await,
         "rotate_connector_credential" => {
             ingest::rotate_connector_credential(state, principal, args).await
         }

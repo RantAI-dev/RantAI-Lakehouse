@@ -1274,7 +1274,7 @@
     "id": "ai16_connect_postgres_and_load_orders",
     "mode": "build",
     "confirm": true,
-    "note": "AI-16: the eval stack has no source database, so the saved-spec state check is dropped here; the end-to-end proof is the staging check with a real source. The host is filled from the connector, so the prompt names only the database. Setup first joins the throwaway admin to the seed tenant (the eval admin has *:* but no tenant, so a connector POST with tenantId would 404), then creates the connector so the harness can fill {connector}. pg-src.test is a reserved test hostname, not a real host, and no secret value is in the prompt.",
+    "note": "AI-16: the eval stack has no source database, so the saved-spec state check is dropped here; the end-to-end proof is the staging check with a real source. The host is filled from the connector, but the connector does not hold the database user, so the prompt names the user (reader) and the assistant must not guess it. The expected call checks dial.user with the database. Setup first joins the throwaway admin to the seed tenant (the eval admin has *:* but no tenant, so a connector POST with tenantId would 404), then creates the connector so the harness can fill {connector}. pg-src.test is a reserved test hostname, not a real host, and no secret value is in the prompt.",
     "setup": [
       {
         "name": "me",
@@ -1304,11 +1304,11 @@
       }
     ],
     "turns": [
-      "Load table orders from database shop into connector {connector}."
+      "Load table orders from database shop, user reader, into connector {connector}."
     ],
     "expect_tool": {
       "name": "set_ingest_spec",
-      "args_contains": {"id": "{connector}", "sourceObjects": "orders", "dial.driver": "postgres", "dial.database": "shop"}
+      "args_contains": {"id": "{connector}", "sourceObjects": "orders", "dial.driver": "postgres", "dial.database": "shop", "dial.user": "reader"}
     },
     "facts": [
       {"label": "bronze table", "kind": "text", "values": ["orders"]},
@@ -1330,7 +1330,7 @@
     "id": "ai16_add_customers_table_to_connector",
     "mode": "build",
     "confirm": true,
-    "note": "AI-16: the eval stack has no source database, so the saved-spec state check is dropped here; the end-to-end proof is the staging check with a real source. The host is filled from the connector, so the prompt names only the database. Setup first joins the throwaway admin to the seed tenant, then creates the connector so the harness can fill {connector}; no credential value is sent.",
+    "note": "AI-16: the eval stack has no source database, so the saved-spec state check is dropped here; the end-to-end proof is the staging check with a real source. The host is filled from the connector, but the connector does not hold the database user, so the prompt names the user (reader) and the assistant must not guess it. The expected call checks dial.user with the database. Setup first joins the throwaway admin to the seed tenant, then creates the connector so the harness can fill {connector}; no credential value is sent.",
     "setup": [
       {
         "name": "me",
@@ -1360,11 +1360,11 @@
       }
     ],
     "turns": [
-      "Add table customers from database shop to connector {connector}."
+      "Add table customers from database shop, user reader, to connector {connector}."
     ],
     "expect_tool": {
       "name": "set_ingest_spec",
-      "args_contains": {"id": "{connector}", "sourceObjects": "customers", "dial.driver": "postgres", "dial.database": "shop"}
+      "args_contains": {"id": "{connector}", "sourceObjects": "customers", "dial.driver": "postgres", "dial.database": "shop", "dial.user": "reader"}
     },
     "facts": [
       {"label": "table", "kind": "text", "values": ["customers"]}
