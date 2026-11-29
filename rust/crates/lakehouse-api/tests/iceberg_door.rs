@@ -290,7 +290,7 @@ async fn the_iceberg_door_refuses_a_write_and_never_reaches_the_catalog() {
     assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
     assert_eq!(
         body["error"]["message"],
-        json!("Outside readers may only read published Gold tables.")
+        json!("Outside readers may only read published Gold or Silver tables.")
     );
     assert_eq!(body["error"]["type"], json!("ForbiddenException"));
     assert_eq!(body["error"]["code"], json!(403));
@@ -306,27 +306,48 @@ async fn the_iceberg_door_refuses_a_write_and_never_reaches_the_catalog() {
     );
 }
 
-/// A namespace other than `gold` is refused the same way (ADR 0016
-/// point 2).
+/// A namespace other than `gold` and `silver` (such as `bronze` or `raw`)
+/// is refused with the 403 Iceberg error shape (ADR 0016 point 2 +
+/// 2026-11-29 addendum for DATA-4).
 #[tokio::test]
-async fn the_iceberg_door_refuses_a_namespace_other_than_gold() {
+async fn the_iceberg_door_refuses_bronze_and_other_non_served_namespaces() {
     let server = catalog().await;
     let token_file = outside_token_file();
     let TestApp { router, pool } = door_over(&server, &token_file).await;
     let (_tool_id, tool_token) = outside_tool(&pool).await;
 
-    let (status, body) = send(
-        &router,
-        get(
-            &format!("/api/iceberg/v1/{PREFIX}/namespaces/bronze/tables/orders"),
-            &tool_token,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    let before = server
+        .received_requests()
+        .await
+        .expect("read the requests")
+        .len();
+
+    for ns in ["bronze", "raw", "Gold", "Silver"] {
+        let (status, body) = send(
+            &router,
+            get(
+                &format!("/api/iceberg/v1/{PREFIX}/namespaces/{ns}/tables/orders"),
+                &tool_token,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "ns={ns} body: {body}");
+        assert_eq!(
+            body["error"]["message"],
+            json!("Outside readers may only read published Gold or Silver tables.")
+        );
+        assert_eq!(body["error"]["type"], json!("ForbiddenException"));
+        assert_eq!(body["error"]["code"], json!(403));
+    }
+
+    let after = server
+        .received_requests()
+        .await
+        .expect("read the requests")
+        .len();
     assert_eq!(
-        body["error"]["message"],
-        json!("Outside readers may only read published Gold tables.")
+        after, before,
+        "a refused namespace must never reach the catalog"
     );
 }
 
@@ -375,21 +396,21 @@ async fn the_iceberg_door_forwards_the_query_encoded_once() {
     );
 }
 
-/// A table name that walks out of the `gold` namespace is refused
-/// before anything is forwarded (DATA-5 S1 review BLOCKER 1).
+/// A table name that walks out of a served namespace is refused before
+/// anything is forwarded (DATA-5 S1 review BLOCKER 1).
 ///
 /// `axum` percent-decodes the `{table}` path value, so `%2F..%2F..`
 /// arrives as `../..`: pasted into a forwarded URL it resolves to
-/// another namespace. The catalog is mocked for THAT namespace, so a
-/// door that forwards the walk answers 200 instead of refusing it —
-/// this test fails then, and passes only when the walk is refused.
+/// another namespace. The catalog is mocked for `bronze`, so a door that
+/// forwards the walk answers 200 instead of refusing it — this test
+/// fails then, and passes only when the walk is refused.
 #[tokio::test]
 async fn the_iceberg_door_refuses_a_table_name_that_walks_out_of_the_gold_namespace() {
     let server = catalog().await;
     // The namespace the walk would land in. A table load there answers
     // 200, so the door's own answer says whether it forwarded.
     Mock::given(method("GET"))
-        .and(path(format!("/v1/{PREFIX}/namespaces/silver/tables/x")))
+        .and(path(format!("/v1/{PREFIX}/namespaces/bronze/tables/x")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "metadata": {"format-version": 2},
         })))
@@ -403,7 +424,7 @@ async fn the_iceberg_door_refuses_a_table_name_that_walks_out_of_the_gold_namesp
         &router,
         get(
             &format!(
-                "/api/iceberg/v1/{PREFIX}/namespaces/gold/tables/..%2F..%2F..%2Fsilver%2Ftables%2Fx"
+                "/api/iceberg/v1/{PREFIX}/namespaces/gold/tables/..%2F..%2F..%2Fbronze%2Ftables%2Fx"
             ),
             &tool_token,
         ),
@@ -412,7 +433,7 @@ async fn the_iceberg_door_refuses_a_table_name_that_walks_out_of_the_gold_namesp
     assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
     assert_eq!(
         body["error"]["message"],
-        json!("Outside readers may only read published Gold tables.")
+        json!("Outside readers may only read published Gold or Silver tables.")
     );
 
     // The catalog was never asked for the walk. The name is refused
@@ -423,7 +444,7 @@ async fn the_iceberg_door_refuses_a_table_name_that_walks_out_of_the_gold_namesp
     for request in &requests {
         let path = request.url.path();
         assert!(
-            !path.contains("silver"),
+            !path.contains("bronze"),
             "the walk out of the namespace never reached the catalog: {path}"
         );
         assert!(
@@ -552,9 +573,10 @@ async fn the_iceberg_door_keeps_the_prefix_and_drops_the_catalogs_own_uri_overri
     );
 }
 
-/// The namespace list the door serves holds `gold` and nothing else.
+/// The namespace list the door serves holds `gold` and `silver` when present
+/// and filters out `bronze` and other namespaces (DATA-4, ADR 0016 addendum).
 #[tokio::test]
-async fn the_iceberg_door_serves_only_the_gold_namespace() {
+async fn the_iceberg_door_serves_gold_and_silver_namespaces_and_filters_bronze() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/config"))
@@ -566,7 +588,7 @@ async fn the_iceberg_door_serves_only_the_gold_namespace() {
     Mock::given(method("GET"))
         .and(path(format!("/v1/{PREFIX}/namespaces")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "namespaces": [["gold"], ["bronze"]],
+            "namespaces": [["gold"], ["silver"], ["bronze"], ["raw"]],
         })))
         .mount(&server)
         .await;
@@ -580,7 +602,314 @@ async fn the_iceberg_door_serves_only_the_gold_namespace() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(body["namespaces"], json!([["gold"]]));
+    assert_eq!(body["namespaces"], json!([["gold"], ["silver"]]));
+}
+
+/// Mount `Lakekeeper` mocks for the `silver` namespace, its table list,
+/// `silver.orders_clean`, `silver.orders_clean_latest`, and credentials.
+async fn mount_silver_catalog_mocks(server: &MockServer) {
+    let auth_header = format!("Bearer {OUTSIDE_TOKEN}");
+
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/{PREFIX}/namespaces/silver")))
+        .and(header("authorization", auth_header.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "namespace": ["silver"],
+            "properties": {"namespace_id": "ns-silver-uuid"},
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v1/{PREFIX}/namespaces/silver")))
+        .and(header("authorization", auth_header.as_str()))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/{PREFIX}/namespaces/silver/tables")))
+        .and(header("authorization", auth_header.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "identifiers": [
+                {"namespace": ["silver"], "name": "orders_clean"},
+                {"namespace": ["silver"], "name": "orders_clean_latest"},
+            ],
+        })))
+        .mount(server)
+        .await;
+    for table_name in ["orders_clean", "orders_clean_latest"] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1/{PREFIX}/namespaces/silver/tables/{table_name}"
+            )))
+            .and(header("authorization", auth_header.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {"format-version": 2},
+                "config": {
+                    "s3.endpoint": "http://rustfs:9000/",
+                    "s3.access-key-id": "AKIASILVER",
+                },
+                "storage-credentials": [{
+                    "prefix": format!("s3://lakehouse-warehouse/silver/{table_name}/"),
+                    "config": {
+                        "s3.endpoint": "http://rustfs:9000/",
+                        "s3.access-key-id": "ASIASILVER",
+                    },
+                }],
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(format!(
+                "/v1/{PREFIX}/namespaces/silver/tables/{table_name}"
+            )))
+            .and(header("authorization", auth_header.as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v1/{PREFIX}/namespaces/silver/tables/orders_clean/credentials"
+        )))
+        .and(header("authorization", auth_header.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "storage-credentials": [{
+                "prefix": "s3://lakehouse-warehouse/silver/orders_clean/",
+                "config": {
+                    "s3.endpoint": "http://rustfs:9000/",
+                    "s3.access-key-id": "ASIACRED",
+                },
+            }],
+        })))
+        .mount(server)
+        .await;
+}
+
+/// DATA-4 / ADR 0016 addendum: `GET`/`HEAD` on the `silver` namespace,
+/// table list, table load (`silver.orders_clean` and
+/// `silver.orders_clean_latest`), and credentials all work for an
+/// `iceberg:read` service principal, with `s3.endpoint` rewritten.
+#[tokio::test]
+async fn the_iceberg_door_serves_silver_namespace_tables_latest_and_credentials() {
+    let server = catalog().await;
+    mount_silver_catalog_mocks(&server).await;
+
+    let token_file = outside_token_file();
+    let TestApp { router, pool } = door_over(&server, &token_file).await;
+    let (tool_id, tool_token) = outside_tool(&pool).await;
+
+    // GET + HEAD on silver namespace
+    let (status, body) = send(
+        &router,
+        get(
+            &format!("/api/iceberg/v1/{PREFIX}/namespaces/silver"),
+            &tool_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["namespace"], json!(["silver"]));
+
+    let (status, _) = send(
+        &router,
+        request(
+            "HEAD",
+            &format!("/api/iceberg/v1/{PREFIX}/namespaces/silver"),
+            &tool_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // GET table list in silver
+    let (status, body) = send(
+        &router,
+        get(
+            &format!("/api/iceberg/v1/{PREFIX}/namespaces/silver/tables"),
+            &tool_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["identifiers"].as_array().map(Vec::len), Some(2));
+
+    // HEAD on silver.orders_clean succeeds and is NOT counted
+    let (status, _) = send(
+        &router,
+        request(
+            "HEAD",
+            &format!("/api/iceberg/v1/{PREFIX}/namespaces/silver/tables/orders_clean"),
+            &tool_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // GET on silver.orders_clean and silver.orders_clean_latest succeed with rewritten endpoint
+    for table_name in ["orders_clean", "orders_clean_latest"] {
+        let (status, body) = send(
+            &router,
+            get(
+                &format!("/api/iceberg/v1/{PREFIX}/namespaces/silver/tables/{table_name}"),
+                &tool_token,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "table={table_name} body: {body}");
+        assert_eq!(body["config"]["s3.endpoint"], json!(PUBLISHED_ENDPOINT));
+        assert_eq!(
+            body["storage-credentials"][0]["config"]["s3.endpoint"],
+            json!(PUBLISHED_ENDPOINT)
+        );
+    }
+
+    // GET credentials on silver.orders_clean succeeds with rewritten endpoint
+    let (status, body) = send(
+        &router,
+        get(
+            &format!("/api/iceberg/v1/{PREFIX}/namespaces/silver/tables/orders_clean/credentials"),
+            &tool_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        body["storage-credentials"][0]["config"]["s3.endpoint"],
+        json!(PUBLISHED_ENDPOINT)
+    );
+
+    // Count recorded under namespace = 'silver' for both tables, and HEAD was not counted.
+    let silver_reads: i64 = sqlx::query_scalar(
+        "SELECT reads FROM outside_table_read_day \
+         WHERE identity_id = $1 AND namespace = 'silver' AND table_name = 'orders_clean'",
+    )
+    .bind(tool_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read silver counter");
+    assert_eq!(silver_reads, 1);
+
+    let latest_reads: i64 = sqlx::query_scalar(
+        "SELECT reads FROM outside_table_read_day \
+         WHERE identity_id = $1 AND namespace = 'silver' AND table_name = 'orders_clean_latest'",
+    )
+    .bind(tool_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read silver _latest counter");
+    assert_eq!(latest_reads, 1);
+}
+
+/// DATA-4 / ADR 0016 addendum: loading a Silver table records an outside read
+/// under `"silver"`, visible via `GET /api/gold/export/{mart}/consumers?zone=silver`
+/// and NOT bleeding into `gold` — and a Gold load does NOT bleed into `silver`.
+#[tokio::test]
+async fn the_consumers_route_isolates_silver_and_gold_outside_reads() {
+    let server = catalog().await;
+    // Mount a Silver table with the SAME name (`orders`) as the Gold table in
+    // `catalog()` so cross-namespace isolation is proven directly.
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v1/{PREFIX}/namespaces/silver/tables/orders"
+        )))
+        .and(header("authorization", format!("Bearer {OUTSIDE_TOKEN}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "metadata": {"format-version": 2},
+            "config": {"s3.endpoint": "http://rustfs:9000/"},
+        })))
+        .mount(&server)
+        .await;
+
+    let token_file = outside_token_file();
+    let TestApp { router, pool } = door_over(&server, &token_file).await;
+    let (silver_tool_id, silver_tool_token) = outside_tool(&pool).await;
+    let (gold_tool_id, gold_tool_token) = outside_tool(&pool).await;
+
+    // Silver tool reads `silver.orders` twice.
+    for _ in 0..2 {
+        let (status, body) = send(
+            &router,
+            get(
+                &format!("/api/iceberg/v1/{PREFIX}/namespaces/silver/tables/orders"),
+                &silver_tool_token,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+    }
+
+    // Gold tool reads `gold.orders` once.
+    let (status, body) = send(
+        &router,
+        get(
+            &format!("/api/iceberg/v1/{PREFIX}/namespaces/gold/tables/orders"),
+            &gold_tool_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let cookie = common::session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    // Consumers for `?zone=silver` shows ONLY `silver_tool_id` with 2 reads.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/gold/export/orders/consumers?zone=silver")
+                .header("cookie", cookie.clone())
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let silver_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(silver_body["zone"], json!("silver"));
+    assert_eq!(silver_body["supported"], json!(true));
+    let silver_consumers = silver_body["consumers"]
+        .as_array()
+        .expect("silver consumers array");
+    assert_eq!(silver_consumers.len(), 1, "body: {silver_body}");
+    assert_eq!(
+        silver_consumers[0]["identityId"],
+        json!(silver_tool_id.to_string())
+    );
+    assert_eq!(silver_consumers[0]["reads"], json!(2));
+
+    // Consumers for default (`gold`) shows ONLY `gold_tool_id` with 1 read.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/gold/export/orders/consumers")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let gold_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(gold_body["zone"], json!("gold"));
+    assert_eq!(gold_body["supported"], json!(true));
+    let gold_consumers = gold_body["consumers"]
+        .as_array()
+        .expect("gold consumers array");
+    assert_eq!(gold_consumers.len(), 1, "body: {gold_body}");
+    assert_eq!(
+        gold_consumers[0]["identityId"],
+        json!(gold_tool_id.to_string())
+    );
+    assert_eq!(gold_consumers[0]["reads"], json!(1));
 }
 
 /// The consumers route reads the count back: the tool that loaded the

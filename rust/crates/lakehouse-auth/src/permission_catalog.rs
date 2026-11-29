@@ -137,14 +137,14 @@ pub const PERMISSIONS: &[PermissionInfo] = &[
     PermissionInfo {
         name: "gold:export",
         area: "Pipelines",
-        description: "Publish Gold marts and export them as open files.",
+        description: "Publish Gold and Silver tables and export them as open files.",
     },
-    // SEC-66: the read side of Gold is a separate grant from publishing —
-    // opening the exports page must not require the power to export.
+    // SEC-66: the read side of Gold/Silver publishing is a separate grant from
+    // publishing — opening the exports page must not require the power to export.
     PermissionInfo {
         name: "gold:read",
         area: "Pipelines",
-        description: "View Gold mart exports, publication state and outside readers.",
+        description: "View Gold and Silver table exports, publication state and outside readers.",
     },
     // ── Governance ───────────────────────────────────────────────────────
     PermissionInfo {
