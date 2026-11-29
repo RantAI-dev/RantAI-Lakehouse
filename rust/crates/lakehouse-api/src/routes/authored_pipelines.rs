@@ -2557,11 +2557,46 @@ pub async fn compile_pipeline(
     // and filter steps all yield mappings; anything it cannot prove is stored
     // as a partial row with its reason, never a guessed edge.
     super::lineage::columns::note_pipeline_sql(pool, &id, &compiled).await;
+    // BLD-17 D4/P5: each published step is the pipeline up to that step, put
+    // through the same gate and rewrite as the output — the text the
+    // orchestrator runs for that table. A refusal of any of them refuses the
+    // whole compile, naming the entry. Published statements are deliberately
+    // NOT noted for column lineage (P8): a published table's columns are a
+    // follow-up to `DATA-57`.
+    let published_statements = crate::pipeline_compile::compile_published(
+        &definition.inputs,
+        &definition.steps,
+        &definition.published,
+        catalog_db(&state),
+    )
+    .map_err(|err| ApiError::Unprocessable(definition_message(&err)))?;
+    let mut published = Vec::with_capacity(published_statements.len());
+    for (index, statement) in published_statements.iter().enumerate() {
+        let rewritten_published = check_and_rewrite(&state, &author, pipeline.tenant_id, statement)
+            .await
+            .map_err(|refusal| published_refusal(index, statement, refusal))?;
+        let entry = &definition.published[index];
+        published.push(json!({
+            "step": entry.step,
+            "zone": entry.zone,
+            "table": entry.table,
+            "sql": rewritten_published,
+            // D4: whether any input THIS statement reads is Bronze. The
+            // compiler emits every input into every statement's `WITH`, so
+            // today this is the output's answer; computing it from the
+            // statement's own inputs keeps the field honest if the compiler
+            // ever prunes them.
+            "readsIceberg": statement_reads_bronze(&definition.inputs, statement),
+        }));
+    }
     Ok(ApiJson(json!({
         "sql": rewritten,
         // D8: whether any input is Bronze decides `allow_database_iceberg` on
         // the statements the orchestrator runs.
         "readsIceberg": definition.inputs.iter().any(|input| input.zone == "bronze"),
+        // BLD-17 D4: one entry per published step, in the stored order.
+        "published": published,
+        "onColumnChange": definition.on_column_change,
         // BLD-12: the materialization config travels with the compiled SQL
         // so the orchestrator needs only one call to know HOW to write.
         "kind": pipeline.kind,
@@ -2570,6 +2605,37 @@ pub async fn compile_pipeline(
         "partitionGranularity": definition.partition_granularity,
         "lookbackHours": definition.lookback_hours,
     })))
+}
+
+/// BLD-17 D4: whether the `ClickHouse` statement reads a Bronze input —
+/// decided from the statement's own text, so a published statement that does
+/// not carry a Bronze input's CTE answers `false` while the output's answer is
+/// `true`.
+fn statement_reads_bronze(
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    statement: &str,
+) -> bool {
+    inputs.iter().any(|input| {
+        input.zone == "bronze" && statement.contains(&format!("`{}` AS (", input.name))
+    })
+}
+
+/// BLD-17 D4: a gate or rewrite refusal for `published[i]`, named at the
+/// entry and otherwise answered exactly as the output's is (`gate_refusal_as_unprocessable`
+/// for the gate, `enforcement_refusal` for the rewrite).
+fn published_refusal(index: usize, statement: &str, refusal: EnforcementRefusal) -> ApiError {
+    let err = match refusal {
+        EnforcementRefusal::Gate(err) => gate_refusal_as_unprocessable(err),
+        EnforcementRefusal::Rewrite(err) => {
+            crate::routes::support::enforcement_refusal(statement, &err)
+        }
+    };
+    match err {
+        ApiError::Unprocessable(message) => {
+            ApiError::Unprocessable(format!("published[{index}]: {message}"))
+        }
+        other => other,
+    }
 }
 
 /// `PUT /api/pipelines/{id}` body: an authored pipeline's editable fields.
