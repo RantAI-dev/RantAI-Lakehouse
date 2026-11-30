@@ -109,7 +109,7 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     expect(urls.at(-1)).toContain("q=mar")
   })
 
-  it("inserts @Mart Wisman for @mar with Arrow Down then Enter, and sends the mention", async () => {
+  it("inserts @Mart Wisman for @mar with Arrow Down and Arrow Up then Enter, and sends the mention", async () => {
     stubCatalog({ assets: [MART, TABLES[1]], namespaces: [] })
     const onSend = mock()
     render(<ChatComposer {...base} onSend={onSend} />)
@@ -118,10 +118,13 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     const list = await listbox()
     const option = within(list).getByRole("option", { name: "Mention Mart Wisman" })
     const box = messageBox()
-    expect(option.getAttribute("aria-selected")).toBe("false")
-    fireEvent.keyDown(box, { key: "ArrowDown" })
+    // The first match is highlighted by default, so Enter alone would pick it.
     expect(option.getAttribute("aria-selected")).toBe("true")
     expect(box.getAttribute("aria-activedescendant")).toBe(option.id)
+    fireEvent.keyDown(box, { key: "ArrowDown" })
+    expect(option.getAttribute("aria-selected")).toBe("false")
+    fireEvent.keyDown(box, { key: "ArrowUp" })
+    expect(option.getAttribute("aria-selected")).toBe("true")
 
     fireEvent.keyDown(box, { key: "Enter" })
     expect(box.value).toBe("@Mart Wisman ")
@@ -143,28 +146,74 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey }])
   })
 
-  it("keeps @mar and holds Tab when the picker is open but nothing is highlighted", async () => {
+  it("Enter with the list open picks the first match", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("@mar")
+    const box = messageBox()
+    fireEvent.keyDown(box, { key: "Enter" })
+    expect(box.value).toBe("@Mart Wisman ")
+    expect(screen.queryByRole("listbox")).toBeNull()
+    expect(onSend).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey }])
+  })
+
+  it("Tab picks the first match", async () => {
     stubCatalog({ assets: [MART], namespaces: [] })
     const onSend = mock()
     render(<ChatComposer {...base} onSend={onSend} examples={["One example prompt"]} />)
     await typeMention("@mar")
     const box = messageBox()
-    // Tab with no highlight must not fall through to the example-fill branch below:
-    // the box keeps the query (never the example) and the list stays open.
-    const cancelled = fireEvent.keyDown(box, { key: "Tab" })
-    expect(cancelled).toBe(false)
-    expect(box.value).toBe("@mar")
-    expect(await listbox()).toBeTruthy()
+    fireEvent.keyDown(box, { key: "Tab" })
+    expect(box.value).toBe("@Mart Wisman ")
+    expect(screen.queryByRole("listbox")).toBeNull()
     expect(onSend).not.toHaveBeenCalled()
   })
 
-  it("sends the raw query with no mention on Enter when nothing is highlighted", async () => {
+  it("Esc then Enter sends the raw text", async () => {
     stubCatalog({ assets: [MART], namespaces: [] })
     const onSend = mock()
     render(<ChatComposer {...base} onSend={onSend} />)
     await typeMention("@mar")
-    fireEvent.keyDown(messageBox(), { key: "Enter" })
+    const box = messageBox()
+    fireEvent.keyDown(box, { key: "Escape" })
+    expect(screen.queryByRole("listbox")).toBeNull()
+    fireEvent.keyDown(box, { key: "Enter" })
     expect(onSend).toHaveBeenCalledWith("@mar", [])
+  })
+
+  it("a query with no match: Enter sends the raw text", async () => {
+    stubCatalog({ assets: [], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} examples={["One example prompt"]} />)
+    await typeMention("@zzz")
+    expect(await screen.findByText(/No tables matched/)).toBeTruthy()
+    const box = messageBox()
+    // Tab with no match stays put (never the example); Enter is not blocked.
+    fireEvent.keyDown(box, { key: "Tab" })
+    expect(box.value).toBe("@zzz")
+    fireEvent.keyDown(box, { key: "Enter" })
+    expect(onSend).toHaveBeenCalledWith("@zzz", [])
+  })
+
+  it("the highlight resets to the first match when the query changes", async () => {
+    stubCatalog({ assets: [MART, TABLES[1]], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("@mar")
+    const box = messageBox()
+    fireEvent.keyDown(box, { key: "ArrowDown" })
+    let list = await listbox()
+    expect(within(list).getByRole("option", { name: "Mention Table 1" }).getAttribute("aria-selected")).toBe("true")
+
+    await typeMention("@mart")
+    list = await listbox()
+    expect(within(list).getByRole("option", { name: "Mention Mart Wisman" }).getAttribute("aria-selected")).toBe("true")
+    expect(within(list).getByRole("option", { name: "Mention Table 1" }).getAttribute("aria-selected")).toBe("false")
+    fireEvent.keyDown(box, { key: "Enter" })
+    expect(box.value).toBe("@Mart Wisman ")
   })
 
   it("closes the list on Escape and keeps @mar as plain text with no mention", async () => {

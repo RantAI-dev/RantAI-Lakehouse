@@ -85,8 +85,9 @@ nothing recorded that it had.
     anything.
 15. Point the chat at a table with `@`: the text you type after `@` filters
     the catalog tables you may read in place, with no separate search field.
-    ArrowUp/ArrowDown move the highlight, Enter or Tab picks, and Esc closes
-    the list and keeps what you typed. A pick inserts an inline token like
+    ArrowUp/ArrowDown move the highlight, Enter or Tab picks the highlighted
+    match, the first one by default, and Esc closes the list and keeps what
+    you typed. A pick inserts an inline token like
     `@Mart Wisman`, not a chip; the sent message shows the token, and
     Backspace right after it removes the whole token and its mention. At most
     five mentions fit in one message. On a table's own page the chat already

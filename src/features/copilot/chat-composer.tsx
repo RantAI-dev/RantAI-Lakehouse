@@ -207,7 +207,7 @@ export function ChatComposer({
   const mentions = mentionsProp ?? ownMentions;
   const setMentions = onMentionsChange ?? setOwnMentions;
   const [mention, setMention] = React.useState<MentionQuery | null>(null);
-  const [active, setActive] = React.useState(-1);
+  const [active, setActive] = React.useState(0);
   // An Esc-dismissed `@` must not reopen the list on the very next keystroke.
   const dismissed = React.useRef<number | null>(null);
   const area = React.useRef<HTMLTextAreaElement>(null);
@@ -221,6 +221,10 @@ export function ChatComposer({
   const tables = (search.status === "success" ? search.data.assets : [])
     .filter((a) => (a.type === "table" || a.type === "iceberg-table") && (a.layer === "silver" || a.layer === "gold"));
   const activeIndex = tables.length ? Math.min(active, tables.length - 1) : -1;
+  // The first match is highlighted by default (AI-166), so Enter or Tab picks
+  // it. Every query change resets the highlight to the first match; an empty
+  // list still leaves `activeIndex` at -1, so Enter sends the raw text.
+  React.useEffect(() => { setActive(0); }, [term]);
   const atLimit = mentions.length >= MAX_TABLE_MENTIONS;
   const putCaret = (pos: number) => {
     requestAnimationFrame(() => {
@@ -361,9 +365,9 @@ export function ChatComposer({
       if (e.key === "Enter" || e.key === "Tab") {
         const chosen = activeIndex >= 0 ? tables[activeIndex] : undefined;
         if (chosen) { e.preventDefault(); pick(chosen); return; }
-        // Tab with nothing highlighted stays put: without this the Tab below
-        // would refill the box with the example prompt, losing the query.
-        // Enter with nothing highlighted falls through and sends the raw query.
+        // With no match nothing is highlighted: Tab stays put (without this
+        // the Tab below would refill the box with the example prompt, losing
+        // the query) and Enter falls through and sends the raw query.
         if (e.key === "Tab") { e.preventDefault(); return; }
       }
     }
