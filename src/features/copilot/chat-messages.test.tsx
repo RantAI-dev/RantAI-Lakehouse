@@ -41,7 +41,7 @@ const conversation: Msg[] = [
 ]
 
 describe("ChatMessages (RantAI-Agents layout)", () => {
-  it("shows each picked @mention token as a pill in the user's bubble (AI-167)", () => {
+  it("shows each picked @mention token as a pill in the user's bubble (AI-26)", () => {
     const { container } = renderMessages({
       messages: [{
         id: "u1",
@@ -53,11 +53,13 @@ describe("ChatMessages (RantAI-Agents layout)", () => {
       busy: false,
     })
     expect(container.querySelector("[data-mention-pill]")?.textContent).toBe("@Mart Wisman")
+    expect(container.querySelector("[data-mention-pill]")?.className).toContain("text-primary")
+    expect(container.querySelector("[data-mention-pill]")?.className).toContain("dark:text-brand-1")
     expect(within(container).getByText("what columns are there?")).toBeDefined()
     expect(container.textContent).not.toContain("Remove mention")
   })
 
-  it("leaves an @word that was never picked as plain text (AI-167)", () => {
+  it("leaves an @word that was never picked as plain text (AI-26)", () => {
     const { container } = renderMessages({
       messages: [{
         id: "u1",
@@ -73,7 +75,7 @@ describe("ChatMessages (RantAI-Agents layout)", () => {
     expect(container.textContent).toContain("Ping @someone about ")
   })
 
-  it("shows a pre-pick message with no mentions verbatim (AI-167)", () => {
+  it("shows a pre-pick message with no mentions verbatim (AI-26)", () => {
     const { container } = renderMessages({
       messages: [{ id: "u1", role: "user", content: "@Mart Wisman what columns are there?", at: "2026-11-30T07:00:00Z" }],
       busy: false,

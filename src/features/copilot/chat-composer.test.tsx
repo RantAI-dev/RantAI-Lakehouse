@@ -94,7 +94,7 @@ async function typeMention(text: string) {
   return listbox()
 }
 
-describe("ChatComposer inline table mentions (AI-165)", () => {
+describe("ChatComposer inline table mentions (AI-26)", () => {
   it("filters the catalog to the text typed after @, with no separate search field", async () => {
     const urls = stubCatalog({ assets: [MART], namespaces: [] })
     render(<ChatComposer {...base} />)
@@ -349,7 +349,7 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
   })
 })
 
-describe("ChatComposer mention pill overlay (AI-167)", () => {
+describe("ChatComposer mention pill overlay (AI-26)", () => {
   const pill = (container: HTMLElement) => container.querySelector("[data-mention-pill]")
 
   it("renders a pill over the picked token", async () => {
@@ -360,6 +360,11 @@ describe("ChatComposer mention pill overlay (AI-167)", () => {
 
     expect(messageBox().value).toBe("@Mart Wisman ")
     expect(pill(container)?.textContent).toBe("@Mart Wisman")
+    const classes = pill(container)?.className ?? ""
+    expect(classes).toContain("bg-primary/30")
+    expect(classes).toContain("ring-1")
+    expect(classes).toContain("ring-inset")
+    expect(classes).toContain("ring-primary/40")
   })
 
   it("renders no pill for text with no mention", () => {

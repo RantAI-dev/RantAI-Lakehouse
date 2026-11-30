@@ -196,7 +196,7 @@ describe("the floating AI Copilot dock (owner QA 2026-11-15)", () => {
     expect(box() !== null).toBe(true)
   })
 
-  it("grows the open stack from its own centre when a wide table is present (AI-165)", async () => {
+  it("grows the open stack from its own centre when a wide table is present (AI-26)", async () => {
     mount(true)
     const stack = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-slot="dock-stack"]')
@@ -210,7 +210,7 @@ describe("the floating AI Copilot dock (owner QA 2026-11-15)", () => {
   // The two composer mounts must hand the picked mention to the same
   // `send`, just as they hand the draft text to it: a collapse/re-open must
   // not drop a picked mention.
-  it("sends a picked mention after a collapse and re-open, not an empty list (AI-165)", async () => {
+  it("sends a picked mention after a collapse and re-open, not an empty list (AI-26)", async () => {
     sendSpy = mock(() => {})
     mount(false, true)
     fireEvent.focus(await waitFor(() => { const el = pill(); if (!el) throw new Error("no pill"); return el }))
@@ -238,7 +238,7 @@ describe("the floating AI Copilot dock (owner QA 2026-11-15)", () => {
     })
   })
 
-  // Reviewer finding F1 (AI-165 follow-up): the collapsed pill used to write the
+  // Reviewer finding F1 (AI-26 follow-up): the collapsed pill used to write the
   // draft without pruning mentions, so a token deleted in the pill still sent.
   it("sends no mention when the token is deleted in the pill before re-opening (F1)", async () => {
     sendSpy = mock(() => {})
@@ -269,7 +269,7 @@ describe("the floating AI Copilot dock (owner QA 2026-11-15)", () => {
   })
 })
 
-describe("the dock stays centred over the content area (AI-165)", () => {
+describe("the dock stays centred over the content area (AI-26)", () => {
   it("centres the row over --content-left, growing symmetrically with no right-only offset", () => {
     const { container } = render(<CopilotDock />)
     const row = container.querySelector('[data-slot="dock-row"]') as HTMLElement

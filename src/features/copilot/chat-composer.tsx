@@ -28,7 +28,7 @@ type MentionQuery = { anchor: number; query: string };
 const mentionToken = (name: string) => `@${name}`;
 
 /**
- * The one place that sets the composer's text metrics (`AI-167`). The
+ * The one place that sets the composer's text metrics (`AI-26`). The
  * native textarea and the highlight overlay behind it both take these
  * classes, so the overlay's pill cannot drift from the textarea's glyphs.
  * `line-height: normal` matches what the textarea already computes; it only
@@ -37,17 +37,20 @@ const mentionToken = (name: string) => `@${name}`;
 export const COMPOSER_TEXT_CLASSES = "px-2 py-1.5 text-base md:text-sm [line-height:normal]";
 
 /**
- * The pill background on a picked token (`AI-167`). No horizontal padding or
+ * The pill background on a picked token (`AI-26`). No horizontal padding or
  * margin: the span must not shift a glyph from where the textarea draws it.
  * The text colour stays the ordinary foreground; the tint carries the chip.
+ * The 30% tint and the inset ring carry the chip edge in both modes; a
+ * border or padding would shift glyphs, and the textarea text stays opaque
+ * (IME composition), so the tint and ring do the work.
  */
-export const MENTION_PILL_CLASSES = "rounded bg-primary/15";
+export const MENTION_PILL_CLASSES = "rounded bg-primary/30 ring-1 ring-inset ring-primary/40";
 
 /** One run of `text`: a picked token (`mention`) or plain words (`!mention`). */
 export type MentionSegment = { text: string; mention: boolean };
 
 /**
- * Splits `text` into picked-token and plain segments (`AI-167`). Only the
+ * Splits `text` into picked-token and plain segments (`AI-26`). Only the
  * display names the person actually picked pill; an `@word` that was never
  * picked, or a token typed by hand, stays plain. Longest token first, so a
  * shorter name never shadows a longer one.
@@ -77,8 +80,8 @@ export function splitMentionTokens(text: string, names: string[]): MentionSegmen
 }
 
 /** A picked `@` token as a pill: in the composer overlay and the sent bubble. */
-export function MentionPill({ children }: { children: React.ReactNode }) {
-  return <span data-mention-pill className={MENTION_PILL_CLASSES}>{children}</span>;
+export function MentionPill({ children, className }: { children: React.ReactNode; className?: string }) {
+  return <span data-mention-pill className={cn(MENTION_PILL_CLASSES, className)}>{children}</span>;
 }
 
 /** The "Tools" menu — pick the (menu-facing) CAPABILITIES the agent may use. */
@@ -267,7 +270,7 @@ export function ChatComposer({
   const area = React.useRef<HTMLTextAreaElement>(null);
   const overlayRef = React.useRef<HTMLDivElement>(null);
   const viewRef = React.useRef({ top: 0, left: 0 });
-  // The overlay mirrors the textarea's scroll (`AI-167`): the pill must stay
+  // The overlay mirrors the textarea's scroll (`AI-26`): the pill must stay
   // on its token when a long draft scrolls. Synced on scroll, on text change
   // and on resize, so the two never drift.
   const applyOverlayScroll = () => {
@@ -295,7 +298,7 @@ export function ChatComposer({
   const tables = (search.status === "success" ? search.data.assets : [])
     .filter((a) => (a.type === "table" || a.type === "iceberg-table") && (a.layer === "silver" || a.layer === "gold"));
   const activeIndex = tables.length ? Math.min(active, tables.length - 1) : -1;
-  // The first match is highlighted by default (AI-166), so Enter or Tab picks
+  // The first match is highlighted by default (AI-26), so Enter or Tab picks
   // it. Every query change resets the highlight to the first match; an empty
   // list still leaves `activeIndex` at -1, so Enter sends the raw text.
   React.useEffect(() => { setActive(0); }, [term]);
@@ -355,7 +358,7 @@ export function ChatComposer({
     const t = input.trim();
     if (!t || busy) return;
     // The display name goes along so the sent bubble can pill the token
-    // (`AI-167`); `send` keeps it out of the request body.
+    // (`AI-26`); `send` keeps it out of the request body.
     onSend(t, mentions.map((m) => ({ kind: "table" as const, key: m.key, name: m.name })));
     setInput("");
     setMentions([]);
@@ -430,7 +433,7 @@ export function ChatComposer({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (mention) {
       if (e.key === "Escape") {
-        // Stop here: a bare Escape would fold the dock as well (AI-165).
+        // Stop here: a bare Escape would fold the dock as well (AI-26).
         e.preventDefault();
         e.stopPropagation();
         closePicker();
@@ -513,7 +516,7 @@ export function ChatComposer({
           positioned and needs a positioned ancestor. */}
       <div className="relative">
         {mentions.length ? (
-          // AI-167: the highlight overlay behind the textarea. It mirrors the
+          // AI-26: the highlight overlay behind the textarea. It mirrors the
           // text with each picked token pill-less except for the pill
           // background, so the textarea's own glyphs stay on top and the pill
           // sits exactly under its token. `aria-hidden`: it duplicates the
@@ -547,7 +550,7 @@ export function ChatComposer({
           aria-activedescendant={activeIndex >= 0 ? `mention-option-${activeIndex}` : undefined}
           rows={rows}
           autoFocus={autoFocus}
-          // AI-167: a textarea cannot turn spellcheck off for a range, so it
+          // AI-26: a textarea cannot turn spellcheck off for a range, so it
           // goes off for the whole box while a picked token is in it — the
           // token text is a table name, not misspelled words. It returns when
           // the last mention goes.

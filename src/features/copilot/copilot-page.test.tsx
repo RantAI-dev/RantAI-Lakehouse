@@ -117,7 +117,7 @@ describe("the /copilot title bar (AI-24)", () => {
   })
 })
 
-describe("the /copilot scroll layout (AI-165)", () => {
+describe("the /copilot scroll layout (AI-26)", () => {
   it("scrolls in the main area, not in the centred column, and keeps the composer out of the scroller", async () => {
     renderPage()
     await waitFor(() => expect(copilot?.sessionId).toBe("old"))
