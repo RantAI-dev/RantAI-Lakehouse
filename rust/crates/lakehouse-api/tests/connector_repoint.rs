@@ -208,14 +208,21 @@ async fn seed_rest(pool: &PgPool, id: &str, base_url: &str, basic: bool) {
 /// A connector from before `0033`: no adapter, no dial, and a `host` it
 /// dials from.
 async fn seed_legacy(pool: &PgPool, id: &str) {
+    seed_legacy_at(pool, id, "lakehouse@legacy-db:5432/lakehouse").await;
+}
+
+/// [`seed_legacy`] with the `host` the row was created for. The row holds a
+/// credential (`secret_ref`), so its first ingest-spec save is pinned to
+/// this host (`SEC-86`).
+async fn seed_legacy_at(pool: &PgPool, id: &str, host: &str) {
     sqlx::query(
         "INSERT INTO connector (id, tenant_id, name, type, direction, host, secret_ref, \
          environment, tenant) VALUES ($1, $2, 'repoint legacy', 'PostgreSQL', 'source', \
-         'lakehouse@legacy-db:5432/lakehouse', 'env:CONNECTOR_PG_PASSWORD', 'production', \
-         'meridian')",
+         $3, 'env:CONNECTOR_PG_PASSWORD', 'production', 'meridian')",
     )
     .bind(id)
     .bind(MERIDIAN_GROUP.parse::<uuid::Uuid>().unwrap())
+    .bind(host)
     .execute(pool)
     .await
     .expect("seed a legacy connector");
@@ -458,7 +465,10 @@ async fn a_save_that_keeps_the_target_needs_no_credentials() {
 async fn the_first_dial_of_a_connector_is_saved_and_the_next_host_is_refused() {
     let fx = fixture(true).await;
     let listener = Listener::start().await;
-    seed_legacy(&fx.app.pool, "conn-sec14-first").await;
+    // SEC-86: the row holds a credential, so its first dial must name the
+    // `host` it was created with. Before, the seeded host was a different
+    // string and the first save was free.
+    seed_legacy_at(&fx.app.pool, "conn-sec14-first", "127.0.0.1").await;
 
     let (status, body) = put_spec(
         &fx,
@@ -836,4 +846,387 @@ fn parse_postgres_url(url: &str) -> (String, String, String, u16) {
         host.to_owned(),
         port.parse().expect("numeric port"),
     )
+}
+
+// ── The first save is pinned to the connector's own host (`SEC-86`) ──────
+
+/// A connector as `POST /api/connectors` leaves it before its first ingest
+/// spec: no adapter, an empty dial, the `host` it was created with. A blank
+/// `secret_ref` is a connector that holds no credential; `POST` itself always
+/// derives one, so only a row written by hand can be blank.
+async fn seed_unconfigured(pool: &PgPool, id: &str, kind: &str, host: &str, secret_ref: &str) {
+    sqlx::query(
+        "INSERT INTO connector (id, tenant_id, name, type, direction, host, secret_ref, \
+         environment, tenant) VALUES ($1, $2, $3, $4, 'source', $5, $6, 'production', \
+         'meridian')",
+    )
+    .bind(id)
+    .bind(MERIDIAN_GROUP.parse::<uuid::Uuid>().unwrap())
+    .bind(format!("first save {id}"))
+    .bind(kind)
+    .bind(host)
+    .bind(secret_ref)
+    .execute(pool)
+    .await
+    .expect("seed an unconfigured connector");
+}
+
+/// A credentialed connector whose `host` is `a.example.test`, first-saved at
+/// the listener's `127.0.0.2` (another host): 409, and nothing is dialled or
+/// written. The attack of `SEC-86`: any `connector:manage` holder could point
+/// a credentialed, not-yet-configured connector at an endpoint of their own.
+#[tokio::test]
+async fn a_first_save_to_another_host_than_the_connectors_is_refused_and_never_dialled() {
+    let fx = fixture(true).await;
+    let attacker = Listener::start().await;
+    seed_unconfigured(
+        &fx.app.pool,
+        "conn-sec86-first-b",
+        "PostgreSQL",
+        "a.example.test",
+        "env:CONNECTOR_PG_PASSWORD",
+    )
+    .await;
+    let refs_before = refs_of(&fx.app.pool, "conn-sec86-first-b").await;
+
+    let (status, body) = put_spec(
+        &fx,
+        "conn-sec86-first-b",
+        sql_spec("127.0.0.2", attacker.port, "d", "u"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], REPOINT_REFUSAL);
+    assert_eq!(dial_of(&fx.app.pool, "conn-sec86-first-b").await, json!({}));
+    assert_eq!(
+        refs_of(&fx.app.pool, "conn-sec86-first-b").await,
+        refs_before
+    );
+    assert_eq!(attacker.connections().await, 0);
+}
+
+/// The same first save with the credential the new dial reads is the SEC-14
+/// re-point: probed with that credential, then written with it. The new host
+/// is the test Postgres server itself, so the probe really connects.
+#[tokio::test]
+async fn a_first_save_to_another_host_with_covering_credentials_is_saved() {
+    let url = lakehouse_test_support::database_url();
+    let (user, password, host, port) = parse_postgres_url(&url);
+    let proxy = common::tls_proxy::TlsProxy::start(&host, port).await;
+    let fx = fixture(true).await;
+    let (database,): (String,) = sqlx::query_as("SELECT current_database()")
+        .fetch_one(&fx.app.pool)
+        .await
+        .unwrap();
+    seed_unconfigured(
+        &fx.app.pool,
+        "conn-sec86-first-cred",
+        "PostgreSQL",
+        "a.example.test",
+        "env:CONNECTOR_PG_PASSWORD",
+    )
+    .await;
+
+    let mut spec = sql_spec(&host, proxy.port(), &database, &user);
+    spec["credential"] = json!({ "primary": { "kind": "password", "value": password } });
+    let (status, body) = put_spec(&fx, "conn-sec86-first-cred", spec).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        dial_of(&fx.app.pool, "conn-sec86-first-cred").await["host"],
+        host.as_str()
+    );
+    let managed = derive_secret_ref(
+        "conn-sec86-first-cred",
+        CredentialSource::Managed,
+        CredentialKind::Password,
+    );
+    assert_eq!(
+        refs_of(&fx.app.pool, "conn-sec86-first-cred").await.0,
+        managed
+    );
+}
+
+/// A first save to the connector's own host needs no credential, and the
+/// comparison is on the host name the way every other one in this module is:
+/// case and surrounding spaces do not count.
+#[tokio::test]
+async fn a_first_save_to_the_connectors_own_host_is_saved_without_credentials() {
+    let fx = fixture(true).await;
+    let listener = Listener::start().await;
+    seed_unconfigured(
+        &fx.app.pool,
+        "conn-sec86-first-a",
+        "PostgreSQL",
+        " 127.0.0.1 ",
+        "env:CONNECTOR_PG_PASSWORD",
+    )
+    .await;
+
+    let (status, body) = put_spec(
+        &fx,
+        "conn-sec86-first-a",
+        sql_spec("127.0.0.1", listener.port, "d", "u"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        dial_of(&fx.app.pool, "conn-sec86-first-a").await["host"],
+        "127.0.0.1"
+    );
+}
+
+/// A connector that holds no credential has nothing to send anywhere, so its
+/// first save is free, as it was before `SEC-86`.
+#[tokio::test]
+async fn a_connector_with_no_credential_first_saves_to_any_host() {
+    let fx = fixture(true).await;
+    let listener = Listener::start().await;
+    seed_unconfigured(
+        &fx.app.pool,
+        "conn-sec86-first-none",
+        "PostgreSQL",
+        "a.example.test",
+        "",
+    )
+    .await;
+
+    let (status, body) = put_spec(
+        &fx,
+        "conn-sec86-first-none",
+        sql_spec("127.0.0.2", listener.port, "d", "u"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        dial_of(&fx.app.pool, "conn-sec86-first-none").await["host"],
+        "127.0.0.2"
+    );
+}
+
+/// `rest` is pinned by origin: the stored `host` is the whole `baseUrl` the
+/// console sent, so a path or a default port is not a change, and another
+/// host, scheme or port is.
+#[tokio::test]
+async fn a_first_rest_save_must_keep_the_origin_of_the_connectors_host() {
+    let fx = fixture(true).await;
+    seed_unconfigured(
+        &fx.app.pool,
+        "conn-sec86-rest",
+        "REST API",
+        "https://127.0.0.1/v1",
+        "env:CONNECTOR_REST_REPOINT_ACCESS_KEY",
+    )
+    .await;
+
+    for (what, base_url) in [
+        ("host", "https://127.0.0.2/v1"),
+        ("scheme", "http://127.0.0.1/v1"),
+        ("port", "https://127.0.0.1:8443/v1"),
+    ] {
+        let (status, body) = put_spec(&fx, "conn-sec86-rest", rest_spec(base_url, "bearer")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{what}: {body}");
+        assert_eq!(body["error"], REPOINT_REFUSAL, "{what}");
+        assert_eq!(
+            dial_of(&fx.app.pool, "conn-sec86-rest").await,
+            json!({}),
+            "{what}"
+        );
+    }
+
+    // Another path and the scheme's default port written out: the same origin.
+    let (status, body) = put_spec(
+        &fx,
+        "conn-sec86-rest",
+        rest_spec("https://127.0.0.1:443/other/path", "bearer"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A credentialed connector with an empty `host` has nothing a first dial
+/// could match, so the first save is a re-point (fails closed).
+#[tokio::test]
+async fn a_first_save_of_a_credentialed_connector_with_no_host_is_refused() {
+    let fx = fixture(true).await;
+    let listener = Listener::start().await;
+    seed_unconfigured(
+        &fx.app.pool,
+        "conn-sec86-nohost",
+        "PostgreSQL",
+        "",
+        "env:CONNECTOR_PG_PASSWORD",
+    )
+    .await;
+
+    let (status, body) = put_spec(
+        &fx,
+        "conn-sec86-nohost",
+        sql_spec("127.0.0.1", listener.port, "d", "u"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(listener.connections().await, 0);
+}
+
+/// The assistant's `set_ingest_spec` for a `rest` connector carries no
+/// credential, so a first save to another host's `baseUrl` ends in the fixed
+/// 409, which is what the tool's own description promises. Before `SEC-86` the
+/// tool pinned the host for `sql` and `cdc` only; a `rest` base URL was saved.
+#[tokio::test]
+async fn the_assistants_first_rest_save_to_another_host_is_refused() {
+    let fx = fixture(true).await;
+    seed_unconfigured(
+        &fx.app.pool,
+        "conn-sec86-tool",
+        "REST API",
+        "https://127.0.0.1/v1",
+        "env:CONNECTOR_REST_REPOINT_ACCESS_KEY",
+    )
+    .await;
+
+    let tool = |base_url: &str| {
+        let spec = rest_spec(base_url, "bearer");
+        json!({
+            "tool": "set_ingest_spec",
+            "mode": "build",
+            "args": {
+                "id": "conn-sec86-tool",
+                "adapter": "rest",
+                "ingestMode": "batch",
+                "dial": spec["dial"],
+                "sourceObjects": [],
+                "confirmed": true,
+            },
+        })
+    };
+    let (status, body) = send(
+        &fx,
+        "POST",
+        "/api/ai/tool",
+        Some(tool("https://127.0.0.2/v1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["error"], REPOINT_REFUSAL, "{body}");
+    assert_eq!(dial_of(&fx.app.pool, "conn-sec86-tool").await, json!({}));
+
+    // The connector's own origin still saves, so the refusal above is the
+    // pin and not a broken tool.
+    let (status, body) = send(
+        &fx,
+        "POST",
+        "/api/ai/tool",
+        Some(tool("https://127.0.0.1/v2")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["result"].get("error").is_none(), "{body}");
+    assert_eq!(
+        dial_of(&fx.app.pool, "conn-sec86-tool").await["baseUrl"],
+        "https://127.0.0.1/v2"
+    );
+}
+
+// ── The console's create-then-configure flow (`SEC-86`, decision 1) ──────
+//
+// The pin must not break the console: `connector-create-page.tsx` creates the
+// connector with `host: hostFromDial(adapter, dial)` and a managed credential,
+// then saves the SAME dial through `PUT .../ingest-spec` with no credential.
+// One test per pinned adapter, each building `host` the way `hostFromDial`
+// does (`connector-form-parts.tsx`).
+
+/// Creates a connector through `POST /api/connectors` the way the console
+/// does, then first-saves the same `dial` through `PUT .../ingest-spec`.
+/// Returns the status and body of that save.
+async fn console_create_then_first_save(
+    fx: &Fixture,
+    kind: &str,
+    credential_kind: &str,
+    spec: &Value,
+    host: &str,
+) -> (StatusCode, Value) {
+    let (status, created) = send(
+        fx,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "name": format!("console flow {}", spec["adapter"].as_str().unwrap()),
+            "type": kind,
+            "direction": "source",
+            "host": host,
+            "credential": {
+                "source": "managed",
+                "primary": credential_kind,
+                "values": { "primary": "a-secret" },
+            },
+            "environment": "production",
+            "tenant": "g6",
+            "tenantId": MERIDIAN_GROUP,
+            "residency": "",
+            "capabilities": [],
+            "connection": { "adapter": spec["adapter"], "dial": spec["dial"] },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    put_spec(fx, &id, spec.clone()).await
+}
+
+#[tokio::test]
+async fn the_console_flow_for_a_sql_connector_first_saves_the_created_host() {
+    let fx = fixture(true).await;
+    let spec = sql_spec("127.0.0.1", 5432, "d", "u");
+    let host = spec["dial"]["host"].as_str().unwrap().to_owned();
+    let (status, body) =
+        console_create_then_first_save(&fx, "PostgreSQL", "password", &spec, &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_console_flow_for_a_postgres_cdc_connector_first_saves_the_created_host() {
+    let fx = fixture(true).await;
+    let spec = json!({
+        "adapter": "cdc",
+        "ingestMode": "cdc",
+        "dial": {
+            "driver": "postgres", "host": "127.0.0.1", "port": 5432, "database": "d",
+            "user": "u", "slotName": "s", "publicationName": "p",
+        },
+        "sourceObjects": [],
+    });
+    let host = spec["dial"]["host"].as_str().unwrap().to_owned();
+    let (status, body) =
+        console_create_then_first_save(&fx, "PostgreSQL", "password", &spec, &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_console_flow_for_an_sftp_connector_first_saves_the_created_host() {
+    let fx = fixture(true).await;
+    let spec = json!({
+        "adapter": "sftp",
+        "ingestMode": "batch",
+        "dial": {
+            "host": "127.0.0.1", "port": 22, "user": "u",
+            "hostKeyFingerprint": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+            "path": "/in", "fileFormat": "csv", "auth": { "type": "password" },
+        },
+        "sourceObjects": [],
+    });
+    let host = spec["dial"]["host"].as_str().unwrap().to_owned();
+    let (status, body) =
+        console_create_then_first_save(&fx, "SFTP", "password", &spec, &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_console_flow_for_a_rest_connector_first_saves_the_created_base_url() {
+    let fx = fixture(true).await;
+    let spec = rest_spec("https://127.0.0.1:8443/v1", "bearer");
+    // The console stores the whole `baseUrl` as the host (`hostFromDial`).
+    let host = spec["dial"]["baseUrl"].as_str().unwrap().to_owned();
+    let (status, body) =
+        console_create_then_first_save(&fx, "REST API", "token", &spec, &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

@@ -95,6 +95,9 @@ async fn approve_executes_the_tool_and_flips_run_status() {
     let approver_id =
         create_principal_with_permissions(&pool, "dashboard:write, dashboard:read, agent:approve")
             .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share. The requester (`fajar`) belongs to the catalog tenant.
+    common::in_the_catalog_tenant(&pool, approver_id).await;
     let cookie = session_cookie_for_user(&pool, approver_id).await;
     let resp = post(
         &router,
@@ -201,6 +204,9 @@ async fn double_decide_does_not_execute_twice() {
     let approver_id =
         create_principal_with_permissions(&pool, "dashboard:write, dashboard:read, agent:approve")
             .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share. The requester (`fajar`) belongs to the catalog tenant.
+    common::in_the_catalog_tenant(&pool, approver_id).await;
 
     let first = post(
         &router,
@@ -903,6 +909,9 @@ async fn approve_delete_board_executes_the_dispatch_and_audits_it() {
     let approver_id =
         create_principal_with_permissions(&pool, "dashboard:write, dashboard:read, agent:approve")
             .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share. The requester (`fajar`) belongs to the catalog tenant.
+    common::in_the_catalog_tenant(&pool, approver_id).await;
     let cookie = session_cookie_for_user(&pool, approver_id).await;
     let resp = post(
         &router,
@@ -1144,6 +1153,9 @@ async fn agent_decide_route_allows_a_different_approver() {
     let approver_id =
         create_principal_with_permissions(&pool, "dashboard:write, dashboard:read, agent:approve")
             .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share. The requester (`fajar`) belongs to the catalog tenant.
+    common::in_the_catalog_tenant(&pool, approver_id).await;
     assert_ne!(
         Some(approver_id),
         requester_of(&approval_id, &pool).await,
@@ -1255,6 +1267,9 @@ async fn a_second_decision_leaves_one_refused_audit_row() {
     let approver_id =
         create_principal_with_permissions(&pool, "dashboard:write, dashboard:read, agent:approve")
             .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share. The requester (`fajar`) belongs to the catalog tenant.
+    common::in_the_catalog_tenant(&pool, approver_id).await;
     let cookie = session_cookie_for_user(&pool, approver_id).await;
 
     let first = post(

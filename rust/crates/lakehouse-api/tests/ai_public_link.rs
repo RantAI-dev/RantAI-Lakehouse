@@ -192,6 +192,9 @@ fn rule(user: Uuid, level: &str) -> NewRule {
 /// dashboards through their own rules.
 async fn manager(app: &TestApp, boards: &[&str]) -> (Uuid, String) {
     let user = create_assistant_principal(&app.pool, "").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, user).await;
     for board in boards {
         replace_item(
             &app.pool,
@@ -212,6 +215,9 @@ async fn manager(app: &TestApp, boards: &[&str]) -> (Uuid, String) {
 /// on the named boards, so the widening comparison has rules to read.
 async fn writer(app: &TestApp, boards: &[&str]) -> (Uuid, String) {
     let user = create_assistant_principal(&app.pool, "dashboard:write").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, user).await;
     for board in boards {
         replace_item(
             &app.pool,
@@ -233,6 +239,9 @@ async fn writer(app: &TestApp, boards: &[&str]) -> (Uuid, String) {
 /// replaces an item's whole rule list.
 async fn approver(app: &TestApp, boards: &[&str], also: &[Uuid]) -> String {
     let user = create_principal_with_permissions(&app.pool, "agent:approve").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, user).await;
     for board in boards {
         let mut rules: Vec<NewRule> = also.iter().map(|u| rule(*u, "manage")).collect();
         rules.push(rule(user, "manage"));
@@ -682,6 +691,9 @@ async fn an_approved_link_replayed_as_a_non_manager_says_the_sentence_and_makes_
     // dashboard and does not manage it.
     let outsider =
         create_principal_with_permissions(&app.pool, "agent:approve,dashboard:read").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, outsider).await;
     let outsider_cookie = session_cookie_for_user(&app.pool, outsider).await;
     let (status, decided) = decide(&app, &outsider_cookie, &approval_id).await;
     assert_eq!(status, StatusCode::OK, "{decided}");

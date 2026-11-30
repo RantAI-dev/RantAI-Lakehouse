@@ -977,7 +977,8 @@ mod tests {
             name: name.to_owned(),
             kind: "PostgreSQL".to_owned(),
             direction: "source".to_owned(),
-            host: "db.example".to_owned(),
+            // SEC-86: the host the first ingest spec below names.
+            host: "db.internal".to_owned(),
             credential: CredentialSpec {
                 source: CredentialSource::Env,
                 primary: CredentialKind::Password,

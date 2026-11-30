@@ -9,6 +9,12 @@ Changing where a connector points never sends its stored password to the
 new place. To point a connector somewhere else, the person changing it
 gives the credentials again in the same step.
 
+The first save of a connector's ingest spec follows the same rule (`SEC-86`).
+For a credentialed connector on `sql`, `cdc` (PostgreSQL or MySQL), `sftp`
+or `rest`, the first save must name the host the connector was created with
+(for `rest`, the origin of its base URL), or bring its credentials. A first
+save that names another host gets the same 409 as a re-point.
+
 ## Decisions
 
 The product owner asked on 2026-10-08 for the Phase 0 security items to be
@@ -35,6 +41,24 @@ any of them can still be changed before the part that implements it merges.
   repaired by this: its password has to be changed at the source.
 - With `require` and no CA configured, the connection is encrypted but
   the server's identity is not checked.
+- The first-save check of `SEC-86` does not cover every adapter. These keep
+  today's free first save:
+  - `kafka` brokers, `cdc` MongoDB seeds and the `mongodb` adapter: a dial can
+    name several entries, and the console stores only the first in `host`.
+  - A `rest` connector's OAuth `tokenUrl` and `revocationUrl` hosts: they are
+    free text and may live on another origin by design.
+  - `files` with protocol `s3`, `sheets` and `saas`: their stored `host` is a
+    bucket, a spreadsheet id or an account, not an endpoint.
+- The first-save check of `sql`, `cdc` and `sftp` compares the host only. The
+  console stores no port in `host`, so a first save to the same host on
+  another port is accepted without credentials. The credential then goes to
+  that machine on the other port, not to a host the caller chooses. This is a
+  Medium (`ingest_spec.rs:1107-1109`), accepted by the planner under `SEC-86`.
+- A connector created before migration `0033` has no adapter, and its `host`
+  is stored as `user@host:port/db`. Its first ingest-spec save needs its
+  credentials.
+- Suggested follow-up: an explicit stored target list at create, so that every
+  adapter can be pinned.
 
 ## Acceptance checklist (product owner, on a running console)
 

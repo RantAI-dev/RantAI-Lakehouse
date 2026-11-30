@@ -92,6 +92,9 @@ async fn fixture() -> F {
     // requester could also use other tools. The approver is a different person.
     let approver =
         create_principal_with_permissions(&app.pool, "dashboard:read, agent:approve").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, approver).await;
     let approver_cookie = session_cookie_for_user(&app.pool, approver).await;
     F {
         app,
@@ -150,6 +153,11 @@ async fn all(pool: &PgPool) -> Vec<subs::Subscription> {
 }
 
 async fn approve(f: &F, approval: &str, cookie: &str) -> Value {
+    // SEC-86: a copilot approval replays in the organisations the approver and
+    // the requester share, so the requester joins the catalog tenant at decision
+    // time, not before: a requester in a tenant would change the recipient rules
+    // the asks above are about.
+    crate::common::in_the_catalog_tenant(&f.app.pool, f.me).await;
     post(
         f,
         &format!("/api/agents/approvals/{approval}/decide"),
@@ -205,6 +213,9 @@ async fn naming_another_recipient_waits_for_approval_and_the_report_stays_the_re
         .execute(&f.app.pool)
         .await
         .unwrap();
+    // SEC-86: the replay runs in the catalog tenant, where the requester is at
+    // decision time, so the named colleague belongs to it too.
+    crate::common::in_the_catalog_tenant(&f.app.pool, colleague).await;
     let mut args = monday_pdf();
     args["recipients"] = json!([{ "userId": colleague.to_string() }]);
     // Even with Confirm: another recipient is an approval, not a confirmation.
@@ -267,6 +278,9 @@ async fn a_requester_who_holds_the_approve_permission_cannot_approve_their_own_r
         .execute(&f.app.pool)
         .await
         .unwrap();
+    // SEC-86: the replay runs in the catalog tenant, where the requester is at
+    // decision time, so the named colleague belongs to it too.
+    crate::common::in_the_catalog_tenant(&f.app.pool, colleague).await;
     let mut args = monday_pdf();
     args["recipients"] = json!([{ "userId": colleague.to_string() }]);
     args["confirmed"] = json!(true);
@@ -293,6 +307,8 @@ async fn a_requester_who_holds_the_approve_permission_cannot_approve_their_own_r
         .unwrap();
     assert_eq!(status, "pending");
 
+    // The approval was asked by `requester`, not by `f.me`.
+    crate::common::in_the_catalog_tenant(&f.app.pool, requester).await;
     let other = approve(&f, &approval, &f.approver_cookie).await;
     assert_eq!(other["executed"], json!(true), "{other}");
     assert_eq!(all(&f.app.pool).await.len(), 1);
@@ -482,6 +498,9 @@ async fn an_administrator_approver_deletes_the_requesters_subscription() {
         "dashboard:read, agent:approve, settings:write",
     )
     .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&f.app.pool, admin).await;
     let admin_cookie = session_cookie_for_user(&f.app.pool, admin).await;
     let decided = approve(&f, &approval, &admin_cookie).await;
     assert_eq!(decided["result"]["deleted"], json!(true), "{decided}");
@@ -971,6 +990,9 @@ async fn an_approver_who_cannot_see_main_cannot_release_a_report_on_main() {
     let cookie = session_cookie_for_user(&app.pool, me).await;
     let approver =
         create_principal_with_permissions(&app.pool, "dashboard:read, agent:approve").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, approver).await;
     let approver_cookie = session_cookie_for_user(&app.pool, approver).await;
     let f = F {
         app,
@@ -988,6 +1010,9 @@ async fn an_approver_who_cannot_see_main_cannot_release_a_report_on_main() {
         .execute(&f.app.pool)
         .await
         .unwrap();
+    // SEC-86: the replay runs in the catalog tenant, where the requester is at
+    // decision time, so the named colleague belongs to it too.
+    crate::common::in_the_catalog_tenant(&f.app.pool, colleague).await;
 
     // Requester sees Main (unrestricted); naming another recipient waits for
     // approval. "default" is `store::DEFAULT_BOARD_ID`, the built-in board.
@@ -1025,6 +1050,9 @@ async fn an_approver_who_cannot_see_main_cannot_release_a_report_on_main() {
     // Main. A second approval is needed because the first was consumed.
     let good =
         create_principal_with_permissions(&f.app.pool, "dashboard:read, agent:approve").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&f.app.pool, good).await;
     let good_cookie = session_cookie_for_user(&f.app.pool, good).await;
     let waiting = tool(&f, "create_report_subscription", args).await;
     assert_eq!(waiting["outcome"], "needs_approval", "{waiting}");

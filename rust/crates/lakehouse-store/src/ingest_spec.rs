@@ -1034,19 +1034,30 @@ fn saas_target_identity(saas: &SaasDial) -> TargetIdentity {
 ///
 /// A connector created through `POST /api/connectors` has `adapter = NULL`
 /// and `dial = {}` until its first ingest spec is saved (`0033`'s column
-/// defaults). Saving that first dial is not a re-point: there is no stored
-/// target to move away from, and the console's create flow does exactly
-/// this. Anything else that cannot be compared fails closed and counts as a
+/// defaults). That first dial has no stored dial to be compared with, but the
+/// connector does hold a `host` and, when `holds_credential`, a credential
+/// stored for it. So the first dial is a re-point unless it targets that
+/// `host` (`SEC-86`): without the pin, any `connector:manage` holder could
+/// point a credentialed, not-yet-configured connector at an endpoint of their
+/// choosing and have the credential sent there on the next probe or run.
+/// [`first_dial_matches_host`] says which adapters can be pinned. A connector
+/// with no credential has nothing to send, so its first dial is free.
+///
+/// Anything else that cannot be compared fails closed and counts as a
 /// re-point: a stored `adapter` whose `dial` no longer parses for it, or an
 /// `adapter = NULL` row whose `dial` is not empty.
 ///
 /// A pre-`0033` row (`adapter = NULL`) dials from its legacy `host` column
 /// until it has an ingest spec; that column is guarded separately, by
 /// `PATCH /api/connectors/{id}` refusing a `host` change for such a row.
+/// That refusal is also what keeps the first-dial pin meaningful: the `host`
+/// it compares with cannot be rewritten before the first save.
 #[must_use]
 pub fn is_repoint(
     stored_adapter: Option<&str>,
     stored_dial: &serde_json::Value,
+    stored_host: &str,
+    holds_credential: bool,
     new: &Dial,
 ) -> bool {
     let Some(adapter) = stored_adapter else {
@@ -1055,11 +1066,54 @@ pub fn is_repoint(
             serde_json::Value::Object(map) => map.is_empty(),
             _ => false,
         };
-        return !empty;
+        return !empty || (holds_credential && !first_dial_matches_host(new, stored_host));
     };
     match Dial::parse(adapter, stored_dial) {
         Ok(stored) => stored.target_identity() != new.target_identity(),
         Err(_) => true,
+    }
+}
+
+/// Whether a connector holds a credential: its `secret_ref` or its secondary
+/// one names something. `connector.secret_ref` is `NOT NULL`, so a blank text
+/// is the only "none" (`POST /api/connectors` always derives a name, a row
+/// written by hand may not). The name is enough: a name with no stored value
+/// still sends whatever the resolver finds under it.
+#[must_use]
+pub fn holds_credential(secret_ref: &str, secret_ref_secondary: Option<&str>) -> bool {
+    !secret_ref.trim().is_empty()
+        || secret_ref_secondary.is_some_and(|secondary| !secondary.trim().is_empty())
+}
+
+/// Whether `new`, the first dial of a connector created for `stored_host`,
+/// targets that host (`SEC-86`). Only the adapters whose console create flow
+/// stores a host this comparison can read are pinned; the console builds the
+/// `host` column with `hostFromDial` (`connector-form-parts.tsx`):
+///
+/// | Adapter | Stored `host` | Compared |
+/// | --- | --- | --- |
+/// | `sql`, `cdc` (not `MongoDB`), `sftp` | `dial.host` | the host name, port left out |
+/// | `rest` | the whole `baseUrl` | scheme, host and port ([`origin_key`]) |
+///
+/// Every other adapter is not pinned and returns `true`: `kafka`, the plain
+/// `mongodb` adapter and a `MongoDB` change-capture dial may hold several
+/// brokers or seeds while the console stores only the first; `files`, `sheets` and `saas` store a
+/// bucket, a spreadsheet id or an account, none of which names the endpoint
+/// the credential goes to. A `rest` dial's OAuth token and revocation
+/// addresses are free text and may live on another origin by design, so they
+/// are not compared on a first save (a later move is `SEC-14`'s).
+fn first_dial_matches_host(new: &Dial, stored_host: &str) -> bool {
+    match new {
+        Dial::Sql(sql) => host_key(&sql.host) == host_key(stored_host),
+        Dial::Cdc(cdc) => host_key(&cdc.host) == host_key(stored_host),
+        Dial::Sftp(sftp) => host_key(&sftp.host) == host_key(stored_host),
+        Dial::Rest(rest) => origin_key(&rest.base_url) == origin_key(stored_host),
+        Dial::CdcMongo(_)
+        | Dial::Files(_)
+        | Dial::Mongo(_)
+        | Dial::Kafka(_)
+        | Dial::Sheets(_)
+        | Dial::Saas(_) => true,
     }
 }
 
@@ -3852,8 +3906,9 @@ mod target_identity_tests {
     use serde_json::{Value, json};
 
     use super::{
-        Dial, InvalidExcludedColumns, InvalidLoadMode, SourceObject, inactive_exclusions,
-        is_repoint, supports_column_choice, validate_excluded_columns, validate_load_modes,
+        Dial, InvalidExcludedColumns, InvalidLoadMode, SourceObject, holds_credential,
+        inactive_exclusions, is_repoint, supports_column_choice, validate_excluded_columns,
+        validate_load_modes,
     };
 
     fn parse(adapter: &str, dial: &Value) -> Dial {
@@ -4403,35 +4458,140 @@ mod target_identity_tests {
     #[test]
     fn the_first_configuration_of_a_connector_is_not_a_re_point() {
         let new = parse("sql", &sql());
-        assert!(!is_repoint(None, &json!({}), &new));
-        assert!(!is_repoint(None, &Value::Null, &new));
+        assert!(!is_repoint(None, &json!({}), "db.internal", true, &new));
+        assert!(!is_repoint(None, &Value::Null, "db.internal", true, &new));
+    }
+
+    /// `SEC-86`: the first dial of a credentialed connector is a re-point
+    /// unless it names the connector's own host. The stored `host` is what
+    /// the console derives from the dial (`hostFromDial`): the bare host for
+    /// `sql`, `cdc` and `sftp`, the whole `baseUrl` for `rest`.
+    #[test]
+    fn the_first_dial_of_a_credentialed_connector_must_name_its_own_host() {
+        let first = |dial: &Dial, host: &str| is_repoint(None, &json!({}), host, true, dial);
+        let sql_dial = parse("sql", &sql());
+        assert!(!first(&sql_dial, "db.internal"));
+        assert!(!first(&sql_dial, " DB.Internal "));
+        assert!(first(&sql_dial, "elsewhere.internal"));
+        // No host stored: nothing the dial could match, fails closed.
+        assert!(first(&sql_dial, ""));
+
+        let cdc = parse(
+            "cdc",
+            &json!({
+                "driver": "postgres", "host": "db.internal", "port": 5432,
+                "database": "orders", "user": "reader",
+                "slotName": "s", "publicationName": "p",
+            }),
+        );
+        assert!(!first(&cdc, "db.internal"));
+        assert!(first(&cdc, "elsewhere.internal"));
+
+        let sftp = parse(
+            "sftp",
+            &json!({
+                "host": "sftp.internal", "port": 22, "user": "u",
+                "hostKeyFingerprint": "SHA256:abc", "path": "/in",
+                "fileFormat": "csv", "auth": { "type": "password" },
+            }),
+        );
+        assert!(!first(&sftp, "SFTP.internal"));
+        assert!(first(&sftp, "elsewhere.internal"));
+
+        // `rest` compares origins: the console stores the whole `baseUrl`.
+        let rest_dial = parse("rest", &rest());
+        assert!(!first(&rest_dial, "https://api.example.com/v1"));
+        assert!(!first(&rest_dial, "https://API.example.com:443/other"));
+        assert!(first(&rest_dial, "https://evil.example.com/v1"));
+        assert!(first(&rest_dial, "http://api.example.com/v1"));
+        assert!(first(&rest_dial, "https://api.example.com:8443/v1"));
+        // A bare host is not an origin, so it cannot match a `baseUrl`.
+        assert!(first(&rest_dial, "api.example.com"));
+    }
+
+    /// `SEC-86`: a connector with no credential keeps today's free first
+    /// save, and an adapter whose stored `host` does not name the endpoint is
+    /// not pinned (its gap is written in `first_dial_matches_host`).
+    #[test]
+    fn a_first_dial_is_free_without_a_credential_or_for_an_adapter_that_cannot_be_pinned() {
+        let sql_dial = parse("sql", &sql());
+        assert!(!is_repoint(
+            None,
+            &json!({}),
+            "elsewhere.internal",
+            false,
+            &sql_dial
+        ));
+        let kafka = parse(
+            "kafka",
+            &json!({
+                "bootstrapServers": ["broker-a:9092"], "topic": "events",
+                "auth": { "type": "none" }, "groupId": "g", "microBatchSeconds": 30,
+            }),
+        );
+        assert!(!is_repoint(None, &json!({}), "unused", true, &kafka));
+        let sheets = parse(
+            "sheets",
+            &json!({ "spreadsheetId": "abc", "ranges": ["A1:B2"] }),
+        );
+        assert!(!is_repoint(None, &json!({}), "abc", true, &sheets));
+    }
+
+    #[test]
+    fn a_connector_holds_a_credential_when_a_slot_names_one() {
+        assert!(holds_credential("env:PW", None));
+        assert!(holds_credential("", Some("env:SECOND")));
+        assert!(!holds_credential("", None));
+        assert!(!holds_credential("  ", Some(" ")));
     }
 
     #[test]
     fn a_stored_target_that_cannot_be_compared_counts_as_a_re_point() {
         let new = parse("sql", &sql());
         // No adapter, but a dial: unknown shape.
-        assert!(is_repoint(None, &sql(), &new));
+        assert!(is_repoint(None, &sql(), "db.internal", true, &new));
         // An adapter whose stored dial no longer parses for it.
-        assert!(is_repoint(Some("sql"), &json!({}), &new));
-        assert!(is_repoint(Some("rest"), &sql(), &new));
+        assert!(is_repoint(
+            Some("sql"),
+            &json!({}),
+            "db.internal",
+            true,
+            &new
+        ));
+        assert!(is_repoint(Some("rest"), &sql(), "db.internal", true, &new));
     }
 
     #[test]
     fn a_stored_target_is_compared_with_the_new_one() {
         let stored = sql();
-        assert!(!is_repoint(Some("sql"), &stored, &parse("sql", &stored)));
         assert!(!is_repoint(
             Some("sql"),
             &stored,
+            "db.internal",
+            true,
+            &parse("sql", &stored)
+        ));
+        assert!(!is_repoint(
+            Some("sql"),
+            &stored,
+            "db.internal",
+            true,
             &with("sql", &stored, "user", json!("someone_else"))
         ));
         assert!(is_repoint(
             Some("sql"),
             &stored,
+            "db.internal",
+            true,
             &with("sql", &stored, "host", json!("other.internal"))
         ));
-        assert!(is_repoint(Some("sql"), &stored, &parse("rest", &rest())));
+        assert!(is_repoint(
+            Some("sql"),
+            &stored,
+            "db.internal",
+            true,
+            &parse("rest", &rest())
+        ));
     }
 
     fn sql_dial_of(driver: &str) -> Dial {
@@ -5024,16 +5184,22 @@ mod saas_dial_tests {
         assert!(is_repoint(
             Some("saas"),
             &dial("zendesk", "acme", &oauth()),
+            "db.internal",
+            true,
             &other_account
         ));
         assert!(!is_repoint(
             Some("saas"),
             &dial("zendesk", "acme", &oauth()),
+            "db.internal",
+            true,
             &renamed
         ));
         assert!(is_repoint(
             Some("saas"),
             &dial("zendesk", "acme", &oauth()),
+            "db.internal",
+            true,
             &other_auth
         ));
     }

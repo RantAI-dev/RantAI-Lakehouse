@@ -2163,11 +2163,7 @@ fn candidate_dial_info(
         // would be resolved from the stored ref and sent to the new target,
         // so every slot the new settings read must be in the request.
         // Refused before the probe, hence before any lookup or connection.
-        if lakehouse_store::ingest_spec::is_repoint(
-            dial_info.adapter.as_deref(),
-            &dial_info.dial,
-            &parsed,
-        ) {
+        if dial_info.is_repoint_to(&parsed) {
             let has = |slot: connectors::SecretSlot| changes.iter().any(|c| c.slot == slot);
             if !slots_cover(
                 credential_slots_read(adapter, &parsed),
@@ -3497,7 +3493,12 @@ async fn refuse_uploaded_targets(state: &AppState, source_objects: &Value) -> Re
 /// credential files and the spec are written together
 /// ([`publish_credentials`] around
 /// [`lakehouse_store::connectors::repoint_ingest_spec`]): both or neither.
-/// The first dial of a connector that has none yet is not a re-point.
+/// The first dial of a connector that has none yet is not a re-point when it
+/// names the connector's own `host` (`sql`, `cdc`, `sftp`: the host name;
+/// `rest`: the origin of the base URL), or when the connector holds no
+/// credential. Otherwise it is one (`SEC-86`); `kafka`, `MongoDB`
+/// change-capture, `files`, `sheets` and `saas` are not pinned on a first
+/// save (`ingest_spec::first_dial_matches_host`).
 ///
 /// The assistant's `set_ingest_spec` tool calls this handler with no
 /// principal and never forwards a `credential`, so it reaches the 409 for a
@@ -3674,8 +3675,7 @@ async fn save_ingest_spec(
     let stored = connectors::get_connector_dial_info(pool(&state)?, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
-    let repoint =
-        lakehouse_store::ingest_spec::is_repoint(stored.adapter.as_deref(), &stored.dial, &dial);
+    let repoint = stored.is_repoint_to(&dial);
     let required = credential_slots_read(&body.adapter, &dial);
     // `SEC-25` (a): a dial that reads NO credential slot (Kafka with auth
     // `none`, `secret_field_names` returns an empty list) needs none to be
@@ -3774,8 +3774,9 @@ async fn save_with_credentials(
         )
         .into());
     }
-    let repoint =
-        lakehouse_store::ingest_spec::is_repoint(stored.adapter.as_deref(), &stored.dial, dial);
+    // Judged on `stored` BEFORE it is moved into `after` below: the first-dial
+    // pin (`SEC-86`) needs the connector's own `host` and refs.
+    let repoint = stored.is_repoint_to(dial);
 
     // The connector as it will be once saved, so the slot rules (which
     // adapters have a second credential) are those of the NEW adapter.

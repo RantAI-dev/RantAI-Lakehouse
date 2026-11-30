@@ -843,12 +843,13 @@ pub async fn decide_approval(
     // runs in, so the approver must belong to it. Checked before the requester
     // rule and before the store call, so a refusal decides nothing.
     //
-    // The copilot (`emp-copilot`) is exempt (SEC-76, decision 3 exemption). It
-    // is interactive, serves every organisation, and has no organisation of its
-    // own (NULL), so the agent rule does not apply to it: its replay runs as it
-    // did before this plan, with the approver's principal and no tenant change.
-    // Copilot approvals replaying in the requester's organisation is parked with
-    // the Auditor.
+    // The copilot (`emp-copilot`) is exempt from the agent rule (SEC-76,
+    // decision 3 exemption). It is interactive, serves every organisation, and
+    // has no organisation of its own (NULL). SEC-86 gives it its own rule: an
+    // APPROVE resolves the requester from `requested_by_user_id` and replays in
+    // the organisations the approver and the requester share
+    // (`copilot_replay_tenants`, below). A REJECT resolves nothing and executes
+    // nothing, so any `agent:approve` holder can still reject.
     let is_copilot = existing
         .as_ref()
         .is_some_and(|existing| existing.employee_id == agents::COPILOT_EMPLOYEE_ID);
@@ -873,6 +874,16 @@ pub async fn decide_approval(
         .await;
         return Err(err.into());
     }
+
+    // SEC-86: the copilot's replay organisations are resolved before the store
+    // call, so a refusal decides nothing and the approval stays `pending`.
+    let copilot_tenants = match existing.as_ref() {
+        Some(existing) if is_copilot && decision == Decision::Approved => Some(
+            copilot_replay_tenants(&state, &principal, existing, &id, body.comment.as_deref())
+                .await?,
+        ),
+        _ => None,
+    };
 
     let approval = match agents::decide_approval(pg, &id, decision, body.comment.as_deref()).await {
         Ok(updated) => updated,
@@ -1022,12 +1033,12 @@ pub async fn decide_approval(
     }
     // SEC-76, decision 3: the call runs in the agent's own organisation, as the
     // approver's principal narrowed to that organisation. The audit below still
-    // names the approver. The copilot's call runs as before (decision 3
-    // exemption).
-    let replay = match agent_tenant {
-        Some(tenant_id) => approval_replay_principal(&principal, tenant_id),
-        None if is_copilot => principal.clone(),
-        None => {
+    // names the approver. The copilot's call runs in the organisations the
+    // approver shares with the requester (SEC-86).
+    let replay = match (agent_tenant, copilot_tenants) {
+        (Some(tenant_id), _) => approval_replay_principal(&principal, tenant_id),
+        (None, Some(tenants)) => approval_replay_principal_in(&principal, tenants),
+        (None, None) => {
             return Err(ApiError::Internal(format!(
                 "approval {id} has no agent to run its call for"
             ))
@@ -1223,9 +1234,77 @@ fn build_run_principal(
 /// broad roles are not narrowed to the agent's grant, so the approver's own deny
 /// and visibility checks (for example `may_download`) still apply to the call.
 fn approval_replay_principal(approver: &Principal, tenant_id: Uuid) -> Principal {
+    approval_replay_principal_in(approver, vec![tenant_id])
+}
+
+/// [`approval_replay_principal`] for a set of organisations: the copilot's
+/// replay runs in every organisation the approver and the requester share
+/// (`SEC-86`), which can be more than one.
+fn approval_replay_principal_in(approver: &Principal, tenant_ids: Vec<Uuid>) -> Principal {
     let mut replay = approver.clone();
-    replay.tenant_ids = vec![tenant_id];
+    replay.tenant_ids = tenant_ids;
     replay
+}
+
+/// The fixed sentence an APPROVE of a copilot approval with no recorded
+/// requester gets (`SEC-86`). A service identity asked, so no organisation can
+/// be resolved for the replay; the approval can still be rejected.
+const NO_REQUESTER_SENTENCE: &str = "this approval does not say which organisation it was asked in; \
+                                     reject it and ask again from the chat";
+
+/// The organisations a copilot approval's call replays in (`SEC-86`): the ones
+/// the approver and the requester both belong to.
+///
+/// The copilot has no organisation of its own, and the chat's active
+/// organisation is not stored with the approval, so the requester's reach is
+/// what bounds the call: the requester's organisations are read NOW from
+/// `app_user_tenant` (a person who has left an organisation no longer reaches
+/// it), through the same query `RPT-1` uses. For an unrestricted approver the
+/// set is the requester's organisations, since such a principal belongs to all
+/// of them. Each refusal writes its one `refused` audit row and decides
+/// nothing, so the approval stays `pending`.
+///
+/// # Errors
+///
+/// `409` with [`NO_REQUESTER_SENTENCE`] when the approval records no requester;
+/// `404` when the approver shares no organisation with the requester; `503`/`500`
+/// on a database failure.
+async fn copilot_replay_tenants(
+    state: &AppState,
+    principal: &Principal,
+    approval: &ApprovalItem,
+    id: &str,
+    comment: Option<&str>,
+) -> ApiResult<Vec<Uuid>> {
+    let Some(requester) = approval.requested_by_user_id else {
+        audit_refused_decision(
+            state,
+            principal,
+            approval,
+            id,
+            comment,
+            "the approval records no requester",
+        )
+        .await;
+        return Err(ApiError::Conflict(NO_REQUESTER_SENTENCE.to_owned()).into());
+    };
+    let mut tenants = lakehouse_store::identity::user_tenant_ids(pool(state)?, requester).await?;
+    if !crate::routes::catalog::is_unrestricted(principal) {
+        tenants.retain(|tenant| principal.in_tenant(*tenant));
+    }
+    if tenants.is_empty() {
+        audit_refused_decision(
+            state,
+            principal,
+            approval,
+            id,
+            comment,
+            "the approver shares no organisation with the requester",
+        )
+        .await;
+        return Err(ApiError::NotFound(format!("Approval {id} not found")).into());
+    }
+    Ok(tenants)
 }
 
 /// The organisation of the agent a pending approval acts for, when `principal`
