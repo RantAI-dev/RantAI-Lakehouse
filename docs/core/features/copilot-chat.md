@@ -83,11 +83,15 @@ nothing recorded that it had.
 14. Be told honestly when the assistant may not do what was asked: the tool
     step says which permission is missing, or that Ask mode cannot change
     anything.
-15. Point the chat at a table with `@`: the composer searches the catalog
-    tables you may read, a picked table becomes a chip in the message, and
-    the answer names that table and its columns. At most five chips fit in
-    one message. On a table's own page the chat already knows the table, so
-    "describe this dataset's columns" names it without a chip (`AI-26`).
+15. Point the chat at a table with `@`: the text you type after `@` filters
+    the catalog tables you may read in place, with no separate search field.
+    ArrowUp/ArrowDown move the highlight, Enter or Tab picks, and Esc closes
+    the list and keeps what you typed. A pick inserts an inline token like
+    `@Mart Wisman`, not a chip; the sent message shows the token, and
+    Backspace right after it removes the whole token and its mention. At most
+    five mentions fit in one message. On a table's own page the chat already
+    knows the table, so "describe this dataset's columns" names it without a
+    mention (`AI-26`).
 
 A conversation is private to the person who had it. Another user cannot
 list it, open it or delete it; the address of someone else's conversation
