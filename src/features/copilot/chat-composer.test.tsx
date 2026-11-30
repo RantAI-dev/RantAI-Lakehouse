@@ -7,7 +7,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test"
 
-import { ChatComposer, MAX_TABLE_MENTIONS } from "./chat-composer"
+import { ChatComposer, COMPOSER_TEXT_CLASSES, MAX_TABLE_MENTIONS } from "./chat-composer"
 
 const base = {
   mode: "ask" as const,
@@ -130,7 +130,7 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     expect(box.value).toBe("@Mart Wisman ")
     expect(screen.queryByRole("listbox")).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "Send" }))
-    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey }])
+    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey, name: MART.name }])
   })
 
   it("picks @Mart Wisman with Arrow Down then Tab", async () => {
@@ -143,7 +143,7 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     fireEvent.keyDown(box, { key: "Tab" })
     expect(box.value).toBe("@Mart Wisman ")
     fireEvent.click(screen.getByRole("button", { name: "Send" }))
-    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey }])
+    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey, name: MART.name }])
   })
 
   it("Enter with the list open picks the first match", async () => {
@@ -157,7 +157,7 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     expect(screen.queryByRole("listbox")).toBeNull()
     expect(onSend).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole("button", { name: "Send" }))
-    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey }])
+    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey, name: MART.name }])
   })
 
   it("Tab picks the first match", async () => {
@@ -270,6 +270,7 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     expect(onSend).toHaveBeenCalledWith(question, TABLES.slice(0, MAX_TABLE_MENTIONS).map((t) => ({
       kind: "table",
       key: t.tableKey,
+      name: t.name,
     })))
   })
 
@@ -332,8 +333,8 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }))
     // Neither asset carries a tableKey, so the sent key is the id itself.
     expect(onSend).toHaveBeenCalledWith(question, [
-      { kind: "table", key: "silver.orders" },
-      { kind: "table", key: "gold.daily" },
+      { kind: "table", key: "silver.orders", name: "Silver orders" },
+      { kind: "table", key: "gold.daily", name: "Gold daily" },
     ])
   })
 
@@ -345,6 +346,76 @@ describe("ChatComposer inline table mentions (AI-165)", () => {
     expect(await screen.findByRole("alert")).toBeTruthy()
     expect(screen.getByText(/tenant search index is not available/)).toBeTruthy()
     expect(screen.queryByRole("option")).toBeNull()
+  })
+})
+
+describe("ChatComposer mention pill overlay (AI-167)", () => {
+  const pill = (container: HTMLElement) => container.querySelector("[data-mention-pill]")
+
+  it("renders a pill over the picked token", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const { container } = render(<ChatComposer {...base} />)
+    await typeMention("@mar")
+    fireEvent.keyDown(messageBox(), { key: "Enter" })
+
+    expect(messageBox().value).toBe("@Mart Wisman ")
+    expect(pill(container)?.textContent).toBe("@Mart Wisman")
+  })
+
+  it("renders no pill for text with no mention", () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const { container } = render(<ChatComposer {...base} />)
+    fireEvent.change(messageBox(), { target: { value: "just a question" } })
+
+    expect(pill(container)).toBeNull()
+    expect(container.querySelector("[data-mention-overlay]")).toBeNull()
+  })
+
+  it("removes the token, the pill and the mention on Backspace", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const onSend = mock()
+    const { container } = render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("Show @mar")
+    fireEvent.keyDown(messageBox(), { key: "Enter" })
+    expect(pill(container)?.textContent).toBe("@Mart Wisman")
+
+    const box = messageBox()
+    box.setSelectionRange(box.value.length, box.value.length)
+    fireEvent.keyDown(box, { key: "Backspace" })
+
+    expect(box.value).toBe("Show ")
+    expect(pill(container)).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(onSend).toHaveBeenCalledWith("Show", [])
+  })
+
+  it("turns spellcheck off while a mention is held and back on when it goes", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    render(<ChatComposer {...base} />)
+    expect(messageBox().getAttribute("spellcheck")).toBe("true")
+
+    await typeMention("@mar")
+    fireEvent.keyDown(messageBox(), { key: "Enter" })
+    expect(messageBox().getAttribute("spellcheck")).toBe("false")
+
+    const box = messageBox()
+    box.setSelectionRange(box.value.length, box.value.length)
+    fireEvent.keyDown(box, { key: "Backspace" })
+    expect(messageBox().getAttribute("spellcheck")).toBe("true")
+  })
+
+  it("keeps the overlay and the textarea on one shared text class", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const { container } = render(<ChatComposer {...base} />)
+    await typeMention("Show @mar")
+    fireEvent.keyDown(messageBox(), { key: "Enter" })
+
+    const overlay = container.querySelector("[data-mention-overlay]") as HTMLElement
+    expect(overlay).not.toBeNull()
+    for (const cls of COMPOSER_TEXT_CLASSES.split(" ")) {
+      expect(messageBox().className).toContain(cls)
+      expect(overlay.className).toContain(cls)
+    }
   })
 })
 

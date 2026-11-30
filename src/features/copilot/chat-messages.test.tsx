@@ -41,14 +41,45 @@ const conversation: Msg[] = [
 ]
 
 describe("ChatMessages (RantAI-Agents layout)", () => {
-  it("shows an inline @mention token verbatim in the user's bubble (AI-165)", () => {
+  it("shows each picked @mention token as a pill in the user's bubble (AI-167)", () => {
+    const { container } = renderMessages({
+      messages: [{
+        id: "u1",
+        role: "user",
+        content: "@Mart Wisman what columns are there?",
+        at: "2026-11-30T07:00:00Z",
+        mentions: [{ kind: "table", key: "serving.mart_wisman", name: "Mart Wisman" }],
+      }],
+      busy: false,
+    })
+    expect(container.querySelector("[data-mention-pill]")?.textContent).toBe("@Mart Wisman")
+    expect(within(container).getByText("what columns are there?")).toBeDefined()
+    expect(container.textContent).not.toContain("Remove mention")
+  })
+
+  it("leaves an @word that was never picked as plain text (AI-167)", () => {
+    const { container } = renderMessages({
+      messages: [{
+        id: "u1",
+        role: "user",
+        content: "Ping @someone about @Mart Wisman",
+        at: "2026-11-30T07:00:00Z",
+        mentions: [{ kind: "table", key: "serving.mart_wisman", name: "Mart Wisman" }],
+      }],
+      busy: false,
+    })
+    const pills = Array.from(container.querySelectorAll("[data-mention-pill]")).map((el) => el.textContent)
+    expect(pills).toEqual(["@Mart Wisman"])
+    expect(container.textContent).toContain("Ping @someone about ")
+  })
+
+  it("shows a pre-pick message with no mentions verbatim (AI-167)", () => {
     const { container } = renderMessages({
       messages: [{ id: "u1", role: "user", content: "@Mart Wisman what columns are there?", at: "2026-11-30T07:00:00Z" }],
       busy: false,
     })
-    const view = within(container)
-    expect(view.getByText("@Mart Wisman what columns are there?")).toBeDefined()
-    expect(container.textContent).not.toContain("Remove mention")
+    expect(within(container).getByText("@Mart Wisman what columns are there?")).toBeDefined()
+    expect(container.querySelector("[data-mention-pill]")).toBeNull()
   })
 
   it("shows the answer with a closed reasoning box, one row per tool and the answer time, and no name or avatar", () => {
