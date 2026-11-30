@@ -119,7 +119,7 @@ export function CopilotPage() {
   const loading = c.messages.length === 0 && !c.busy && !c.error && !c.sessionId;
 
   // Viewport minus the navbar (`--app-navbar-h`) and `AppFrame`'s vertical padding.
-  // AI-165: the scroll container is the main area, so its scrollbar sits at the
+  // AI-26: the scroll container is the main area, so its scrollbar sits at the
   // right edge; the conversation column and the composer share one centred
   // cap. A wide table scrolls inside its own block (`MiniMarkdown`), never the
   // page, so `overflow-x-hidden` here cannot cut anything off.

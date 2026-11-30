@@ -304,7 +304,7 @@ export function ChatMessages({
         // `m.tools` itself stays whole: `pendingIndex` indexes into it.
         const ask = m.tools?.map(askFromStep).find((a) => a !== null) ?? null;
         // The picked tables this message carried, by display name; a message
-        // sent before picks existed (or without any) pills nothing (`AI-167`).
+        // sent before picks existed (or without any) pills nothing (`AI-26`).
         const mentionNames = (m.mentions ?? []).flatMap((mn) => (mn.name ? [mn.name] : []));
         const askedAbout = messages.slice(0, i).findLast((p) => p.role === "user")?.content ?? "";
         return (
@@ -345,7 +345,7 @@ export function ChatMessages({
                   <div className="ml-auto w-fit max-w-full rounded-2xl bg-[color-mix(in_oklch,var(--brand-1),transparent_88%)] px-4 py-2.5 text-sm whitespace-pre-wrap text-foreground">
                     {splitMentionTokens(m.content, mentionNames).map((seg, i) => (
                       seg.mention
-                        ? <MentionPill key={i}>{seg.text}</MentionPill>
+                        ? <MentionPill key={i} className="px-1.5 text-primary dark:text-brand-1">{seg.text}</MentionPill>
                         : <React.Fragment key={i}>{seg.text}</React.Fragment>
                     ))}
                   </div>

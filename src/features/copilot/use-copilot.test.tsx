@@ -318,7 +318,7 @@ describe("table mentions in the chat body (AI-26)", () => {
     expect(JSON.parse(chatRequests[0].body).mentions).toEqual(mentions);
   });
 
-  it("keeps the display name out of the request body (AI-167)", async () => {
+  it("keeps the display name out of the request body (AI-26)", async () => {
     const mentions = [{ kind: "table" as const, key: "serving.mart_wisman", name: "Mart Wisman" }];
     renderCopilot();
     await act(async () => {

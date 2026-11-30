@@ -94,7 +94,7 @@ nothing recorded that it had.
     token removes the whole token and its mention. At most
     five mentions fit in one message. On a table's own page the chat already
     knows the table, so "describe this dataset's columns" names it without a
-    mention (`AI-26`, pill `AI-167`).
+    mention (`AI-26`).
 
 A conversation is private to the person who had it. Another user cannot
 list it, open it or delete it; the address of someone else's conversation

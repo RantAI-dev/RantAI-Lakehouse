@@ -39,7 +39,7 @@ export type Msg = {
   elapsedMs?: number;
   /** When the message was sent or the answer arrived (ISO). Older saved messages have none. */
   at?: string;
-  /** The tables this user message picked with `@` (`AI-167`); the bubble pills their tokens. */
+  /** The tables this user message picked with `@` (`AI-26`); the bubble pills their tokens. */
   mentions?: TableMention[];
   /** The model's reasoning for this answer (`reasoning` stream events), never part of `content`. */
   reasoning?: string;
@@ -512,7 +512,7 @@ function useCopilotState(canBuild: boolean) {
       ...(history ?? messagesRef.current),
       {
         id: newMsgId(), role: "user", content: q, at: new Date().toISOString(),
-        // The picks ride along so the bubble can pill their tokens (`AI-167`);
+        // The picks ride along so the bubble can pill their tokens (`AI-26`);
         // the request below sends only `{ kind, key }`, as before.
         ...(options?.mentions?.length ? { mentions: options.mentions } : {}),
       },
@@ -538,7 +538,7 @@ function useCopilotState(canBuild: boolean) {
           view: pageContextRef.current?.view,
           messages: chatHistory(next),
           // AI-26: an older request with no picks carries no field at all.
-          // The display name is browser-only (`AI-167`), so the wire keeps
+          // The display name is browser-only (`AI-26`), so the wire keeps
           // exactly `{ kind, key }` for every pick.
           ...(options?.mentions?.length
             ? { mentions: options.mentions.map(({ kind, key }) => ({ kind, key })) }
