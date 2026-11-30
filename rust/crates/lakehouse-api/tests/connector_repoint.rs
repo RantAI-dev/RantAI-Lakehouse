@@ -1230,3 +1230,58 @@ async fn the_console_flow_for_a_rest_connector_first_saves_the_created_base_url(
         console_create_then_first_save(&fx, "REST API", "token", &spec, &host).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+// ── The port is pinned when the connector was created with `host:port` ───
+//
+// The API and the gates create a connector with `host: "h:3306"`; the console
+// stores the bare host. The first save compares the port only in the first
+// shape (`SEC-86`, `first_dial_matches_host`), so a credentialed connector
+// cannot be moved to another port of the same host without its credential.
+
+/// A MySQL first save of `host:port` on a connector created with `host`
+/// (`credential` is always set, so the pin applies).
+async fn create_then_first_save_sql_at(
+    fx: &Fixture,
+    created_host: &str,
+    dial_host: &str,
+    dial_port: u16,
+) -> (StatusCode, Value) {
+    let spec = json!({
+        "adapter": "sql",
+        "ingestMode": "batch",
+        "dial": {
+            "driver": "mysql", "host": dial_host, "port": dial_port,
+            "database": "orders", "user": "reader",
+        },
+        "sourceObjects": [],
+    });
+    console_create_then_first_save(fx, "MySQL", "password", &spec, created_host).await
+}
+
+#[tokio::test]
+async fn a_first_save_to_the_host_and_port_the_connector_was_created_with_is_saved() {
+    let fx = fixture(true).await;
+    let (status, body) =
+        create_then_first_save_sql_at(&fx, "127.0.0.1:3306", "127.0.0.1", 3306).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_first_save_to_another_port_of_the_created_host_is_refused_and_never_dialled() {
+    let fx = fixture(true).await;
+    let listener = Listener::start().await;
+    let (status, body) =
+        create_then_first_save_sql_at(&fx, "127.0.0.1:3306", "127.0.0.1", listener.port).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], REPOINT_REFUSAL);
+    assert_eq!(listener.connections().await, 0);
+}
+
+#[tokio::test]
+async fn a_first_save_to_any_port_of_a_bare_created_host_is_saved() {
+    let fx = fixture(true).await;
+    let listener = Listener::start().await;
+    let (status, body) =
+        create_then_first_save_sql_at(&fx, "127.0.0.1", "127.0.0.1", listener.port).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

@@ -49,11 +49,16 @@ any of them can still be changed before the part that implements it merges.
     free text and may live on another origin by design.
   - `files` with protocol `s3`, `sheets` and `saas`: their stored `host` is a
     bucket, a spreadsheet id or an account, not an endpoint.
-- The first-save check of `sql`, `cdc` and `sftp` compares the host only. The
-  console stores no port in `host`, so a first save to the same host on
-  another port is accepted without credentials. The credential then goes to
-  that machine on the other port, not to a host the caller chooses. This is a
-  Medium (`ingest_spec.rs:1107-1109`), accepted by the planner under `SEC-86`.
+- For `sql`, `cdc` (PostgreSQL, MySQL) and `sftp`, a first save of a
+  credentialed connector is pinned to the created host. When the connector was
+  created with `host:port` (the API and gate shape), the port is pinned too: a
+  first save to another port needs its credentials. When the connector was
+  created with a bare host (the console shape), only the host is pinned, so a
+  first save to the same host on another port is accepted without credentials.
+  The credential then goes to the same machine on that other port, not to a
+  host the caller chooses. This is a Medium (`ingest_spec.rs:1105-1129`),
+  accepted under `SEC-86`; the console stores no port, so the console flow is
+  the limited one.
 - A connector created before migration `0033` has no adapter, and its `host`
   is stored as `user@host:port/db`. Its first ingest-spec save needs its
   credentials.

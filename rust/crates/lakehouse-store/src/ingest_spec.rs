@@ -1092,7 +1092,7 @@ pub fn holds_credential(secret_ref: &str, secret_ref_secondary: Option<&str>) ->
 ///
 /// | Adapter | Stored `host` | Compared |
 /// | --- | --- | --- |
-/// | `sql`, `cdc` (not `MongoDB`), `sftp` | `dial.host` | the host name, port left out |
+/// | `sql`, `cdc` (not `MongoDB`), `sftp` | `dial.host`, or `dial.host:port` | the host name, and the port when the stored `host` has one ([`sql_host_matches`]) |
 /// | `rest` | the whole `baseUrl` | scheme, host and port ([`origin_key`]) |
 ///
 /// Every other adapter is not pinned and returns `true`: `kafka`, the plain
@@ -1104,9 +1104,9 @@ pub fn holds_credential(secret_ref: &str, secret_ref_secondary: Option<&str>) ->
 /// are not compared on a first save (a later move is `SEC-14`'s).
 fn first_dial_matches_host(new: &Dial, stored_host: &str) -> bool {
     match new {
-        Dial::Sql(sql) => host_key(&sql.host) == host_key(stored_host),
-        Dial::Cdc(cdc) => host_key(&cdc.host) == host_key(stored_host),
-        Dial::Sftp(sftp) => host_key(&sftp.host) == host_key(stored_host),
+        Dial::Sql(sql) => sql_host_matches(&sql.host, sql.port, stored_host),
+        Dial::Cdc(cdc) => sql_host_matches(&cdc.host, cdc.port, stored_host),
+        Dial::Sftp(sftp) => sql_host_matches(&sftp.host, sftp.port, stored_host),
         Dial::Rest(rest) => origin_key(&rest.base_url) == origin_key(stored_host),
         Dial::CdcMongo(_)
         | Dial::Files(_)
@@ -1115,6 +1115,17 @@ fn first_dial_matches_host(new: &Dial, stored_host: &str) -> bool {
         | Dial::Sheets(_)
         | Dial::Saas(_) => true,
     }
+}
+
+/// Whether a `sql`, `cdc` or `sftp` dial of `dial_host:dial_port` targets the
+/// `host` its connector was created with (`SEC-86`). The API and the gates
+/// create a connector with `host:port`, so the port is compared too; the
+/// console stores the bare host, which is compared on the host name only. A
+/// stored text whose port is not a number stays whole as the host name
+/// ([`split_authority`]).
+fn sql_host_matches(dial_host: &str, dial_port: u16, stored_host: &str) -> bool {
+    let (stored_name, stored_port) = split_authority(stored_host);
+    host_key(dial_host) == stored_name && stored_port.is_none_or(|port| port == dial_port)
 }
 
 fn driver_key(driver: SqlDriver) -> &'static str {
@@ -4507,6 +4518,37 @@ mod target_identity_tests {
         assert!(first(&rest_dial, "https://api.example.com:8443/v1"));
         // A bare host is not an origin, so it cannot match a `baseUrl`.
         assert!(first(&rest_dial, "api.example.com"));
+    }
+
+    /// `SEC-86`: a stored `host:port` (the API and gate shape) pins the port
+    /// as well as the host, for `sql`, `cdc` and `sftp`; a bare stored host
+    /// (the console's shape) is compared on the host only.
+    #[test]
+    fn a_stored_host_with_a_port_pins_the_port_and_a_bare_host_does_not() {
+        let first = |dial: &Dial, host: &str| is_repoint(None, &json!({}), host, true, dial);
+        let sql_dial = parse("sql", &sql());
+        assert!(!first(&sql_dial, "db.internal:5432"));
+        assert!(!first(&sql_dial, " DB.Internal:5432 "));
+        assert!(first(&sql_dial, "db.internal:5433"));
+        assert!(first(&sql_dial, "elsewhere.internal:5432"));
+        assert!(!first(&sql_dial, "db.internal"));
+
+        let cdc = parse(
+            "cdc",
+            &json!({
+                "driver": "postgres", "host": "db.internal", "port": 5432,
+                "database": "orders", "user": "reader",
+                "slotName": "s", "publicationName": "p",
+            }),
+        );
+        assert!(!first(&cdc, "db.internal:5432"));
+        assert!(first(&cdc, "db.internal:5433"));
+        assert!(!first(&cdc, "db.internal"));
+
+        let sftp = parse("sftp", &sftp());
+        assert!(!first(&sftp, "sftp.internal:22"));
+        assert!(first(&sftp, "sftp.internal:2222"));
+        assert!(!first(&sftp, "sftp.internal"));
     }
 
     /// `SEC-86`: a connector with no credential keeps today's free first
