@@ -190,10 +190,11 @@ export function ChatComposer({
   value?: string;
   onValueChange?: (text: string) => void;
   /**
-   * Picked tables, when the caller owns them. PR review BLOCKER (AI-165): the
-   * dock swaps the pill and the open box (two mounts of this component) and
-   * only the draft was lifted, so a picked inline token survived a collapse
-   * while its mention did not. Same local fallback as the draft for callers
+   * Picked tables, when the caller owns them. The dock swaps the pill and
+   * the open box (two mounts of this component) and only the draft was
+   * lifted, so a picked inline token survived a collapse while its mention
+   * did not. The mentions must live beside the draft or a collapse/re-open
+   * drops a picked mention. Same local fallback as the draft for callers
    * that do not swap mounts (the /copilot page).
    */
   mentions?: ChosenTable[];
@@ -391,7 +392,13 @@ export function ChatComposer({
           aria-required
           aria-label="Message AI Copilot"
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setInput(next);
+            // The pill writes the draft directly (open() reopens the dock); a
+            // mention whose token leaves the text goes with it (F1).
+            setMentions((prev) => prev.filter((m) => next.includes(mentionToken(m.name))));
+          }}
           onFocus={onFocus}
           onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } }}
           placeholder={placeholder ?? "Ask anything about your lakehouse…"}

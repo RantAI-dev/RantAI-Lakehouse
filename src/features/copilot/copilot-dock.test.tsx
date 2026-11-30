@@ -14,8 +14,8 @@ const realNavigationModule = { ...realNavigation }
 let fakeCopilot = true
 let dockPosition: "bottom" | "right" = "bottom"
 let pathname = "/dashboards/b1/charts/new"
-// PR review BLOCKER (AI-165): replaces `send` so a dock test can assert what
-// the pill and the open box hand to the chat without starting a request.
+// Replaces `send` so a dock test can assert what the pill and the open box
+// hand to the chat without starting a request.
 let sendSpy: ReturnType<typeof mock> | null = null
 mock.module("./use-copilot", () => ({
   ...realCopilotModule,
@@ -207,9 +207,10 @@ describe("the floating AI Copilot dock (owner QA 2026-11-15)", () => {
     expect(stack.className).toContain("has-[table]:max-w-5xl")
   })
 
-  // PR review BLOCKER (AI-165): the two composer mounts must hand the picked
-  // mention to the same `send`, just as they hand the draft text to it.
-  it("sends a picked mention after a collapse and re-open, not an empty list (AI-165 review blocker)", async () => {
+  // The two composer mounts must hand the picked mention to the same
+  // `send`, just as they hand the draft text to it: a collapse/re-open must
+  // not drop a picked mention.
+  it("sends a picked mention after a collapse and re-open, not an empty list (AI-165)", async () => {
     sendSpy = mock(() => {})
     mount(false, true)
     fireEvent.focus(await waitFor(() => { const el = pill(); if (!el) throw new Error("no pill"); return el }))
@@ -235,6 +236,36 @@ describe("the floating AI Copilot dock (owner QA 2026-11-15)", () => {
     expect(sendSpy).toHaveBeenCalledWith("@Mart Wisman", undefined, {
       mentions: [{ kind: "table", key: MART.tableKey }],
     })
+  })
+
+  // Reviewer finding F1 (AI-165 follow-up): the collapsed pill used to write the
+  // draft without pruning mentions, so a token deleted in the pill still sent.
+  it("sends no mention when the token is deleted in the pill before re-opening (F1)", async () => {
+    sendSpy = mock(() => {})
+    mount(false, true)
+    fireEvent.focus(await waitFor(() => { const el = pill(); if (!el) throw new Error("no pill"); return el }))
+    const textarea = await waitFor(() => { const el = box(); if (!el) throw new Error("no box"); return el })
+    fireEvent.change(textarea, { target: { value: "Show @mar" } })
+    const list = await screen.findByRole("listbox", { name: "Tables to mention" })
+    fireEvent.click(within(list).getByRole("option", { name: "Mention Mart Wisman" }))
+    expect(box()?.value).toBe("Show @Mart Wisman ")
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse panel" }))
+    // The open stack stays mounted for its exit; wait until it has really left.
+    await waitFor(() => { if (box() !== null || pill() === null) throw new Error("stack still mounted after collapse") })
+    expect(pill()?.value).toBe("Show @Mart Wisman ")
+
+    // Backspace inside the token in the pill: the text no longer holds the
+    // token, but the non-empty text still opens the dock via `open()`.
+    fireEvent.change(pill() as HTMLInputElement, { target: { value: "Show " } })
+    await waitFor(() => { if (box() === null) throw new Error("no box after pill edit") })
+    expect(box()?.value).toBe("Show ")
+
+    // Enter in the open box without a further edit sends what is visible.
+    const openBox = box()!
+    openBox.setSelectionRange(openBox.value.length, openBox.value.length)
+    fireEvent.keyDown(openBox, { key: "Enter" })
+    expect(sendSpy).toHaveBeenCalledWith("Show", undefined, { mentions: [] })
   })
 })
 
