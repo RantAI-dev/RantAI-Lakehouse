@@ -41,6 +41,16 @@ const conversation: Msg[] = [
 ]
 
 describe("ChatMessages (RantAI-Agents layout)", () => {
+  it("shows an inline @mention token verbatim in the user's bubble (AI-165)", () => {
+    const { container } = renderMessages({
+      messages: [{ id: "u1", role: "user", content: "@Mart Wisman what columns are there?", at: "2026-11-30T07:00:00Z" }],
+      busy: false,
+    })
+    const view = within(container)
+    expect(view.getByText("@Mart Wisman what columns are there?")).toBeDefined()
+    expect(container.textContent).not.toContain("Remove mention")
+  })
+
   it("shows the answer with a closed reasoning box, one row per tool and the answer time, and no name or avatar", () => {
     const { container } = renderMessages({ messages: conversation, busy: false })
     const view = within(container)

@@ -51,56 +51,193 @@ describe("ChatComposer after the required marks were removed (UX-4)", () => {
 
 afterEach(() => mock.restore())
 
-/** Six tables the picker can offer, so the sixth pick can be refused. */
-const TABLES = Array.from({ length: 6 }, (_, i) => ({
-  id: `t${i + 1}`,
-  name: `Table ${i + 1}`,
+/** A table whose display name has a space, so the inline token reads `@Mart Wisman`. */
+const MART = {
+  id: "mart",
+  name: "Mart Wisman",
   type: "table",
   layer: "gold",
-  tableKey: `serving.table_${i + 1}`,
-}))
+  tableKey: "serving.mart_wisman",
+}
 
-function stubCatalog(body: unknown, status = 200) {
-  return spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
-    if (String(input).startsWith("/api/catalog")) {
+/** Seven tables: six picks are tried, only five may be kept. */
+const TABLES = [
+  MART,
+  ...Array.from({ length: 6 }, (_, i) => ({
+    id: `t${i + 1}`,
+    name: `Table ${i + 1}`,
+    type: "table",
+    layer: "gold",
+    tableKey: `serving.table_${i + 1}`,
+  })),
+]
+
+/** The catalog URLs asked for, so a test can prove the term comes from the textarea. */
+function stubCatalog(body: unknown, status = 200): string[] {
+  const urls: string[] = []
+  spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.startsWith("/api/catalog")) {
+      urls.push(url)
       return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } })
     }
     return new Response("not stubbed", { status: 404 })
   }) as unknown as typeof fetch)
+  return urls
 }
 
-async function openPicker() {
-  fireEvent.change(screen.getByLabelText("Message AI Copilot"), { target: { value: "@" } })
-  return screen.findByRole("dialog", { name: "Mention a table" })
+const messageBox = () => screen.getByLabelText("Message AI Copilot") as HTMLTextAreaElement
+const listbox = () => screen.findByRole("listbox", { name: "Tables to mention" })
+
+async function typeMention(text: string) {
+  fireEvent.change(messageBox(), { target: { value: text } })
+  return listbox()
 }
 
-describe("ChatComposer table mentions (AI-26)", () => {
-  it("opens the catalog picker when the person types @", async () => {
-    stubCatalog({ assets: TABLES.slice(0, 1), namespaces: [] })
+describe("ChatComposer inline table mentions (AI-165)", () => {
+  it("filters the catalog to the text typed after @, with no separate search field", async () => {
+    const urls = stubCatalog({ assets: [MART], namespaces: [] })
     render(<ChatComposer {...base} />)
-    expect(screen.queryByRole("dialog", { name: "Mention a table" })).toBeNull()
+    expect(screen.queryByRole("listbox")).toBeNull()
 
-    const picker = await openPicker()
-    expect(within(picker).getByLabelText("Search tables")).toBeTruthy()
+    await typeMention("@")
+    expect(screen.queryByLabelText("Search tables")).toBeNull()
+    await typeMention("@mar")
+
+    const list = await listbox()
+    expect(within(list).getByRole("option", { name: "Mention Mart Wisman" })).toBeTruthy()
+    expect(urls.at(-1)).toContain("q=mar")
+  })
+
+  it("inserts @Mart Wisman for @mar with Arrow Down then Enter, and sends the mention", async () => {
+    stubCatalog({ assets: [MART, TABLES[1]], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("@mar")
+
+    const list = await listbox()
+    const option = within(list).getByRole("option", { name: "Mention Mart Wisman" })
+    const box = messageBox()
+    expect(option.getAttribute("aria-selected")).toBe("false")
+    fireEvent.keyDown(box, { key: "ArrowDown" })
+    expect(option.getAttribute("aria-selected")).toBe("true")
+    expect(box.getAttribute("aria-activedescendant")).toBe(option.id)
+
+    fireEvent.keyDown(box, { key: "Enter" })
+    expect(box.value).toBe("@Mart Wisman ")
+    expect(screen.queryByRole("listbox")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey }])
+  })
+
+  it("picks @Mart Wisman with Arrow Down then Tab", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("@mar")
+    const box = messageBox()
+    fireEvent.keyDown(box, { key: "ArrowDown" })
+    fireEvent.keyDown(box, { key: "Tab" })
+    expect(box.value).toBe("@Mart Wisman ")
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(onSend).toHaveBeenCalledWith("@Mart Wisman", [{ kind: "table", key: MART.tableKey }])
+  })
+
+  it("keeps @mar and holds Tab when the picker is open but nothing is highlighted", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} examples={["One example prompt"]} />)
+    await typeMention("@mar")
+    const box = messageBox()
+    // Tab with no highlight must not fall through to the example-fill branch below:
+    // the box keeps the query (never the example) and the list stays open.
+    const cancelled = fireEvent.keyDown(box, { key: "Tab" })
+    expect(cancelled).toBe(false)
+    expect(box.value).toBe("@mar")
+    expect(await listbox()).toBeTruthy()
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it("sends the raw query with no mention on Enter when nothing is highlighted", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("@mar")
+    fireEvent.keyDown(messageBox(), { key: "Enter" })
+    expect(onSend).toHaveBeenCalledWith("@mar", [])
+  })
+
+  it("closes the list on Escape and keeps @mar as plain text with no mention", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("@mar")
+    expect(await listbox()).toBeTruthy()
+
+    fireEvent.keyDown(messageBox(), { key: "Escape" })
+    expect(screen.queryByRole("listbox")).toBeNull()
+    expect(messageBox().value).toBe("@mar")
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(onSend).toHaveBeenCalledWith("@mar", [])
+  })
+
+  it("removes the whole token and its mention on Backspace right after it", async () => {
+    stubCatalog({ assets: [MART], namespaces: [] })
+    const onSend = mock()
+    render(<ChatComposer {...base} onSend={onSend} />)
+    await typeMention("Show @mar")
+
+    const list = await listbox()
+    fireEvent.click(within(list).getByRole("option", { name: "Mention Mart Wisman" }))
+    const box = messageBox()
+    expect(box.value).toBe("Show @Mart Wisman ")
+    box.setSelectionRange(box.value.length, box.value.length)
+
+    fireEvent.keyDown(box, { key: "Backspace" })
+    expect(box.value).toBe("Show ")
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(onSend).toHaveBeenCalledWith("Show", [])
   })
 
   it("refuses a sixth pick and sends only the first five mentions", async () => {
     stubCatalog({ assets: TABLES, namespaces: [] })
     const onSend = mock()
     render(<ChatComposer {...base} onSend={onSend} />)
-    const picker = await openPicker()
-    fireEvent.change(within(picker).getByLabelText("Search tables"), { target: { value: "table" } })
-    for (const table of TABLES) {
-      fireEvent.click(await within(picker).findByRole("button", { name: `Mention ${table.name}` }))
+
+    let text = ""
+    for (const table of TABLES.slice(0, MAX_TABLE_MENTIONS)) {
+      await typeMention(`${text}@${table.name}`)
+      fireEvent.click(within(await listbox()).getByRole("option", { name: `Mention ${table.name}` }))
+      text = messageBox().value
     }
 
-    expect(screen.getAllByRole("button", { name: /^Remove mention of / })).toHaveLength(MAX_TABLE_MENTIONS)
-    fireEvent.change(screen.getByLabelText("Message AI Copilot"), { target: { value: "What columns do they have?" } })
+    await typeMention(`${text}@`)
+    expect(await screen.findByText("A message can mention at most five tables.")).toBeTruthy()
+    expect(screen.queryByRole("option")).toBeNull()
+
+    const question = `${text}What columns do they have?`
+    fireEvent.change(messageBox(), { target: { value: question } })
     fireEvent.click(screen.getByRole("button", { name: "Send" }))
-    expect(onSend).toHaveBeenCalledWith("What columns do they have?", TABLES.slice(0, MAX_TABLE_MENTIONS).map((t) => ({
+    expect(onSend).toHaveBeenCalledWith(question, TABLES.slice(0, MAX_TABLE_MENTIONS).map((t) => ({
       kind: "table",
       key: t.tableKey,
     })))
+  })
+
+  it("keeps the picker out of the composer's flow, portalled with its own scroll", async () => {
+    stubCatalog({ assets: TABLES, namespaces: [] })
+    const { container } = render(<ChatComposer {...base} />)
+    await typeMention("@table")
+
+    const list = await listbox()
+    const content = list.closest('[data-slot="popover-content"]') as HTMLElement
+    expect(content).toBeTruthy()
+    const composer = container.querySelector('[data-slot="chat-composer"]') as HTMLElement
+    expect(composer.contains(content)).toBe(false)
+    // Radix's Popper wraps the portalled content in a positioning div on <body>.
+    expect(content.parentElement?.parentElement?.tagName).toBe("BODY")
+    expect(list.className).toContain("overflow-y-auto")
+    expect(list.className).toMatch(/max-h-/)
   })
 
   it("does not offer a Bronze asset in the catalog response", async () => {
@@ -113,11 +250,10 @@ describe("ChatComposer table mentions (AI-26)", () => {
     }
     stubCatalog({ assets: [bronze], namespaces: [] })
     render(<ChatComposer {...base} />)
-    const picker = await openPicker()
-    fireEvent.change(within(picker).getByLabelText("Search tables"), { target: { value: "raw_orders" } })
+    await typeMention("@raw_orders")
 
-    expect(await within(picker).findByText(/No tables matched/)).toBeTruthy()
-    expect(within(picker).queryByRole("button", { name: /^Mention / })).toBeNull()
+    expect(await screen.findByText(/No tables matched/)).toBeTruthy()
+    expect(screen.queryByRole("option")).toBeNull()
   })
 
   it("offers a Silver and a Gold asset and sends the picked key unchanged", async () => {
@@ -136,15 +272,17 @@ describe("ChatComposer table mentions (AI-26)", () => {
     stubCatalog({ assets: [silver, gold], namespaces: [] })
     const onSend = mock()
     render(<ChatComposer {...base} onSend={onSend} />)
-    const picker = await openPicker()
-    fireEvent.change(within(picker).getByLabelText("Search tables"), { target: { value: "orders" } })
+    await typeMention("@silver")
+    fireEvent.click(within(await listbox()).getByRole("option", { name: "Mention Silver orders" }))
 
-    // Neither asset carries a tableKey, so the sent key is the id itself.
-    fireEvent.click(await within(picker).findByRole("button", { name: "Mention Silver orders" }))
-    fireEvent.click(await within(picker).findByRole("button", { name: "Mention Gold daily" }))
-    fireEvent.change(screen.getByLabelText("Message AI Copilot"), { target: { value: "What columns do they have?" } })
+    await typeMention(`${messageBox().value}@gold`)
+    fireEvent.click(within(await listbox()).getByRole("option", { name: "Mention Gold daily" }))
+
+    const question = `${messageBox().value}What columns do they have?`
+    fireEvent.change(messageBox(), { target: { value: question } })
     fireEvent.click(screen.getByRole("button", { name: "Send" }))
-    expect(onSend).toHaveBeenCalledWith("What columns do they have?", [
+    // Neither asset carries a tableKey, so the sent key is the id itself.
+    expect(onSend).toHaveBeenCalledWith(question, [
       { kind: "table", key: "silver.orders" },
       { kind: "table", key: "gold.daily" },
     ])
@@ -153,12 +291,11 @@ describe("ChatComposer table mentions (AI-26)", () => {
   it("says so and offers no tables when the catalog search is refused", async () => {
     stubCatalog({ supported: false, reason: "The tenant search index is not available." })
     render(<ChatComposer {...base} />)
-    const picker = await openPicker()
-    fireEvent.change(within(picker).getByLabelText("Search tables"), { target: { value: "orders" } })
+    await typeMention("@orders")
 
-    expect(await within(picker).findByRole("alert")).toBeTruthy()
-    expect(within(picker).getByText(/tenant search index is not available/)).toBeTruthy()
-    expect(within(picker).queryByRole("button", { name: /^Mention / })).toBeNull()
+    expect(await screen.findByRole("alert")).toBeTruthy()
+    expect(screen.getByText(/tenant search index is not available/)).toBeTruthy()
+    expect(screen.queryByRole("option")).toBeNull()
   })
 })
 

@@ -13,6 +13,12 @@ import { MiniMarkdown, tableTsv } from "./mini-markdown"
 // generic text like "1" that a document-wide `screen` query would collide
 // with.
 describe("MiniMarkdown citation rendering (WS7 item F6)", () => {
+  it("scrolls a wide table inside its own block, not the page (AI-165)", () => {
+    const { container } = render(<MiniMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />)
+    const table = within(container).getByRole("table")
+    expect(table.parentElement?.className).toContain("overflow-x-auto")
+  })
+
   it("renders an unverified number with a title explaining the check, not just a bare underline", () => {
     const { container } = render(
       <MiniMarkdown text='Total pendapatan adalah <span data-unverified="true">999999</span>.' />,
