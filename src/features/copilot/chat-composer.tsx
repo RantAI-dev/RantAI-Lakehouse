@@ -4,7 +4,7 @@ import * as React from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ArrowUp, SlidersHorizontal, Square } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import { useSlidingIndicator } from "@/hooks/use-sliding-indicator";
 import { useService } from "@/hooks/use-service";
@@ -16,83 +16,16 @@ import { capsForMode } from "./capabilities";
 /** The chat body takes only five mentions; the composer stops at the same cap. */
 export const MAX_TABLE_MENTIONS = 5;
 
-type ChosenTable = { name: string; key: string };
+export type ChosenTable = { name: string; key: string };
+
+/** The `@` being edited: where it starts in the text, and what follows it up to the caret. */
+type MentionQuery = { anchor: number; query: string };
 
 /**
- * The catalog search behind `@`. Only a search with a term is sent: the
- * tenant refusal `supported: false` is surfaced for a term (`clients/assets`)
- * and swallowed for a plain list, so a picker that listed everything could
- * not say honestly that search is unavailable (AI-26 decision 1).
+ * The token is plain textarea text, not a rich-text node: the bubble renders
+ * `m.content` verbatim, so the picked name is what the reader sees after send.
  */
-function MentionResults({
-  term, atLimit, onPick,
-}: {
-  term: string;
-  atLimit: boolean;
-  onPick: (asset: Asset) => void;
-}) {
-  const search = useService((signal) => assetService.searchAssets(term, 10, signal), [term]);
-  if (search.status === "loading") return <p className="px-1 text-xs text-muted-foreground">Searching the catalog…</p>;
-  if (search.status === "error") {
-    return (
-      <p role="alert" className="px-1 text-xs text-amber-700 dark:text-amber-400">
-        {search.error.status === 200
-          ? `Catalog search is unavailable: ${search.error.message}`
-          : "The catalog could not be searched. Try again."}
-      </p>
-    );
-  }
-  const tables = search.data.assets.filter((a) => (a.type === "table" || a.type === "iceberg-table") && (a.layer === "silver" || a.layer === "gold"));
-  if (!tables.length) return <p className="px-1 text-xs text-muted-foreground">No tables matched “{term}”.</p>;
-  return (
-    <div className="flex flex-col gap-0.5">
-      {tables.map((a) => (
-        <button
-          key={a.id}
-          type="button"
-          disabled={atLimit}
-          aria-label={`Mention ${a.name}`}
-          onClick={() => onPick(a)}
-          className="flex items-center justify-between gap-2 rounded-md px-1.5 py-1 text-left text-sm hover:bg-muted disabled:opacity-50"
-        >
-          <span className="min-w-0 truncate">{a.name}</span>
-          <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">{a.tableKey ?? a.id}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** The `@` picker: a term field, the matching tables, and the five-pick cap. */
-function MentionPicker({
-  atLimit, onPick, onClose,
-}: {
-  atLimit: boolean;
-  onPick: (asset: Asset) => void;
-  onClose: () => void;
-}) {
-  const [term, setTerm] = React.useState("");
-  return (
-    <div role="dialog" aria-label="Mention a table" className="mx-1 flex flex-col gap-1.5 rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-md">
-      <div className="flex items-center gap-1">
-        <input
-          aria-label="Search tables"
-          value={term}
-          onChange={(e) => setTerm(e.target.value)}
-          placeholder="Search tables by name…"
-          className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
-        />
-        <button type="button" aria-label="Close table picker" onClick={onClose} className="px-1 text-xs text-muted-foreground hover:text-foreground">×</button>
-      </div>
-      {term.trim() ? (
-        <MentionResults term={term.trim()} atLimit={atLimit} onPick={onPick} />
-      ) : (
-        <p className="px-1 text-xs text-muted-foreground">Type a table name to search the catalog.</p>
-      )}
-      {atLimit ? <p className="px-1 text-xs text-muted-foreground">A message can mention at most five tables.</p> : null}
-    </div>
-  );
-}
+const mentionToken = (name: string) => `@${name}`;
 
 /** The "Tools" menu — pick the (menu-facing) CAPABILITIES the agent may use. */
 export function ToolsMenu({
@@ -210,6 +143,7 @@ export type ChatComposerHandle = {
 export function ChatComposer({
   ref, mode, setMode, chooseMode, onSend, onStop, busy, placeholder, autoFocus, rows = 2,
   enabledCaps, toggleCap, onFocus, glass, compact, solid, examples, footer, value, onValueChange,
+  mentions: mentionsProp, onMentionsChange,
 }: {
   ref?: React.Ref<ChatComposerHandle>;
   mode: Mode;
@@ -255,13 +189,52 @@ export function ChatComposer({
    */
   value?: string;
   onValueChange?: (text: string) => void;
+  /**
+   * Picked tables, when the caller owns them. The dock swaps the pill and
+   * the open box (two mounts of this component) and only the draft was
+   * lifted, so a picked inline token survived a collapse while its mention
+   * did not. The mentions must live beside the draft or a collapse/re-open
+   * drops a picked mention. Same local fallback as the draft for callers
+   * that do not swap mounts (the /copilot page).
+   */
+  mentions?: ChosenTable[];
+  onMentionsChange?: React.Dispatch<React.SetStateAction<ChosenTable[]>>;
 }) {
   const [ownInput, setOwnInput] = React.useState("");
   const input = value ?? ownInput;
   const setInput = onValueChange ?? setOwnInput;
-  const [pickerOpen, setPickerOpen] = React.useState(false);
-  const [mentions, setMentions] = React.useState<ChosenTable[]>([]);
+  const [ownMentions, setOwnMentions] = React.useState<ChosenTable[]>([]);
+  const mentions = mentionsProp ?? ownMentions;
+  const setMentions = onMentionsChange ?? setOwnMentions;
+  const [mention, setMention] = React.useState<MentionQuery | null>(null);
+  const [active, setActive] = React.useState(-1);
+  // An Esc-dismissed `@` must not reopen the list on the very next keystroke.
+  const dismissed = React.useRef<number | null>(null);
   const area = React.useRef<HTMLTextAreaElement>(null);
+  const term = mention?.query.trim() ?? "";
+  // Only a search with a term goes out: the tenant refusal `supported: false`
+  // is honest for a term and swallowed for a plain list (AI-26 decision 1).
+  const search = useService(
+    (signal) => term ? assetService.searchAssets(term, 10, signal) : Promise.resolve({ assets: [] as Asset[], total: 0 }),
+    [term],
+  );
+  const tables = (search.status === "success" ? search.data.assets : [])
+    .filter((a) => (a.type === "table" || a.type === "iceberg-table") && (a.layer === "silver" || a.layer === "gold"));
+  const activeIndex = tables.length ? Math.min(active, tables.length - 1) : -1;
+  const atLimit = mentions.length >= MAX_TABLE_MENTIONS;
+  const putCaret = (pos: number) => {
+    requestAnimationFrame(() => {
+      const el = area.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(pos, pos);
+    });
+  };
+  const closePicker = () => {
+    if (mention) dismissed.current = mention.anchor;
+    setMention(null);
+    setActive(-1);
+  };
   // Micro-interaction audit 2026-11-14 (emil; WEB-17 "Ask why"): text put in from elsewhere arrives with
   // a short cue, the box's edge lighting up and easing back, so the eye goes to it before Enter.
   const [filled, setFilled] = React.useState(0);
@@ -274,6 +247,10 @@ export function ChatComposer({
   React.useImperativeHandle(ref, () => ({
     fill: (text: string) => {
       setInput(text);
+      // Text put in from outside can drop a token, so the mention goes with it.
+      setMentions((prev) => prev.filter((m) => text.includes(mentionToken(m.name))));
+      setMention(null);
+      dismissed.current = null;
       setFilled((n) => n + 1);
       const el = area.current;
       if (!el) return;
@@ -287,7 +264,7 @@ export function ChatComposer({
       // After React has put the text in, so the caret lands after it.
       requestAnimationFrame(() => el.setSelectionRange(text.length, text.length));
     },
-  }), [reduce, setInput]);
+  }), [reduce, setInput, setMentions]);
   const [exampleIndex, setExampleIndex] = React.useState(0);
   const cycling = Boolean(examples?.length) && !input;
   React.useEffect(() => {
@@ -302,7 +279,99 @@ export function ChatComposer({
     onSend(t, mentions.map((m) => ({ kind: "table" as const, key: m.key })));
     setInput("");
     setMentions([]);
-    setPickerOpen(false);
+    setMention(null);
+    setActive(-1);
+    dismissed.current = null;
+  };
+
+  /**
+   * The `@` to caret is the filter and, on a pick, the span the token replaces.
+   * A session already open can hold spaces in a name; without one, the `@` is
+   * the last one in the whitespace-free run before the caret (so pasting works).
+   */
+  const handleChange = (next: string, caret: number) => {
+    setInput(next);
+    setMentions((prev) => prev.filter((m) => next.includes(mentionToken(m.name))));
+    if (dismissed.current !== null && next[dismissed.current] !== "@") dismissed.current = null;
+    setMention((prev) => {
+      if (prev && prev.anchor < next.length && next[prev.anchor] === "@" && caret > prev.anchor
+          && !/[\r\n]/.test(next.slice(prev.anchor + 1, caret))) {
+        return { anchor: prev.anchor, query: next.slice(prev.anchor + 1, caret) };
+      }
+      // The last `@` before the caret may be followed by a display name with
+      // spaces, so do not stop at whitespace. A token already picked is not a
+      // new query, even when the caret sits just after it.
+      const at = next.slice(0, caret).lastIndexOf("@");
+      const isToken = mentions.some((m) => {
+        const token = mentionToken(m.name);
+        return next.startsWith(token, at) && caret >= at + token.length;
+      });
+      if (at >= 0 && !isToken && at !== dismissed.current && !/[\r\n]/.test(next.slice(at + 1, caret))) {
+        return { anchor: at, query: next.slice(at + 1, caret) };
+      }
+      return null;
+    });
+  };
+
+  const pick = (asset: Asset) => {
+    if (atLimit || !mention) return;
+    const key = asset.tableKey ?? asset.id;
+    const token = mentionToken(asset.name);
+    const caret = mention.anchor + 1 + mention.query.length;
+    const before = input.slice(0, mention.anchor);
+    setInput(`${before}${token} ${input.slice(caret)}`);
+    setMentions((prev) => prev.some((m) => m.key === key) ? prev : [...prev, { name: asset.name, key }]);
+    setMention(null);
+    setActive(-1);
+    dismissed.current = null;
+    putCaret(before.length + token.length + 1);
+  };
+
+  const handleBackspace = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    const caret = el.selectionStart ?? 0;
+    if (caret !== (el.selectionEnd ?? caret)) return;
+    const before = input.slice(0, caret);
+    // Longest first: `@Table 1` must not shadow `@Table 10`.
+    const token = mentions
+      .map((m) => mentionToken(m.name))
+      .filter((t) => before === t || before.endsWith(`${t} `))
+      .sort((a, b) => b.length - a.length)[0];
+    if (!token) return;
+    e.preventDefault();
+    const start = before.length - token.length - (before.endsWith(`${token} `) ? 1 : 0);
+    setInput(input.slice(0, start) + input.slice(caret));
+    setMentions((prev) => prev.filter((m) => mentionToken(m.name) !== token));
+    setMention(null);
+    dismissed.current = null;
+    putCaret(start);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mention) {
+      if (e.key === "Escape") {
+        // Stop here: a bare Escape would fold the dock as well (AI-165).
+        e.preventDefault();
+        e.stopPropagation();
+        closePicker();
+        return;
+      }
+      if (e.key === "ArrowDown") { e.preventDefault(); setActive((i) => Math.min(i + 1, tables.length - 1)); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); setActive((i) => Math.max(i - 1, -1)); return; }
+      if (e.key === "Enter" || e.key === "Tab") {
+        const chosen = activeIndex >= 0 ? tables[activeIndex] : undefined;
+        if (chosen) { e.preventDefault(); pick(chosen); return; }
+        // Tab with nothing highlighted stays put: without this the Tab below
+        // would refill the box with the example prompt, losing the query.
+        // Enter with nothing highlighted falls through and sends the raw query.
+        if (e.key === "Tab") { e.preventDefault(); return; }
+      }
+    }
+    if (e.key === "Backspace") handleBackspace(e);
+    if (e.defaultPrevented) return;
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+    // Tab takes the example on screen, so it can be sent or edited.
+    if (e.key === "Tab" && !e.shiftKey && cycling && example) { e.preventDefault(); setInput(example); }
   };
 
   const glassCls = glass
@@ -323,7 +392,13 @@ export function ChatComposer({
           aria-required
           aria-label="Message AI Copilot"
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setInput(next);
+            // The pill writes the draft directly (open() reopens the dock); a
+            // mention whose token leaves the text goes with it (F1).
+            setMentions((prev) => prev.filter((m) => next.includes(mentionToken(m.name))));
+          }}
           onFocus={onFocus}
           onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } }}
           placeholder={placeholder ?? "Ask anything about your lakehouse…"}
@@ -362,20 +437,10 @@ export function ChatComposer({
           aria-required
           aria-label="Message AI Copilot"
           value={input}
-          onChange={(e) => {
-            const next = e.target.value;
-            setInput(next);
-            // The `@` is left in the text: it marks the mention in the
-            // question, while the picked table travels as a separate field.
-            const caret = e.currentTarget.selectionStart ?? next.length;
-            if (next[caret - 1] === "@") setPickerOpen(true);
-          }}
+          onChange={(e) => handleChange(e.target.value, e.currentTarget.selectionStart ?? e.target.value.length)}
           onFocus={onFocus}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
-            // Tab takes the example on screen, so it can be sent or edited.
-            if (e.key === "Tab" && !e.shiftKey && cycling && example) { e.preventDefault(); setInput(example); }
-          }}
+          onKeyDown={handleKeyDown}
+          aria-activedescendant={activeIndex >= 0 ? `mention-option-${activeIndex}` : undefined}
           rows={rows}
           autoFocus={autoFocus}
           // With examples the placeholder is the animated overlay below: a
@@ -401,32 +466,6 @@ export function ChatComposer({
           </div>
         ) : null}
       </div>
-      {mentions.length ? (
-        <div data-slot="mention-chips" className="flex flex-wrap gap-1 px-1 pb-1">
-          {mentions.map((m) => (
-            <button
-              key={m.key}
-              type="button"
-              aria-label={`Remove mention of ${m.name}`}
-              onClick={() => setMentions((prev) => prev.filter((x) => x.key !== m.key))}
-              className="rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] hover:bg-accent"
-            >
-              @{m.name} ×
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {pickerOpen ? (
-        <MentionPicker
-          atLimit={mentions.length >= MAX_TABLE_MENTIONS}
-          onClose={() => setPickerOpen(false)}
-          onPick={(asset) => {
-            if (mentions.length >= MAX_TABLE_MENTIONS) return;
-            const key = asset.tableKey ?? asset.id;
-            setMentions((prev) => prev.some((m) => m.key === key) ? prev : [...prev, { name: asset.name, key }]);
-          }}
-        />
-      ) : null}
       <div className="flex items-center gap-1.5 px-1 pb-0.5">
         <ModeToggle mode={mode} setMode={setMode} chooseMode={chooseMode} />
 
@@ -468,16 +507,73 @@ export function ChatComposer({
   );
 
   return (
-    // Owner QA 2026-11-15: `transition-all` also tweened size and radius
-    // whenever the box changed shape; only the focus colours fade now.
-    <div data-slot="chat-composer" data-filled={filled ? "" : undefined} className={cn(
-      "rounded-2xl border p-1.5 transition-[border-color,background-color,box-shadow] duration-200 ease-ui",
-      "data-filled:border-primary/50 data-filled:ring-3 data-filled:ring-primary/15",
-      solid
-        ? "border-border bg-background shadow-xs focus-within:border-foreground/25"
-        : glass ? `${glassCls} focus-within:bg-background/60` : `${glassCls} focus-within:border-foreground/20 focus-within:bg-muted/40 focus-within:shadow-md`,
-    )}>
-      {body}
-    </div>
+    <Popover open={mention !== null} onOpenChange={(open) => { if (!open) closePicker(); }}>
+      {/* The anchor is the composer itself: the list is portalled above it, so
+          opening the picker never grows the box or moves the card over it. */}
+      <PopoverAnchor asChild>
+        {/* Owner QA 2026-11-15: `transition-all` also tweened size and radius
+            whenever the box changed shape; only the focus colours fade now. */}
+        <div data-slot="chat-composer" data-filled={filled ? "" : undefined} className={cn(
+          "rounded-2xl border p-1.5 transition-[border-color,background-color,box-shadow] duration-200 ease-ui",
+          "data-filled:border-primary/50 data-filled:ring-3 data-filled:ring-primary/15",
+          solid
+            ? "border-border bg-background shadow-xs focus-within:border-foreground/25"
+            : glass ? `${glassCls} focus-within:bg-background/60` : `${glassCls} focus-within:border-foreground/20 focus-within:bg-muted/40 focus-within:shadow-md`,
+        )}>
+          {body}
+        </div>
+      </PopoverAnchor>
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={8}
+        // Typing in the textarea drives the filter, so focus must stay there.
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        onCloseAutoFocus={(e) => e.preventDefault()}
+        onEscapeKeyDown={(e) => { e.preventDefault(); closePicker(); }}
+        className="w-72 max-w-[calc(100vw-2rem)] gap-1 p-1"
+      >
+        <div
+          role="listbox"
+          id="mention-listbox"
+          aria-label="Tables to mention"
+          className="max-h-56 overflow-y-auto"
+        >
+          {!atLimit && term ? tables.map((a, i) => (
+            <button
+              key={a.id}
+              type="button"
+              role="option"
+              id={`mention-option-${i}`}
+              aria-selected={i === activeIndex}
+              aria-label={`Mention ${a.name}`}
+              onMouseEnter={() => setActive(i)}
+              onClick={() => pick(a)}
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-md px-1.5 py-1 text-left text-sm",
+                i === activeIndex ? "bg-muted" : "hover:bg-muted",
+              )}
+            >
+              <span className="min-w-0 truncate">{a.name}</span>
+              <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">{a.tableKey ?? a.id}</span>
+            </button>
+          )) : null}
+          {!atLimit && !term ? <p className="px-1.5 py-1 text-xs text-muted-foreground">Type to search tables…</p> : null}
+        </div>
+        {search.status === "loading" ? <p className="px-1 text-xs text-muted-foreground">Searching the catalog…</p> : null}
+        {search.status === "error" ? (
+          <p role="alert" className="px-1 text-xs text-amber-700 dark:text-amber-400">
+            {search.error.status === 200
+              ? `Catalog search is unavailable: ${search.error.message}`
+              : "The catalog could not be searched. Try again."}
+          </p>
+        ) : null}
+        {term && search.status === "success" && !tables.length ? (
+          <p className="px-1 text-xs text-muted-foreground">No tables matched “{term}”.</p>
+        ) : null}
+        {/* Kept verbatim from the old picker: a sixth `@` opens no list, only this line. */}
+        {atLimit ? <p className="px-1 text-xs text-muted-foreground">A message can mention at most five tables.</p> : null}
+      </PopoverContent>
+    </Popover>
   );
 }

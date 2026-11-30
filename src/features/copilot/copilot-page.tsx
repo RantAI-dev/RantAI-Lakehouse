@@ -118,45 +118,48 @@ export function CopilotPage() {
   // had every message deleted is just empty, not loading.
   const loading = c.messages.length === 0 && !c.busy && !c.error && !c.sessionId;
 
-  // Viewport minus the navbar (`--app-navbar-h`) and `AppFrame`'s vertical padding, so the
-  // message list scrolls on its own and the composer stays on the bottom edge.
+  // Viewport minus the navbar (`--app-navbar-h`) and `AppFrame`'s vertical padding.
+  // AI-165: the scroll container is the main area, so its scrollbar sits at the
+  // right edge; the conversation column and the composer share one centred
+  // cap. A wide table scrolls inside its own block (`MiniMarkdown`), never the
+  // page, so `overflow-x-hidden` here cannot cut anything off.
   return (
-    <div className="flex h-[calc(100svh-var(--app-navbar-h)-2rem)] sm:h-[calc(100svh-var(--app-navbar-h)-2.5rem)] lg:h-[calc(100svh-var(--app-navbar-h)-3rem)]">
+    <div className="flex h-[calc(100svh-var(--app-navbar-h)-2rem)] flex-col overflow-hidden sm:h-[calc(100svh-var(--app-navbar-h)-2.5rem)] lg:h-[calc(100svh-var(--app-navbar-h)-3rem)]">
       <React.Suspense fallback={null}>
         <SessionUrlSync />
       </React.Suspense>
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div data-slot="copilot-scroll" className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
         {/* Owner QA 2026-11-15: the thread's title is not drawn at the top of the chat (the sidebar
             list and the navbar already name where you are). It stays as the page's heading for
             screen readers, and the 36 px bar it sat in is gone, so the chat starts at the top. */}
         <h1 className="sr-only">{activeTitle}</h1>
 
-        <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-y-auto py-6 pr-0.5">
-            {loading ? (
-              <p role="status" className="py-10 text-center text-sm text-muted-foreground">
-                Loading conversation…
-              </p>
-            ) : (
-              <ChatMessages
-                messages={c.messages} onEdit={c.editAndResend} onDelete={c.deleteMessage} onDismissError={c.clearError} busy={c.busy} error={c.error} onRetry={c.retry}
-                onConfirmTool={c.confirmTool} onCancelTool={c.cancelTool} confirmingKey={c.confirmingKey}
-                onAnswerAsk={c.answerAskOption} askNotice={c.askNotice}
-              />
-            )}
-          </div>
-
-          <div className="shrink-0">
-            <ChatComposer onStop={c.stop} solid
-              mode={c.mode} setMode={c.setMode} chooseMode={c.chooseMode} onSend={(t, mentions) => c.send(t, undefined, { mentions })} busy={c.busy}
-              enabledCaps={c.enabledCaps} toggleCap={c.toggleCap}
-              placeholder={c.mode === "build" ? "Tell AI Copilot what to build or change…" : "Ask anything about your lakehouse data…"}
-            />
-            <p className="mt-2 text-center text-[11px] text-muted-foreground">
-              AI Copilot can be wrong. Check its answers; anything that changes data asks you first.
+        <div data-slot="copilot-column" className="mx-auto w-full max-w-5xl py-6">
+          {loading ? (
+            <p role="status" className="py-10 text-center text-sm text-muted-foreground">
+              Loading conversation…
             </p>
-          </div>
+          ) : (
+            <ChatMessages
+              messages={c.messages} onEdit={c.editAndResend} onDelete={c.deleteMessage} onDismissError={c.clearError} busy={c.busy} error={c.error} onRetry={c.retry}
+              onConfirmTool={c.confirmTool} onCancelTool={c.cancelTool} confirmingKey={c.confirmingKey}
+              onAnswerAsk={c.answerAskOption} askNotice={c.askNotice}
+            />
+          )}
+        </div>
+      </div>
+
+      <div className="shrink-0">
+        <div className="mx-auto w-full max-w-5xl">
+          <ChatComposer onStop={c.stop} solid
+            mode={c.mode} setMode={c.setMode} chooseMode={c.chooseMode} onSend={(t, mentions) => c.send(t, undefined, { mentions })} busy={c.busy}
+            enabledCaps={c.enabledCaps} toggleCap={c.toggleCap}
+            placeholder={c.mode === "build" ? "Tell AI Copilot what to build or change…" : "Ask anything about your lakehouse data…"}
+          />
+          <p className="mt-2 text-center text-[11px] text-muted-foreground">
+            AI Copilot can be wrong. Check its answers; anything that changes data asks you first.
+          </p>
         </div>
       </div>
     </div>

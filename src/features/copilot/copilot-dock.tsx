@@ -7,7 +7,7 @@ import { Bot, Plus, ChevronDown, PanelRight } from "lucide-react";
 import { SuggestionButton } from "@/features/copilot/suggestion-button";
 import { useCopilot } from "./use-copilot";
 import { ChatMessages } from "./chat-messages";
-import { ChatComposer } from "./chat-composer";
+import { ChatComposer, type ChosenTable } from "./chat-composer";
 import { CopilotHistoryButton } from "./history-menu";
 import { useSidePanel } from "@/components/app-shell/side-panel";
 
@@ -201,7 +201,10 @@ function DockStack({
         e.preventDefault();
         onCollapse();
       }}
-      className="pointer-events-auto w-full [grid-area:1/1] self-end"
+      data-slot="dock-stack"
+      // A wide table widens the whole stack about its own centre; the pill and
+      // the row above keep it aligned with the content area, never right-only.
+      className="pointer-events-auto w-full min-w-0 max-w-[560px] justify-self-center has-[table]:max-w-5xl [grid-area:1/1] self-end"
     >
       {children}
     </div>
@@ -267,6 +270,11 @@ export function CopilotDock() {
   const c = useCopilot();
   const panel = useSidePanel();
   const [draft, setDraft] = React.useState("");
+  // The pill and the open box are two composer mounts, so the picked tables
+  // must live here with the draft, not in either mount: a collapse/re-open
+  // must not drop a picked mention. Both mounts get the same state through
+  // the composer's prop pair.
+  const [mentions, setMentions] = React.useState<ChosenTable[]>([]);
   const wrapper = React.useRef<HTMLDivElement>(null);
   // Set by the dock's own open and close, read by the two halves when they
   // mount or leave: an open restored from the last visit, or changed from
@@ -312,6 +320,8 @@ export function CopilotDock() {
         // Typing into the pill (focus came back to it on close) opens the dock with the text in it.
         if (compact && t) open();
       }}
+      mentions={mentions}
+      onMentionsChange={setMentions}
       onSend={(t, mentions) => {
         if (!showPanel) plan.current.intent = true;
         c.setExpanded(true);
@@ -332,12 +342,13 @@ export function CopilotDock() {
         area, right of the sidebar (`--content-left`, set by AppFrame), not on the window, and it
         follows the sidebar as it folds. The room under the page is AppFrame's `--content-bottom`
         (`ComposerReserve`); the 5rem spacer this rendered on top of that is gone. */}
-    <div className="pointer-events-none fixed right-0 bottom-4 left-(--content-left,0px) z-50 flex justify-center px-4 transition-[left] duration-200 ease-ui print:hidden">
+    <div data-slot="dock-row" className="pointer-events-none fixed right-0 bottom-4 left-(--content-left,0px) z-50 flex justify-center px-4 transition-[left] duration-200 ease-ui print:hidden">
     {/* One cell, as wide as the open dock, that the pill and the open stack
         share, both pinned to its bottom centre: neither half moves the other,
         and the page behind never shifts. The cell itself lets clicks through;
-        only the halves take them. */}
-    <div ref={wrapper} className="grid w-full max-w-[560px]">
+        only the halves take them. It may grow to the page's cap; both halves
+        stay centred in it, so a table widens the dock symmetrically. */}
+    <div ref={wrapper} data-slot="dock-cell" className="grid w-full max-w-5xl justify-items-center">
       <AnimatePresence initial={false}>
         {showPanel ? (
           <DockStack key="stack" plan={plan} getPill={getPill} onCollapse={collapse}>
