@@ -270,9 +270,10 @@ export function CopilotDock() {
   const c = useCopilot();
   const panel = useSidePanel();
   const [draft, setDraft] = React.useState("");
-  // PR review BLOCKER (AI-165): the pill and the open box are two composer
-  // mounts, so the picked tables must live here with the draft, not in either
-  // mount. Both mounts get the same state through the composer's prop pair.
+  // The pill and the open box are two composer mounts, so the picked tables
+  // must live here with the draft, not in either mount: a collapse/re-open
+  // must not drop a picked mention. Both mounts get the same state through
+  // the composer's prop pair.
   const [mentions, setMentions] = React.useState<ChosenTable[]>([]);
   const wrapper = React.useRef<HTMLDivElement>(null);
   // Set by the dock's own open and close, read by the two halves when they
