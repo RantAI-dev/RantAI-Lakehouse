@@ -27,6 +27,60 @@ type MentionQuery = { anchor: number; query: string };
  */
 const mentionToken = (name: string) => `@${name}`;
 
+/**
+ * The one place that sets the composer's text metrics (`AI-167`). The
+ * native textarea and the highlight overlay behind it both take these
+ * classes, so the overlay's pill cannot drift from the textarea's glyphs.
+ * `line-height: normal` matches what the textarea already computes; it only
+ * pins the value the overlay's mirror needs to be identical.
+ */
+export const COMPOSER_TEXT_CLASSES = "px-2 py-1.5 text-base md:text-sm [line-height:normal]";
+
+/**
+ * The pill background on a picked token (`AI-167`). No horizontal padding or
+ * margin: the span must not shift a glyph from where the textarea draws it.
+ * The text colour stays the ordinary foreground; the tint carries the chip.
+ */
+export const MENTION_PILL_CLASSES = "rounded bg-primary/15";
+
+/** One run of `text`: a picked token (`mention`) or plain words (`!mention`). */
+export type MentionSegment = { text: string; mention: boolean };
+
+/**
+ * Splits `text` into picked-token and plain segments (`AI-167`). Only the
+ * display names the person actually picked pill; an `@word` that was never
+ * picked, or a token typed by hand, stays plain. Longest token first, so a
+ * shorter name never shadows a longer one.
+ */
+export function splitMentionTokens(text: string, names: string[]): MentionSegment[] {
+  const tokens = [...new Set(names.filter(Boolean))].map(mentionToken).sort((a, b) => b.length - a.length);
+  if (!tokens.length || !text) return text ? [{ text, mention: false }] : [];
+  const segments: MentionSegment[] = [];
+  let plain = "";
+  let i = 0;
+  while (i < text.length) {
+    const token = tokens.find((t) => text.startsWith(t, i));
+    if (token) {
+      if (plain) {
+        segments.push({ text: plain, mention: false });
+        plain = "";
+      }
+      segments.push({ text: token, mention: true });
+      i += token.length;
+    } else {
+      plain += text[i];
+      i += 1;
+    }
+  }
+  if (plain) segments.push({ text: plain, mention: false });
+  return segments;
+}
+
+/** A picked `@` token as a pill: in the composer overlay and the sent bubble. */
+export function MentionPill({ children }: { children: React.ReactNode }) {
+  return <span data-mention-pill className={MENTION_PILL_CLASSES}>{children}</span>;
+}
+
 /** The "Tools" menu — pick the (menu-facing) CAPABILITIES the agent may use. */
 export function ToolsMenu({
   mode, enabledCaps, toggleCap,
@@ -211,6 +265,26 @@ export function ChatComposer({
   // An Esc-dismissed `@` must not reopen the list on the very next keystroke.
   const dismissed = React.useRef<number | null>(null);
   const area = React.useRef<HTMLTextAreaElement>(null);
+  const overlayRef = React.useRef<HTMLDivElement>(null);
+  const viewRef = React.useRef({ top: 0, left: 0 });
+  // The overlay mirrors the textarea's scroll (`AI-167`): the pill must stay
+  // on its token when a long draft scrolls. Synced on scroll, on text change
+  // and on resize, so the two never drift.
+  const applyOverlayScroll = () => {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+    overlay.scrollTop = viewRef.current.top;
+    overlay.scrollLeft = viewRef.current.left;
+  };
+  const syncOverlayScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
+    viewRef.current = { top: e.currentTarget.scrollTop, left: e.currentTarget.scrollLeft };
+    applyOverlayScroll();
+  };
+  React.useEffect(() => { applyOverlayScroll(); }, [input, mentions]);
+  React.useEffect(() => {
+    window.addEventListener("resize", applyOverlayScroll);
+    return () => window.removeEventListener("resize", applyOverlayScroll);
+  }, []);
   const term = mention?.query.trim() ?? "";
   // Only a search with a term goes out: the tenant refusal `supported: false`
   // is honest for a term and swallowed for a plain list (AI-26 decision 1).
@@ -280,7 +354,9 @@ export function ChatComposer({
   const submit = () => {
     const t = input.trim();
     if (!t || busy) return;
-    onSend(t, mentions.map((m) => ({ kind: "table" as const, key: m.key })));
+    // The display name goes along so the sent bubble can pill the token
+    // (`AI-167`); `send` keeps it out of the request body.
+    onSend(t, mentions.map((m) => ({ kind: "table" as const, key: m.key, name: m.name })));
     setInput("");
     setMentions([]);
     setMention(null);
@@ -436,6 +512,29 @@ export function ChatComposer({
           stays `relative`: the animated example below is absolutely
           positioned and needs a positioned ancestor. */}
       <div className="relative">
+        {mentions.length ? (
+          // AI-167: the highlight overlay behind the textarea. It mirrors the
+          // text with each picked token pill-less except for the pill
+          // background, so the textarea's own glyphs stay on top and the pill
+          // sits exactly under its token. `aria-hidden`: it duplicates the
+          // textarea's text. The example overlay below only shows on an empty
+          // box, so the two never share the screen.
+          <div
+            aria-hidden
+            data-mention-overlay
+            ref={overlayRef}
+            className={cn(
+              "pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words text-transparent",
+              COMPOSER_TEXT_CLASSES,
+            )}
+          >
+            {splitMentionTokens(input, mentions.map((m) => m.name)).map((seg, i) => (
+              seg.mention
+                ? <MentionPill key={i}>{seg.text}</MentionPill>
+                : <React.Fragment key={i}>{seg.text}</React.Fragment>
+            ))}
+          </div>
+        ) : null}
         <Textarea
           id="copilot-message"
           aria-required
@@ -444,13 +543,19 @@ export function ChatComposer({
           onChange={(e) => handleChange(e.target.value, e.currentTarget.selectionStart ?? e.target.value.length)}
           onFocus={onFocus}
           onKeyDown={handleKeyDown}
+          onScroll={syncOverlayScroll}
           aria-activedescendant={activeIndex >= 0 ? `mention-option-${activeIndex}` : undefined}
           rows={rows}
           autoFocus={autoFocus}
+          // AI-167: a textarea cannot turn spellcheck off for a range, so it
+          // goes off for the whole box while a picked token is in it — the
+          // token text is a table name, not misspelled words. It returns when
+          // the last mention goes.
+          spellCheck={mentions.length > 0 ? false : true}
           // With examples the placeholder is the animated overlay below: a
           // native placeholder cannot cross-fade.
           placeholder={example ? "" : placeholder ?? "Ask anything about your lakehouse data…"}
-          className="resize-none border-0 bg-transparent px-2 py-1.5 shadow-none focus-visible:ring-0 dark:bg-transparent"
+          className={cn(COMPOSER_TEXT_CLASSES, "relative resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent")}
         />
         {cycling && example ? (
           <div aria-hidden className="pointer-events-none absolute inset-x-2 top-1.5 flex items-baseline gap-2 text-base text-muted-foreground md:text-sm">

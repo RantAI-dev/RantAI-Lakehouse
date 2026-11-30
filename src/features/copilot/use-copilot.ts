@@ -17,8 +17,12 @@ import { approvalErrorOf, approvalStateOf } from "./approval-state";
 
 export type Mode = "ask" | "build";
 export type DockPosition = "bottom" | "right";
-/** One table the person pointed the chat at with `@` (`AI-26`). */
-export type TableMention = { kind: "table"; key: string };
+/**
+ * One table the person pointed the chat at with `@` (`AI-26`). `name` is the
+ * picked table's display name, kept in the browser only so the sent bubble
+ * can pill the token; it is never part of the chat request body.
+ */
+export type TableMention = { kind: "table"; key: string; name?: string };
 export type Msg = {
   /** Stable React key; older saved sessions get one when loaded. */
   id?: string;
@@ -35,6 +39,8 @@ export type Msg = {
   elapsedMs?: number;
   /** When the message was sent or the answer arrived (ISO). Older saved messages have none. */
   at?: string;
+  /** The tables this user message picked with `@` (`AI-167`); the bubble pills their tokens. */
+  mentions?: TableMention[];
   /** The model's reasoning for this answer (`reasoning` stream events), never part of `content`. */
   reasoning?: string;
   /** How long the model reasoned, from its first reasoning piece to its first answer text or the end. */
@@ -504,7 +510,12 @@ function useCopilotState(canBuild: boolean) {
     setAskNotice(null);
     const next: Msg[] = [
       ...(history ?? messagesRef.current),
-      { id: newMsgId(), role: "user", content: q, at: new Date().toISOString() },
+      {
+        id: newMsgId(), role: "user", content: q, at: new Date().toISOString(),
+        // The picks ride along so the bubble can pill their tokens (`AI-167`);
+        // the request below sends only `{ kind, key }`, as before.
+        ...(options?.mentions?.length ? { mentions: options.mentions } : {}),
+      },
     ];
     setMessages(next);
     setBusy(true);
@@ -527,7 +538,11 @@ function useCopilotState(canBuild: boolean) {
           view: pageContextRef.current?.view,
           messages: chatHistory(next),
           // AI-26: an older request with no picks carries no field at all.
-          ...(options?.mentions?.length ? { mentions: options.mentions } : {}),
+          // The display name is browser-only (`AI-167`), so the wire keeps
+          // exactly `{ kind, key }` for every pick.
+          ...(options?.mentions?.length
+            ? { mentions: options.mentions.map(({ kind, key }) => ({ kind, key })) }
+            : {}),
         }),
       });
       if (!res.ok) throw new Error(chatErrorText(await res.json().catch(() => null)));

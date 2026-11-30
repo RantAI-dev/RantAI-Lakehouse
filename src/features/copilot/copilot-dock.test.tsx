@@ -234,7 +234,7 @@ describe("the floating AI Copilot dock (owner QA 2026-11-15)", () => {
     if (!openStack) throw new Error("no open stack after re-open")
     fireEvent.click(within(openStack).getByRole("button", { name: "Send" }))
     expect(sendSpy).toHaveBeenCalledWith("@Mart Wisman", undefined, {
-      mentions: [{ kind: "table", key: MART.tableKey }],
+      mentions: [{ kind: "table", key: MART.tableKey, name: MART.name }],
     })
   })
 

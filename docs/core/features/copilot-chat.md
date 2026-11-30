@@ -88,11 +88,13 @@ nothing recorded that it had.
     ArrowUp/ArrowDown move the highlight, Enter or Tab picks the highlighted
     match, the first one by default, and Esc closes the list and keeps what
     you typed. A pick inserts an inline token like
-    `@Mart Wisman`, not a chip; the sent message shows the token, and
-    Backspace right after it removes the whole token and its mention. At most
+    `@Mart Wisman`, which shows as a pill — a tinted chip behind the token —
+    in the composer and in the sent message. Only picked tokens pill: an
+    `@word` that was never picked stays plain text. Backspace right after a
+    token removes the whole token and its mention. At most
     five mentions fit in one message. On a table's own page the chat already
     knows the table, so "describe this dataset's columns" names it without a
-    mention (`AI-26`).
+    mention (`AI-26`, pill `AI-167`).
 
 A conversation is private to the person who had it. Another user cannot
 list it, open it or delete it; the address of someone else's conversation
