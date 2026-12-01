@@ -59,6 +59,15 @@ any of them can still be changed before the part that implements it merges.
   host the caller chooses. This is a Medium (`ingest_spec.rs:1105-1129`),
   accepted under `SEC-86`; the console stores no port, so the console flow is
   the limited one.
+- For `rest`, a first save of a credentialed connector is pinned to the
+  origin of the created host. When the connector was created with `host:port`
+  (the API and gate shape), the scheme comes from the dial's `baseUrl`, and
+  the port is pinned: a first save to another port needs its credentials. When
+  the connector was created with the console's full `baseUrl`, the origin must
+  match exactly. With a bare stored host the scheme comes from the dial, so a
+  first save can move `https://h` to `http://h` on the same host (the default
+  port of the chosen scheme). That is accepted without credentials, and it is
+  a limit, accepted under `SEC-86`.
 - A connector created before migration `0033` has no adapter, and its `host`
   is stored as `user@host:port/db`. Its first ingest-spec save needs its
   credentials.

@@ -1285,3 +1285,45 @@ async fn a_first_save_to_any_port_of_a_bare_created_host_is_saved() {
         create_then_first_save_sql_at(&fx, "127.0.0.1", "127.0.0.1", listener.port).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+// ── A `rest` connector created with a scheme-less `host:port` (`SEC-86`) ──
+//
+// The API and the gates create a `rest` connector with `host: "h:8080"` and
+// first-save a `baseUrl` of `http://h:8080/api` (`ops/g6`). The console stores
+// the whole `baseUrl` instead. Both shapes must first-save their own origin
+// without a credential, and neither may reach another port.
+
+#[tokio::test]
+async fn a_first_rest_save_to_the_origin_of_a_host_and_port_created_connector_is_saved() {
+    let fx = fixture(true).await;
+    let listener = Listener::start().await;
+    let spec = rest_spec(&format!("http://127.0.0.1:{}/api", listener.port), "bearer");
+    let (status, body) = console_create_then_first_save(
+        &fx,
+        "REST API",
+        "token",
+        &spec,
+        &format!("127.0.0.1:{}", listener.port),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_first_rest_save_to_another_port_of_a_host_and_port_created_connector_is_refused() {
+    let fx = fixture(true).await;
+    let created_on = Listener::start().await;
+    let other = Listener::start().await;
+    let spec = rest_spec(&format!("http://127.0.0.1:{}/api", other.port), "bearer");
+    let (status, body) = console_create_then_first_save(
+        &fx,
+        "REST API",
+        "token",
+        &spec,
+        &format!("127.0.0.1:{}", created_on.port),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], REPOINT_REFUSAL);
+    assert_eq!(other.connections().await, 0);
+}

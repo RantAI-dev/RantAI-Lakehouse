@@ -1107,7 +1107,7 @@ fn first_dial_matches_host(new: &Dial, stored_host: &str) -> bool {
         Dial::Sql(sql) => sql_host_matches(&sql.host, sql.port, stored_host),
         Dial::Cdc(cdc) => sql_host_matches(&cdc.host, cdc.port, stored_host),
         Dial::Sftp(sftp) => sql_host_matches(&sftp.host, sftp.port, stored_host),
-        Dial::Rest(rest) => origin_key(&rest.base_url) == origin_key(stored_host),
+        Dial::Rest(rest) => rest_origin_matches(&rest.base_url, stored_host),
         Dial::CdcMongo(_)
         | Dial::Files(_)
         | Dial::Mongo(_)
@@ -1115,6 +1115,22 @@ fn first_dial_matches_host(new: &Dial, stored_host: &str) -> bool {
         | Dial::Sheets(_)
         | Dial::Saas(_) => true,
     }
+}
+
+/// Whether a `rest` dial's `base_url` has the origin of the `host` its
+/// connector was created with (`SEC-86`). The console stores the whole
+/// `baseUrl`, which [`origin_key`] reads as it is. The API and the gates store
+/// a scheme-less `host:port` (`rest-stub:8080` for `http://rest-stub:8080/api`),
+/// which has no origin of its own: it is read as the authority of the
+/// `base_url`, under the `base_url`'s own scheme, so the host and the port are
+/// still compared and only the scheme is taken from the dial.
+fn rest_origin_matches(base_url: &str, stored_host: &str) -> bool {
+    let stored = stored_host.trim();
+    let stored_origin = match base_url.trim().split_once("://") {
+        Some((scheme, _)) if !stored.contains("://") => origin_key(&format!("{scheme}://{stored}")),
+        _ => origin_key(stored),
+    };
+    origin_key(base_url) == stored_origin
 }
 
 /// Whether a `sql`, `cdc` or `sftp` dial of `dial_host:dial_port` targets the
@@ -4516,8 +4532,23 @@ mod target_identity_tests {
         assert!(first(&rest_dial, "https://evil.example.com/v1"));
         assert!(first(&rest_dial, "http://api.example.com/v1"));
         assert!(first(&rest_dial, "https://api.example.com:8443/v1"));
-        // A bare host is not an origin, so it cannot match a `baseUrl`.
-        assert!(first(&rest_dial, "api.example.com"));
+        // The API and gate shape: a scheme-less `host:port` is the authority
+        // of the `baseUrl`, so the port is compared (the scheme is the dial's).
+        assert!(!first(&rest_dial, "api.example.com"));
+        assert!(!first(&rest_dial, " API.example.com:443 "));
+        assert!(first(&rest_dial, "api.example.com:8443"));
+        assert!(first(&rest_dial, "evil.example.com"));
+        assert!(first(&rest_dial, "evil.example.com:443"));
+        assert!(first(&rest_dial, ""));
+
+        // `SEC-86`: with a bare stored host the scheme comes from the dial, so
+        // a first save may move `https://h` to `http://h` on the same host and
+        // the default port of the chosen scheme. The scheme is the one thing a
+        // scheme-less stored host cannot pin.
+        let mut http_base = rest();
+        http_base["baseUrl"] = json!("http://api.example.com/v1");
+        let rest_http_dial = parse("rest", &http_base);
+        assert!(!first(&rest_http_dial, "api.example.com"));
     }
 
     /// `SEC-86`: a stored `host:port` (the API and gate shape) pins the port
