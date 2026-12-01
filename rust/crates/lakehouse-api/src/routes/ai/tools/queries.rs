@@ -119,6 +119,44 @@ pub(super) async fn list_saved_queries(state: &AppState, principal: Option<&Prin
     }
 }
 
+/// `QS-5`: the model sometimes sends a title where an id was asked for. An
+/// exact title (trimmed, case-insensitive) resolves through the same scoped
+/// list the console uses, so this adds no SQL and no tenant check of its own.
+/// `list_saved_matching` only narrows rows the caller can already see, so a
+/// title of another tenant's or another person's private query is never
+/// named in the answer. The list's needle is an `ILIKE` contains-match, so
+/// the text is trimmed first, or a title with surrounding blanks would narrow
+/// the list to nothing before the exact test.
+///
+/// # Errors
+///
+/// Returns the tool's error value when the list cannot be read, when no saved
+/// query has that title, or when more than one has it.
+async fn saved_by_exact_title(
+    pool: &PgPool,
+    scope: &queries::SavedQueryScope,
+    text: &str,
+) -> Result<queries::SavedQuery, Value> {
+    let needle = text.trim();
+    let matching = queries::list_saved_matching(pool, scope, Some(needle))
+        .await
+        .map_err(|err| upstream_error::store(&upstream_error::STORE, &err).to_json())?;
+    let mut exact = matching
+        .into_iter()
+        .filter(|row| row.title.trim().to_lowercase() == needle.to_lowercase());
+    let Some(saved) = exact.next() else {
+        return Err(
+            json!({ "error": "No saved query has that id or title; call list_saved_queries to see yours." }),
+        );
+    };
+    if exact.next().is_some() {
+        return Err(
+            json!({ "error": "Several saved queries have that title; call list_saved_queries and use the id." }),
+        );
+    }
+    Ok(saved)
+}
+
 /// Runs the saved query the caller named, through the same route the
 /// console uses.
 ///
@@ -174,18 +212,23 @@ pub(super) async fn run_saved_query(
         }
     };
     let saved = match queries::get_saved(pool, &id, &scope).await {
-        Ok(found) => found,
+        Ok(Some(found)) => found,
+        Ok(None) => match saved_by_exact_title(pool, &scope, &id).await {
+            Ok(found) => found,
+            Err(answer) => return answer,
+        },
         Err(err) => return upstream_error::store(&upstream_error::STORE, &err).to_json(),
-    };
-    let Some(saved) = saved else {
-        return json!({ "error": "saved query tidak ditemukan" });
     };
     // `query-parameters.md` decision 7: the saved definitions and the model's values fill the
     // placeholders, once, here. A refusal ("Fill in {{name}} to run this
     // query.", a value that does not fit) is the tool's error, so the model
     // asks the person instead of guessing. A saved query with no placeholder
     // and no `parameters` comes back byte for byte.
-    let statement = match crate::routes::query::fill_tool_parameters(
+    //
+    // QS-5: the same fill hands back the values that were actually used,
+    // after defaults. They are reported on success rather than recomputed
+    // from the model's arguments, so the step shows what the engine saw.
+    let (statement, values) = match crate::routes::query::fill_tool_parameters_with_values(
         &saved.sql,
         args.get("parameters").cloned(),
         Some(saved.parameters.clone()),
@@ -231,7 +274,22 @@ pub(super) async fn run_saved_query(
     )
     .await
     {
-        Ok(ok) => api_result_to_value(Ok(ok)).await,
+        Ok(ok) => {
+            let mut result = api_result_to_value(Ok(ok)).await;
+            // QS-5: name the row that ran and the values that filled its
+            // placeholders. Both come from the fill above, so the step
+            // cannot show a value the engine never saw. Every other field
+            // of the run answer is left exactly as the route returned it;
+            // a failed run keeps its old shape.
+            if let Value::Object(ref mut object) = result {
+                object.insert(
+                    "savedQuery".to_owned(),
+                    json!({ "id": saved.id, "title": saved.title }),
+                );
+                object.insert("parameters".to_owned(), Value::Object(values));
+            }
+            result
+        }
         Err(failure) => {
             let failed: ApiResult<ApiJson<Value>> = Err(failure.response.into());
             let result = api_result_to_value(failed).await;
@@ -685,6 +743,277 @@ mod tests {
                 }),
                 "expected the honest no-principal refusal, got {result}"
             );
+            Ok(())
+        }
+
+        // ── QS-5: the run names the row that ran and the values that
+        // filled its placeholders. Every assertion here reads the tool's
+        // own result: the console's step renders these two fields, so a
+        // value printed only into the engine body is not enough.
+        /// The value the model gave is the value reported, not the row's
+        /// default; the saved row itself is named too.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn run_saved_query_reports_the_value_that_filled_the_placeholder(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            let id = saved_with(&pool, "SELECT {{region}} AS region", &region_dropdown()).await;
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+
+            let given = run_saved_query(
+                &state,
+                Some(&alice()),
+                &run_args(&id, Some(json!({ "region": "EU" }))),
+            )
+            .await;
+
+            assert!(given.get("error").is_none(), "{given}");
+            assert_eq!(given["parameters"]["region"], json!("EU"), "{given}");
+            assert_eq!(
+                given["savedQuery"]["title"],
+                json!("regional visitors"),
+                "{given}"
+            );
+            assert_eq!(given["savedQuery"]["id"], json!(id), "{given}");
+            Ok(())
+        }
+
+        /// With no value given, the reported value is the saved default that
+        /// actually filled the placeholder.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn run_saved_query_reports_the_saved_default_when_no_value_is_given(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            let id = saved_with(&pool, "SELECT {{region}} AS region", &region_dropdown()).await;
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+
+            let defaulted = run_saved_query(&state, Some(&alice()), &run_args(&id, None)).await;
+
+            assert!(defaulted.get("error").is_none(), "{defaulted}");
+            assert_eq!(
+                defaulted["parameters"]["region"],
+                json!("US"),
+                "{defaulted}"
+            );
+            Ok(())
+        }
+
+        /// A saved query without placeholders reports an empty set, not an
+        /// echo of the model's unused arguments.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn run_saved_query_without_parameters_reports_an_empty_set(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            let id = saved_with(&pool, "SELECT 1 AS one", &json!([])).await;
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+
+            let result = run_saved_query(&state, Some(&alice()), &run_args(&id, None)).await;
+
+            assert!(result.get("error").is_none(), "{result}");
+            assert_eq!(result["parameters"], json!({}), "{result}");
+            Ok(())
+        }
+
+        /// An exact title (trimmed, case-insensitive) as the id runs the
+        /// query the id would have run, and names it as the row that ran.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn an_exact_title_as_the_id_runs_the_saved_query(pool: PgPool) -> sqlx::Result<()> {
+            let _id = saved_with(&pool, "SELECT {{region}} AS region", &region_dropdown()).await;
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+
+            let by_title = run_saved_query(
+                &state,
+                Some(&alice()),
+                &run_args("  REGIONAL VISITORS  ", Some(json!({ "region": "EU" }))),
+            )
+            .await;
+
+            assert!(by_title.get("error").is_none(), "{by_title}");
+            assert_eq!(
+                by_title["savedQuery"]["title"],
+                json!("regional visitors"),
+                "{by_title}"
+            );
+            assert_eq!(by_title["parameters"]["region"], json!("EU"), "{by_title}");
+            let sent = bodies(&server).await;
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].contains("SELECT 'EU' AS region"), "{sent:?}");
+            Ok(())
+        }
+
+        /// Two queries with the exact title are ambiguous: the caller is
+        /// sent to the id, and nothing is run.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn two_queries_with_that_title_give_an_ambiguity_error_and_run_nothing(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            let first = saved_with(&pool, "SELECT {{region}} AS region", &region_dropdown()).await;
+            let second = saved_with(&pool, "SELECT {{region}} AS region", &region_dropdown()).await;
+            assert_ne!(first, second, "two distinct rows are needed");
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+
+            let result = run_saved_query(
+                &state,
+                Some(&alice()),
+                &run_args("regional visitors", Some(json!({ "region": "EU" }))),
+            )
+            .await;
+
+            assert_eq!(
+                result,
+                json!({ "error": "Several saved queries have that title; call list_saved_queries and use the id." })
+            );
+            assert!(bodies(&server).await.is_empty(), "nothing is sent");
+            Ok(())
+        }
+
+        /// Unknown text answers in English, never the old Indonesian
+        /// sentence, and names no other tenant's row.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn an_unknown_id_or_title_answers_with_the_english_not_found_sentence(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+
+            let result = run_saved_query(
+                &state,
+                Some(&alice()),
+                &run_args("no such saved query here", None),
+            )
+            .await;
+
+            assert_eq!(
+                result,
+                json!({ "error": "No saved query has that id or title; call list_saved_queries to see yours." })
+            );
+            assert!(bodies(&server).await.is_empty(), "nothing is sent");
+            Ok(())
+        }
+
+        /// `SEC-20`: a title that belongs to another tenant is not found —
+        /// the scoped list cannot see it, so the answer stays the plain
+        /// English one and nothing is run.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_title_of_another_tenants_query_is_not_found(pool: PgPool) -> sqlx::Result<()> {
+            let other_tenant = uuid::uuid!("22222222-2222-4222-8222-000000000002");
+            sqlx::query(
+                "INSERT INTO tenant (id, name, slug, plan, residency) \
+                 VALUES ($1, 'Other tenant', $2, 'Standard', 'US')",
+            )
+            .bind(other_tenant)
+            .bind("qs5-other-tenant")
+            .execute(&pool)
+            .await
+            .expect("seed a second tenant so the deployment is multi-tenant");
+            let other_viewer =
+                crate::routes::query::saved_query_viewer(&alice(), Some(other_tenant));
+            let _other_id = queries::create_saved_query_with_parameters(
+                &pool,
+                &other_viewer,
+                "another tenants report",
+                "SELECT 1 AS one",
+                &json!([]),
+                "bob",
+                &[],
+                queries::SavedQueryPlacement::SharedSpace,
+            )
+            .await
+            .expect("the other tenant's query is stored")
+            .id;
+
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+            let result = run_saved_query(
+                &state,
+                Some(&alice()),
+                &run_args("another tenants report", None),
+            )
+            .await;
+
+            assert_eq!(
+                result,
+                json!({ "error": "No saved query has that id or title; call list_saved_queries to see yours." })
+            );
+            assert!(bodies(&server).await.is_empty(), "nothing is sent");
+            Ok(())
+        }
+
+        /// Another person's private query in the caller's own tenant is not
+        /// found by its title: the scoped list shows the caller only what
+        /// the caller may see, so the answer is the plain English one.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_title_of_another_persons_private_query_is_not_found(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            let bob_id = uuid::uuid!("33333333-3333-4333-8333-000000000003");
+            let bob = Principal {
+                id: PrincipalId::User(bob_id),
+                display_name: "bob".to_owned(),
+                ..alice()
+            };
+            let bob_viewer = crate::routes::query::saved_query_viewer(
+                &bob,
+                Some(uuid::uuid!("11111111-1111-4111-8111-000000000001")),
+            );
+            queries::create_saved_query_with_parameters(
+                &pool,
+                &bob_viewer,
+                "bobs private report",
+                "SELECT 1 AS one",
+                &json!([]),
+                "bob",
+                &[],
+                queries::SavedQueryPlacement::PersonalSpace,
+            )
+            .await
+            .expect("bob's private query is stored");
+
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+            let result = run_saved_query(
+                &state,
+                Some(&alice()),
+                &run_args("bobs private report", None),
+            )
+            .await;
+
+            assert_eq!(
+                result,
+                json!({ "error": "No saved query has that id or title; call list_saved_queries to see yours." })
+            );
+            assert!(bodies(&server).await.is_empty(), "nothing is sent");
+            Ok(())
+        }
+
+        /// A resolved title still leaves a required value unfilled: the
+        /// refusal is unchanged, so the model asks the person instead of
+        /// guessing.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_resolved_title_without_a_required_value_keeps_the_fill_in_refusal(
+            pool: PgPool,
+        ) -> sqlx::Result<()> {
+            let _id = saved_with(
+                &pool,
+                "SELECT {{region}} AS region",
+                &json!([{ "name": "region", "type": "text" }]),
+            )
+            .await;
+            let server = engine().await;
+            let state = state_with(&server, &pool);
+
+            let result =
+                run_saved_query(&state, Some(&alice()), &run_args("regional visitors", None)).await;
+
+            assert_eq!(
+                result,
+                json!({ "error": "Fill in {{region}} to run this query." })
+            );
+            assert!(bodies(&server).await.is_empty(), "nothing is sent");
             Ok(())
         }
     }

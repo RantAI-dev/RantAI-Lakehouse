@@ -892,7 +892,7 @@ async fn a_saved_query_of_another_tenant_is_not_listed_and_cannot_be_run() {
     assert_eq!(ran["outcome"], json!("failed"), "{ran}");
     assert_eq!(
         ran["result"]["error"],
-        json!("saved query tidak ditemukan"),
+        json!("No saved query has that id or title; call list_saved_queries to see yours."),
         "{ran}"
     );
 
