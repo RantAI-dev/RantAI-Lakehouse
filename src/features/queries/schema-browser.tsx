@@ -16,6 +16,13 @@ const NO_SQL_NAME =
   "Its SQL name is not known here: the Trino name is on the asset's detail page."
 
 /**
+ * While a Bronze row is queued, having its detail read, or having its table
+ * proven on a Trino tab, the name is not unknown: it is being worked out.
+ * Clicking the row reads it at once (QS-13).
+ */
+const CHECKING_TRINO_NAME = "Checking its Trino name…"
+
+/**
  * Why a Bronze table is not inserted on a ClickHouse tab: its only SQL name
  * is Trino's (QS-4 QA of 2026-11-05).
  */
@@ -51,7 +58,8 @@ export function SchemaBrowser({
 }: {
   readonly studio: ReturnType<typeof useQueryStudio>
 }) {
-  const { assetsState, tables, columns, engine, loadColumns, insertAtCursor, proofs } = studio
+  const { assetsState, tables, columns, engine, loadColumns, insertAtCursor, proofs, checkingTrino } =
+    studio
   const [expanded, setExpanded] = React.useState<ReadonlySet<string>>(new Set())
   // QS-11 (LH-QS-1-07), D10: a local, contains-match filter over the labels
   // and SQL references the browser already holds. It is not stored: a search
@@ -139,8 +147,10 @@ export function SchemaBrowser({
                       open={expanded.has(table.id)}
                       state={columns[table.id]}
                       proof={proofs[table.id]}
+                      checking={checkingTrino.has(table.id)}
                       onToggle={() => toggle(table.id)}
                       onInsert={insertAtCursor}
+                      onCheck={() => loadColumns(table.id)}
                       onRetry={() => loadColumns(table.id, { retry: true })}
                     />
                   ))}
@@ -160,8 +170,10 @@ function TableRow({
   open,
   state,
   proof,
+  checking,
   onToggle,
   onInsert,
+  onCheck,
   onRetry,
 }: {
   readonly table: CompletionTable
@@ -169,23 +181,30 @@ function TableRow({
   readonly open: boolean
   readonly state: ReturnType<typeof useQueryStudio>["columns"][string] | undefined
   readonly proof: ReturnType<typeof useQueryStudio>["proofs"][string] | undefined
+  readonly checking: boolean
   readonly onToggle: () => void
   readonly onInsert: (text: string) => void
+  readonly onCheck: () => void
   readonly onRetry: () => void
 }) {
   const insertable = table.reference !== ""
   // Why the table cannot be inserted, in the order a person meets them: a
-  // ClickHouse tab reads a Bronze table with Trino, a Bronze table whose
-  // Iceberg table is not there has no table to read at all, and one whose
-  // read failed says so until the read answers (#448 review SHOULD-FIX).
+  // ClickHouse tab reads a Bronze table with Trino, a row still being
+  // checked says so, a Bronze table whose Iceberg table is not there has no
+  // table to read at all, and one whose read failed says so until the read
+  // answers (#448 review SHOULD-FIX). Once the detail is read and names no
+  // table to prove, no read is coming and the name really is not known
+  // (QS-13).
   const missingReason =
     table.trinoOnly && engine !== "trino"
       ? BRONZE_NEEDS_TRINO
-      : proof?.status === "missing"
-        ? NO_READABLE_TABLE
-        : proof?.status === "failed"
-          ? TABLE_PROOF_FAILED
-          : NO_SQL_NAME
+      : checking
+        ? CHECKING_TRINO_NAME
+        : proof?.status === "missing"
+          ? NO_READABLE_TABLE
+          : proof?.status === "failed"
+            ? TABLE_PROOF_FAILED
+            : NO_SQL_NAME
   // LH-QS-4-08: on a Trino tab a Bronze table's columns follow
   // its row. A row that is not insertable (proving, failed) has columns that
   // are not either, and a row whose Iceberg table is not there has none to
@@ -235,7 +254,14 @@ function TableRow({
               ? // A Trino name is formed and quoted already; splitting it on
                 // its dots would quote the quotes.
                 () => onInsert(table.trinoOnly ? table.reference : quotedReference(table.reference))
-              : undefined
+              : checking
+                ? // A row still being checked is read at once, through the
+                  // same cache an expand uses, and inserts nothing: a
+                  // deferred insert would land at a cursor that may have
+                  // moved (QS-13). `loadColumns` keeps the in-flight guard,
+                  // so a second click cannot read it twice.
+                  onCheck
+                : undefined
           }
         >
           <Table2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
