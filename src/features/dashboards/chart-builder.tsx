@@ -656,7 +656,7 @@ export function ChartBuilder({
     ...(shape.steps.length ? ["steps"] : []),
     ...(shape.bin || shape.breakdownBin ? ["bins"] : []),
   ];
-  const noFieldsHint = isNewSql ? "run the SQL first" : "pick a source first";
+  const noFieldsHint = isNewSql ? "Run the SQL first" : "Pick a source";
   // Required fields still empty: listed in the preview before the user
   // hits Create, and the same list is the save-time error.
   const missing: string[] = isStaticTile
@@ -1763,7 +1763,7 @@ export function ChartBuilder({
       <span className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground"><ChartColumn className="size-5" aria-hidden /></span>
       <div className="grid max-w-xs gap-1">
         <p className="text-sm font-medium text-foreground">Your chart appears here</p>
-        <p className="text-sm text-muted-foreground">{`Fill in ${missing.join(", ")} to see real data here.`}</p>
+        <p className="text-balance text-sm text-muted-foreground">{`Fill in ${missing.join(", ")} to see your chart.`}</p>
       </div>
       {!choice && !isNewSql ? (
         <Button type="button" variant="outline" size="sm" className="@7xl/builder:hidden" onClick={() => setDataSheet(true)}>
