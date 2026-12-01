@@ -25,6 +25,7 @@ once a first release is tagged.
 
 ### Fixed
 
+- On a Trino tab, a Bronze table that is still being checked says so, and clicking it checks it at once, instead of saying its SQL name is not known.
 - The assistant suggests sensitive columns and quality checks in Ask mode too, states that a text-match result is a word match, not a semantic search, and does not put tool numbers into SQL literals. Saving a suggestion as a draft still needs Build mode (backlog `AI-16`).
 - The assistant builds a connector in the order that works and says so when the source cannot be reached (backlog `AI-16`). In Build chat it now creates the connector, sets the ingest spec with `sourceObjects`, checks the tables with `discover_source`, reads the spec back and then runs the load. Adding a table sends the source objects already in the spec with the new one, keeping each object's `loadMode`, `primaryKey` and `excludedColumns`, because `set_ingest_spec` replaces the list rather than adding to it. `create_connector` returns the credential reference names once and the person enters the values in the console, so no secret value passes through the chat (SEC-14). Where the source host does not resolve or no load can start, the answer reports that instead of claiming a load finished.
 - The assistant's connector spec example gives the Postgres dial the server accepts (with `driver`), so a `set_ingest_spec` call no longer fails with "missing field `driver`" (backlog `AI-16`). The example is checked against the server's dial parser by a test.
