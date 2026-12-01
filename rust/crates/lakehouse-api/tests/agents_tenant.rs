@@ -37,6 +37,11 @@ const LOGISTICS: &str = "11111111-1111-4111-8111-000000000003";
 /// (`routes::agents::NO_ORGANISATION_SENTENCE`).
 const NO_ORGANISATION: &str = "this agent has no organisation; set one before it runs";
 
+/// The fixed sentence an APPROVE of a copilot approval with no recorded
+/// requester gets (`routes::agents::NO_REQUESTER_SENTENCE`, `SEC-86`).
+const NO_REQUESTER: &str = "this approval does not say which organisation it was asked in; \
+                            reject it and ask again from the chat";
+
 async fn spin_up_with_llm(llm_url: &str, agent_run_token: Option<&str>) -> TestApp {
     let mut overrides = HashMap::new();
     overrides.insert("LLM_URL".to_owned(), llm_url.to_owned());
@@ -145,6 +150,14 @@ async fn tenant_of(pool: &PgPool, employee: &str) -> Option<Uuid> {
 /// `tenants` and to no other organisation. Restricted unless the permissions
 /// say otherwise (`*:*` is never granted here).
 async fn principal_in(pool: &PgPool, permissions: &str, tenants: &[&str]) -> String {
+    let user = person_in(pool, permissions, tenants).await;
+    session_cookie_for_user(pool, user).await
+}
+
+/// A new person with `permissions` who belongs to each of `tenants` and to no
+/// other organisation, as the user id (no session). The requester of a copilot
+/// approval is such a person.
+async fn person_in(pool: &PgPool, permissions: &str, tenants: &[&str]) -> Uuid {
     let user = create_principal_with_permissions(pool, permissions).await;
     for tenant in tenants {
         sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2::uuid)")
@@ -154,7 +167,7 @@ async fn principal_in(pool: &PgPool, permissions: &str, tenants: &[&str]) -> Str
             .await
             .expect("put the person in an organisation");
     }
-    session_cookie_for_user(pool, user).await
+    user
 }
 
 /// A person with `agent:manage` who belongs to one organisation and is not
@@ -666,7 +679,13 @@ async fn pending_delete_for(pool: &PgPool, employee: &str, connector: &str) -> (
 /// Inserts a pending `delete_connector` approval on the copilot's own run, the
 /// way the interactive copilot leaves one: the run is waiting on the approval
 /// and its last step holds the stored call, so a decision can replay it.
-async fn copilot_delete_waiting(pool: &PgPool, connector: &str) -> String {
+/// `requested_by` is the person who asked in the chat (`None` for a service
+/// identity, which has no `app_user` row).
+async fn copilot_delete_waiting(
+    pool: &PgPool,
+    connector: &str,
+    requested_by: Option<Uuid>,
+) -> String {
     let run_id = format!("run-s76-copilot-{}", Uuid::new_v4());
     let copilot = lakehouse_store::agents::COPILOT_EMPLOYEE_ID;
     lakehouse_store::agents::create_run(pool, &run_id, copilot, "copilot", "test copilot")
@@ -698,7 +717,7 @@ async fn copilot_delete_waiting(pool: &PgPool, connector: &str) -> String {
             reason: "test reason",
             risk: "test risk",
             redacted_args: &json!({ "id": connector }),
-            requested_by: None,
+            requested_by,
         },
     )
     .await
@@ -1109,7 +1128,10 @@ async fn the_run_detail_of_an_agent_in_the_callers_organisation_is_shown() {
 async fn a_copilot_approval_is_decided_and_replayed_as_before_on_a_two_organisation_install() {
     let app = spin_up().await;
     seed_connector(&app.pool, RETAIL_CONNECTOR, RETAIL).await;
-    let approval = copilot_delete_waiting(&app.pool, RETAIL_CONNECTOR).await;
+    // SEC-86: the replay runs in the organisations the requester and the
+    // approver share, so the requester asks from Retail, where the approver is.
+    let requester = person_in(&app.pool, "query:read", &[RETAIL]).await;
+    let approval = copilot_delete_waiting(&app.pool, RETAIL_CONNECTOR, Some(requester)).await;
     let cookie = principal_in(
         &app.pool,
         "agent:approve, connector:manage, query:read",
@@ -1144,7 +1166,9 @@ async fn spin_up_with_retail_as_catalog() -> TestApp {
 async fn a_copilot_approval_and_its_run_stay_visible_to_an_approver_in_one_organisation() {
     let app = spin_up_with_retail_as_catalog().await;
     seed_connector(&app.pool, RETAIL_CONNECTOR, RETAIL).await;
-    let approval = copilot_delete_waiting(&app.pool, RETAIL_CONNECTOR).await;
+    // SEC-86: the requester asks from Retail, where the approver is.
+    let requester = person_in(&app.pool, "query:read", &[RETAIL]).await;
+    let approval = copilot_delete_waiting(&app.pool, RETAIL_CONNECTOR, Some(requester)).await;
     let run: String = sqlx::query_scalar("SELECT run_id FROM approval_item WHERE id = $1")
         .bind(&approval)
         .fetch_one(&app.pool)
@@ -1194,6 +1218,163 @@ async fn a_copilot_approval_and_its_run_stay_visible_to_an_approver_in_one_organ
     assert_eq!(body["executed"], json!(true), "{body}");
     assert_eq!(approval_status(&app.pool, &approval).await, "approved");
     assert!(!connector_exists(&app.pool, RETAIL_CONNECTOR).await);
+}
+
+/// SEC-86: a copilot call replays in the organisations the approver and the
+/// requester share, never in the approver's other ones. The requester asks from
+/// Logistics, the approver belongs to Logistics and Retail. The replay runs with
+/// `tenant_ids == [Logistics]`, so the Logistics connector is deleted and
+/// Retail's, which the approver may reach, is not. Had the replay kept the
+/// approver's two organisations, Retail's connector would be deleted.
+#[tokio::test]
+async fn a_copilot_call_replays_only_in_the_organisations_the_requester_belongs_to() {
+    let app = spin_up().await;
+    seed_connector(&app.pool, LOGISTICS_CONNECTOR, LOGISTICS).await;
+    seed_connector(&app.pool, RETAIL_CONNECTOR, RETAIL).await;
+    let requester = person_in(&app.pool, "query:read", &[LOGISTICS]).await;
+    let cookie = principal_in(
+        &app.pool,
+        "agent:approve, connector:manage, query:read",
+        &[LOGISTICS, RETAIL],
+    )
+    .await;
+
+    let own = copilot_delete_waiting(&app.pool, LOGISTICS_CONNECTOR, Some(requester)).await;
+    let resp = decide(&app.router, &own, &cookie, "approved").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["executed"], json!(true), "{body}");
+    assert!(body["result"]["error"].is_null(), "{body}");
+    assert!(!connector_exists(&app.pool, LOGISTICS_CONNECTOR).await);
+
+    let other = copilot_delete_waiting(&app.pool, RETAIL_CONNECTOR, Some(requester)).await;
+    let resp = decide(&app.router, &other, &cookie, "approved").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(body["result"]["error"].is_string(), "{body}");
+    assert!(connector_exists(&app.pool, RETAIL_CONNECTOR).await);
+}
+
+/// SEC-86: an approver who shares no organisation with the requester gets the
+/// approval's own not-found answer. The approval stays pending, nothing runs,
+/// and the refusal writes one `refused` audit row. The same approver can still
+/// reject it: a reject resolves no organisation and executes nothing.
+#[tokio::test]
+async fn a_copilot_approver_sharing_no_organisation_with_the_requester_gets_not_found() {
+    let app = spin_up().await;
+    seed_connector(&app.pool, LOGISTICS_CONNECTOR, LOGISTICS).await;
+    let requester = person_in(&app.pool, "query:read", &[LOGISTICS]).await;
+    let approval = copilot_delete_waiting(&app.pool, LOGISTICS_CONNECTOR, Some(requester)).await;
+    let cookie = principal_in(
+        &app.pool,
+        "agent:approve, connector:manage, query:read",
+        &[RETAIL],
+    )
+    .await;
+
+    let resp = decide(&app.router, &approval, &cookie, "approved").await;
+
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(approval_status(&app.pool, &approval).await, "pending");
+    assert!(connector_exists(&app.pool, LOGISTICS_CONNECTOR).await);
+    assert_eq!(refused_decisions(&app.pool, &approval).await, 1);
+
+    let resp = decide(&app.router, &approval, &cookie, "rejected").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["executed"], json!(false), "{body}");
+    assert_eq!(approval_status(&app.pool, &approval).await, "rejected");
+    assert!(connector_exists(&app.pool, LOGISTICS_CONNECTOR).await);
+}
+
+/// SEC-86: an unrestricted approver (`*:*`) belongs to every organisation, but
+/// the replay still runs in the requester's organisations only. The requester
+/// asks from Logistics: Logistics' connector is deleted, Retail's is not.
+#[tokio::test]
+async fn a_copilot_call_approved_by_an_unrestricted_approver_replays_in_the_requesters_organisations()
+ {
+    let app = spin_up().await;
+    seed_connector(&app.pool, LOGISTICS_CONNECTOR, LOGISTICS).await;
+    seed_connector(&app.pool, RETAIL_CONNECTOR, RETAIL).await;
+    let requester = person_in(&app.pool, "query:read", &[LOGISTICS]).await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "fajar@meridian.example").await;
+
+    let own = copilot_delete_waiting(&app.pool, LOGISTICS_CONNECTOR, Some(requester)).await;
+    let resp = decide(&app.router, &own, &cookie, "approved").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["executed"], json!(true), "{body}");
+    assert!(body["result"]["error"].is_null(), "{body}");
+    assert!(!connector_exists(&app.pool, LOGISTICS_CONNECTOR).await);
+
+    let other = copilot_delete_waiting(&app.pool, RETAIL_CONNECTOR, Some(requester)).await;
+    let resp = decide(&app.router, &other, &cookie, "approved").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(body["result"]["error"].is_string(), "{body}");
+    assert!(connector_exists(&app.pool, RETAIL_CONNECTOR).await);
+}
+
+/// SEC-86: the requester's organisations are read when the approval is decided,
+/// not when it was asked. A requester who has since left Logistics shares no
+/// organisation with the approver, who is in Logistics: 404, still pending.
+#[tokio::test]
+async fn a_copilot_approval_whose_requester_has_left_the_organisation_gets_not_found() {
+    let app = spin_up().await;
+    seed_connector(&app.pool, LOGISTICS_CONNECTOR, LOGISTICS).await;
+    let requester = person_in(&app.pool, "query:read", &[LOGISTICS]).await;
+    let approval = copilot_delete_waiting(&app.pool, LOGISTICS_CONNECTOR, Some(requester)).await;
+    sqlx::query("DELETE FROM app_user_tenant WHERE user_id = $1")
+        .bind(requester)
+        .execute(&app.pool)
+        .await
+        .expect("take the requester out of the organisation");
+    let cookie = principal_in(
+        &app.pool,
+        "agent:approve, connector:manage, query:read",
+        &[LOGISTICS],
+    )
+    .await;
+
+    let resp = decide(&app.router, &approval, &cookie, "approved").await;
+
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(approval_status(&app.pool, &approval).await, "pending");
+    assert!(connector_exists(&app.pool, LOGISTICS_CONNECTOR).await);
+    assert_eq!(refused_decisions(&app.pool, &approval).await, 1);
+}
+
+/// SEC-86: a copilot approval with no recorded requester (a service identity
+/// asked) cannot be approved, because no organisation can be resolved for its
+/// replay: 409 with the fixed sentence, still pending, nothing runs. It can
+/// still be rejected, so it does not stay pending forever.
+#[tokio::test]
+async fn a_copilot_approval_with_no_recorded_requester_cannot_be_approved_but_can_be_rejected() {
+    let app = spin_up().await;
+    seed_connector(&app.pool, LOGISTICS_CONNECTOR, LOGISTICS).await;
+    let approval = copilot_delete_waiting(&app.pool, LOGISTICS_CONNECTOR, None).await;
+    let cookie = principal_in(
+        &app.pool,
+        "agent:approve, connector:manage, query:read",
+        &[LOGISTICS],
+    )
+    .await;
+
+    let resp = decide(&app.router, &approval, &cookie, "approved").await;
+
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = json_body(resp).await;
+    assert_eq!(body["error"].as_str(), Some(NO_REQUESTER), "{body}");
+    assert_eq!(approval_status(&app.pool, &approval).await, "pending");
+    assert!(connector_exists(&app.pool, LOGISTICS_CONNECTOR).await);
+    assert_eq!(refused_decisions(&app.pool, &approval).await, 1);
+
+    let resp = decide(&app.router, &approval, &cookie, "rejected").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["executed"], json!(false), "{body}");
+    assert_eq!(approval_status(&app.pool, &approval).await, "rejected");
+    assert!(connector_exists(&app.pool, LOGISTICS_CONNECTOR).await);
 }
 
 /// SEC-76 copilot exemption, the other side: the exemption covers the copilot

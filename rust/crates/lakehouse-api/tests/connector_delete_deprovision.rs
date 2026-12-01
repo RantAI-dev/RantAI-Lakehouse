@@ -395,7 +395,9 @@ async fn deprovision_never_attempted_for_a_batch_sql_connector() {
         ingest_mode: "batch".to_owned(),
         dial: serde_json::json!({
             "driver": "postgres",
-            "host": "warehouse.example.internal",
+            // SEC-86: the first dial of a credentialed connector names the
+            // connector's own host, the non-DSN one it was created with.
+            "host": "this-is-not-a-dsn-shaped-host",
             "port": 5432,
             "database": "oms",
             "user": "reader",

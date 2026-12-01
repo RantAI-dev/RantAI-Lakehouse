@@ -392,6 +392,9 @@ async fn an_approved_delete_chart_runs_for_an_approver_with_a_rule_on_that_dashb
     let (app, _ch, _llm) = app().await;
     // The requester holds manage on b1 only, and names no one else.
     let requester = create_assistant_principal(&app.pool, "").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, requester).await;
     replace_item(&app.pool, "board", "b1", &[manage(requester)], false, None)
         .await
         .unwrap();
@@ -412,6 +415,9 @@ async fn an_approved_delete_chart_runs_for_an_approver_with_a_rule_on_that_dashb
 
     // An approver with manage on b1 through a rule, and no dashboard:write.
     let approver = create_principal_with_permissions(&app.pool, "agent:approve").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, approver).await;
     replace_item(&app.pool, "board", "b1", &[manage(approver)], false, None)
         .await
         .unwrap();
@@ -426,6 +432,9 @@ async fn an_approved_delete_chart_runs_for_an_approver_with_a_rule_on_that_dashb
 async fn an_approver_with_no_rule_records_the_decision_and_the_run_does_not_run() {
     let (app, _ch, _llm) = app().await;
     let requester = create_assistant_principal(&app.pool, "").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, requester).await;
     replace_item(&app.pool, "board", "b1", &[manage(requester)], false, None)
         .await
         .unwrap();
@@ -449,6 +458,9 @@ async fn an_approver_with_no_rule_records_the_decision_and_the_run_does_not_run(
 
     // Only `agent:approve`, and no rule on any dashboard.
     let approver = create_principal_with_permissions(&app.pool, "agent:approve").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, approver).await;
     let approver_cookie = session_cookie_for_user(&app.pool, approver).await;
     let decided = decide(&app, &approver_cookie, &approval_id).await;
     // AI-28 / LH-AI-18-07: the decision is recorded, so the answer is a

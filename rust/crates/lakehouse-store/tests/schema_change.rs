@@ -33,7 +33,9 @@ async fn connector_named(pool: &PgPool, name: &str) -> String {
         name: name.to_owned(),
         kind: "PostgreSQL".to_owned(),
         direction: "source".to_owned(),
-        host: "db.example".to_owned(),
+        // The host the dials below name: a credentialed connector's first
+        // ingest spec must (SEC-86).
+        host: "db.internal".to_owned(),
         credential: CredentialSpec {
             source: CredentialSource::Env,
             primary: CredentialKind::Password,

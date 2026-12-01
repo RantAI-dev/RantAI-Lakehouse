@@ -1106,6 +1106,27 @@ pub struct ConnectorDialInfo {
     pub dial: serde_json::Value,
 }
 
+impl ConnectorDialInfo {
+    /// Whether saving `new` as this connector's ingest spec re-points it
+    /// ([`crate::ingest_spec::is_repoint`]), judged on what this row holds:
+    /// its adapter and dial, its `host` and whether it holds a credential
+    /// (`SEC-86`). The one call the route handlers make, so none of them can
+    /// forget the stored host.
+    #[must_use]
+    pub fn is_repoint_to(&self, new: &crate::ingest_spec::Dial) -> bool {
+        crate::ingest_spec::is_repoint(
+            self.adapter.as_deref(),
+            &self.dial,
+            &self.host,
+            crate::ingest_spec::holds_credential(
+                &self.secret_ref,
+                self.secret_ref_secondary.as_deref(),
+            ),
+            new,
+        )
+    }
+}
+
 /// Caller-supplied fields for [`set_ingest_spec`]. Mirrors `IngestSpecInput`
 /// in `contracts/connectors.ts`.
 ///
@@ -1263,7 +1284,8 @@ pub async fn get_ingest_spec(pool: &PgPool, id: &str) -> Result<Option<IngestSpe
 /// ([`crate::ingest_spec::is_repoint`]) would receive it on the next dial;
 /// that change is [`repoint_ingest_spec`]'s, which takes the credentials.
 /// The first dial of a connector that has none yet is not a change of
-/// target.
+/// target when it names the connector's own `host` or the connector holds no
+/// credential (`SEC-86`, [`crate::ingest_spec::is_repoint`]).
 ///
 /// # Errors
 ///
@@ -1361,12 +1383,26 @@ async fn save_ingest_spec_in(
 
     // The stored target, read under a row lock so the comparison below and
     // the write stay one decision (SEC-14).
-    let (stored_adapter, stored_dial, stored_objects): (
+    // `host` and the secret refs are read here as well: the first dial of a
+    // credentialed connector is pinned to its `host` (`SEC-86`), and that
+    // comparison must see the same locked row as the write.
+    let (
+        stored_adapter,
+        stored_dial,
+        stored_objects,
+        stored_host,
+        secret_ref,
+        secret_ref_secondary,
+    ): (
         Option<String>,
         serde_json::Value,
         serde_json::Value,
+        String,
+        String,
+        Option<String>,
     ) = sqlx::query_as(
-        "SELECT adapter, dial, source_objects FROM connector WHERE id = $1 FOR UPDATE",
+        "SELECT adapter, dial, source_objects, host, secret_ref, secret_ref_secondary \
+         FROM connector WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -1376,7 +1412,13 @@ async fn save_ingest_spec_in(
     // SEC-14: a change of target needs the credentials in the same write.
     // `set_ingest_spec` has none to offer, so it refuses; `repoint_ingest_spec`
     // must cover every slot the new dial reads.
-    if crate::ingest_spec::is_repoint(stored_adapter.as_deref(), &stored_dial, &dial) {
+    if crate::ingest_spec::is_repoint(
+        stored_adapter.as_deref(),
+        &stored_dial,
+        &stored_host,
+        crate::ingest_spec::holds_credential(&secret_ref, secret_ref_secondary.as_deref()),
+        &dial,
+    ) {
         let covered = swaps.is_some_and(|swaps| {
             let has = |slot: SecretSlot| swaps.iter().any(|swap| swap.slot == slot);
             (fields.is_empty() || has(SecretSlot::Primary))

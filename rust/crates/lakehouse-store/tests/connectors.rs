@@ -693,7 +693,9 @@ fn minimal_input(name: &str) -> CreateConnectorInput {
         name: name.to_owned(),
         kind: "REST API".to_owned(),
         direction: "source".to_owned(),
-        host: "api.example.internal".to_owned(),
+        // SEC-86: a credentialed connector's first ingest spec must name this
+        // host, so it is the host the `sql` and `cdc` dials below use.
+        host: "source.example.internal".to_owned(),
         credential: single_credential(),
         environment: "staging".to_owned(),
         tenant: "Meridian Group".to_owned(),
@@ -702,6 +704,10 @@ fn minimal_input(name: &str) -> CreateConnectorInput {
         owner: None,
     }
 }
+
+/// The `rest` connector's `baseUrl`, which the console also stores as the
+/// connector's `host` (`SEC-86`).
+const REST_BASE_URL: &str = "https://api.example.internal";
 
 /// A valid `cdc`-adapter `dial`, matching `ingest_spec::CdcDial`'s required
 /// fields (`driver`/`host`/`port`/`database`/`user`/`slotName`/
@@ -946,15 +952,20 @@ async fn set_ingest_spec_rejects_a_dial_that_fails_adapter_validation(
 async fn set_ingest_spec_rejects_basic_auth_rest_with_only_one_secret_ref(
     pool: PgPool,
 ) -> sqlx::Result<()> {
-    let (created, _credential_names) =
-        create_connector(&pool, &minimal_input("rest basic auth one secret"))
-            .await
-            .unwrap();
+    let (created, _credential_names) = create_connector(
+        &pool,
+        &CreateConnectorInput {
+            host: REST_BASE_URL.to_owned(),
+            ..minimal_input("rest basic auth one secret")
+        },
+    )
+    .await
+    .unwrap();
     let spec = IngestSpecInput {
         adapter: "rest".to_owned(),
         ingest_mode: "batch".to_owned(),
         dial: serde_json::json!({
-            "baseUrl": "https://api.example.internal",
+            "baseUrl": REST_BASE_URL,
             "auth": {"type": "basic"},
             "pagination": {"type": "none"},
             "endpoints": [],
@@ -986,6 +997,7 @@ async fn set_ingest_spec_accepts_basic_auth_rest_with_two_secret_refs(
         &pool,
         &CreateConnectorInput {
             credential: two_slot_credential(),
+            host: REST_BASE_URL.to_owned(),
             ..minimal_input("rest basic auth two secrets")
         },
     )
@@ -995,7 +1007,7 @@ async fn set_ingest_spec_accepts_basic_auth_rest_with_two_secret_refs(
         adapter: "rest".to_owned(),
         ingest_mode: "batch".to_owned(),
         dial: serde_json::json!({
-            "baseUrl": "https://api.example.internal",
+            "baseUrl": REST_BASE_URL,
             "auth": {"type": "basic"},
             "pagination": {"type": "none"},
             "endpoints": [],

@@ -905,6 +905,11 @@ async fn approve_a_pending_run_sql(sql: &str, answer: ResponseTemplate) -> (Valu
     );
     let app = spin_up_with_env(&env).await;
     let args = json!({ "sql": sql });
+    // SEC-86: a copilot approval replays in the organisations the approver and
+    // the requester share, so the requester is a person in the catalog tenant,
+    // like the approver below.
+    let requester = create_principal_with_permissions(&app.pool, "query:read").await;
+    common::in_the_catalog_tenant(&app.pool, requester).await;
     let created = lakehouse_store::agents::create_pending_approval(
         &app.pool,
         lakehouse_store::agents::NewApprovalRequest {
@@ -914,7 +919,7 @@ async fn approve_a_pending_run_sql(sql: &str, answer: ResponseTemplate) -> (Valu
             reason: "test",
             risk: "test",
             redacted_args: &args,
-            requested_by: None,
+            requested_by: Some(requester),
         },
     )
     .await
