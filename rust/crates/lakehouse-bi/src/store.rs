@@ -456,14 +456,9 @@ fn new_public_token() -> String {
 /// and `delete_board` on a 10-chart board issued ~96 DDL statements (~2s).
 /// Caching the *outcome* here (not just documenting the option) makes
 /// repeat calls free, matching the TS.
-#[cfg(not(test))]
+// PR #105 slice A review round 1 finding 3:
+// Restore the single OnceCell path for all builds so tests exercise the shipped caching.
 static BI_TABLE_ENSURED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-#[cfg(test)]
-static BI_TABLE_ENSURED: tokio::sync::RwLock<bool> = tokio::sync::RwLock::const_new(false);
-
-#[cfg(test)]
-static TEST_DDL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Create the `console` database and `bi_chart`/`bi_board` tables if they do
 /// not already exist (idempotent). Ports `ensureBiTable` in `bi-store.ts`.
@@ -478,25 +473,10 @@ static TEST_DDL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 ///
 /// Returns [`ChError`] if any DDL statement fails.
 pub async fn ensure_bi_table(ch: &ChClient) -> Result<(), ChError> {
-    #[cfg(not(test))]
-    {
-        BI_TABLE_ENSURED
-            .get_or_try_init(|| ensure_bi_table_uncached(ch))
-            .await
-            .map(drop)
-    }
-    #[cfg(test)]
-    {
-        let ensured = *BI_TABLE_ENSURED.read().await;
-        if !ensured {
-            let mut guard = BI_TABLE_ENSURED.write().await;
-            if !*guard {
-                ensure_bi_table_uncached(ch).await?;
-                *guard = true;
-            }
-        }
-        Ok(())
-    }
+    BI_TABLE_ENSURED
+        .get_or_try_init(|| ensure_bi_table_uncached(ch))
+        .await
+        .map(drop)
 }
 
 /// The actual DDL bootstrap, run at most once per process by
@@ -1088,7 +1068,16 @@ async fn board_exists(ch: &ChClient, id: &str) -> Result<bool, ChError> {
     Ok(!rows.is_empty())
 }
 
-const DEFAULT_CLOCK_TOLERANCE_SECS: u64 = 60;
+/// Margin added to token expiration when pruning withdrawn tokens on the read path.
+///
+/// This only prunes entries that the verifier already refuses as expired.
+/// It must be at least the verifier's clock tolerance (`lakehouse_embed::CLOCK_TOLERANCE_SECONDS`).
+/// Larger margins are safe (at worst keeping an already-expired withdrawn token longer
+/// in memory), while smaller margins could prune a withdrawn token before the verifier
+/// refuses it, silently re-admitting a withdrawn token.
+///
+/// PR #105 slice A review round 1 finding 1.
+pub const EMBED_READ_PRUNE_MARGIN_SECS: u64 = 3600;
 
 fn current_unix_timestamp() -> u64 {
     std::time::SystemTime::now()
@@ -1166,7 +1155,7 @@ pub async fn get_board_embed_access(ch: &ChClient, board_id: &str) -> Result<Emb
         ch,
         board_id,
         current_unix_timestamp(),
-        DEFAULT_CLOCK_TOLERANCE_SECS,
+        EMBED_READ_PRUNE_MARGIN_SECS,
     )
     .await
 }
@@ -1271,19 +1260,16 @@ pub async fn withdraw_embed_token(
     if !board_exists(ch, id).await? {
         return Err(BiError::Validation("dashboard not found.".to_owned()));
     }
+    // PR #105 slice A review round 1 finding 2:
+    // Delegate the cap check to pure EmbedAccess::withdraw_token logic (AGENTS rule 4).
     // The cap MAX_WITHDRAWN_TOKENS is a size bound on unexpired distinct
     // tokens, not a security property. Checking it before INSERT can be
     // raced by two concurrent requests, which is acceptable since a small
     // temporary overshoot does not compromise security.
     let access = get_board_embed_access_at(ch, id, now_unix_seconds, tolerance_secs).await?;
-    if !access.withdrawn.iter().any(|w| w.jti == jti)
-        && access.withdrawn.len() >= embed_access::MAX_WITHDRAWN_TOKENS
-    {
-        return Err(BiError::Validation(
-            "too many tokens are withdrawn one by one for this dashboard; withdraw all of them instead."
-                .to_owned(),
-        ));
-    }
+    let _ = access
+        .withdraw_token(jti, exp, now_unix_seconds, tolerance_secs)
+        .map_err(BiError::Validation)?;
     let sql = format!(
         "INSERT INTO console.bi_board_embed_event (board_id, kind, jti, exp) VALUES ({}, 'withdraw', {}, {})",
         SqlLiteral::from(id),
@@ -2674,19 +2660,43 @@ mod tests {
         ChClient::new(url.to_owned(), "default".to_owned(), String::new())
     }
 
-    /// Regression test for H1 (`ensure_bi_table` re-issuing all 13 DDL
-    /// statements on every call): the first call to any public function
-    /// must run the DDL bootstrap, but every call after that — across the
-    /// whole process, matching the TS's module-level `ensured` flag — must
-    /// be free. `BI_TABLE_ENSURED` is a crate-wide static, so this is the
-    /// only test in the crate allowed to exercise `ensure_bi_table`
-    /// end-to-end (a second such test would observe an already-warm cache
-    /// and could pass for the wrong reason, or race depending on test
-    /// execution order).
+    /// PR #105 slice A review round 1 finding 3:
+    /// Direct DDL-count test exercising the bootstrap sequence: exactly 14 statements.
     #[tokio::test]
-    async fn ensure_bi_table_runs_ddl_at_most_once_per_process() {
-        let _lock = TEST_DDL_LOCK.lock().await;
-        *BI_TABLE_ENSURED.write().await = false;
+    async fn ensure_bi_table_uncached_issues_14_ddl_statements() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+
+        let ch = client(&server.uri());
+        ensure_bi_table_uncached(&ch).await.unwrap();
+        let requests = server.received_requests().await.unwrap().len();
+        // 13 = the original 8, plus `description` and `created_by`
+        // `ADD COLUMN` statements added for the dashboard list page, plus
+        // dashboard SQL sources (`bi_source`) and folders (`bi_folder` +
+        // `bi_board.folder_id`) joining the bootstrap. 14 = those 13 plus
+        // the append-only SEC-12 event table (`console.bi_board_embed_event`).
+        assert_eq!(
+            requests, 14,
+            "ensure_bi_table_uncached should issue all 14 DDL statements"
+        );
+    }
+
+    /// PR #105 slice A review round 1 finding 3:
+    /// Verify that subsequent `ensure_bi_table` calls issue no DDL once initialized,
+    /// without resetting the static [].
+    #[tokio::test]
+    async fn ensure_bi_table_subsequent_call_issues_no_ddl() {
+        let dummy_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&dummy_server)
+            .await;
+        let dummy_ch = client(&dummy_server.uri());
+        // Prime the OnceCell in case this test ran first in the process.
+        ensure_bi_table(&dummy_ch).await.unwrap();
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2696,23 +2706,10 @@ mod tests {
 
         let ch = client(&server.uri());
         ensure_bi_table(&ch).await.unwrap();
-        let first_call_requests = server.received_requests().await.unwrap().len();
-        // 13 = the original 8, plus `description` and `created_by`
-        // `ADD COLUMN` statements added for the dashboard list page, plus
-        // dashboard SQL sources (`bi_source`) and folders (`bi_folder` +
-        // `bi_board.folder_id`) joining the bootstrap; the property under
-        // test — every later call is free — is unchanged. 14 = those 13 plus
-        // the append-only SEC-12 event table (`console.bi_board_embed_event`).
+        let requests = server.received_requests().await.unwrap().len();
         assert_eq!(
-            first_call_requests, 14,
-            "first call should issue all 14 DDL statements"
-        );
-
-        ensure_bi_table(&ch).await.unwrap();
-        let after_second_call = server.received_requests().await.unwrap().len();
-        assert_eq!(
-            after_second_call, first_call_requests,
-            "second call must be a no-op (cached), matching the TS's once-per-process guard"
+            requests, 0,
+            "subsequent call to ensure_bi_table must be a no-op (cached OnceCell)"
         );
     }
 
@@ -3161,8 +3158,6 @@ mod tests {
     /// a dashboard save's SQL contains none of the embed columns.
     #[tokio::test]
     async fn dashboard_save_sql_contains_none_of_the_embed_columns() {
-        let _lock = TEST_DDL_LOCK.lock().await;
-
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string(""))
@@ -3229,8 +3224,6 @@ mod tests {
     /// no INSERT into `bi_board`.
     #[tokio::test]
     async fn embed_writers_issue_insert_into_event_table_and_no_insert_into_bi_board() {
-        let _lock = TEST_DDL_LOCK.lock().await;
-
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(MockBiCh)

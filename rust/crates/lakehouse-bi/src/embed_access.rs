@@ -62,35 +62,8 @@ pub struct EmbedAccess {
 }
 
 impl EmbedAccess {
-    /// Rebuild the state from the three stored columns.
-    ///
-    /// Fails closed (principle 3): a withdrawn-tokens column that does not
-    /// parse is something this code never writes, and ignoring it would
-    /// silently re-admit withdrawn tokens, so every token is refused instead
-    /// (`revoked_before` is set to its maximum) until the board is saved
-    /// again. An origins column that does not parse allows no site.
-    #[must_use]
-    pub fn from_stored(revoked_before: u64, withdrawn_json: &str, origins_json: &str) -> Self {
-        let withdrawn_json = withdrawn_json.trim();
-        let (revoked_before, withdrawn) = if withdrawn_json.is_empty() {
-            (revoked_before, Vec::new())
-        } else {
-            match serde_json::from_str::<Vec<WithdrawnToken>>(withdrawn_json) {
-                Ok(list) => (revoked_before, list),
-                Err(_) => (u64::MAX, Vec::new()),
-            }
-        };
-        let origins = if origins_json.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str::<Vec<String>>(origins_json).unwrap_or_default()
-        };
-        Self {
-            revoked_before,
-            withdrawn,
-            origins,
-        }
-    }
+    // PR #105 slice A review round 1 finding 2:
+    // Removed dead code `from_stored` and `revoke_all` (storage moved to append-only event table).
 
     /// Whether a token with this `iat` and `jti` has been withdrawn.
     #[must_use]
@@ -106,13 +79,6 @@ impl EmbedAccess {
             return true;
         }
         jti.is_some_and(|jti| self.withdrawn.iter().any(|w| w.jti == jti))
-    }
-
-    /// "Withdraw all": raise `revoked_before` to `now` (never lower it).
-    #[must_use]
-    pub fn revoke_all(mut self, now: u64) -> Self {
-        self.revoked_before = self.revoked_before.max(now);
-        self
     }
 
     /// "Withdraw one": add `jti` (valid until `exp`), after dropping the
@@ -362,7 +328,10 @@ mod tests {
 
     #[test]
     fn a_token_issued_at_or_before_revoked_before_is_withdrawn_and_a_later_one_is_not() {
-        let access = EmbedAccess::default().revoke_all(1_000);
+        let access = EmbedAccess {
+            revoked_before: 1_000,
+            ..Default::default()
+        };
         assert!(access.is_withdrawn(999.0, None));
         assert!(access.is_withdrawn(1_000.0, None));
         assert!(!access.is_withdrawn(1_000.5, None));
@@ -372,12 +341,6 @@ mod tests {
     #[test]
     fn a_fresh_board_withdraws_nothing() {
         assert!(!EmbedAccess::default().is_withdrawn(1.0, Some("j")));
-    }
-
-    #[test]
-    fn revoke_all_never_lowers_the_instant() {
-        let access = EmbedAccess::default().revoke_all(2_000).revoke_all(1_000);
-        assert_eq!(access.revoked_before, 2_000);
     }
 
     #[test]
@@ -429,35 +392,5 @@ mod tests {
             .withdraw_token("one-more", 5_000, 1_000, 60)
             .unwrap_err();
         assert!(err.contains("withdraw all"), "{err}");
-    }
-
-    #[test]
-    fn stored_columns_round_trip() {
-        let access =
-            EmbedAccess::from_stored(77, r#"[{"jti":"a","exp":9}]"#, r#"["https://a.test"]"#);
-        assert_eq!(access.revoked_before, 77);
-        assert_eq!(
-            access.withdrawn,
-            vec![WithdrawnToken {
-                jti: "a".to_owned(),
-                exp: 9
-            }]
-        );
-        assert_eq!(access.origins, strings(&["https://a.test"]));
-    }
-
-    #[test]
-    fn a_corrupt_withdrawn_column_fails_closed_and_a_corrupt_origins_column_allows_no_site() {
-        let access = EmbedAccess::from_stored(0, "not json", "also not json");
-        assert!(
-            access.is_withdrawn(4_000_000_000.0, None),
-            "every token is refused"
-        );
-        assert!(access.origins.is_empty());
-    }
-
-    #[test]
-    fn an_empty_stored_column_is_the_default() {
-        assert_eq!(EmbedAccess::from_stored(0, "", ""), EmbedAccess::default());
     }
 }
