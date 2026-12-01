@@ -307,6 +307,25 @@ describe("the folded data panel (BI-58 T5)", () => {
   })
 })
 
+describe("the data panel before a source is picked", () => {
+  it("says what fills it, and its column is sized by the panel, not by the select's value", async () => {
+    renderBuilder()
+    const panel = (await screen.findByRole("complementary", { name: "Data", hidden: true })) as HTMLElement
+    const empty = panel.querySelector("[data-slot=data-panel-empty]")
+    expect(empty?.textContent).toContain("Columns appear here")
+    // The panel's grid has one `minmax(0, 1fr)` track: with the default `auto` track the select's
+    // unbreakable placeholder widened the 16 rem panel and gave it a sideways scrollbar.
+    expect(panel.firstElementChild?.className).toContain("grid-cols-[minmax(0,1fr)]")
+    expect(panel.className).toContain("overflow-x-hidden")
+    // The source field fits its label: the placeholder is short enough for the 16 rem panel.
+    expect(within(panel).getByText("Pick a mart or SQL source")).toBeTruthy()
+    // The empty note goes once a source is picked.
+    fireEvent.click(within(panel).getByRole("combobox"))
+    fireEvent.click(await screen.findByRole("option", { name: /mart_visits/ }))
+    await waitFor(() => expect(panel.querySelector("[data-slot=data-panel-empty]")).toBeNull())
+  })
+})
+
 // `BI-58` T6: the builder findings of the 2026-11-14 QA.
 describe("the builder findings of the 2026-11-14 QA (BI-58 T6)", () => {
   const openTab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }))
