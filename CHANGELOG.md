@@ -207,6 +207,9 @@ once a first release is tagged.
 
 ### Fixed
 
+- The Run button says Run selection when a selection is run, and runs what Ctrl+Enter runs (backlog `QS-11`).
+- With several statements and no selection, the status bar asks for one statement before it estimates (backlog `QS-11`).
+- Query Studio's no-access page names the query:read permission (backlog `QS-11`).
 - A non-streamed chat turn on a slow model ends with a reply built from the tools that already ran, instead of a timeout error; a streamed turn stops starting new rounds but has no hard end (backlog `AI-34`).
 - An Excel download (a dashboard tile, Query Studio) shows a text that starts with =, +, - or @ as it is, without the guarding apostrophe; the cell is a text cell and is never run as a formula. CSV and TSV downloads keep the apostrophe (backlog `BI-55`, QA `LH-BI-1-08`).
 - The console refuses an oversized or a wrong-format workspace logo or icon before sending it, showing the same rule sentence, so the upload never leaves the browser (backlog `ADM-2`).

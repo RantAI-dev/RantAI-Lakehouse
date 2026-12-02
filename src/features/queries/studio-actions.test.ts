@@ -70,6 +70,21 @@ describe("studioActions", () => {
     }
   })
 
+  // LH-QS-1-06 (QS-11): the Run label names what the button runs, and the
+  // command menu shows the same label as the toolbar.
+  it("names the selection when the selection holds a statement, else every statement", () => {
+    const runLabelOf = (over: Record<string, unknown>) =>
+      studioActions(context({ studio: studio(over) })).find((action) => action.id === "run")?.label
+    const three = [
+      { text: "SELECT 1", from: 0, to: 8 },
+      { text: "SELECT 2", from: 10, to: 18 },
+      { text: "SELECT 3", from: 20, to: 28 },
+    ]
+    expect(runLabelOf({ statements: three, selectionHoldsStatement: true })).toBe("Run selection")
+    expect(runLabelOf({ statements: three, selectionHoldsStatement: false })).toBe("Run all")
+    expect(runLabelOf({ statements: three.slice(0, 1), selectionHoldsStatement: false })).toBe("Run")
+  })
+
   // PR #658 review 3: the guarantee that every ⋯ action is also in the
   // command menu is the page test's ("offers every ⋯ menu action in the
   // command menu too"), which reads both menus as the page draws them. Here
