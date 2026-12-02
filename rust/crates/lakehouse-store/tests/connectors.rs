@@ -1,5 +1,6 @@
 //! Integration tests for `lakehouse_store::connectors` against a real
-//! Postgres.
+//! Postgres, including `0164_connector_name_unique_ignoring_case.sql`
+//! (`AI-16`).
 //!
 //! # Postgres backing
 //!
@@ -37,7 +38,12 @@ use lakehouse_store::identity::{CreateTenantInput, create_tenant};
 use lakehouse_store::pipelines::{CreatePipelineInput, create_pipeline};
 use lakehouse_store::schema_change::SCHEMA_CHANGE_PAUSE_REASON;
 use sqlx::PgPool;
+use sqlx::migrate::Migrator;
+use std::borrow::Cow;
 use uuid::Uuid;
+
+/// The embedded migration set, to apply in two steps in the migration test.
+static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
 /// A single-slot `env:`-sourced credential spec -- the shape every test in
 /// this file that does not care about the specific derived name uses.
@@ -137,6 +143,185 @@ async fn create_connector_rejects_duplicate_name(pool: PgPool) -> sqlx::Result<(
     };
     let err = create_connector(&pool, &input).await.unwrap_err();
     assert!(matches!(err, StoreError::Conflict));
+    Ok(())
+}
+
+/// A name that differs from an existing one only in case is the same
+/// duplicate: `0164_connector_name_unique_ignoring_case.sql` (`AI-16`)
+/// indexes `lower(name)`, so the store refuses it with the same `Conflict`
+/// the exact-case constraint produces — the assistant's name resolver
+/// matches ignoring case and could otherwise hold a name it can never
+/// resolve.
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_connector_rejects_a_name_that_differs_only_in_case(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let input = CreateConnectorInput {
+        name: "LAKEHOUSE OLTP (POSTGRES)".to_owned(), // seeded name, cased differently
+        kind: "REST API".to_owned(),
+        direction: "source".to_owned(),
+        host: "h".to_owned(),
+        credential: single_credential(),
+        environment: "staging".to_owned(),
+        tenant: "Meridian Group".to_owned(),
+        residency: String::new(),
+        capabilities: vec![],
+        owner: None,
+    };
+    let err = create_connector(&pool, &input).await.unwrap_err();
+    assert!(matches!(err, StoreError::Conflict));
+    Ok(())
+}
+
+/// Renaming into another connector's name, ignoring case, is refused the
+/// same way — the index sits on `lower(name)`, not on the stored text —
+/// while a name no other connector holds still goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn renaming_a_connector_to_another_ones_name_ignoring_case_is_refused(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let make = |name: &str| CreateConnectorInput {
+        name: name.to_owned(),
+        kind: "REST API".to_owned(),
+        direction: "source".to_owned(),
+        host: "h".to_owned(),
+        credential: single_credential(),
+        environment: "staging".to_owned(),
+        tenant: "Meridian Group".to_owned(),
+        residency: String::new(),
+        capabilities: vec![],
+        owner: None,
+    };
+    let (_source, _) = create_connector(&pool, &make("rename case source"))
+        .await
+        .unwrap();
+    let (target, _) = create_connector(&pool, &make("rename case target"))
+        .await
+        .unwrap();
+
+    let err = update_connector(
+        &pool,
+        &target.id,
+        &UpdateConnectorInput {
+            name: Some("RENAME CASE SOURCE".to_owned()),
+            direction: None,
+            environment: None,
+            residency: None,
+            host: None,
+            schema_change_policy: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict));
+
+    let renamed = update_connector(
+        &pool,
+        &target.id,
+        &UpdateConnectorInput {
+            name: Some("rename case fresh".to_owned()),
+            direction: None,
+            environment: None,
+            residency: None,
+            host: None,
+            schema_change_policy: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(renamed.name, "rename case fresh");
+    Ok(())
+}
+
+/// `0164_connector_name_unique_ignoring_case.sql` (`AI-16`) on a database
+/// that already holds two connectors whose names differ only in case: the
+/// NEWER row is renamed `<name> (<last 8 id characters>)`, the oldest keeps
+/// its name, no row is lost, and the `lower(name)` unique index exists next
+/// to the case-sensitive constraint it complements.
+#[sqlx::test(migrations = false)]
+async fn the_lower_name_index_migration_renames_newer_case_duplicates_and_keeps_every_row(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    // The schema as it was before the index: case-sensitive uniqueness only,
+    // so both rows of the case pair are accepted here.
+    let before: Vec<_> = MIGRATOR
+        .iter()
+        .filter(|m| m.version < 164)
+        .cloned()
+        .collect();
+    let first = Migrator {
+        migrations: Cow::Owned(before),
+        ..Migrator::DEFAULT
+    };
+    first.run(&pool).await?;
+
+    let make = |name: &str| CreateConnectorInput {
+        name: name.to_owned(),
+        kind: "REST API".to_owned(),
+        direction: "source".to_owned(),
+        host: "h".to_owned(),
+        credential: single_credential(),
+        environment: "staging".to_owned(),
+        tenant: "Meridian Group".to_owned(),
+        residency: String::new(),
+        capabilities: vec![],
+        owner: None,
+    };
+    let (older, _) = create_connector(&pool, &make("Migration Case Pair"))
+        .await
+        .unwrap();
+    let (newer, _) = create_connector(&pool, &make("MIGRATION CASE PAIR"))
+        .await
+        .unwrap();
+    let (third, _) = create_connector(&pool, &make("migration distinct third"))
+        .await
+        .unwrap();
+    // `created_at` is `now()` per statement, so the pair could share a
+    // timestamp; pin the order the fixup keys on (oldest by `created_at`,
+    // then `id`) instead of hoping for clock gaps.
+    sqlx::query("UPDATE connector SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1")
+        .bind(&older.id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE connector SET created_at = '2026-01-02T00:00:00Z' WHERE id = $1")
+        .bind(&newer.id)
+        .execute(&pool)
+        .await?;
+
+    MIGRATOR.run(&pool).await?;
+
+    let suffix = &newer.id[newer.id.len() - 8..];
+    let renamed = get_connector(&pool, &newer.id).await.unwrap().unwrap();
+    assert_eq!(
+        renamed.connector.name,
+        format!("MIGRATION CASE PAIR ({suffix})")
+    );
+    let kept = get_connector(&pool, &older.id).await.unwrap().unwrap();
+    assert_eq!(kept.connector.name, "Migration Case Pair");
+    let untouched = get_connector(&pool, &third.id).await.unwrap().unwrap();
+    assert_eq!(untouched.connector.name, "migration distinct third");
+
+    // Nothing deleted: all three rows are still there, with their ids.
+    let present: (i64,) = sqlx::query_as("SELECT count(*) FROM connector WHERE id = ANY($1)")
+        .bind([older.id.clone(), newer.id.clone(), third.id.clone()])
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(present.0, 3);
+
+    // The index the refusal flows through exists, and the case-sensitive
+    // constraint from 0013 is kept untouched.
+    let index: (bool,) =
+        sqlx::query_as("SELECT to_regclass('connector_name_lower_unique') IS NOT NULL")
+            .fetch_one(&pool)
+            .await?;
+    assert!(index.0);
+    let kept_constraint: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_constraint \
+         WHERE conname = 'connector_name_unique' AND conrelid = 'connector'::regclass",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(kept_constraint.0, 1);
     Ok(())
 }
 

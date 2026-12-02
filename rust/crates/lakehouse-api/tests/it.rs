@@ -104,6 +104,7 @@ mod connector_delete_deprovision;
 mod connector_discovery_launch;
 mod connector_discovery_routes;
 mod connector_ingestible_tenant;
+mod connector_name_conflicts;
 mod connector_not_testable;
 mod connector_oauth_flow;
 mod connector_probe_history_route;
