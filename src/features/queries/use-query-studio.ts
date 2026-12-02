@@ -534,6 +534,33 @@ export function useQueryStudio(draftKey: string | null) {
     Record<string, { target: ReturnType<typeof assetQueryTarget>; bronzeTable: string | null }>
   >({})
 
+  // Bronze ids whose detail read has settled without a table to prove: no
+  // Iceberg name, a refusal, or a failed read. No proof will follow, so the
+  // browser must stop saying the name is being checked (QS-13).
+  const [noProofComing, setNoProofComing] = React.useState<ReadonlySet<string>>(NO_NAMES)
+  const markNoProof = React.useCallback((id: string) => {
+    if (!mountedRef.current) return
+    setNoProofComing((previous) => (previous.has(id) ? previous : new Set(previous).add(id)))
+  }, [])
+
+  /**
+   * Bronze rows whose Trino name is still being worked out: queued, having
+   * their detail read, or having their proof read. A row whose read settled
+   * without a proof is not here — its name really is not known here, and no
+   * answer is on the way (QS-13).
+   */
+  const checkingTrino = React.useMemo<ReadonlySet<string>>(() => {
+    if (engine !== "trino" || assetsState.status !== "success") return NO_NAMES
+    const checking = new Set<string>()
+    for (const asset of assetsState.data) {
+      if (SQL_TABLE_NAME.test(asset.id)) continue
+      if (asset.layer !== "raw" && asset.layer !== "bronze") continue
+      if (proofs[asset.id] || noProofComing.has(asset.id)) continue
+      checking.add(asset.id)
+    }
+    return checking
+  }, [engine, assetsState.status, assetsState.data, proofs, noProofComing])
+
   // The tables in the shape the completion needs: the SQL name to insert,
   // the name a person reads, and every name the table answers to.
   //
@@ -636,6 +663,7 @@ export function useQueryStudio(draftKey: string | null) {
           const refusal = catalogRefusal(detail)
           if (refusal) {
             rememberColumns(id, { status: "failed", reason: refusal.reason })
+            if (!SQL_TABLE_NAME.test(id)) markNoProof(id)
             return
           }
           // A slug id names no table, so the answer is asked for the SQL
@@ -649,6 +677,7 @@ export function useQueryStudio(draftKey: string | null) {
               [id]: { target: assetQueryTarget(detail), bronzeTable },
             }))
             if (bronzeTable) proving = readProof(id, bronzeTable)
+            else markNoProof(id)
           }
           rememberColumns(id, {
             status: "ready",
@@ -661,10 +690,13 @@ export function useQueryStudio(draftKey: string | null) {
         },
         // The request failed: the table is kept as a failure, and the
         // editor says so instead of asking again.
-        () => rememberColumns(id, { status: "failed" })
+        () => {
+          rememberColumns(id, { status: "failed" })
+          if (!SQL_TABLE_NAME.test(id)) markNoProof(id)
+        }
       )
     },
-    [rememberColumns, readProof]
+    [rememberColumns, readProof, markNoProof]
   )
 
   React.useEffect(() => {
@@ -946,6 +978,13 @@ export function useQueryStudio(draftKey: string | null) {
   )
   // Whether there is anything to run at all.
   const runnable = statements.length > 0
+  // Whether the selection holds a statement: the test `runSelectionOrAll`
+  // makes, so the Run label names what the button runs (LH-QS-1-06).
+  const selectionHoldsStatement = React.useMemo(
+    () =>
+      selectionRange !== null && hasStatement(sql.slice(selectionRange.from, selectionRange.to)),
+    [sql, selectionRange]
+  )
   // What a save of that statement keeps: the definitions of the names it
   // uses. A save is checked against the SQL it holds, so a name only another
   // statement uses, or one that left the SQL, would be refused.
@@ -1675,6 +1714,7 @@ export function useQueryStudio(draftKey: string | null) {
       stop: download.stop,
     },
     runnable,
+    selectionHoldsStatement,
     targetStatement,
     assetsState,
     tables,
@@ -1684,6 +1724,12 @@ export function useQueryStudio(draftKey: string | null) {
      * with no entry has no proof yet, and is offered nothing (QS-4 D3).
      */
     proofs,
+    /**
+     * Which Bronze rows are still having their Trino name worked out on this
+     * tab. A row here is disabled but says it is checking, and a click reads
+     * it at once instead of inserting (QS-13).
+     */
+    checkingTrino,
     loadColumns,
     setEditorView,
     insertAtCursor,

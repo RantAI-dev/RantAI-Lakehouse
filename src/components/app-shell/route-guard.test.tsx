@@ -79,6 +79,43 @@ describe("the route guard tells a missing page from a page that is not for the p
     expect(screen.queryByText("The page itself")).toBeNull()
   })
 
+  it("names query:read to a person without it at a Query Studio page (LH-QS-1-04)", async () => {
+    for (const path of ["/query-studio", "/query-studio/history"]) {
+      currentPathname = path
+      signInWith(["dashboard:read"])
+      renderGuard()
+      expect(
+        await screen.findByText("This needs the query:read permission. Ask a workspace admin."),
+      ).toBeTruthy()
+      expect(screen.queryByText("The page itself")).toBeNull()
+      cleanup()
+    }
+  })
+
+  it("keeps the generic sentence at a page that is not Query Studio's (LH-QS-1-04)", async () => {
+    currentPathname = "/admin/settings"
+    signInWith(["dashboard:read"])
+    renderGuard()
+    expect(
+      await screen.findByText(
+        "Your role does not permit viewing this resource. Request access from a workspace administrator.",
+      ),
+    ).toBeTruthy()
+    expect(screen.queryByText(/query:read/)).toBeNull()
+  })
+
+  it("keeps the generic sentence at Save from source, which takes dashboard:sql (LH-QS-1-04)", async () => {
+    currentPathname = "/query-studio/save-source"
+    signInWith(["dashboard:read"])
+    renderGuard()
+    expect(
+      await screen.findByText(
+        "Your role does not permit viewing this resource. Request access from a workspace administrator.",
+      ),
+    ).toBeTruthy()
+    expect(screen.queryByText(/query:read/)).toBeNull()
+  })
+
   it("shows a page that exists to a person who holds its permission", async () => {
     currentPathname = "/admin/settings"
     signInWith(["settings:write"])

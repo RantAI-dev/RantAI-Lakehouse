@@ -21,9 +21,13 @@ once a first release is tagged.
 - The assistant is offered the saved-query reads in Ask mode, and the connector, ingest, pipeline and maintenance tools in the console: the Tools list the console sends was missing them, so they never reached the model (`AI-21` follow-up).
 - The assistant reads quality incidents and suggests checks as drafts (backlog `AI-16`, quality part shipped by this PR). "Why did this table's quality fail?" answers from the open incidents the person may see, and "suggest checks for this table" reads the table's columns and saves each suggestion only as a draft to review; the assistant never resolves an incident on its own.
 - Iceberg sync per table, with its own cadence (backlog `DATA-66`; feature page `docs/core/features/iceberg-sync-per-table.md`; migration `0162`). A Silver or Gold table switched on for open-format publishing now chooses how closely the copy follows ClickHouse: **On every update** (right after its own pipeline writes, and within 15 seconds of a change made outside a pipeline), **On a schedule** (hourly at a chosen minute, or daily at a chosen time in a time zone, with the next sync time on the card), or **Manual only** (only "Publish now"). Each table syncs in its own run, so one table no longer waits behind all the others, and a second sync of the same table queues instead of being dropped. A failed sync never fails or undoes the ClickHouse write: the card says "Last publish failed", and an "On every update" table retries every five minutes. The nightly 04:00 run now exports only `GOLD_EXPORT_MARTS` entries that are not switched on in the console, so a table with no console setting behaves exactly as before.
+- The assistant's "Run saved query" step shows the parameter values the run used, and it finds a saved query by its exact title as well as by its id (backlog `QS-5`).
+- The assistant takes a business-app connector's name as well as its id. An approval for a connector delete or rotation always names the real connector, and a name that matches no connector is refused before an approval is created (backlog `AI-16`).
 
 ### Fixed
 
+- Connector names are unique ignoring case (backlog `AI-16`). Creating a connector, or renaming one, to a name that differs from an existing connector's only in case is refused with one sentence — "A connector with that name already exists (names ignore case)." — by the database itself, so the assistant can never again be handed a name it resolves to two connectors. On an existing database the new migration renames the newer row of every case-insensitive name pair to `<name> (<last 8 characters of its id>)` and keeps the oldest row's name unchanged; nothing is deleted, and every rename is printed in the migration log.
+- On a Trino tab, a Bronze table that is still being checked says so, and clicking it checks it at once, instead of saying its SQL name is not known.
 - The assistant suggests sensitive columns and quality checks in Ask mode too, states that a text-match result is a word match, not a semantic search, and does not put tool numbers into SQL literals. Saving a suggestion as a draft still needs Build mode (backlog `AI-16`).
 - The assistant builds a connector in the order that works and says so when the source cannot be reached (backlog `AI-16`). In Build chat it now creates the connector, sets the ingest spec with `sourceObjects`, checks the tables with `discover_source`, reads the spec back and then runs the load. Adding a table sends the source objects already in the spec with the new one, keeping each object's `loadMode`, `primaryKey` and `excludedColumns`, because `set_ingest_spec` replaces the list rather than adding to it. `create_connector` returns the credential reference names once and the person enters the values in the console, so no secret value passes through the chat (SEC-14). Where the source host does not resolve or no load can start, the answer reports that instead of claiming a load finished.
 - The assistant's connector spec example gives the Postgres dial the server accepts (with `driver`), so a `set_ingest_spec` call no longer fails with "missing field `driver`" (backlog `AI-16`). The example is checked against the server's dial parser by a test.
@@ -36,6 +40,7 @@ once a first release is tagged.
 - The cargo target sweep runs in linear time (backlog `OPS-17`). It now prunes Cargo's per-crate `build/<crate>-<hash>/` directories, and measures each candidate once instead of re-walking the whole target after every deletion.
 - The undo confirm card is no longer offered when the undo cannot run: the assistant refuses first, with the reason. The AI Copilot panel keeps the Ask or Build mode you chose, on this browser (backlog `AI-21`).
 - On a dashboard with only changes made by people, or none by the assistant, "undo that" now says there is nothing to undo, instead of saying someone else changed the dashboard (backlog `AI-21`).
+- A PostgreSQL connector that was created but never configured now deletes without `?force=true` (backlog `SEC-86`): it cannot own a slot or publication, so there is nothing to deprovision.
 
 ### Added
 
@@ -203,6 +208,9 @@ once a first release is tagged.
 
 ### Fixed
 
+- The Run button says Run selection when a selection is run, and runs what Ctrl+Enter runs (backlog `QS-11`).
+- With several statements and no selection, the status bar asks for one statement before it estimates (backlog `QS-11`).
+- Query Studio's no-access page names the query:read permission (backlog `QS-11`).
 - A non-streamed chat turn on a slow model ends with a reply built from the tools that already ran, instead of a timeout error; a streamed turn stops starting new rounds but has no hard end (backlog `AI-34`).
 - An Excel download (a dashboard tile, Query Studio) shows a text that starts with =, +, - or @ as it is, without the guarding apostrophe; the cell is a text cell and is never run as a formula. CSV and TSV downloads keep the apostrophe (backlog `BI-55`, QA `LH-BI-1-08`).
 - The console refuses an oversized or a wrong-format workspace logo or icon before sending it, showing the same rule sentence, so the upload never leaves the browser (backlog `ADM-2`).

@@ -428,6 +428,13 @@ const HOST_CHANGE_NEEDS_CREDENTIALS: &str = "This connector connects using its h
      a connector points is changed through PUT /api/connectors/{id}/ingest-spec, together with \
      its credentials.";
 
+/// One sentence for both doors that can hit the `connector_name_lower_unique`
+/// index — create (`POST /api/connectors`) and rename (`PATCH
+/// /api/connectors/{id}`) — so a duplicate that differs only in case is
+/// refused with the same words whichever way it arrives (`AI-16`).
+const NAME_IGNORES_CASE_CONFLICT: &str =
+    "A connector with that name already exists (names ignore case).";
+
 /// `SEC-14` (decision D4): the refusal for `PATCH` changing `host` on a
 /// connector that dials from that column — only a row with no adapter (the
 /// original `kind` dispatch reads `<user>@<host>:<port>/<database>` from
@@ -459,9 +466,9 @@ fn host_change_refusal(stored: &ConnectorDialInfo, new_host: &str) -> Option<Api
 ///
 /// 401 without a principal (see [`create`] on why it is `Option`); 400 per
 /// [`update_input`] / [`reject_non_patchable_fields`]; 404 if `id` is
-/// unknown; 409 if the new name is taken, or if `host` changes on a
-/// connector that dials from it ([`host_change_refusal`], `SEC-14`);
-/// 503/500 as every other route.
+/// unknown; 409 if the new name is taken (names ignore case), or if `host`
+/// changes on a connector that dials from it ([`host_change_refusal`],
+/// `SEC-14`); 503/500 as every other route.
 pub async fn update(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
@@ -498,9 +505,7 @@ pub async fn update(
             return Err(ApiError::NotFound(format!("Connector {id} not found")).into());
         }
         Err(lakehouse_store::StoreError::Conflict) => {
-            return Err(
-                ApiError::Conflict("a connector with that name already exists".to_owned()).into(),
-            );
+            return Err(ApiError::Conflict(NAME_IGNORES_CASE_CONFLICT.to_owned()).into());
         }
         Err(err) => return Err(ApiError::from(err).into()),
     };
@@ -828,6 +833,31 @@ pub(super) fn connector_audit_event(
     }
 }
 
+/// The store create, with the one duplicate the constraint and the
+/// `connector_name_lower_unique` index both raise — a name another
+/// connector already holds, exactly or ignoring case (`AI-16`) — answered
+/// by [`NAME_IGNORES_CASE_CONFLICT`]. Extracted for the same
+/// `clippy::too_many_lines` reason as `connectors_routes`; every other
+/// store error maps through `From<StoreError>` inside this helper, as
+/// the call site's `?` did before the extraction.
+///
+/// # Errors
+///
+/// 409 on the duplicate name; every other [`lakehouse_store::StoreError`]
+/// as its own status mapping.
+async fn create_connector_or_name_conflict(
+    pool: &PgPool,
+    input: &CreateConnectorInput,
+) -> Result<(connectors::Connector, connectors::ConnectorCredentialNames), ApiError> {
+    match connectors::create_connector(pool, input).await {
+        Ok(created) => Ok(created),
+        Err(lakehouse_store::StoreError::Conflict) => {
+            Err(ApiError::Conflict(NAME_IGNORES_CASE_CONFLICT.to_owned()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// `POST /api/connectors` — register a connector. Returns 201.
 ///
 /// # Security
@@ -856,7 +886,8 @@ pub(super) fn connector_audit_event(
 /// [`reject_legacy_secret_ref_fields`] — ADR 0002 Addendum 3 removed both
 /// fields), or a `connection` the product refuses (a dial that does not parse
 /// or validate, or an address it will not dial: `SRC-41` D11) — and in that
-/// last case nothing is created; 409 if the name is taken; 503/500 as above.
+/// last case nothing is created; 409 if the name is taken (names ignore
+/// case); 503/500 as above.
 pub async fn create(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
@@ -911,7 +942,7 @@ pub async fn create(
         capabilities: body.capabilities,
         owner: body.owner,
     };
-    let (created, credential) = connectors::create_connector(pool(&state)?, &input).await?;
+    let (created, credential) = create_connector_or_name_conflict(pool(&state)?, &input).await?;
 
     // ADR 0002 Addendum 4: the row exists, so its id — and therefore the
     // managed file names — are known. Store the value(s) now. A connector
@@ -2638,18 +2669,34 @@ fn connector_slug_for_id(id: &str) -> Result<ConnectorSlug, ApiError> {
 ///   must not attempt to drop a slot/publication merely because its `kind`
 ///   string happens to say "`PostgreSQL`" — the exact defect this task
 ///   fixes.
-/// - `adapter IS NULL` (a connector row created before
-///   `0033_connector_ingest_spec.sql` added the column) **and** `kind`
-///   names Postgres — falls back to the pre-WS3 slug-derived names,
-///   unchanged from before this task. Bounded EXACTLY to
-///   `adapter IS NULL`: the `Some(_)` arm above always matches first once
-///   any connector has an `adapter` at all (`sql` included), so this arm
-///   is unreachable for any connector this build itself creates.
+/// - `adapter IS NULL` **and** `kind` names Postgres — three-way rule
+///   (`SEC-86`):
+///   - a legacy-shaped host (`<user>@<host>:<port>/<database>`) is a
+///     pre-`0033` row: it deprovisions with the pre-WS3 slug-derived
+///     names, unchanged from before this task;
+///   - a non-legacy host with an empty dial (`NULL` or `{}`) is a
+///     connector this build created and never configured: no slot can
+///     exist, so it returns `Ok(None)` and nothing is dialled;
+///   - a non-legacy host with a non-empty dial is a data-integrity
+///     problem, refused fail-closed.
+///
+///   Bounded EXACTLY to `adapter IS NULL`: the `Some(_)` arm above
+///   always matches first once any connector has an `adapter` at all
+///   (`sql` included).
 /// - `adapter IS NULL` and `kind` does not name Postgres — `Ok(None)`.
 ///
 /// `Ok(None)` means "there was nothing to deprovision"; [`delete`] treats
 /// that exactly like a successful deprovision and proceeds to delete the
 /// row.
+///
+/// # Errors
+///
+/// 500 with fixed text (never upstream error text): a `cdc` dial that does
+/// not parse or names no slot/publication, a Postgres row whose host is
+/// neither legacy-shaped nor backed by an empty dial, or an id that does not
+/// map to a CDC slug — all data-integrity refusals. 409/500 as
+/// [`deprovision_with_names`] itself returns for a refused clean-up dial or
+/// a failed drop.
 async fn deprovision_postgres_connector(
     state: &AppState,
     id: &str,
@@ -2730,16 +2777,32 @@ async fn deprovision_postgres_connector(
                 .map(Some)
         }
         None if dial_info.kind.to_lowercase().contains("postgres") => {
-            let slug = connector_slug_for_id(id)?;
             // A pre-WS3 row: its only record of the target is the legacy
             // `<user>@<host>:<port>/<database>` host string.
             let Some(parsed) = connector_probe::parse_postgres_host(&dial_info.host) else {
+                // `SEC-86`: a connector this build created holds its host in
+                // the non-legacy shape and is only ever handed a slot by a
+                // saved `cdc` dial, so a non-legacy host with an empty dial
+                // is a connector that was never configured — no slot can
+                // exist, and there is nothing to deprovision. Only a
+                // non-empty dial on such a row is a data-integrity problem,
+                // refused fail-closed below.
+                if dial_info.dial.is_null() || dial_info.dial == serde_json::json!({}) {
+                    tracing::info!(
+                        connector_id = %id,
+                        "deleting a connector that was never configured (SEC-86): its host is \
+                         not in the legacy shape and its dial is empty, so no slot can exist \
+                         and nothing is dialled"
+                    );
+                    return Ok(None);
+                }
                 return Err(ApiError::Internal(format!(
                     "connector {id} is registered as PostgreSQL but its host is not shaped \
                      \"<user>@<host>:<port>/<database>\", so CDC deprovisioning cannot even \
                      attempt to dial it"
                 )));
             };
+            let slug = connector_slug_for_id(id)?;
             let target = PgHost {
                 host: parsed.host.to_owned(),
                 port: parsed.port,
@@ -2904,9 +2967,11 @@ async fn remove_connect_connector(state: &AppState, id: &str, force: bool) -> Re
 /// This calls [`deprovision_postgres_connector`] unconditionally, BEFORE
 /// removing the registry row — that function is the single place deciding
 /// whether there is anything to drop at all (WS3 plan review X4: an
-/// `adapter = "cdc"` connector, or the bounded `adapter IS NULL` legacy
-/// Postgres case; never a `sql`/`files`/`rest`/`sheets` connector, however
-/// its `kind` string reads). This fixes the exact gap
+/// `adapter = "cdc"` connector, or the bounded `adapter IS NULL` Postgres
+/// case — a legacy-shaped host deprovisions, a non-legacy host with an
+/// empty dial has nothing to drop (`SEC-86`), and a non-legacy host with
+/// a non-empty dial is refused; never a `sql`/`files`/`rest`/`sheets`
+/// connector, however its `kind` string reads). This fixes the exact gap
 /// `lakehouse_store::connectors::delete_connector` used to describe:
 /// silently deleting the row while the slot survived left it pinning WAL on
 /// the customer's source database until disk filled, forever, with nothing

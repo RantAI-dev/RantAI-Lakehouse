@@ -21,6 +21,7 @@ use lakehouse_auth::Principal;
 use lakehouse_store::connectors::{self, ConnectorDialInfo};
 use serde_json::{Map, Value, json};
 
+use super::connectors::resolve_connector_id;
 use super::{api_result_to_value, arg_str, response_to_value};
 use crate::error::ApiResult;
 use crate::state::AppState;
@@ -34,6 +35,17 @@ fn connector_id(args: &Map<String, Value>) -> Result<String, Value> {
     } else {
         Ok(id)
     }
+}
+
+/// The connector the call names, by its id or its name, resolved to its id
+/// (`AI-16`). The tenant check each tool makes runs on the id this returns.
+async fn resolved_connector_id(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Result<String, Value> {
+    let given = connector_id(args)?;
+    resolve_connector_id(state, principal, &given).await
 }
 
 /// The text that stands in for the connector's host in a tool result.
@@ -52,7 +64,7 @@ pub(super) async fn get_ingest_spec(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = match connector_id(args) {
+    let id = match resolved_connector_id(state, principal, args).await {
         Ok(id) => id,
         Err(err) => return err,
     };
@@ -79,7 +91,7 @@ pub(super) async fn set_ingest_spec(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = match connector_id(args) {
+    let id = match resolved_connector_id(state, principal, args).await {
         Ok(id) => id,
         Err(err) => return err,
     };
@@ -214,7 +226,7 @@ pub(super) async fn discover_source(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = match connector_id(args) {
+    let id = match resolved_connector_id(state, principal, args).await {
         Ok(id) => id,
         Err(err) => return err,
     };
@@ -253,7 +265,7 @@ pub(super) async fn run_ingest(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = match connector_id(args) {
+    let id = match resolved_connector_id(state, principal, args).await {
         Ok(id) => id,
         Err(err) => return err,
     };
@@ -272,7 +284,7 @@ pub(super) async fn list_ingest_runs(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = match connector_id(args) {
+    let id = match resolved_connector_id(state, principal, args).await {
         Ok(id) => id,
         Err(err) => return err,
     };
@@ -301,14 +313,14 @@ pub(super) async fn rotate_connector_credential(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = match connector_id(args) {
-        Ok(id) => id,
-        Err(err) => return err,
-    };
     // The route needs the acting principal for its audit event; a
     // scheduled run with no principal has nobody to rotate on behalf of.
     let Some(principal) = principal else {
         return json!({ "error": "rotating a credential needs a signed-in user" });
+    };
+    let id = match resolved_connector_id(state, Some(principal), args).await {
+        Ok(id) => id,
+        Err(err) => return err,
     };
     // No tenant check before this call (AI-16): the tool rotated the credential of any connector id.
     if let Err(err) =

@@ -100,6 +100,17 @@ server fills it in from the connector. A different host is refused before
 anything is saved. The host is left out of what `get_ingest_spec`,
 `set_ingest_spec` and `discover_source` return.
 
+The assistant accepts a connector's name or its id. An approval for a connector
+delete or rotation always names the real connector. An unknown or ambiguous
+name is refused, and no approval is created.
+
+Connector names are unique ignoring case: creating or renaming a connector to
+a name that differs from an existing one only in case is refused, so an
+assistant's name lookup can never match two. On a database that already held
+such a pair, the migration (`0164`, backlog `AI-16`) renamed the newer row to
+`<name> (<last 8 characters of its id>)` and kept the oldest row's name;
+nothing was deleted.
+
 On the eval stack the flow stops before a load. The reserved test host
 `pg-src.test` does not resolve, so `discover_source` reports a dial refusal.
 There is no Dagster there either, so `run_ingest` cannot launch. The eval

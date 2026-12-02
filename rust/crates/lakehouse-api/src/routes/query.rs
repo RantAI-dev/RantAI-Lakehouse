@@ -188,7 +188,27 @@ pub(crate) fn substitute_parameters(
     parameters: &Map<String, Value>,
     definitions: &[crate::query_params::QueryParamDef],
 ) -> Result<String, ApiError> {
-    crate::query_params::substitute(
+    substitute_parameters_with_values(engine, sql, parameters, definitions)
+        .map(|(filled, _)| filled)
+}
+
+/// [`substitute_parameters`] with the effective values that filled each
+/// placeholder, keyed by name (`QS-5`).
+///
+/// The values come out of the same call that fills the statement, so a caller
+/// that reports them cannot report a value that was not actually used.
+///
+/// # Errors
+///
+/// The 400 [`ApiError::BadRequest`] of [`substitute_parameters`], with the
+/// same sentence for the same refusal.
+pub(crate) fn substitute_parameters_with_values(
+    engine: &str,
+    sql: &str,
+    parameters: &Map<String, Value>,
+    definitions: &[crate::query_params::QueryParamDef],
+) -> Result<(String, Map<String, Value>), ApiError> {
+    crate::query_params::substitute_with_values(
         crate::sql_rewrite::Engine::from_name(engine),
         sql,
         parameters,
@@ -217,8 +237,30 @@ pub(crate) fn fill_tool_parameters(
     parameters: Option<Value>,
     definitions: Option<Value>,
 ) -> Result<String, ApiError> {
+    fill_tool_parameters_with_values(sql, parameters, definitions).map(|(filled, _)| filled)
+}
+
+/// [`fill_tool_parameters`] with the effective values that filled each
+/// placeholder, keyed by name (`QS-5`).
+///
+/// The values come out of the same call that fills the statement, so a tool
+/// that reports them cannot report a value that was not actually used. A
+/// saved query with no placeholders gives an empty map. The engine is the
+/// same `ClickHouse` default [`fill_tool_parameters`] has always used.
+///
+/// # Errors
+///
+/// The same 400 [`ApiError::BadRequest`] as [`fill_tool_parameters`]: the
+/// fixed sentence for a `parameters` or `definitions` value of the wrong
+/// shape, or a [`ParamError`](crate::query_params::ParamError)'s fixed
+/// sentence for a missing or invalid value.
+pub(crate) fn fill_tool_parameters_with_values(
+    sql: &str,
+    parameters: Option<Value>,
+    definitions: Option<Value>,
+) -> Result<(String, Map<String, Value>), ApiError> {
     let (parameters, definitions) = parameter_inputs(parameters, definitions)?;
-    substitute_parameters("clickhouse", sql, &parameters, &definitions)
+    substitute_parameters_with_values("clickhouse", sql, &parameters, &definitions)
 }
 
 /// WS7 item C2: prefetches obligations for every table `sql` references

@@ -40,6 +40,8 @@ function studio(over: Record<string, unknown> = {}): Studio {
     estimateWaitsFor: null,
     estimateAct: { status: "success", data: ESTIMATE, error: null } as ActionState<QueryEstimate>,
     reEstimate: () => {},
+    statements: [{ text: "SELECT 1", from: 0, to: 8 }],
+    targetStatement: { text: "SELECT 1", from: 0, to: 8 },
     ...over,
   } as unknown as Studio
 }
@@ -84,8 +86,32 @@ describe("StudioStatusBar estimate states", () => {
   })
 
   it("asks for SQL when there is nothing to estimate yet", () => {
-    bar(studio({ estimatable: false, estimateAct: { status: "idle", data: null, error: null } }))
+    bar(
+      studio({
+        estimatable: false,
+        estimateAct: { status: "idle", data: null, error: null },
+        statements: [],
+        targetStatement: null,
+      }),
+    )
     expect(screen.getByText("Type SQL for an estimate")).toBeTruthy()
+  })
+
+  it("asks for one statement, not for SQL, when the tab holds several and none is picked (LH-QS-1-14)", () => {
+    const two = [
+      { text: "SELECT 1", from: 0, to: 8 },
+      { text: "SELECT 2", from: 10, to: 18 },
+    ]
+    bar(
+      studio({
+        estimatable: false,
+        estimateAct: { status: "idle", data: null, error: null },
+        statements: two,
+        targetStatement: null,
+      }),
+    )
+    expect(screen.getByText("Select one statement for an estimate")).toBeTruthy()
+    expect(screen.queryByText("Type SQL for an estimate")).toBeNull()
   })
 
   it("says the estimate is unavailable and retries from the line", () => {
