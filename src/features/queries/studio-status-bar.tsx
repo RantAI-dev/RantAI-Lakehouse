@@ -103,12 +103,26 @@ function EstimateSummary({
   readonly studio: Studio
   readonly onOpenPlan: () => void
 }) {
-  const { estimateAct: state, estimateSupported, estimatable, estimateWaitsFor } = studio
+  const {
+    estimateAct: state,
+    estimateSupported,
+    estimatable,
+    estimateWaitsFor,
+    statements,
+    targetStatement,
+  } = studio
   const quiet = (text: string) => <span className="shrink-0 px-1.5">{text}</span>
   // LH-QS-4-08: the same sentence the Plan tab says.
   if (!estimateSupported) return quiet("No pre-run estimate for Trino")
   if (estimateWaitsFor !== null) return quiet(`Fill in {{${estimateWaitsFor}}} for an estimate`)
-  if (state.status === "idle" || !estimatable) return quiet("Type SQL for an estimate")
+  if (state.status === "idle" || !estimatable) {
+    // SQL is typed, but no one statement is picked: say which one to pick
+    // (LH-QS-1-14). The same sentence the one-statement actions use.
+    if (statements.length > 0 && targetStatement === null) {
+      return quiet("Select one statement for an estimate")
+    }
+    return quiet("Type SQL for an estimate")
+  }
   if (state.status === "error") {
     return (
       <span className="inline-flex shrink-0 items-center gap-1 px-1.5">

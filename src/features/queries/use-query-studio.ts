@@ -978,6 +978,13 @@ export function useQueryStudio(draftKey: string | null) {
   )
   // Whether there is anything to run at all.
   const runnable = statements.length > 0
+  // Whether the selection holds a statement: the test `runSelectionOrAll`
+  // makes, so the Run label names what the button runs (LH-QS-1-06).
+  const selectionHoldsStatement = React.useMemo(
+    () =>
+      selectionRange !== null && hasStatement(sql.slice(selectionRange.from, selectionRange.to)),
+    [sql, selectionRange]
+  )
   // What a save of that statement keeps: the definitions of the names it
   // uses. A save is checked against the SQL it holds, so a name only another
   // statement uses, or one that left the SQL, would be refused.
@@ -1707,6 +1714,7 @@ export function useQueryStudio(draftKey: string | null) {
       stop: download.stop,
     },
     runnable,
+    selectionHoldsStatement,
     targetStatement,
     assetsState,
     tables,
