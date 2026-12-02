@@ -2638,18 +2638,34 @@ fn connector_slug_for_id(id: &str) -> Result<ConnectorSlug, ApiError> {
 ///   must not attempt to drop a slot/publication merely because its `kind`
 ///   string happens to say "`PostgreSQL`" — the exact defect this task
 ///   fixes.
-/// - `adapter IS NULL` (a connector row created before
-///   `0033_connector_ingest_spec.sql` added the column) **and** `kind`
-///   names Postgres — falls back to the pre-WS3 slug-derived names,
-///   unchanged from before this task. Bounded EXACTLY to
-///   `adapter IS NULL`: the `Some(_)` arm above always matches first once
-///   any connector has an `adapter` at all (`sql` included), so this arm
-///   is unreachable for any connector this build itself creates.
+/// - `adapter IS NULL` **and** `kind` names Postgres — three-way rule
+///   (`SEC-86`):
+///   - a legacy-shaped host (`<user>@<host>:<port>/<database>`) is a
+///     pre-`0033` row: it deprovisions with the pre-WS3 slug-derived
+///     names, unchanged from before this task;
+///   - a non-legacy host with an empty dial (`NULL` or `{}`) is a
+///     connector this build created and never configured: no slot can
+///     exist, so it returns `Ok(None)` and nothing is dialled;
+///   - a non-legacy host with a non-empty dial is a data-integrity
+///     problem, refused fail-closed.
+///
+///   Bounded EXACTLY to `adapter IS NULL`: the `Some(_)` arm above
+///   always matches first once any connector has an `adapter` at all
+///   (`sql` included).
 /// - `adapter IS NULL` and `kind` does not name Postgres — `Ok(None)`.
 ///
 /// `Ok(None)` means "there was nothing to deprovision"; [`delete`] treats
 /// that exactly like a successful deprovision and proceeds to delete the
 /// row.
+///
+/// # Errors
+///
+/// 500 with fixed text (never upstream error text): a `cdc` dial that does
+/// not parse or names no slot/publication, a Postgres row whose host is
+/// neither legacy-shaped nor backed by an empty dial, or an id that does not
+/// map to a CDC slug — all data-integrity refusals. 409/500 as
+/// [`deprovision_with_names`] itself returns for a refused clean-up dial or
+/// a failed drop.
 async fn deprovision_postgres_connector(
     state: &AppState,
     id: &str,
@@ -2730,16 +2746,32 @@ async fn deprovision_postgres_connector(
                 .map(Some)
         }
         None if dial_info.kind.to_lowercase().contains("postgres") => {
-            let slug = connector_slug_for_id(id)?;
             // A pre-WS3 row: its only record of the target is the legacy
             // `<user>@<host>:<port>/<database>` host string.
             let Some(parsed) = connector_probe::parse_postgres_host(&dial_info.host) else {
+                // `SEC-86`: a connector this build created holds its host in
+                // the non-legacy shape and is only ever handed a slot by a
+                // saved `cdc` dial, so a non-legacy host with an empty dial
+                // is a connector that was never configured — no slot can
+                // exist, and there is nothing to deprovision. Only a
+                // non-empty dial on such a row is a data-integrity problem,
+                // refused fail-closed below.
+                if dial_info.dial.is_null() || dial_info.dial == serde_json::json!({}) {
+                    tracing::info!(
+                        connector_id = %id,
+                        "deleting a connector that was never configured (SEC-86): its host is \
+                         not in the legacy shape and its dial is empty, so no slot can exist \
+                         and nothing is dialled"
+                    );
+                    return Ok(None);
+                }
                 return Err(ApiError::Internal(format!(
                     "connector {id} is registered as PostgreSQL but its host is not shaped \
                      \"<user>@<host>:<port>/<database>\", so CDC deprovisioning cannot even \
                      attempt to dial it"
                 )));
             };
+            let slug = connector_slug_for_id(id)?;
             let target = PgHost {
                 host: parsed.host.to_owned(),
                 port: parsed.port,
@@ -2904,9 +2936,11 @@ async fn remove_connect_connector(state: &AppState, id: &str, force: bool) -> Re
 /// This calls [`deprovision_postgres_connector`] unconditionally, BEFORE
 /// removing the registry row — that function is the single place deciding
 /// whether there is anything to drop at all (WS3 plan review X4: an
-/// `adapter = "cdc"` connector, or the bounded `adapter IS NULL` legacy
-/// Postgres case; never a `sql`/`files`/`rest`/`sheets` connector, however
-/// its `kind` string reads). This fixes the exact gap
+/// `adapter = "cdc"` connector, or the bounded `adapter IS NULL` Postgres
+/// case — a legacy-shaped host deprovisions, a non-legacy host with an
+/// empty dial has nothing to drop (`SEC-86`), and a non-legacy host with
+/// a non-empty dial is refused; never a `sql`/`files`/`rest`/`sheets`
+/// connector, however its `kind` string reads). This fixes the exact gap
 /// `lakehouse_store::connectors::delete_connector` used to describe:
 /// silently deleting the row while the slot survived left it pinning WAL on
 /// the customer's source database until disk filled, forever, with nothing
