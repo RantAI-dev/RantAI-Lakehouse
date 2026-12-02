@@ -45,7 +45,8 @@ HTML file's `<head>`:
 
 - a **Content Security Policy** `<meta http-equiv>`, first in `<head>`
   (`src/lib/csp.ts`, written by `scripts/csp-meta.ts` as the last step of
-  `bun run build`): everything from this origin only, no third-party host;
+  `bun run build`): everything from this origin, plus `https://www.rantai.dev` for the
+  analytics script and beacon (`script-src`, `connect-src`);
 - `<meta name="referrer" content="strict-origin-when-cross-origin">`.
 
 A meta tag cannot set the rest, so the host must send them. The hosting is
@@ -176,8 +177,10 @@ whenever a file under `site/` changes, and on every push to `main`.
 
 ## Rules
 
-- **No third-party requests.** The policy allows this origin only; a new
-  font, script or image host means changing `src/lib/csp.ts` on purpose.
+- **No third-party requests, except one.** The policy allows this origin and
+  `https://www.rantai.dev` (script and connect only), for RantAI's cookieless
+  analytics collector; a new font, script or image host means changing
+  `src/lib/csp.ts` on purpose.
 
 - **Text lives in messages.** `src/messages/<locale>/<namespace>.json`, the
   same keys in both languages; a test fails on a missing, extra or empty

@@ -11,13 +11,16 @@ const directives = Object.fromEntries(
   }),
 );
 
-test("the CSP allows only this origin, with no third-party host (D18)", () => {
+test("the CSP allows this origin and the RantAI analytics host, nothing else (D18)", () => {
   for (const values of Object.values(directives)) {
-    for (const v of values) assert.ok(/^'[a-z0-9-]+'$|^'sha256-[A-Za-z0-9+/=]+'$|^(data|blob):$/.test(v), `unexpected source ${v}`);
+    for (const v of values) assert.ok(/^'[a-z0-9-]+'$|^'sha256-[A-Za-z0-9+/=]+'$|^(data|blob):$|^https:\/\/www\.rantai\.dev$/.test(v), `unexpected source ${v}`);
   }
-  assert.deepEqual(directives["script-src"], ["'self'", "'sha256-AAA='"]);
+  assert.deepEqual(directives["script-src"], ["'self'", "https://www.rantai.dev", "'sha256-AAA='"]);
   assert.ok(!directives["script-src"].includes("'unsafe-inline'"), "scripts are allowed by hash, not unsafe-inline");
-  assert.deepEqual(directives["connect-src"], ["'self'"]);
+  assert.deepEqual(directives["connect-src"], ["'self'", "https://www.rantai.dev"]);
+  for (const [name, values] of Object.entries(directives)) {
+    if (name !== "script-src" && name !== "connect-src") assert.ok(!values.includes("https://www.rantai.dev"), `${name} must not allow the analytics host`);
+  }
   assert.deepEqual(directives["img-src"], ["'self'", "data:", "blob:"]);
   assert.deepEqual(directives["object-src"], ["'none'"]);
   assert.deepEqual(directives["form-action"], ["'none'"]);

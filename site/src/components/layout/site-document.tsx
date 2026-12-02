@@ -1,3 +1,4 @@
+import Script from "next/script";
 import { getTranslations } from "next-intl/server";
 import { routing, type Locale } from "@/i18n/routing";
 import { MotionFeatures } from "@/components/shared/motion-features";
@@ -43,6 +44,8 @@ export async function SiteDocument({
           {suggestion && <DeferredLanguageSuggestion text={suggestion} />}
           {/* WEB-5 D16: desktop wheel only, loaded after the page is usable. */}
           <SmoothScroll />
+          {/* RantAI analytics: cookieless, counts visits only (CSP allows its host for script and connect). */}
+          <Script src="https://www.rantai.dev/a.js" data-site="lakehouse" strategy="afterInteractive" />
         </MotionFeatures>
       </body>
     </html>
