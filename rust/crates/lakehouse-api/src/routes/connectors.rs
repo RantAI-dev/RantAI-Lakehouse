@@ -838,7 +838,8 @@ pub(super) fn connector_audit_event(
 /// connector already holds, exactly or ignoring case (`AI-16`) — answered
 /// by [`NAME_IGNORES_CASE_CONFLICT`]. Extracted for the same
 /// `clippy::too_many_lines` reason as `connectors_routes`; every other
-/// store error maps through `From<StoreError>` at the caller's `?`.
+/// store error maps through `From<StoreError>` inside this helper, as
+/// the call site's `?` did before the extraction.
 ///
 /// # Errors
 ///
