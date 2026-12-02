@@ -55,7 +55,7 @@ changed.
 `AI-13`: the chart's path comes from the existing `get_lineage` tool, which
 now takes an optional `chart` argument (`get_lineage { chart }`); there is no
 separate chart-lineage tool, because the owner's prompt size ceilings make one
-extended tool cheaper than two (planner decision 1, plan ai-143). It returns
+extended tool cheaper than two (planner decision 1, `AI-13`). It returns
 the same path the panel shows (steps, kinds, refresh times, columns per field,
 gaps), under the person's permissions; the dashboard page's context already
 names the charts, so "Where does this number come from?" on a chart resolves
