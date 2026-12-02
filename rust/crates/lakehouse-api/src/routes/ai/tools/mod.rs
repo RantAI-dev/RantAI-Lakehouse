@@ -551,6 +551,44 @@ pub(super) async fn require_edit_on_chart(
     Ok(())
 }
 
+/// The connector tools whose `id` argument names a connector by its id or its
+/// name (`AI-16`).
+const CONNECTOR_ID_TOOLS: [&str; 8] = [
+    "test_connector",
+    "delete_connector",
+    "rotate_connector_credential",
+    "get_ingest_spec",
+    "set_ingest_spec",
+    "discover_source",
+    "run_ingest",
+    "list_ingest_runs",
+];
+
+/// `AI-16`: the call's arguments with a connector tool's connector named by its
+/// real id. The approval, its evidence and its resource, and a confirm card
+/// store these arguments, so an approver and a card never see a name. Any
+/// other tool gets its arguments back unchanged.
+///
+/// # Errors
+///
+/// The tool-result JSON the model sees when the connector cannot be resolved:
+/// the answer for no match or for several matches. The caller then writes no
+/// approval and no card.
+pub(crate) async fn resolve_connector_target(
+    state: &AppState,
+    principal: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Map<String, Value>, Value> {
+    if !CONNECTOR_ID_TOOLS.contains(&name) {
+        return Ok(args.clone());
+    }
+    let id = connectors::resolve_connector_id(state, principal, &arg_str(args, "id")).await?;
+    let mut resolved = args.clone();
+    resolved.insert("id".to_owned(), Value::String(id));
+    Ok(resolved)
+}
+
 /// Checks the requester of a `WriteHigh` call before an approval is created
 /// (`BI-26` slice 2 D4, `DEC-8`). The gate answers "pending approval", and
 /// this runs before `request_approval`: an error goes to the model as the tool

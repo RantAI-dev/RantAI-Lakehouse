@@ -167,7 +167,12 @@ pub fn resource_for(
         "kill_query" => (Some("workload"), str_field("id")),
         "export_gold_mart" | "get_gold_export" => (Some("gold_mart"), str_field("mart")),
         "draft_policy" => (Some("policy"), str_field("id")),
-        "set_ingest_spec" | "run_ingest" | "discover_source" | "rotate_connector_credential" => (
+        // AI-16: a deleted connector is named by its id in the approval's resource.
+        "set_ingest_spec"
+        | "run_ingest"
+        | "discover_source"
+        | "rotate_connector_credential"
+        | "delete_connector" => (
             Some("connector"),
             args.get("id").and_then(Value::as_str).map(str::to_owned),
         ),

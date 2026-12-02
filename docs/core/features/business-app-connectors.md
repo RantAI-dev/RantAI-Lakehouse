@@ -100,6 +100,10 @@ server fills it in from the connector. A different host is refused before
 anything is saved. The host is left out of what `get_ingest_spec`,
 `set_ingest_spec` and `discover_source` return.
 
+The assistant accepts a connector's name or its id. An approval for a connector
+delete or rotation always names the real connector. An unknown or ambiguous
+name is refused, and no approval is created.
+
 On the eval stack the flow stops before a load. The reserved test host
 `pg-src.test` does not resolve, so `discover_source` reports a dial refusal.
 There is no Dagster there either, so `run_ingest` cannot launch. The eval
