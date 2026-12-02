@@ -155,8 +155,9 @@ describe("ADM-13 D8: per-role navigation and route guard", () => {
 
     // Route guard blocks child and shows PermissionState
     expect(await screen.findByText("You don't have access")).toBeTruthy()
+    // LH-QS-1-04 (QS-11): Query Studio names the permission it needs.
     expect(
-      screen.getByText(/Your role does not permit viewing this resource/)
+      screen.getByText("This needs the query:read permission. Ask a workspace admin.")
     ).toBeTruthy()
 
     // Child component never mounted and never fired API calls

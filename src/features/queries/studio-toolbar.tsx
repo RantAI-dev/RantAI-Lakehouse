@@ -15,7 +15,7 @@ import { TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { isApplePlatform, studioKeys } from "@/lib/editor-shortcuts"
 import { formatDuration } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import type { StudioAction } from "./studio-actions"
+import { runLabel, type StudioAction } from "./studio-actions"
 import type { useQueryStudio } from "./use-query-studio"
 
 type Studio = ReturnType<typeof useQueryStudio>
@@ -76,7 +76,7 @@ function shortDuration(ms: number): string {
  * cannot see the button change.
  */
 export function RunButton({ studio }: { readonly studio: Studio }) {
-  const { running, download, engine, runnable, statements, elapsedMs } = studio
+  const { running, download, engine, runnable, elapsedMs } = studio
   const keys = useStudioKeys()
   if (running || download.busy !== null) {
     const title = running
@@ -106,9 +106,13 @@ export function RunButton({ studio }: { readonly studio: Studio }) {
     )
   }
   return (
-    <Button onClick={() => void studio.runQuery()} disabled={!runnable} className="min-w-[92px]">
+    <Button
+      onClick={() => void studio.runSelectionOrAll()}
+      disabled={!runnable}
+      className="min-w-[92px]"
+    >
       <Play className="size-3.5 fill-current" aria-hidden />
-      {statements.length > 1 ? "Run all" : "Run"}
+      {runLabel(studio)}
       {keys ? (
         <Kbd className="ml-0.5 hidden bg-white/15 text-white/85 sm:inline-flex" aria-hidden>
           {keys.run}

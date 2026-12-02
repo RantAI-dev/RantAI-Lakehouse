@@ -30,6 +30,20 @@ import type { useQueryStudio } from "./use-query-studio"
 export type PanelTab = "schema" | "plan"
 
 /**
+ * The Run button's label. It names what Run does: the selection when the
+ * selection holds a statement (the action Ctrl+Enter takes), else every
+ * statement of the tab (LH-QS-1-06). The toolbar and the command menu both
+ * read this one helper.
+ */
+export function runLabel(studio: {
+  readonly selectionHoldsStatement: boolean
+  readonly statements: readonly unknown[]
+}): string {
+  if (studio.selectionHoldsStatement) return "Run selection"
+  return studio.statements.length > 1 ? "Run all" : "Run"
+}
+
+/**
  * One thing a person can do to the query in the editor. The toolbar's menus
  * and the command menu (⌘⇧P) both read this one list (`UX-9`), so an action
  * is labelled, enabled and explained the same way wherever it is offered,
@@ -108,7 +122,7 @@ export function studioActions(ctx: StudioActionContext): StudioAction[] {
         }
       : {
           id: "run",
-          label: studio.statements.length > 1 ? "Run all" : "Run",
+          label: runLabel(studio),
           icon: Play,
           group: "Query",
           hint: ctx.runKey,
