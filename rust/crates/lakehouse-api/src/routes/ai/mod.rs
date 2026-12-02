@@ -1748,12 +1748,10 @@ async fn run_chat(
                     let Some(spec) = registry::find(&call.function.name) else {
                         unreachable!("is_write_high_pending only set for a registered tool")
                     };
-                    let (_, resource_id) =
-                        audit::resource_for(&call.function.name, &args, &json!({}));
                     // BI-26 slice 2 D4: the requester is checked before an
                     // approval exists, so a call that could never run does not
                     // ask anyone to approve it.
-                    approval_outcome(state, principal, spec, &args, resource_id.as_deref()).await
+                    approval_outcome(state, principal, spec, &args).await
                 } else {
                     let outcome = gate::outcome_of(&refusal);
                     if outcome == "needs_confirmation" {
@@ -2401,7 +2399,6 @@ pub async fn tool_call(
     );
     let (result, outcome, run_id, approval_id) = if let Some(refusal) = gate_result {
         if gate::is_write_high_pending(&refusal) {
-            let (_, resource_id) = audit::resource_for(&parsed.tool, &parsed.args, &json!({}));
             // BI-26 slice 2 D4: the requester is checked before an approval
             // exists, so a call that could never run writes no approval row.
             approval_outcome(
@@ -2409,7 +2406,6 @@ pub async fn tool_call(
                 principal.as_ref().map(|Extension(p)| p),
                 spec,
                 &parsed.args,
-                resource_id.as_deref(),
             )
             .await
         } else {
@@ -2479,8 +2475,18 @@ async fn confirm_outcome(
     args: &Map<String, Value>,
     refusal: Value,
 ) -> (Value, &'static str, Option<String>, Option<String>) {
-    let drafted = match tools::check_before_confirm(state, principal, name, args).await {
-        Ok(()) => tools::check_draft(state, principal, name, args, refusal).await,
+    // AI-16: the card names the real id of a connector given by its name, and
+    // a name that resolves to no connector draws no card.
+    let args = match tools::resolve_connector_target(state, principal, name, args).await {
+        Ok(args) => args,
+        Err(error) => return (error, "failed", None, None),
+    };
+    let mut refusal = refusal;
+    if let Some(card) = refusal.as_object_mut() {
+        card.insert("args".to_owned(), Value::Object(args.clone()));
+    }
+    let drafted = match tools::check_before_confirm(state, principal, name, &args).await {
+        Ok(()) => tools::check_draft(state, principal, name, &args, refusal).await,
         Err(error) => Err(error),
     };
     match drafted {
@@ -2497,12 +2503,20 @@ async fn approval_outcome(
     principal: Option<&Principal>,
     spec: &registry::ToolSpec,
     args: &Map<String, Value>,
-    resource_id: Option<&str>,
 ) -> (Value, &'static str, Option<String>, Option<String>) {
-    if let Err(error) = tools::check_before_approval(state, principal, spec.name, args).await {
+    // AI-16: a connector named by its name is resolved before the approval row
+    // is written, so the row, its evidence and its resource all name the real
+    // connector. An unresolvable name writes no approval.
+    let args = match tools::resolve_connector_target(state, principal, spec.name, args).await {
+        Ok(args) => args,
+        Err(error) => return (error, "failed", None, None),
+    };
+    if let Err(error) = tools::check_before_approval(state, principal, spec.name, &args).await {
         return (error, "failed", None, None);
     }
-    let approval_result = request_approval(state, principal, spec, args, resource_id).await;
+    let (_, resource_id) = audit::resource_for(spec.name, &args, &json!({}));
+    let approval_result =
+        request_approval(state, principal, spec, &args, resource_id.as_deref()).await;
     let (run_id, approval_id) = if approval_result
         .get("needs_approval")
         .and_then(Value::as_bool)

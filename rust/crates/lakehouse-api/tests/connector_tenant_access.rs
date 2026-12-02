@@ -190,8 +190,13 @@ async fn the_copilot_cannot_reach_another_tenants_connector() {
 
     let (status, body) = send(&app, &andi, "POST", "/api/ai/tool", Some(call.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // AI-16: the copilot answers an id it cannot reach with the answer an
+    // unknown id or name gets, so the reply names no connector.
     let refused = body["result"]["error"].as_str().unwrap_or_default();
-    assert!(refused.contains("not found"), "{body}");
+    assert_eq!(
+        refused, "No connector has that id or name; call list_connectors to see yours.",
+        "{body}"
+    );
 
     // Its own tenant's member gets past the rule (whatever the probe says).
     let (_, body) = send(&app, &bayu, "POST", "/api/ai/tool", Some(call)).await;
