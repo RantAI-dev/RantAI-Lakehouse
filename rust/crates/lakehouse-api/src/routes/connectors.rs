@@ -428,6 +428,13 @@ const HOST_CHANGE_NEEDS_CREDENTIALS: &str = "This connector connects using its h
      a connector points is changed through PUT /api/connectors/{id}/ingest-spec, together with \
      its credentials.";
 
+/// One sentence for both doors that can hit the `connector_name_lower_unique`
+/// index — create (`POST /api/connectors`) and rename (`PATCH
+/// /api/connectors/{id}`) — so a duplicate that differs only in case is
+/// refused with the same words whichever way it arrives (`AI-16`).
+const NAME_IGNORES_CASE_CONFLICT: &str =
+    "A connector with that name already exists (names ignore case).";
+
 /// `SEC-14` (decision D4): the refusal for `PATCH` changing `host` on a
 /// connector that dials from that column — only a row with no adapter (the
 /// original `kind` dispatch reads `<user>@<host>:<port>/<database>` from
@@ -459,9 +466,9 @@ fn host_change_refusal(stored: &ConnectorDialInfo, new_host: &str) -> Option<Api
 ///
 /// 401 without a principal (see [`create`] on why it is `Option`); 400 per
 /// [`update_input`] / [`reject_non_patchable_fields`]; 404 if `id` is
-/// unknown; 409 if the new name is taken, or if `host` changes on a
-/// connector that dials from it ([`host_change_refusal`], `SEC-14`);
-/// 503/500 as every other route.
+/// unknown; 409 if the new name is taken (names ignore case), or if `host`
+/// changes on a connector that dials from it ([`host_change_refusal`],
+/// `SEC-14`); 503/500 as every other route.
 pub async fn update(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
@@ -498,9 +505,7 @@ pub async fn update(
             return Err(ApiError::NotFound(format!("Connector {id} not found")).into());
         }
         Err(lakehouse_store::StoreError::Conflict) => {
-            return Err(
-                ApiError::Conflict("a connector with that name already exists".to_owned()).into(),
-            );
+            return Err(ApiError::Conflict(NAME_IGNORES_CASE_CONFLICT.to_owned()).into());
         }
         Err(err) => return Err(ApiError::from(err).into()),
     };
@@ -828,6 +833,30 @@ pub(super) fn connector_audit_event(
     }
 }
 
+/// The store create, with the one duplicate the constraint and the
+/// `connector_name_lower_unique` index both raise — a name another
+/// connector already holds, exactly or ignoring case (`AI-16`) — answered
+/// by [`NAME_IGNORES_CASE_CONFLICT`]. Extracted for the same
+/// `clippy::too_many_lines` reason as `connectors_routes`; every other
+/// store error maps through `From<StoreError>` at the caller's `?`.
+///
+/// # Errors
+///
+/// 409 on the duplicate name; every other [`lakehouse_store::StoreError`]
+/// as its own status mapping.
+async fn create_connector_or_name_conflict(
+    pool: &PgPool,
+    input: &CreateConnectorInput,
+) -> Result<(connectors::Connector, connectors::ConnectorCredentialNames), ApiError> {
+    match connectors::create_connector(pool, input).await {
+        Ok(created) => Ok(created),
+        Err(lakehouse_store::StoreError::Conflict) => {
+            Err(ApiError::Conflict(NAME_IGNORES_CASE_CONFLICT.to_owned()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// `POST /api/connectors` — register a connector. Returns 201.
 ///
 /// # Security
@@ -856,7 +885,8 @@ pub(super) fn connector_audit_event(
 /// [`reject_legacy_secret_ref_fields`] — ADR 0002 Addendum 3 removed both
 /// fields), or a `connection` the product refuses (a dial that does not parse
 /// or validate, or an address it will not dial: `SRC-41` D11) — and in that
-/// last case nothing is created; 409 if the name is taken; 503/500 as above.
+/// last case nothing is created; 409 if the name is taken (names ignore
+/// case); 503/500 as above.
 pub async fn create(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
@@ -911,7 +941,7 @@ pub async fn create(
         capabilities: body.capabilities,
         owner: body.owner,
     };
-    let (created, credential) = connectors::create_connector(pool(&state)?, &input).await?;
+    let (created, credential) = create_connector_or_name_conflict(pool(&state)?, &input).await?;
 
     // ADR 0002 Addendum 4: the row exists, so its id — and therefore the
     // managed file names — are known. Store the value(s) now. A connector

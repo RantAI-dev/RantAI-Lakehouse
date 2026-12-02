@@ -32,10 +32,6 @@ const MERIDIAN_RETAIL: &str = "11111111-1111-4111-8111-000000000002";
 /// may reach (`AI-16`). It is the same for an unknown name and for another
 /// tenant's connector, so it says nothing about which connectors exist.
 const NO_CONNECTOR: &str = "No connector has that id or name; call list_connectors to see yours.";
-/// The answer to a name that more than one connector the caller may reach
-/// carries (`AI-16`).
-const SEVERAL_CONNECTORS: &str =
-    "Several connectors have that name; call list_connectors and use the id.";
 
 async fn post(
     app: &axum::Router,
@@ -319,27 +315,39 @@ async fn delete_connector_by_the_name_of_another_tenants_connector_creates_no_ap
     assert_eq!(connector_rows(&pool, "conn-zz-retail").await, 1);
 }
 
-/// AI-16: two connectors whose names differ only in case are two names to the
-/// store, so a name that matches both answers that several connectors have it,
-/// and creates no approval.
+/// AI-16, after `0164_connector_name_unique_ignoring_case.sql`: the store
+/// can no longer hold two connectors whose names differ only in case — the
+/// create and rename routes refuse them (see
+/// `connector_name_conflicts.rs`), and the migration renamed any pair an
+/// older database still had. A name that differs from one connector's name
+/// only in case therefore resolves to that one connector, and the approval
+/// names the real row.
 #[tokio::test]
-async fn two_connectors_whose_names_differ_only_in_case_answer_several_and_create_no_approval() {
+async fn a_name_that_differs_only_in_case_resolves_to_its_one_connector_and_creates_the_approval() {
     let TestApp { router, pool } = spin_up().await;
     seed_connector(&pool, "conn-zz-dup-lower", "zz-dup", MERIDIAN_GROUP).await;
-    seed_connector(&pool, "conn-zz-dup-upper", "ZZ-DUP", MERIDIAN_GROUP).await;
     let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
-    let before = approval_count(&pool).await;
 
     let body = call_tool(
         &router,
         &cookie,
         "delete_connector",
-        json!({ "id": "zz-dup" }),
+        json!({ "id": "ZZ-DUP" }),
     )
     .await;
-    assert_eq!(body["outcome"], "failed", "{body}");
-    assert_eq!(body["result"]["error"], SEVERAL_CONNECTORS, "{body}");
-    assert_eq!(approval_count(&pool).await, before);
+    assert_eq!(body["outcome"], "needs_approval", "{body}");
+    let approval_id = body["result"]["approval_id"]
+        .as_str()
+        .expect("approval_id present")
+        .to_owned();
+    let approval = lakehouse_store::agents::list_approvals(&pool, None)
+        .await
+        .expect("list approvals")
+        .into_iter()
+        .find(|item| item.id == approval_id)
+        .expect("the approval exists");
+    assert_eq!(approval.resource.as_deref(), Some("conn-zz-dup-lower"));
+    assert_eq!(connector_rows(&pool, "conn-zz-dup-lower").await, 1);
 }
 
 /// AI-16: a real connector id still creates the approval with that id, as it
