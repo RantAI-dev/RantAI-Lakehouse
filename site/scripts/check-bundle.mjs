@@ -56,7 +56,8 @@ function initialScripts(page) {
       if (href) files.add(href[1]);
     }
   }
-  return [...files].map((f) => f.replace(/^\//, "")).sort();
+  // Only this site's own files count; the analytics collector is another origin's script.
+  return [...files].filter((f) => !/^(?:https?:)?\/\//.test(f)).map((f) => f.replace(/^\//, "")).sort();
 }
 
 const skipped = new Set();
