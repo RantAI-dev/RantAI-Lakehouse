@@ -36,7 +36,8 @@ from typing import Any
 _TABLE: list[dict[str, Any]] = [{'id': 'salesforce',
   'label': 'Salesforce',
   'connectorType': 'Salesforce',
-  'account': {'kind': 'label'},
+  'account': {'kind': 'label_or_edition',
+              'editions': ['develop', 'sandbox', 'scratch', 'demo', 'patch', 'trailblaze']},
   'accountLabel': 'My Domain name (the part before .my.salesforce.com)',
   'apiBase': 'https://{account}.my.salesforce.com',
   'oauth': {'authorizeUrl': 'https://{account}.my.salesforce.com/services/oauth2/authorize',
@@ -354,6 +355,13 @@ def _validate_account(rule: dict[str, Any], account: str) -> AccountParts:
         raise InvalidAccount()
     if kind == "label" and _is_label(account):
         return AccountParts(account.lower())
+    if kind == "label_or_edition":
+        # `<label>` or `<label>.<edition>` (Salesforce Developer Edition: `acme-dev-ed.develop`); the edition is one
+        # whole word of the table's list, matched on ASCII case only, so the host stays under the vendor's domain
+        # (SRC-3 QA kit row SF-F1).
+        label, dot, edition = account.partition(".")
+        if _is_label(label) and (not dot or (edition.isascii() and edition.lower() in rule["editions"])):
+            return AccountParts(account.lower())
     if kind == "digits" and account and len(account) <= 20 and account.isascii() and account.isdigit():
         return AccountParts(account)
     if kind == "account_id":

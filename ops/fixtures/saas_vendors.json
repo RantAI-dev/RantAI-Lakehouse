@@ -6,7 +6,15 @@
       "label": "Salesforce",
       "connectorType": "Salesforce",
       "account": {
-        "kind": "label"
+        "kind": "label_or_edition",
+        "editions": [
+          "develop",
+          "sandbox",
+          "scratch",
+          "demo",
+          "patch",
+          "trailblaze"
+        ]
       },
       "accountLabel": "My Domain name (the part before .my.salesforce.com)",
       "apiBase": "https://{account}.my.salesforce.com",
