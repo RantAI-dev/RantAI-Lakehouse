@@ -149,7 +149,22 @@ only `develop` is proven with a real org, the rest is *not verified*.
 
 ## Handoff
 
-(developer appends here)
+Base `origin/main` at `7b0010c7d` (no drift; anchors matched). Branch `fix/src-3-salesforce-my-domain-forms`.
+
+Commits:
+- `4e501043c` task 0, plan
+- `1157a4e2a` task 1, fixture and Rust
+- `9b14f3ce1` task 2, TypeScript copy
+- `a96cd77ea` task 3, Python copy
+- `8a633b1fb` task 4, feature page
+
+Commands run (foreground, each on its task's commit):
+- Task 1: `cd rust && cargo fmt --check` (clean after `rustfmt --edition 2024` on the one file), then, after `touch rust/crates/lakehouse-store/src/*.rs`, `cargo clippy -p lakehouse-store --all-targets -- -D warnings` (finished, no warnings), then `cargo test -p lakehouse-store saas_vendors`: 18 passed, 0 failed. `AccountRule::` is used only in `saas_vendors.rs`.
+- Task 2: `bun install --frozen-lockfile` first (node_modules was missing), then `bun run typecheck` (no errors), `bun run lint` (0 errors, 13 warnings, none in files touched), `bun test src/lib/connectors/saas-vendors.test.ts src/features/connectors/connector-create-page.test.tsx`: 25 passed, 0 failed.
+- Task 3: `cd dagster && ~/.cache/rantai-dagster-venv/bin/python -m pytest dispar_orchestrate/test_saas_vendors.py dispar_orchestrate/test_saas_salesforce.py -q`: 264 passed, 0 failed.
+- Task 4: docs only, no check.
+
+Not verified: the full workspace runs (`cargo clippy/test --workspace`, full `bun run test`, full dagster suite, compose); CI runs them. Edition words other than `develop` are not proven on a real org (per the plan).
 
 ## Review
 
