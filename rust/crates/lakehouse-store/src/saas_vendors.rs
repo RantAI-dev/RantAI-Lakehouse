@@ -33,6 +33,20 @@ pub enum AccountRule {
     /// One DNS label: letters, digits and hyphens, not starting or ending
     /// with a hyphen, 63 characters at most.
     Label,
+    /// `<label>` or `<label>.<edition>`: a [`Self::Label`], optionally followed
+    /// by one word of `editions`, matched whole and ignoring ASCII case.
+    /// Salesforce orgs with enhanced domains put an edition word between the
+    /// My Domain name and `.my.salesforce.com` (Developer Edition:
+    /// `acme-dev-ed.develop.my.salesforce.com`), and the host without it does
+    /// not resolve (`SRC-3` QA kit row `SF-F1`; the forms are listed in
+    /// Salesforce's "My Domain URL Formats" help article,
+    /// <https://help.salesforce.com/s/articleView?id=sf.domain_name_url_formats.htm>).
+    /// The words are fixed literals, so the host stays under the vendor's
+    /// domain: the account is judged, never rewritten.
+    LabelOrEdition {
+        /// The edition words allowed after the label, lower case.
+        editions: &'static [&'static str],
+    },
     /// Digits only (a property or account number), 20 at most.
     Digits,
     /// A vendor account id: letters, digits, `-` and `_`, starting and ending
@@ -253,6 +267,14 @@ impl SaasVendor {
             AccountRule::Label => is_label(account)
                 .then(|| plain(account.to_ascii_lowercase()))
                 .ok_or(bad),
+            AccountRule::LabelOrEdition { editions } => {
+                let lowered = account.to_ascii_lowercase();
+                let ok = match lowered.split_once('.') {
+                    None => is_label(&lowered),
+                    Some((label, edition)) => is_label(label) && editions.contains(&edition),
+                };
+                ok.then(|| plain(lowered)).ok_or(bad)
+            }
             AccountRule::Digits => (!account.is_empty()
                 && account.len() <= 20
                 && account.chars().all(|c| c.is_ascii_digit()))
@@ -366,7 +388,16 @@ pub const SAAS_VENDORS: &[SaasVendor] = &[
         id: "salesforce",
         label: "Salesforce",
         connector_type: "Salesforce",
-        account: AccountRule::Label,
+        account: AccountRule::LabelOrEdition {
+            editions: &[
+                "develop",
+                "sandbox",
+                "scratch",
+                "demo",
+                "patch",
+                "trailblaze",
+            ],
+        },
         account_label: "My Domain name (the part before .my.salesforce.com)",
         api_base: "https://{account}.my.salesforce.com",
         oauth: OauthPreset {
@@ -958,5 +989,69 @@ mod tests {
             .map(|v| v.id)
             .collect();
         assert_eq!(json, ["zendesk", "confluence"]);
+    }
+
+    #[test]
+    fn salesforce_accepts_the_my_domain_name_with_or_without_its_edition_word() {
+        let sf = vendor("salesforce").unwrap();
+        for (given, stored) in [
+            ("acme", "acme"),
+            ("Acme-Dev-Ed.Develop", "acme-dev-ed.develop"),
+            ("acme--uat.sandbox", "acme--uat.sandbox"),
+            ("acme.scratch", "acme.scratch"),
+            ("acme.demo", "acme.demo"),
+            ("acme.patch", "acme.patch"),
+            ("acme.trailblaze", "acme.trailblaze"),
+        ] {
+            assert_eq!(
+                sf.validate_account(given).unwrap().account,
+                stored,
+                "{given}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_developer_edition_account_renders_the_develop_my_domain_address() {
+        let sf = vendor("salesforce").unwrap();
+        let parts = sf.validate_account("acme-dev-ed.develop").unwrap();
+        assert_eq!(
+            SaasVendor::render(sf.api_base, &parts),
+            "https://acme-dev-ed.develop.my.salesforce.com"
+        );
+    }
+
+    #[test]
+    fn salesforce_refuses_a_second_dot_an_unknown_word_and_malformed_parts() {
+        let sf = vendor("salesforce").unwrap();
+        for bad in [
+            "acme.develop.develop",
+            "acme.evil",
+            "acme.com",
+            "evil.com",
+            ".develop",
+            "acme.",
+            "acme.develop.",
+            "-acme.develop",
+            "acme.develop/x",
+            "acme.develop:443",
+            "acme develop",
+            "acme.d\u{e9}velop",
+        ] {
+            assert!(sf.validate_account(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_other_label_vendors_still_refuse_an_edition_word() {
+        for id in ["servicenow", "zendesk", "confluence"] {
+            assert!(
+                vendor(id)
+                    .unwrap()
+                    .validate_account("acme.develop")
+                    .is_err(),
+                "{id}"
+            );
+        }
     }
 }
