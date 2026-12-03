@@ -211,7 +211,7 @@ estimate (S, M, L), which the base has no field for.
 | `OPS-27` | Feature | Backup job and a tested restore. Built as `OPS-7` | Operations | P2 | In Acceptance | #185 | Feature-row audit against the product, 2026-11-13; `specs/ops-7.md` |
 | `OPS-28` | Feature | Table maintenance: old versions of raw tables are trimmed, shown on Governance → Maintenance. Built as `OPS-1` | Operations | P2 | In Acceptance | #178 | Feature-row audit against the product, 2026-11-13; `specs/ops-1.md` |
 | `OPS-29` | Feature | Monitoring: health, services, capacity, ingestion and the audit log | Operations | P2 | In Acceptance |  | Feature-row audit against the product, 2026-11-13 |
-| `QS-13` | Feature | Trino as a second query engine: Query Studio runs on it and masking applies on it | Query Studio | P2 | In Acceptance | #781 | Feature-row audit against the product, 2026-11-13 |
+| `QS-13` | Feature | Trino as a second query engine: Query Studio runs on it and masking applies on it | Query Studio | P2 | Released | #781 | Feature-row audit against the product, 2026-11-13 |
 | `BLD-15` | Feature | Pipelines: create, schedule, run history, versions and Bronze inputs (`BLD-1` and `BLD-2` cover steps and target lag only) | Build | P2 | In Acceptance |  | Feature-row audit against the product, 2026-11-13; gate `g7` |
 | `BLD-16` | Task | `BLD-1` part 2: join two inputs or steps, group by with count, count distinct, sum, avg, min, max and a filter on an aggregate, filters of several conditions joined by all or any, all as form steps; any form step shown as SQL and switchable to a SQL step (one way); the assistant's `create_pipeline` covers the same. Owner 2026-11-20: build, GLM 5.3 develops both slices | Build | P1 | Done | #619 | `features/pipeline-joins-and-sql.md` capabilities 10-13; `superpowers/plans/2026-11-20-bld-16-joins-and-aggregations.md` |
 | `BLD-17` | Task | `BLD-1` part 3: publish a step as its own table so other pipelines can read it; choose what a run does when the output's columns change; run quality rules before the output is published. Owner 2026-11-29: finish all of `BLD-1` with planner defaults (decisions 28 to 45) | Build | P1 | Done | #764, #759 | `features/pipeline-joins-and-sql.md` capabilities 14-15; `superpowers/plans/2026-11-20-bld-17-publish-step.md` |
@@ -220,8 +220,8 @@ estimate (S, M, L), which the base has no field for.
 | `BLD-20` | Task | Two pipelines may name the same output table; the second run overwrites the first's table and both claim it. Refuse the save when another pipeline already writes that table | Build | P2 | Done | #703 | Found while planning `BLD-17`, 2026-11-20 |
 | `BLD-21` | Task | The API has no name rule for a pipeline's output table (the console checks it, the API does not), so a call can save a name the engine or the catalog refuses at run time. Apply the step-name rule (`valid_name`) to output names at save | Build | P2 | Done | #680 | Found while planning `BLD-17`, 2026-11-20; shipped 2026-11-23: `validate_target_table` holds the output to the same `valid_name` rule at create, generate, update and restore, with one shared refusal message |
 | `BI-56` | Feature | Dashboards: create, browse, about two dozen chart types, threshold alerts (the other `BI-` rows cover only additions). Accepted by the product owner on 2026-11-21 on the QA stack: checklist and result on `features/dashboards-basics.md`; the findings the owner chose to fix are `BI-73` | Dashboards | P2 | Released |  | Feature-row audit against the product, 2026-11-13 |
-| `GOV-13` | Feature | Approvals of risky assistant actions (Governance → Approvals; `DEC-8`). **Follow-up, 2026-11-17:** the agent run's approval card stores the tool's own risk sentence instead of a generic "cannot be undone once executed" text (#575) | Governance | P2 | In Acceptance |  | Feature-row audit against the product, 2026-11-13 |
-| `GOV-14` | Feature | Plain-language questions run inside the user's masks and row filters. Built as `SEC-9` | Governance | P2 | In Acceptance | #78, #105 | Feature-row audit against the product, 2026-11-13; `features/natural-language-queries-respect-permissions.md` |
+| `GOV-13` | Feature | Approvals of risky assistant actions (Governance → Approvals; `DEC-8`). **Follow-up, 2026-11-17:** the agent run's approval card stores the tool's own risk sentence instead of a generic "cannot be undone once executed" text (#575) | Governance | P2 | Released | #575 | Feature-row audit against the product, 2026-11-13 |
+| `GOV-14` | Feature | Plain-language questions run inside the user's masks and row filters. Built as `SEC-9` | Governance | P2 | Released | #78, #105 | Feature-row audit against the product, 2026-11-13; `features/natural-language-queries-respect-permissions.md` |
 | `SEC-63` | Task | `RUSTSEC-2026-0459` (`libsqlite3-sys` 0.30.1, C SQLite `CVE-2026-119375`, medium, fixed in `libsqlite3-sys` >= 0.39.0) is waived for `cargo audit` because the crate is unreachable: it is in `rust/Cargo.lock` only through `sqlx-sqlite`, and no crate of the workspace enables the `sqlite` feature of `sqlx`, so `cargo tree --locked --workspace --target all -e normal,build -i libsqlite3-sys` prints nothing. No upgrade exists: `sqlx-sqlite` 0.9.0, the newest, requires `libsqlite3-sys >=0.30.1, <0.38.0`. A guard step in the `cargo audit` job fails CI if the crate ever enters the build graph. `cargo deny` does not flag it. Drop the waiver when a `sqlx` release allows `libsqlite3-sys` >= 0.39, then `cargo update` | Administration & Security | P2 | Done | #440 | `cargo audit` on PR #439, 2026-11-09 |
 | `SEC-64` | Task | The test `the_author_exception_leaves_an_outage_as_the_fixed_message` (`rust/crates/lakehouse-api/src/upstream_error.rs:1018`) fails about 0.2% of runs: the random 10-hex reference id can contain "503" (measured 1,044 of 500,000 ids) and the test asserts the whole message does not contain it. Assert only on the message before `Reference:` | Administration & Security | P2 | Todo |  | batch report 2026-11-09 |
 | `SEC-75` | Task | A failed sign-in writes an audit row even for an unknown identifier, and `POST /api/auth/login` is public, so an anonymous caller can grow `audit_event` (append-only since #546) without limit. Add a rate limit for failed sign-ins and gate refusals per source, recording the first and a count instead of every attempt. Source: GOV-1 acceptance run, 2026-11-16. | Administration & Security | P2 | Done | #684 | `features/login-protection-and-session-cleanup.md`; plan `adm-130` |
@@ -255,10 +255,10 @@ estimate (S, M, L), which the base has no field for.
 | `BI-18` | Feature | Dashboards at both competitors' level: tabs; phone and tablet layouts; date-range, relative-date, number, text and linked filters; filter defaults that do not change silently; drill-down for every chart; click to another dashboard or URL; show and hide; saved auto-refresh; stories; templates; favourites; version history; trash; personal space. Parts A (filters) and B (click-through) in #104; part C (tabs, phone layout, sections, stories, templates, favourites, versions, trash, personal space, duplicate) left Part C (tabs, sections, phone layout, version history, trash, personal space, favourites, recent, search) in #199; reports and templates remain. **Part D, reports and templates, planned 2026-11-13** (`reports-and-templates.md`); the owner signed its scope the same day | Dashboards | P2 | Building | #104, #199 | `reference/competitive-comparison.md` (BI matrix) |
 | `AI-7` | Feature | The assistant uses named metrics before it writes SQL, so the same question gives the same number. **Blocked by `BI-2`** **Owner QA, 2026-10-15:** the assistant ran SQL before looking for a metric (fails `AI-7-AC1` on `reusable-metrics.md`), and the chart draft card showed `sum(<column>)` instead of the metric's label. Both stay open under this item. Its task work is done (2026-11-07); the feature waits for the owner's checklist. | AI Copilot | P2 | Released | [#160](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/160), [#200](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/200), [#557](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/557) | `AGENTS.md` (assistant parity) |
 | `AI-8` | Feature | The assistant changes number formats, colours, axes and labels, and adds trend and forecast lines. `format_chart` and `set_dashboard_theme` in #199 (`BI-17` part A); the forecast reference line (the series continued `horizon` periods ahead) is in #246's chart schema and the build prompt names it. Accepted by the product owner on 2026-11-13 on staging (`80fb2f68`). | AI Copilot | P2 | Released | #199, #222, #239, #246, #288 | `AGENTS.md` (assistant parity) |
-| `AI-11` | Feature | The assistant creates share and embed links only with approval, respects dashboard permissions, and never grants permissions. **Was blocked by `DEC-8`** The embed half (`enable_embed`, `set_embed_filter_modes`, `withdraw_embed_tokens`, `get_embed_snippet`) shipped with `BI-26` slice 2 (#363). The public-link half (`create_public_link`, `revoke_public_link`, `list_dashboard_access`, the `move_chart` elevation) is built and waits for the owner's acceptance checklist. | AI Copilot | P3 | In Acceptance | #739, #756 | `AGENTS.md` (assistant parity) |
+| `AI-11` | Feature | The assistant creates share and embed links only with approval, respects dashboard permissions, and never grants permissions. **Was blocked by `DEC-8`** The embed half (`enable_embed`, `set_embed_filter_modes`, `withdraw_embed_tokens`, `get_embed_snippet`) shipped with `BI-26` slice 2 (#363). The public-link half (`create_public_link`, `revoke_public_link`, `list_dashboard_access`, the `move_chart` elevation) is built; the owner's acceptance checklist passed 2026-12-03. | AI Copilot | P3 | Released | #739, #756 | `AGENTS.md` (assistant parity) |
 | `AI-12` | Feature | The assistant fixes and explains SQL inside the editor; variables. Accepted by the product owner on 2026-11-13 on staging (`80fb2f68`). | AI Copilot | P2 | Released | #127, #128 | `AGENTS.md` (assistant parity) |
-| `AI-13` | Feature | The assistant answers "where does this number come from" from the chart's lineage (`get_lineage` exists today). **Was blocked by `BI-14`** | AI Copilot | P2 | In Acceptance | #735 | `AGENTS.md` (assistant parity) |
-| `AI-14` | Feature | Ongoing, with every BI item. Ongoing by its own text: later context additions go with each BI item (owner, 2026-11-22). What the dashboard page sends to the assistant grows with the features: filters, tabs, metrics, formats. Filters and the time grain are sent since #188; since #360 the page fits its context into the server's 6,000-character cut, dropping the raw filters and then the last tiles first; since #378 the parameter line has its own 600-character budget. Needs an acceptance checklist before it can be accepted. | AI Copilot | P2 | Released | #188, #222, #360, #378 | `AGENTS.md` (assistant parity) |
+| `AI-13` | Feature | The assistant answers "where does this number come from" from the chart's lineage (`get_lineage` exists today). **Was blocked by `BI-14`** | AI Copilot | P2 | Released | #735 | `AGENTS.md` (assistant parity) |
+| `AI-14` | Feature | Ongoing, with every BI item. Ongoing by its own text: later context additions go with each BI item (owner, 2026-11-22). What the dashboard page sends to the assistant grows with the features: filters, tabs, metrics, formats. Filters and the time grain are sent since #188; since #360 the page fits its context into the server's 6,000-character cut, dropping the raw filters and then the last tiles first; since #378 the parameter line has its own 600-character budget. | AI Copilot | P2 | Released | #188, #222, #360, #378 | `AGENTS.md` (assistant parity) |
 | `BI-26` | Feature | Better embedding, without overdoing it: a single-chart embed that really shows only that chart, light/dark theme and our logo optional, filters passed through the link or token, sizing that fits the host page. Token hardening is `SEC-12`. No embedding SDK and no editing inside embeds. **Blocked by `BI-18` (locking a dashboard filter in an embed)** | Dashboards | P2 | In Acceptance | [#235](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/235), #363 (slice 2) | `reference/competitive-comparison.md` (BI matrix) |
 | `BI-19` | Feature | Sharing and delivery, except Slack, Teams, Office and Google integrations: public link expiry and password; permissions per dashboard and folder; comments; a schedule per digest; alerts with filters that fire once; PNG export; import of exported dashboards. Scheduled reports are `RPT-1`, PDF and Excel export `BI-1`, embedding `BI-26`. **Blocked by `RPT-1` (digest schedules)** | Dashboards | P2 | In Acceptance | [#235](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/235), [#250](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/250) | `reference/competitive-comparison.md` (BI matrix) |
 | `BLD-12` | Task | The pipeline page offers a Kind (batch or incremental) and an incremental column, and the API stores both, but nothing reads them: the orchestrator never uses `incrementalColumn`, and `kind` is not in what it receives. Every run rebuilds the whole output table. `BLD-1` part 1 takes the two fields off the page (decision 18). This item: decide whether a run refreshes only changed rows, and build it or remove the stored fields. It also holds the finding moved from `BLD-11` on 2026-11-20: an incremental column that is not in the source table is accepted (`routes/pipelines.rs`, `authored_pipelines.rs`) | Build | P2 | Done | #715 | `superpowers/plans/2026-11-12-bld-1-part-1-steps-and-sql.md`, finding F3; `dagster/dispar_orchestrate/authored_factory.py` |
@@ -538,8 +538,8 @@ estimate (S, M, L), which the base has no field for.
 | `SRC-33` | Task | Drop or hash chosen columns during ingest, so a client that may not keep raw personal data still gets a Bronze table, masked before it is written. Build when a client asks (`DEC-15`) | Data | P3 | Todo |  | `DEC-15` |
 | `SEC-58` | Task | The shared catalog's table and column **names** are listed to members of every tenant: `GET /api/dashboard/fields` (the mart list), the dashboard import preview (`dashboard_file.rs` `readable_tables`) and the `system.columns` reads behind them. `SEC-50` gates rows, not names. Decide whether a tenant that does not own the catalog may see them | Administration & Security | P3 | Done | #713 | `SEC-50` slice 2 plan check, M9 |
 | `AI-16` | Task | Hand-off to the AI team: AI features for the Data module. Done: AI-written descriptions (#79 to #118), plain-language table search in the assistant, sensitive-column suggestions (saved only as a draft for review), AI quality suggestions and incident help (this PR). Remaining: AI classification. The AI team plans these. Deferred by the owner on 2026-11-08 until P0 and P1 are done. Remaining parts deferred by the owner since 2026-11-08. Known limit accepted by the owner on 2026-11-30: the assistant's connector flow is proven up to a saved ingest spec on the eval stack, with no end-to-end load against a real source. | AI Copilot | P3 | Done | #79, #95, #96, #109, #110, #111, #112, #118, #758, #750, #757, #760, #766, #768, #775, #783, #786 | `docs/core/features/semantic-layer.md` |
-| `AI-21` | Feature | The assistant undoes its last dashboard change in one step, through the version history (board content only; the assistant's changes are marked in the history). Deferred by the owner on 2026-11-08; lifted 2026-11-27. | AI Copilot | P3 | In Acceptance | #748 | `AI-1` spec, `docs/core/specs/ai-21.md` |
-| `AI-26` | Feature | Mention data in the chat: `@` opens a Catalog search and a picked table becomes a chip the assistant answers or builds from. A table's own page (`/data/assets/<id>`) sends that table as the page context, as a dashboard already sends its board through `setPageContext`; today an asset page sends only "the Catalog", so "Describe this dataset's columns" there does not name the dataset. A mention offers only tables the person may read and never widens access. The owner lifted the 2026-11-08 deferral on 2026-11-27 (decisions in `specs/ai-26.md`). | AI Copilot | P3 | In Acceptance | #747, #751, #777, #778, #780 | owner question 2026-11-04; Owner, 2026-11-27; `specs/ai-26.md` |
+| `AI-21` | Feature | The assistant undoes its last dashboard change in one step, through the version history (board content only; the assistant's changes are marked in the history). Deferred by the owner on 2026-11-08; lifted 2026-11-27. | AI Copilot | P3 | Released | #748 | `AI-1` spec, `docs/core/specs/ai-21.md` |
+| `AI-26` | Feature | Mention data in the chat: `@` opens a Catalog search and a picked table becomes a chip the assistant answers or builds from. A table's own page (`/data/assets/<id>`) sends that table as the page context, as a dashboard already sends its board through `setPageContext`; today an asset page sends only "the Catalog", so "Describe this dataset's columns" there does not name the dataset. A mention offers only tables the person may read and never widens access. The owner lifted the 2026-11-08 deferral on 2026-11-27 (decisions in `specs/ai-26.md`). | AI Copilot | P3 | Released | #747, #751, #777, #778, #780 | owner question 2026-11-04; Owner, 2026-11-27; `specs/ai-26.md` |
 | `AI-33` | Feature | A failed assistant tool step shows its reference as the copyable line other errors use | AI Copilot | P3 | In Acceptance | [#563](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/563) | Auditor round 2026-11-16 |
 | `AI-34` | Task | A chat turn on a slow model ends with an answer before the turn timeout, from the tools that ran, instead of a timeout error | the chat loop (`routes/ai/mod.rs`) | P2 | Done | #639 | Auditor's staging run of a slow lookup turn, 2026-11-18 |
 | `AI-35` | Task | The Build prompt is measured, then trimmed to a stated target. Accepted on the size test (84,808 to 76,407 ch), the hy4-flash smoke and the AI-15 eval on hy4-flash, 76/82 (owner, 2026-11-24/25, via the Auditor). | AI Copilot | P1 | Done | #662, #663 | Owner, 2026-11-18 (Auditor) |
@@ -576,8 +576,8 @@ parity), built after it.
 | `BI-17` | In Acceptance | — | `AI-8` |
 | `BLD-1` | In Acceptance | — | — |
 | `DEC-8` | Decided | — | `AI-11` |
-| `AI-11` | In Acceptance | — | — |
-| `AI-13` | In Acceptance | — | — |
+| `AI-11` | Released | — | — |
+| `AI-13` | Released | — | — |
 | `AI-2` | Released | `BI-18` | — |
 | `AI-5` | Released | `BI-16` (per chart type as it lands) | — |
 | `AI-8` | Released | `BI-17` | — |
@@ -586,7 +586,7 @@ parity), built after it.
 
 **Ready to start** (Todo, Planned or Idea, nothing open blocks it; Idea items still need a spec):
 
-`ADM-10`, `ADM-5`, `AI-21`, `AI-26`, `AI-27`, `AI-28`, `AI-29`, `AI-30`, `AI-31`, `BI-20`, `BI-27`, `BI-28`, `BI-29`, `BI-30`, `BI-31`, `BI-32`, `BI-33`, `BI-34`, `BI-35`, `BI-36`, `BI-3`, `BI-42`, `BI-43`, `BI-44`, `BI-45`, `BI-46`, `BI-47`, `BI-48`, `BI-49`, `BI-50`, `BI-51`, `BI-52`, `BI-53`, `BI-54`, `BI-55`, `BIZ-1`, `BIZ-2`, `BLD-11`, `BLD-14`, `DATA-20`, `DATA-22`, `DATA-26`, `DATA-27`, `DATA-28`, `DATA-30`, `DATA-43`, `DATA-44`, `DATA-45`, `DATA-46`, `DATA-55`, `DATA-6`, `DATA-8`, `GOV-12`, `GOV-1`, `GOV-3`, `INT-2`, `OPS-18`, `OPS-3`, `OPS-6`, `QA-2`, `QRY-1`, `REL-6`, `REL-13`, `REL-14`, `REL-15`, `REL-17`, `SEC-40`, `SEC-54`, `SEC-58`, `SEC-59`, `SEC-60`, `SEC-64`, `SEC-65`, `SEC-66`, `SEC-67`, `SRC-15`, `SRC-18`, `SRC-22`, `SRC-23`, `SRC-24`, `SRC-25`, `SRC-26`, `SRC-27`, `SRC-28`, `SRC-2`, `SRC-30`, `SRC-31`, `SRC-33`, `SRC-34`, `SRC-43`, `SRC-47`, `SRC-48`, `SRC-49`, `SRC-4`, `SRC-5`, `VER-1`, `WEB-11`, `WEB-4`, `WEB-6`, `WEB-7`, `WEB-8`, `REL-28`
+`ADM-10`, `ADM-5`, `AI-27`, `AI-28`, `AI-29`, `AI-30`, `AI-31`, `BI-20`, `BI-27`, `BI-28`, `BI-29`, `BI-30`, `BI-31`, `BI-32`, `BI-33`, `BI-34`, `BI-35`, `BI-36`, `BI-3`, `BI-42`, `BI-43`, `BI-44`, `BI-45`, `BI-46`, `BI-47`, `BI-48`, `BI-49`, `BI-50`, `BI-51`, `BI-52`, `BI-53`, `BI-54`, `BI-55`, `BIZ-1`, `BIZ-2`, `BLD-11`, `BLD-14`, `DATA-20`, `DATA-22`, `DATA-26`, `DATA-27`, `DATA-28`, `DATA-30`, `DATA-43`, `DATA-44`, `DATA-45`, `DATA-46`, `DATA-55`, `DATA-6`, `DATA-8`, `GOV-12`, `GOV-1`, `GOV-3`, `INT-2`, `OPS-18`, `OPS-3`, `OPS-6`, `QA-2`, `QRY-1`, `REL-6`, `REL-13`, `REL-14`, `REL-15`, `REL-17`, `SEC-40`, `SEC-54`, `SEC-58`, `SEC-59`, `SEC-60`, `SEC-64`, `SEC-65`, `SEC-66`, `SEC-67`, `SRC-15`, `SRC-18`, `SRC-22`, `SRC-23`, `SRC-24`, `SRC-25`, `SRC-26`, `SRC-27`, `SRC-28`, `SRC-2`, `SRC-30`, `SRC-31`, `SRC-33`, `SRC-34`, `SRC-43`, `SRC-47`, `SRC-48`, `SRC-49`, `SRC-4`, `SRC-5`, `VER-1`, `WEB-11`, `WEB-4`, `WEB-6`, `WEB-7`, `WEB-8`, `REL-28`
 
 ## Dates
 
@@ -651,11 +651,11 @@ set by the product owner and are left empty until they are.
 | `OPS-27` | | | |
 | `OPS-28` | | | |
 | `OPS-29` | | | |
-| `QS-13` | | | |
+| `QS-13` | | released 2026-12-03 (owner) | |
 | `BLD-15` | | | |
 | `BI-56` | 2026-11-21 | | |
-| `GOV-13` | | | |
-| `GOV-14` | | | |
+| `GOV-13` | | released 2026-12-03 (owner) | |
+| `GOV-14` | | released 2026-12-03 (owner) | |
 | `BI-14` | | 2026-10-26 (#246) | |
 | `OPS-23` | 2026-11-22 | 2026-11-25 (#673) | |
 | `SEC-73` | | | |
@@ -739,7 +739,7 @@ set by the product owner and are left empty until they are.
 | `QS-3` | 2026-10-30 | API 2026-11-03 (#361); console 2026-11-05 (#389); move fix 2026-11-06 (#393); #409 2026-11-07; folder sharing warning 2026-11-07 (#416); Bronze link and the review fixes 2026-11-08 (#437) | |
 | `SEC-20` | 2026-10-24 | | |
 | `QS-4` | 2026-10-24 | 2026-10-27; fixes 2026-11-06 (#399, #403); Bronze link 2026-11-08 (#437) | |
-| `QS-5` | 2026-11-07 | 2026-11-08 (part 1) | |
+| `QS-5` | 2026-11-07 | 2026-11-08 (part 1); 2026-12-02 (#782) | |
 | `DATA-1` | 2026-10-02 | 2026-10-03 | |
 | `SEC-2` | 2026-10-02 | 2026-10-03 | |
 | `SEC-5` | 2026-10-02 | 2026-10-03 | |
@@ -846,9 +846,13 @@ set by the product owner and are left empty until they are.
 | `AI-6` | | 2026-10-16 | |
 | `AI-1` | | first tools 2026-10-16 (#188); released 2026-11-26 (owner) | |
 | `AI-2` | | first tools 2026-10-16 (#188) | |
-| `AI-14` | | filters and grain 2026-10-16 (#188); released 2026-11-22 (owner) | |
+| `AI-14` | | filters and grain 2026-10-16 (#188); released 2026-11-22 (owner); accepted 2026-12-03 (owner) | |
 | `AI-20` | | 2026-10-16; released 2026-11-26 (owner) | |
 | `AI-7` | | 2026-10-16; released 2026-11-16 (owner) | |
+| `AI-11` | | released 2026-12-03 (owner) | |
+| `AI-13` | | released 2026-12-03 (owner) | |
+| `AI-21` | | released 2026-12-03 (owner) | |
+| `AI-26` | | released 2026-12-03 (owner) | |
 | `BI-17` | 2026-10-15 | | |
 | `BI-19` | 2026-10-18 | | |
 | `BI-26` | 2026-10-18 | 2026-10-26; slice 2 2026-11-03 | |
@@ -1026,12 +1030,12 @@ builds it (`AGENTS.md`).
 | [`AI-8`](specs/ai-8.md) | Chart formatting | Next, with BI-17 | S |
 | [`AI-9`](specs/ai-9.md) | Tabs and templates | Next, with BI-18 C | S |
 | [`AI-10`](specs/ai-10.md) | Reports and exports | Next, with RPT-1 and BI-1 | S |
-| [`AI-11`](specs/ai-11.md) | Share and embed, with approval | Next, ready now | S |
+| [`AI-11`](specs/ai-11.md) | Share and embed, with approval | Now | S |
 | [`AI-12`](specs/ai-12.md) | Help inside the SQL editor | Next, ready now | M |
-| [`AI-13`](specs/ai-13.md) | Where does this number come from | Next, with BI-14 | S |
+| [`AI-13`](specs/ai-13.md) | Where does this number come from | Now | S |
 | [`AI-14`](specs/ai-14.md) | Page awareness keeps up | Next, ongoing | S |
 | [`AI-15`](specs/ai-15.md) | The standard request set | Next, ready now | M |
-| [`AI-16`](specs/ai-16.md) | Hand-off: AI features for the Data module | Next, AI team decides | n/a |
+| [`AI-16`](specs/ai-16.md) | Hand-off: AI features for the Data module | Now | n/a |
 
 ### Data module
 

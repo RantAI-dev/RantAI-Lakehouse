@@ -252,11 +252,11 @@ the spec's `AI-14-AC1` names the visible tab with its filters.
 
 | ID | Do this | Expect | Result |
 | --- | --- | --- | --- |
-| `AI-14-AC2` | With a filter active on the dashboard, ask the assistant which filter is on | The answer names the filters on screen |  |
-| `AI-14-AC3` | With the filter-row grain control set, ask the assistant about the dashboard's time grain | The answer names the grain on the screen |  |
-| `AI-14-AC4` | On a board with tabs, open the second tab and ask which tab is open | The answer names the visible tab |  |
-| `AI-14-AC5` | On a chart whose SQL takes parameters, set the values on screen and ask what values the chart shows | The answer names the parameter values from the screen |  |
-| `AI-14-AC6` | On a board whose page context runs past the server's cut, ask about something on the screen | The board still answers; the context the server sent is the first 6,000 characters |  |
+| `AI-14-AC2` | With a filter active on the dashboard, ask the assistant which filter is on | The answer names the filters on screen | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC3` | With the filter-row grain control set, ask the assistant about the dashboard's time grain | The answer names the grain on the screen | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC4` | On a board with tabs, open the second tab and ask which tab is open | The answer names the visible tab | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC5` | On a chart whose SQL takes parameters, set the values on screen and ask what values the chart shows | The answer names the parameter values from the screen | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC6` | On a board whose page context runs past the server's cut, ask about something on the screen | The board still answers; the context the server sent is the first 6,000 characters | Passed 2026-12-03 (product owner, staging) |
 
 ## After acceptance
 
