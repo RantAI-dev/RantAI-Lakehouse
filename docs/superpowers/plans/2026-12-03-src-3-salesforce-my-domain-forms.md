@@ -168,4 +168,27 @@ Not verified: the full workspace runs (`cargo clippy/test --workspace`, full `bu
 
 ## Review
 
-(planner appends here)
+Round 1 (planner, 2026-12-03, head `524101c01`): no `BLOCKER`, no `SHOULD-FIX`.
+
+- The rule is the same in all three copies. It splits on the first dot, the first part
+  must pass the label rule, and the rest must equal one listed word after ASCII
+  lower-casing (Python guards `isascii()` before `.lower()`). A second dot, an unknown
+  word, a port, a path, a space and a non-ASCII letter are all refused, and each case is
+  tested in Rust, TypeScript and Python.
+- `Label` is unchanged, and ServiceNow, Zendesk and Confluence are tested to still refuse
+  `acme.develop`.
+- `AccountRule` is matched only in `saas_vendors.rs`; no other consumer branches on the
+  account kind.
+- The session's `instance_url` rule (`.salesforce.com`) already covers the new hosts.
+
+Re-run by the reviewer on `524101c01`:
+- `cargo fmt --check`: clean.
+- `cargo clippy -p lakehouse-store --all-targets -- -D warnings`, after `touch`: clean
+  (2m 09s).
+- `cargo test -p lakehouse-store saas_vendors`: 18 passed.
+- `bun test` on the two files: 25 passed.
+- `bun run typecheck`: clean.
+- `pytest` on `test_saas_vendors.py`, `test_saas_salesforce.py` and `test_saas_session.py`:
+  308 passed.
+
+Not verified locally: the full workspace runs; CI runs them on the PR.
