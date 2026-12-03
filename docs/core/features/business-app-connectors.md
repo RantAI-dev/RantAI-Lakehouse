@@ -175,6 +175,11 @@ As built in #216; every point is from documentation and mock vendors, none was t
   change. A record removed from the recycle bin is not reported as deleted, and a used-up
   daily API limit fails the run as "the vendor limited the rate" without retrying it the
   same day.
+- Salesforce takes the My Domain name with its edition word where the org has one:
+  `develop` (Developer Edition, `acme-dev-ed.develop`), `sandbox`, `scratch`, `demo`,
+  `patch` and `trailblaze`. The host stays under `.my.salesforce.com`; no other word is
+  accepted. Only `develop` is proven on a real org; the other five come from Salesforce's
+  "My Domain URL Formats" help article and are *not verified* (QA kit row `SF-F1`).
 - Google Analytics: a report's last three days are read again on every run, because Google
   may still change them for 24 to 48 hours; the dates are in the property's reporting time
   zone.
