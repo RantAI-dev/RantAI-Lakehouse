@@ -97,8 +97,9 @@ The modules are the groups in the console's navigation
 | **Administration** | Manages users, roles, tenants, service identities, sign-in | Built |
 
 "Built" means the page exists and is backed by the real API. It does not
-mean accepted: no feature has been formally accepted by the product owner
-yet. That is the first blocker in section 4.
+mean accepted: most features are not yet accepted by the product owner,
+and the ones that are say so with their date. That is the first blocker
+in section 4.
 
 ### Coverage against competitors
 
@@ -145,8 +146,8 @@ hands-on testing.
 
 | Capability | Ours | Competitors | Gap |
 | --- | --- | --- | --- |
-| SQL editor, saved queries, result download | **Partial.** The schema browser and autocomplete list the tables the catalog shows, with their columns; several statements per tab, each with its own result tab; up to 64,000 rows or 10 MB shown, with filters and column statistics; a full download of up to 5 GB as CSV, TSV, Excel or Parquet, on ClickHouse only; saved queries in folders, shared at three levels, with 15 versions and a 30-day trash; a History page of your own runs for 14 days; `{{name}}` parameters. Not yet: a dashboard cannot drive a query's parameters; a Trino tab has no estimate and no download | Yes: Databricks shows 64,000 rows and downloads up to 5 GB | `QS-5` part 2; `QS-10` to `QS-12` |
-| Ask in plain language, get SQL | **Partial.** The chat's SQL runs inside the user's permissions with masking and row filters. It learns what a table means from the source's registry and from drafted descriptions a person can correct in Data Explorer's Schema tab. | Yes, inside the user's permissions | `AI-16` |
+| SQL editor, saved queries, result download | **Partial.** The schema browser and autocomplete list the tables the catalog shows, with their columns; several statements per tab, each with its own result tab; up to 64,000 rows or 10 MB shown, with filters and column statistics; a full download of up to 5 GB as CSV, TSV, Excel or Parquet, on ClickHouse only; saved queries in folders, shared at three levels, with 15 versions and a 30-day trash; a History page of your own runs for 14 days; `{{name}}` parameters. Not yet: a dashboard cannot drive a query's parameters; a Trino tab has no estimate and no download. Trino runs as a second query engine with masking applied, accepted by the product owner on 2026-12-03 (`QS-13`) | Yes: Databricks shows 64,000 rows and downloads up to 5 GB | `QS-5` part 2; `QS-10` to `QS-12` |
+| Ask in plain language, get SQL | **Partial.** The chat's SQL runs inside the user's permissions with masking and row filters. It learns what a table means from the source's registry and from drafted descriptions a person can correct in Data Explorer's Schema tab. Accepted by the product owner on 2026-12-03 (`GOV-14`) | Yes, inside the user's permissions | `AI-16` |
 | Scale out across servers | **Missing.** One server | Yes: elastic | Wanted later (product owner, 2026-11-04; `OPS-3`) |
 | Query other systems in place, without loading | **Missing** | Yes | Yes |
 
@@ -185,9 +186,9 @@ hands-on testing.
 | Capability | Ours | Competitors | Gap |
 | --- | --- | --- | --- |
 | Assistant that performs actions, not only answers | **Have** | Yes, recently | — |
-| Human approval before a risky AI action | **Have**, built in | Varies | A strength |
+| Human approval before a risky AI action | **Have**, built in. Accepted by the product owner on 2026-12-03 (`GOV-13`) | Varies | A strength |
 | Assistant builds charts and dashboards | **Partial.** Builds them; cannot rename, arrange or delete them | Yes | `AI-1`, then one assistant item per BI item |
-| Assistant aware of the page you are on | **Have** | Yes | — |
+| Assistant aware of the page you are on | **Have**. Accepted by the product owner on 2026-12-03 (`AI-14`) | Yes | — |
 | AI functions inside SQL | **Missing** | Yes | Decide if wanted |
 | Search over documents | **Missing** | Yes | Yes |
 | Build and run your own agents | **Parked** (digital employees) | Yes | Parked on purpose |
@@ -311,7 +312,7 @@ run without the product owner fixing things by hand.
 
 | # | Blocker | What clears it |
 | --- | --- | --- |
-| 1 | No feature has been accepted. "Built" means merged, not checked by a person | Run the acceptance checklist for each feature, starting with what a demo shows |
+| 1 | Most features are not accepted yet. "Built" means merged, not checked by a person | Run the acceptance checklist for each feature, starting with what a demo shows |
 | 2 | A leaked key is in the public git history | Confirm it was rotated; decide whether to rewrite history |
 | 3 | ~~No human security review~~ | Not a blocker: the product owner dropped it on 2026-10-30 (`SEC-4`) |
 | 4 | ~~The main branch can be changed without review~~ | Cleared 2026-10-30: `main` requires five checks and blocks force-pushes (`REL-1`, `docs/CI.md`) |
