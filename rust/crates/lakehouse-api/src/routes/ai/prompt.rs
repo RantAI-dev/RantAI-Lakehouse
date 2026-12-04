@@ -2350,6 +2350,10 @@ mod tests {
                 "withheld because of that permission, not unavailable",
             ),
             (
+                "only SQL, saved queries and questions that only they can answer are refused",
+                "When asked to run SQL or a saved query, or a question only SQL or a saved query can answer,",
+            ),
+            (
                 "the refusal is the first sentence of the reply",
                 "your first sentence",
             ),
