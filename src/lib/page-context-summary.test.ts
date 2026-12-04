@@ -12,6 +12,10 @@ import {
   summarizeTiles,
 } from "./page-context-summary"
 
+/** AI-37: the sentence that tells the assistant the rows follow the page's parameters. */
+const ROWS_SENTENCE =
+  "The rows listed are what the person sees, with the dashboard's filters and parameters applied: answer a question about a chart from them, and if you run SQL for a chart, use the column or value its parameter currently picks."
+
 test("summarizeRows shows category=value pairs and counts the rest", () => {
   const rows = [1, 2, 3, 4, 5, 6, 7].map((i) => ({ region: `r${i}`, total: i * 10 }))
   assert.equal(
@@ -140,6 +144,82 @@ test("a tile the date grouping does not apply to says so on its line", () => {
   assert.match(out, /; date grouping: Group dates by does not apply: this chart's dimension is not a date\./)
   const plain = summarizeTiles([{ id: "c2", title: "T", kind: "bar", source: "ui", mart: "m" }], { c2: { columns: ["c", "n"], rows: [{ c: "A", n: 1 }] } })
   assert.doesNotMatch(plain, /date grouping/)
+})
+
+// AI-37: a tile that reads a parameter says which one and the value the page shows for it,
+// so the assistant's numbers follow the parameter the person picked.
+test("a tile whose measure column reads a parameter says which parameter it reads and the value the page shows", () => {
+  const out = summarizeTiles(
+    [{ id: "u_1", title: "Top destinations", kind: "bar", source: "ui", mart: "m", def: { dimension: "destinasi", measures: [{ column: "{ukuran}", aggregate: "sum" }] } }],
+    { u_1: { columns: ["destinasi", "v"], rows: [{ destinasi: "Borobudur", v: 2840000 }] } },
+    { params: { ukuran: "wisnus" } },
+  )
+  assert.equal(out, '- "Top destinations" (bar, id u_1; m; reads parameter ukuran (now wisnus)): rows: Borobudur=2840000')
+})
+
+test("a top-N limit that reads a parameter as `{ param }` is found", () => {
+  const out = summarizeTiles(
+    [{ id: "u_2", title: "Top N", kind: "bar", source: "ui", mart: "m", def: { dimension: "kab", limit: { param: "top_n" } } }],
+    { u_2: { columns: ["kab", "v"], rows: [{ kab: "Bali", v: 3 }] } },
+    { params: { top_n: 5 } },
+  )
+  assert.equal(out, '- "Top N" (bar, id u_2; m; reads parameter top_n (now 5)): rows: Bali=3')
+})
+
+test("a reference line whose value or band edge reads a parameter as `{ param }` is found, and each parameter is named once", () => {
+  const out = summarizeTiles(
+    [{
+      id: "u_3", title: "Line", kind: "bar", source: "ui", mart: "m",
+      def: {
+        dimension: "kab",
+        referenceLines: [{ value: { param: "target" }, label: "Target" }, { kind: "band", value: 0, to: { param: "cap" } }, { value: { param: "target" } }],
+      },
+    }],
+    { u_3: { columns: ["kab", "v"], rows: [{ kab: "Bali", v: 3 }] } },
+    { params: { target: 1000, cap: 2000 } },
+  )
+  assert.equal(out, '- "Line" (bar, id u_3; m; reads parameters target (now 1000), cap (now 2000)): rows: Bali=3')
+})
+
+test("a tile reading a parameter the page does not show says so, without a value", () => {
+  const out = summarizeTiles(
+    [{ id: "u_4", title: "Hidden", kind: "bar", source: "ui", mart: "m", def: { dimension: "{hidden_one}" } }],
+    { u_4: { columns: ["kab", "v"], rows: [{ kab: "Bali", v: 3 }] } },
+    { params: {} },
+  )
+  assert.equal(out, '- "Hidden" (bar, id u_4; m; reads parameter hidden_one): rows: Bali=3')
+})
+
+test("a parameter a tile reads in two places is named once, in the order the tile reads them", () => {
+  const out = summarizeTiles(
+    [{
+      id: "u_5", title: "Two reads", kind: "bar", source: "ui", mart: "m",
+      def: { dimension: "{ukuran}", breakdown: "{region}", measures: [{ column: "{ukuran}", aggregate: "sum" }] },
+    }],
+    { u_5: { columns: ["kab", "v"], rows: [{ kab: "Bali", v: 3 }] } },
+    { params: { ukuran: "wisnus", region: "north" } },
+  )
+  assert.equal(out, '- "Two reads" (bar, id u_5; m; reads parameters ukuran (now wisnus), region (now north)): rows: Bali=3')
+})
+
+test("a column switch without an aggregate of its own, held as plain `{name}` text in measures, is found", () => {
+  const out = summarizeTiles(
+    [{ id: "u_7", title: "Plain switch", kind: "bar", source: "ui", mart: "m", def: { dimension: "kab", measures: ["{ukuran}"] } }],
+    { u_7: { columns: ["kab", "v"], rows: [{ kab: "Bali", v: 3 }] } },
+    { params: { ukuran: "wisnus" } },
+  )
+  assert.equal(out, '- "Plain switch" (bar, id u_7; m; reads parameter ukuran (now wisnus)): rows: Bali=3')
+})
+
+test("a tile that reads no parameter keeps its line byte for byte, whether or not the page sends parameter values", () => {
+  const tile = {
+    id: "u_6", title: "Sales", kind: "bar", source: "ui", mart: "mart_sales",
+    def: { dimension: "region", measures: [{ column: "revenue", aggregate: "sum" }], limit: 5, referenceLines: [{ value: 100 }] },
+  }
+  const cells = { u_6: { columns: ["region", "revenue"], rows: [{ region: "north", revenue: 5 }] } }
+  const expected = '- "Sales" (bar, id u_6; mart_sales): rows: north=5'
+  assert.equal(summarizeTiles([tile], cells), expected)
+  assert.equal(summarizeTiles([tile], cells, { params: { ukuran: "wisnus" } }), expected)
 })
 
 test("BI-11: summarizeParams lists each shown parameter with its value and type, or says none", () => {
@@ -284,6 +364,7 @@ test("buildDashboardPageContext returns today's joined string when everything fi
     "Tiles and the data they currently show (built-in tiles are not editable):\n" +
     '- "Sales" (bar, id u_1; mart_sales): rows: north=5\n' +
     'When creating a chart use board="b_1". To change a tile you created, use update_chart with its id. ' +
+    `${ROWS_SENTENCE} ` +
     "You can also explain what the charts show."
   assert.equal(buildDashboardPageContext(parts), expected)
   // The raw filters ride along in the filter line, as the page writes them.
@@ -371,4 +452,21 @@ test("buildDashboardPageContext cuts the filter chip text last and keeps the boa
   assert.ok(out.endsWith("You can also explain what the charts show."))
   // The tile list is short, so it stays whole: the chips are what did not fit.
   assert.ok(out.includes('- "Tile" (bar, id u_1; mart_m): rows: north=5'))
+})
+
+test("the sentence that says the rows follow the page's parameters survives the budget cut when the context is over the cap", () => {
+  const chips = `region is ${"n".repeat(6990)}`
+  const tiles = `- "Tile" (bar, id u_1; mart_m; reads parameter ukuran (now wisnus)): ${"t".repeat(4968)}`
+  const out = buildDashboardPageContext({
+    dashName: "Sales",
+    board: "b_1",
+    grainText: "Time grain: Day",
+    filterChips: chips,
+    filterJson: null,
+    params: "ukuran = wisnus (list)",
+    tabs: "none (the dashboard has no tabs)",
+    tiles,
+  })
+  assert.ok(out.length <= 6000, String(out.length))
+  assert.ok(out.includes(`${ROWS_SENTENCE} You can also explain what the charts show.`), out.slice(-400))
 })

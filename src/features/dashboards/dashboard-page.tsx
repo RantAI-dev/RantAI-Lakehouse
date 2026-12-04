@@ -1084,12 +1084,15 @@ export function DashboardPage({ boardId }: { boardId: string }) {
     // The numbers on screen, not just tile titles (plan §6): KPIs and tiles
     // with their first rows, and the filters in force. Built from data this
     // page already loaded; nothing extra is queried.
+    // AI-37: the value each shown parameter has now, so a chart that reads one says which value it shows.
+    const shownParams = Object.fromEntries(paramControls.map((c) => [c.param.name, c.value]));
     const tiles = summarizeTiles(
       [
         ...kpis.map((k) => ({ id: k.id, title: k.title, kind: "kpi", source: "builtin" })),
         ...charts,
       ],
       results,
+      { params: shownParams },
     );
     setPageContext({
       key: "dashboard-view",
