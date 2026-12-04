@@ -8585,11 +8585,14 @@ fn slow_child() -> std::path::PathBuf {
 }
 
 #[tokio::test]
-async fn a_hostile_workbook_ends_the_child_and_leaves_the_api_alone() {
+async fn a_workbook_declaring_two_billion_shared_strings_is_read_and_the_api_stays_up() {
     let stack = Stack::start().await;
     let bayu = stack.bayu().await;
-    // The workbook asks for 48 GB before a single cell is read (`SEC-22` T1).
-    // The child is the one that ends; the API is not.
+    // The shared-strings header declares two billion strings and holds three.
+    // Before 0.39, `calamine` reserved room for all of them and aborted
+    // (`SEC-22` T1);
+    // 0.39 caps that reservation (`SEC-87`, RUSTSEC-2026-0628), so the file is
+    // read like any other workbook and the answer lists its sheets.
     let hostile = fixture("hostile/huge_shared_strings.xlsx");
     let reply = stack
         .send(
@@ -8599,12 +8602,13 @@ async fn a_hostile_workbook_ends_the_child_and_leaves_the_api_alone() {
             file_form("hostile.xlsx", "application/octet-stream", &hostile),
         )
         .await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
-    assert_eq!(reply.json["error"], NEEDS_MORE_MEMORY, "{}", reply.text);
-    assert!(
-        stack.bucket.keys().is_empty(),
-        "nothing of the refused file was stored: {:?}",
-        stack.bucket.keys()
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    assert_eq!(reply.json["status"], "uploaded", "{}", reply.text);
+    assert_eq!(
+        reply.json["workbook"]["sheets"],
+        stock_sheets(),
+        "{}",
+        reply.text
     );
 
     // The API is still there: the next request answers normally.

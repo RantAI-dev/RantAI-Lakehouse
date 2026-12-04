@@ -5,8 +5,8 @@
 //!
 //! Reading a workbook or a Parquet file is the one thing an upload can ask
 //! the API to do that the API cannot bound from the inside. A file DECLARES
-//! how much memory its reader will want — a workbook's shared-strings header,
-//! a Parquet page's size — and the reader believes the declaration. When the
+//! how much memory its reader will want: the row groups a Parquet footer
+//! declares, for one. The reader believes the declaration. When the
 //! declaration is a lie, the allocation fails, and Rust ABORTS the process
 //! on an allocation failure: `catch_unwind` cannot catch that, because an
 //! abort is not a panic. One crafted upload could end the API for every
@@ -173,8 +173,10 @@ pub const DEFAULT_TEXT_LIMIT: u64 = crate::upload_types::SAMPLE_BYTES as u64;
 /// - `convert-sheet` on a workbook of 5,000,000 cells whose text is INLINE
 ///   strings: 523.8 MiB;
 /// - `convert-sheet` on the same workbook whose text is in a SHARED-STRINGS
-///   part, the way Excel writes one: 801.5 MiB (the reader reserves room for
-///   the whole table of the strings before it reads a cell);
+///   part, the way Excel writes one: 801.5 MiB. That figure was measured with
+///   `calamine` 0.37, which reserved room for the whole table of the strings
+///   before it read a cell. It was not re-measured on 0.39, which caps that
+///   reservation (`SEC-87`);
 /// - `preview-parquet` on 2,000 rows of a file whose first row group is near
 ///   `MAX_PREVIEW_GROUP_BYTES`: 163.5 MiB.
 ///
@@ -1026,7 +1028,9 @@ fn read_input(cap: u64) -> Result<Vec<u8>, Refusal> {
 ///   the hostile one, and the hostile one ends it with
 ///   `memory allocation of 48000000000 bytes failed` — the same abort the
 ///   `RLIMIT_AS` limit produced, at a limit the child can actually run
-///   under.
+///   under. That measurement was taken with `calamine` 0.37. On 0.39 that
+///   fixture is read, not aborted (`SEC-87`), and this bullet was not
+///   re-measured.
 ///
 /// So the limit bounds the HEAP, which is what a crafted file asks for, and
 /// leaves the process's own address space alone.

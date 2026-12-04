@@ -118,15 +118,17 @@ is `DATA-19`
     moved out, the three folders are deleted (204) and are gone from the list. The files
     are deleted; the table stays.
 
-11. A workbook that asks for more memory than the machine has (`SEC-22`): it
-    uploads `ops/fixtures/uploads/hostile/huge_shared_strings.xlsx`, whose
-    shared strings declare two billion strings, so the file asks for 48 GB
-    before a single cell is read. The upload is refused with the one
-    sentence of `SEC-22` D4 ("This file needs more memory or time to read
+11. A Parquet footer that asks for more memory than the machine has (`SEC-22`):
+    it uploads `ops/fixtures/uploads/hostile/huge_list_footer.parquet` as
+    `hostile.parquet`, whose footer declares two billion row groups, so the
+    reader reserves 192 GB before it reads one. The upload is refused with the
+    one sentence of `SEC-22` D4 ("This file needs more memory or time to read
     than an upload is allowed. Save it as CSV and upload that instead."),
     because the read happens in a child process that runs under a memory
     limit and the CHILD is the one that ends. The API is still there: the
-    list of the uploads answers 200.
+    list of the uploads answers 200. The xlsx fixture
+    `huge_shared_strings.xlsx` no longer does this with `calamine` 0.39
+    (`SEC-87`), so the gate does not use it.
 
 12. A table name of the full 128 characters (`DATA-50`, `LH-DATA-9-37`): one
     file loads into it with `replace` and again with `append`, and the table
@@ -779,44 +781,47 @@ def step_parquet(api, base_table: str, state: dict) -> None:
     print("[g9] parquet: PASS (the upload is gone, the table stays)")
 
 
-def step_hostile_workbook(api, state: dict) -> None:
-    """A workbook that asks for more memory than the machine has must not end
-    the API (`SEC-22`).
+def step_hostile_parquet_footer(api, state: dict) -> None:
+    """A Parquet footer that asks for more memory than the machine has must not
+    end the API (`SEC-22`).
 
-    The fixture is a real workbook whose shared strings declare two billion
-    strings: the reader reserves room for all of them before it reads one, so
-    the file asks for 48 GB. The read happens in a child process that runs
+    The fixture is a 48-byte Parquet file whose footer declares two billion row
+    groups. The reader reserves room for the whole list before it reads one, so
+    the file asks for 192 GB. The read happens in a child process that runs
     under a memory limit, so the CHILD is the one that ends, and the answer is
-    the one sentence of `SEC-22` D4. The upload itself is refused, so there is
-    no upload to preview: the API reads the workbook to list its sheets when it
-    arrives.
+    the one sentence of `SEC-22` D4. The upload itself is refused and nothing of
+    the file is stored, so there is no upload to preview.
+
+    The xlsx fixture `huge_shared_strings.xlsx` is not used here: with
+    `calamine` 0.39 the reader no longer reserves room for its declared strings
+    and reads it (`SEC-87`), so it no longer ends the child.
 
     The API is still there afterwards: the list of the uploads answers 200.
     """
-    path = FIXTURES / "hostile" / "huge_shared_strings.xlsx"
+    path = FIXTURES / "hostile" / "huge_list_footer.parquet"
     if not path.is_file():
         raise G9Failure(f"fixture missing: {path} (this gate reads ops/fixtures/uploads/ beside it)")
     resp = api.post(
         f"{API_URL}/api/uploads",
         files={
             "file": (
-                "hostile.xlsx",
+                "hostile.parquet",
                 path.read_bytes(),
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/octet-stream",
             )
         },
         timeout=120,
     )
     if resp.status_code != 400:
         raise G9Failure(
-            f"the hostile workbook should be refused with 400, it answered {resp.status_code}: {resp.text[:200]}"
+            f"the hostile Parquet footer should be refused with 400, it answered {resp.status_code}: {resp.text[:200]}"
         )
     if resp.json().get("error") != NEEDS_MORE_MEMORY:
         raise G9Failure(
             f"the refusal should say {NEEDS_MORE_MEMORY!r}, it said {resp.text[:200]}"
         )
-    _expect(api.get(f"{API_URL}/api/uploads", timeout=30), 200, "GET /api/uploads after the hostile workbook")
-    print("[g9] hostile workbook: refused with the one sentence, the API is still there")
+    _expect(api.get(f"{API_URL}/api/uploads", timeout=30), 200, "GET /api/uploads after the hostile Parquet footer")
+    print("[g9] hostile parquet footer: refused with the one sentence, the API is still there")
 
 
 def _dagster_lists_job(requests, job_name: str) -> bool:
@@ -2158,7 +2163,7 @@ def main() -> int:
         step_column_cap(api)
         step_workbook(api, table, state)
         step_parquet(api, table, state)
-        step_hostile_workbook(api, state)
+        step_hostile_parquet_footer(api, state)
         step_typed_columns(api, table, state)
         step_new_formats(api, table, state)
         step_several_files(api, table, state)
