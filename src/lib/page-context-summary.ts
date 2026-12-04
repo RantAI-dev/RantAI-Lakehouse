@@ -17,6 +17,8 @@ import { type BinDef, type BinMeta, binLabel, binsOfTile } from "./chart-bins"
 import { filterLabel, isActiveFilter, normalizeFilters } from "./dashboard-filter-state"
 import { GRAIN_LABELS, isGrain, isTruncation, type Grain } from "./time-grain"
 import { grainNotAppliedSentence } from "./grain-switch"
+import type { MeasureEntry } from "./chart-shape"
+import { limitParam, slotParam, type ParamValue, type RefLineDef } from "./params"
 
 export type TileLike = {
   id: string
@@ -25,8 +27,14 @@ export type TileLike = {
   source?: string
   mart?: string
   sqlSource?: string
-  /** BI-6: the chart's own filters, which the numbers on the tile already carry. BI-10: its bins. */
-  def?: { filters?: FilterDef[]; dimension?: string; bin?: BinDef; breakdown?: string; breakdownBin?: BinDef; groupings?: { column: string; bin?: BinDef }[] }
+  /**
+   * BI-6: the chart's own filters, which the numbers on the tile already carry. BI-10: its bins.
+   * AI-37: the fields a parameter can sit in, as the page holds them (`normalizeDef`).
+   */
+  def?: {
+    filters?: FilterDef[]; dimension?: string; bin?: BinDef; breakdown?: string; breakdownBin?: BinDef; groupings?: { column: string; bin?: BinDef }[]
+    measures?: MeasureEntry[]; limit?: number | { param: string }; referenceLines?: RefLineDef[]
+  }
 }
 
 /** One more question on a chart (BI-13), as the tile carries its answer. */
@@ -59,6 +67,11 @@ export const PAGE_CONTEXT_MAX_CHARS = 6000
 const TILE_NOTE = "… (more tiles; list_charts lists every chart)"
 /** What the model reads when the filter list had to be cut. */
 const FILTER_NOTE = "… (more filters)"
+/**
+ * AI-37: the rows follow the page's parameters, so the assistant answers from
+ * them and does not pick its own column. Part of the never-cut overhead.
+ */
+const ROWS_FOLLOW_PARAMS = "The rows listed are what the person sees, with the dashboard's filters and parameters applied: answer a question about a chart from them, and if you run SQL for a chart, use the column or value its parameter currently picks."
 
 /** One value, compact: numbers as-is, text clipped, empties as "∅". */
 function fmt(value: unknown): string {
@@ -89,11 +102,33 @@ function clip(text: string, maxChars: number): string {
   return text.length > maxChars ? `${text.slice(0, maxChars - 13)}… (truncated)` : text
 }
 
+/**
+ * The parameters a tile's definition reads, each once, in the order the tile
+ * reads them: dimension, breakdown, measure columns, top-N limit, reference
+ * lines. Formulas, groupings and filters are not read here. The page holds
+ * column slots as `{name}` text (`normalizeDef`), while a limit and a line
+ * value stay `{ param }` objects, so each form is read where the page keeps it.
+ */
+export function paramsReadBy(def: TileLike["def"]): string[] {
+  if (!def) return []
+  const slots = [
+    def.dimension,
+    def.breakdown,
+    ...(def.measures ?? []).map((m) => (typeof m === "string" ? m : "column" in m ? m.column : undefined)),
+  ]
+  const names = [
+    ...slots.map((s) => slotParam(s)),
+    limitParam(def.limit),
+    ...(def.referenceLines ?? []).flatMap((l) => [limitParam(l.value), limitParam(l.to)]),
+  ]
+  return [...new Set(names.filter((n): n is string => n !== null))]
+}
+
 /** One line per tile: what it is, where its data comes from, and its first rows. */
 export function summarizeTiles(
   tiles: TileLike[],
   results: Record<string, CellLike>,
-  opts: { maxRows?: number; maxChars?: number } = {}
+  opts: { maxRows?: number; maxChars?: number; params?: Record<string, ParamValue> } = {}
 ): string {
   const maxRows = opts.maxRows ?? DEFAULT_ROWS
   const lines = tiles.map((t) => {
@@ -116,9 +151,20 @@ export function summarizeTiles(
     // from what the page sent.
     const grouping = cell && "rows" in cell ? grainNotAppliedSentence(cell.grainNotApplied) : null
     const grouped = grouping ? `; date grouping: ${grouping}` : ""
+    // AI-37: a chart that reads a parameter moves with it, so the assistant is told which one
+    // and the value the page shows (the same value `summarizeParams` prints). A parameter the
+    // page does not show has no value to give.
+    const read = paramsReadBy(t.def)
+    const shown = (name: string): string => {
+      const v = opts.params?.[name]
+      return typeof v === "string" || typeof v === "number" ? ` (now ${fmt(v)})` : ""
+    }
+    const reads = read.length
+      ? `; ${read.length > 1 ? "reads parameters" : "reads parameter"} ${read.map((name) => `${name}${shown(name)}`).join(", ")}`
+      : ""
     // BI-13: the chart's other questions, each from its own source, drawn on the same axis.
     const layers = cell && "rows" in cell ? (cell.layers ?? []).map((l) => ` | also "${l.label}" (${l.source}; ${l.draw}, ${l.axis} axis): ${l.error ? `error: ${fmt(l.error)}` : summarizeRows(l.columns, l.rows, maxRows)}`) : []
-    return `- "${t.title}" (${t.kind}${id}; ${from}${filtered}${binned}${grouped}): ${data}${layers.join("")}`
+    return `- "${t.title}" (${t.kind}${id}; ${from}${filtered}${binned}${grouped}${reads}): ${data}${layers.join("")}`
   })
   return clip(lines.join("\n"), opts.maxChars ?? DEFAULT_CHARS)
 }
@@ -311,6 +357,7 @@ export function buildDashboardPageContext(parts: DashboardContextParts): string 
     `Tabs: ${tabs}. ` +
     `Tiles and the data they currently show (built-in tiles are not editable):\n${tileContent}\n` +
     `When creating a chart use board="${board}". To change a tile you created, use update_chart with its id. ` +
+    `${ROWS_FOLLOW_PARAMS} ` +
     `You can also explain what the charts show.`
 
   // The parts that are never cut take this much room; the filter chips and
