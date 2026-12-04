@@ -11,9 +11,10 @@ What is measured here, on the machine that runs it:
 - `convert-sheet` on a workbook of 5,000,000 cells whose text is INLINE:
   the largest sheet the cell cap allows
   (`upload_workbook::MAX_SHEET_CELLS`).
-- `convert-sheet` on the same workbook with the text in a SHARED-STRINGS
-  part: the way Excel writes a workbook. The reader reserves room for the
-  whole table before it reads a cell, so the two numbers are not the same.
+- `convert-sheet` on the same workbook with the text in a SHARED-STRINGS part:
+  the way Excel writes a workbook. The reader reads the whole shared-strings
+  table into memory before the first cell and keeps it, which the
+  inline-strings workbook does not need, so the two are measured separately.
 - `preview-parquet` on a Parquet file whose first row group is near
   `upload_parquet::MAX_PREVIEW_GROUP_BYTES`, with the preview's 2,000 rows:
   the group a preview decodes (`SEC-22` P1: the child is given the file's
@@ -214,9 +215,11 @@ def write_shared_workbook(path: pathlib.Path, rows: int, columns: int) -> None:
     in a shared-strings part.
 
     This is the way Excel writes a workbook: every cell holds the index of
-    its text in one shared table, and the reader reserves room for the whole
-    table before it reads a cell (`calamine`). The inline-strings workbook
-    does not, so the two together say what a real workbook costs.
+    its text in one shared table, and the reader reads that whole table
+    before the first cell (`calamine`). Before 0.39, `calamine` also
+    reserved room for all of the table up front; 0.39 does not (`SEC-87`). The
+    inline-strings workbook has no such table, so the two together say what
+    a real workbook costs.
     """
     cells = rows * columns
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as book:

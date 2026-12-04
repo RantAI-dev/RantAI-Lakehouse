@@ -1,8 +1,9 @@
 //! `SEC-22` T1: the hostile upload fixtures, and what today's readers do with
 //! them.
 //!
-//! A crafted workbook can ask the API's own process for more memory than the
-//! machine has. Rust aborts the process on an allocation failure, and
+//! A crafted workbook could ask the API's own process for more memory than the
+//! machine has (`calamine` before 0.39 reserved what the file declared,
+//! `SEC-87`). Rust aborts the process on an allocation failure, and
 //! `catch_unwind` cannot catch that: the only guard the API had was a
 //! `catch_unwind` around the parser ([`lakehouse_api::upload_workbook`]'s
 //! `guarded`), which turns a panic into a refusal and leaves an allocation
@@ -30,18 +31,20 @@ use std::process::Command;
 
 /// The fixtures of `ops/fixtures/uploads/hostile/`, by name.
 const FIXTURES: [(&str, Expected); 2] = [
-    ("huge_shared_strings.xlsx", Expected::Abort),
+    ("huge_shared_strings.xlsx", Expected::Read),
     ("huge_footer.parquet", Expected::Refusal),
 ];
 
-/// What a fixture does to the process that reads it, as measured on
-/// 2026-10-28 (`SEC-22` T1).
+/// What a fixture does to the process that reads it. The workbook row was
+/// measured twice: on 2026-10-28 with `calamine` 0.37 (`SEC-22` T1), where
+/// the shared-strings header asked for 48 GB and Rust aborted the process,
+/// and on 2026-12-04 with `calamine` 0.39 (`SEC-87`, RUSTSEC-2026-0628), which
+/// caps that reservation, so the same file is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expected {
-    /// The process dies: the shared-strings header asks for 48 GB, the
-    /// allocation fails, and Rust aborts. `catch_unwind` cannot catch that,
-    /// which is the whole of `SEC-22`.
-    Abort,
+    /// The reader reads the file and prints what it found; the child exits 0.
+    /// Shows that the reservation for the declared strings is capped.
+    Read,
     /// The reader refuses the file with its own sentence: the Parquet
     /// footer is checked against the file before anything is read, so the
     /// sizes it declares cost nothing.
@@ -55,8 +58,7 @@ const CHILD_TEST: &str = "reads_the_hostile_fixture_named_by_the_environment";
 const FIXTURE_ENV: &str = "SEC22_HOSTILE_FIXTURE";
 
 /// The memory limit the child runs under, in kibibytes: 512 MiB of address
-/// space. The workbook asks for 48 GB, so it cannot be met whatever the
-/// limit is; the limit is here so that the child fails on the limit and not
+/// space. A fixture that asks for more than that fails on the limit, and not
 /// on the machine being out of memory.
 const CHILD_ADDRESS_SPACE_KIB: u32 = 512 * 1024;
 
@@ -74,7 +76,7 @@ fn fixture(name: &str) -> Vec<u8> {
 /// Without the environment variable this test does nothing, so it is safe to
 /// run in the ordinary test run (it is `#[ignore]`d anyway).
 #[test]
-#[ignore = "the child process of `a_hostile_fixture_ends_only_the_child_process`"]
+#[ignore = "the child process of `a_hostile_fixture_is_read_or_refused_in_a_child_process`"]
 fn reads_the_hostile_fixture_named_by_the_environment() {
     let Ok(name) = std::env::var(FIXTURE_ENV) else {
         return;
@@ -99,15 +101,16 @@ fn reads_the_hostile_fixture_named_by_the_environment() {
 }
 
 /// Each fixture is read in a child process under a memory limit, and this
-/// process must be alive at the end of it.
+/// process must be alive at the end of it. A fixture may be read or refused;
+/// what it must not do is end this process.
 ///
 /// The point of `SEC-22` is not that a fixture ends a process: it is that a
 /// fixture that ends a process must end the CHILD's process and never the
-/// API's. So the wrapper asserts what each fixture does (an abort or a
-/// refusal) and that the wrapper itself is still running.
+/// API's. So the wrapper asserts what each fixture does (a read or a refusal)
+/// and that the wrapper itself is still running.
 #[test]
 #[ignore = "spawns a child under `ulimit -v`; run it with `--ignored`"]
-fn a_hostile_fixture_ends_only_the_child_process() {
+fn a_hostile_fixture_is_read_or_refused_in_a_child_process() {
     let exe = std::env::current_exe().unwrap();
     for (name, expected) in FIXTURES {
         let mut command = Command::new("sh");
@@ -129,12 +132,14 @@ fn a_hostile_fixture_ends_only_the_child_process() {
             println!("[sec22] {name}: {line}");
         }
         match expected {
-            Expected::Abort => {
-                let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
-                assert_eq!(
-                    signal,
-                    Some(6),
-                    "{name}: the child was expected to die of SIGABRT"
+            Expected::Read => {
+                assert!(
+                    output.status.success(),
+                    "{name}: the child was expected to read the file: {stdout}"
+                );
+                assert!(
+                    stdout.contains("READ:"),
+                    "{name}: the child was expected to read the file: {stdout}"
                 );
             }
             Expected::Refusal => {
