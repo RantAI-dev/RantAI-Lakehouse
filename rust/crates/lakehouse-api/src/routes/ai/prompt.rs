@@ -552,9 +552,14 @@ that. "
 }
 
 /// What the model is told when the person cannot have SQL run for them (`GOV-22`).
-/// Without it the SQL tools are not in the model's list, and the model said
-/// "there's no SQL execution tool available in this session", which is false:
-/// the tool exists, and the person lacks `query:read` (principle 2).
+/// The SQL and saved-query tools are withheld from the model's list because of
+/// the missing `query:read` permission. Without this note the model said no SQL
+/// tool was available in the session, which is false: the tools exist, and the
+/// person lacks `query:read` (principle 2).
+///
+/// The note does not refuse metric questions. `query_metric` needs only
+/// `dashboard:read`, so the note names saved metrics as still readable and
+/// does not list them among the refusals.
 ///
 /// Unlike [`dashboard_permission_note`], this note DOES name the permission.
 /// The GOV-14 checklist (row 2, `SEC-9-AC2`) expects a refusal to name the
@@ -578,10 +583,11 @@ pub(super) fn query_permission_note(
     Some(
         "[Permissions: the signed-in person's account does not have the query:read \
 permission, so the SQL and saved-query tools are withheld because of that \
-permission, not unavailable. When asked to run SQL, a saved query, or a question \
-only a query can answer, your first sentence, in the language of the person's \
-message, says their account may not run queries because it lacks query:read, and \
-asks them to ask an administrator. Then run no query.]",
+permission, not unavailable. When asked to run SQL or a saved query, or a question \
+only SQL or a saved query can answer, your first sentence, in the language of the \
+person's message, says their account may not run queries because it lacks query:read, \
+and asks them to ask an administrator. Then run no SQL and no saved query. Reading \
+saved metrics, dashboards and the catalog still works where those tools are offered.]",
     )
 }
 
@@ -2322,6 +2328,58 @@ mod tests {
             "{full}"
         );
         assert!(full.ends_with("\n\nLANGUAGE: x"), "{full}");
+    }
+
+    /// GOV-22 review fix: the query note must state each instruction, not only
+    /// its opening sentence. The test above checks the prefix alone, so a note
+    /// that dropped the administrator, the language or the closing sentence
+    /// about saved metrics would still pass it. Each part is checked on its
+    /// own, with a message that names the missing part.
+    #[test]
+    fn the_query_note_states_each_instruction_for_a_person_without_query_read() {
+        use lakehouse_auth::PermissionSet;
+        let reader = PermissionSet::parse("assistant:use, catalog:read, dashboard:read");
+        let note = query_permission_note(Some(&reader)).unwrap_or_default();
+        let parts = [
+            (
+                "the note says the account lacks the query:read permission",
+                "does not have the query:read permission",
+            ),
+            (
+                "the SQL and saved-query tools are withheld because of the permission, not unavailable",
+                "withheld because of that permission, not unavailable",
+            ),
+            (
+                "the refusal is the first sentence of the reply",
+                "your first sentence",
+            ),
+            (
+                "the reply is in the language of the person's message",
+                "in the language of the person's message",
+            ),
+            (
+                "the reply says the account may not run queries because it lacks query:read",
+                "says their account may not run queries because it lacks query:read",
+            ),
+            (
+                "the reply asks the person to ask an administrator",
+                "asks them to ask an administrator",
+            ),
+            (
+                "the model runs no SQL and no saved query after the refusal",
+                "run no SQL and no saved query",
+            ),
+            (
+                "the note ends with the sentence that saved metrics, dashboards and the catalog still work",
+                "Reading saved metrics, dashboards and the catalog still works where those tools are offered.]",
+            ),
+        ];
+        for (what, fragment) in parts {
+            assert!(
+                note.contains(fragment),
+                "{what}: {fragment:?} is missing from {note}"
+            );
+        }
     }
 
     /// GOV-22 (D2): `query:read` or `assistant:ask` each lets the assistant
