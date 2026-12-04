@@ -42,6 +42,7 @@ once a first release is tagged.
 - The undo confirm card is no longer offered when the undo cannot run: the assistant refuses first, with the reason. The AI Copilot panel keeps the Ask or Build mode you chose, on this browser (backlog `AI-21`).
 - On a dashboard with only changes made by people, or none by the assistant, "undo that" now says there is nothing to undo, instead of saying someone else changed the dashboard (backlog `AI-21`).
 - A PostgreSQL connector that was created but never configured now deletes without `?force=true` (backlog `SEC-86`): it cannot own a slot or publication, so there is nothing to deprovision.
+- Approving your own assistant action is refused in English, and the assistant tells a person whose account lacks `query:read` that the account may not run queries and names the permission, instead of saying a tool is missing (backlog `GOV-22`).
 
 ### Added
 
