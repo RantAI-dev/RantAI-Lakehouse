@@ -233,7 +233,7 @@ so a refusal here means the rest of the list cannot be run.
 | `AI-18-AC25` | (operator) Unset `LLM_KEY` and restart the API service; ask a question | The question is refused with "AI Copilot is unavailable." and the reference id; the page does not show a made-up answer | |
 | `AI-18-AC26` | Open the Audit page and look for the conversation of `AI-18-AC2` | The list holds an event for every tool call of that conversation, with the action that was run | |
 | `AI-18-AC27` | Ask a question about a table that has a masking policy (the setup of `SEC-9-AC1`) | The answer shows the masked value, not the raw one | |
-| `AI-18-AC28` | As A, ask for a high-risk action; then, as A, open that row on Approvals and try to approve it. Then, as B (a second principal with approval rights), approve the same row | As A the Approve and Reject buttons are disabled and the API refuses the decision (403, "tidak boleh menyetujui permintaan milik sendiri"); the action never runs. As B the action runs once, exactly as in `AI-18-AC12` | |
+| `AI-18-AC28` | As A, ask for a high-risk action; then, as A, open that row on Approvals and try to approve it. Then, as B (a second principal with approval rights), approve the same row | As A the Approve and Reject buttons are disabled and the API refuses the decision (403, "you cannot approve your own request"); the action never runs. As B the action runs once, exactly as in `AI-18-AC12` | |
 
 **Acceptor** (not the Owner): __________ **Date:** ______ **Build:** ______
 

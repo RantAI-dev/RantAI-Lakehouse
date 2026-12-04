@@ -551,16 +551,65 @@ that. "
     })
 }
 
-/// The system prompt with [`dashboard_permission_note`] before its closing
-/// language line (which stays last), when the note applies (R30).
+/// What the model is told when the person cannot have SQL run for them (`GOV-22`).
+/// The SQL and saved-query tools are withheld from the model's list because of
+/// the missing `query:read` permission. Without this note the model said no SQL
+/// tool was available in the session, which is false: the tools exist, and the
+/// person lacks `query:read` (principle 2).
+///
+/// The note does not refuse metric questions. `query_metric` needs only
+/// `dashboard:read`, so the note names saved metrics as still readable and
+/// does not list them among the refusals.
+///
+/// Unlike [`dashboard_permission_note`], this note DOES name the permission.
+/// The GOV-14 checklist (row 2, `SEC-9-AC2`) expects a refusal to name the
+/// permission. On 2026-12-03 the owner accepted a refusal without the name as
+/// an exception to that row, and this note removes the exception. The sentence
+/// is described, not quoted, for the reason given at
+/// [`dashboard_permission_note`]: a quoted English sentence is copied word for
+/// word.
+///
+/// `None` when nobody is signed in, when the person may read SQL through
+/// `query:read` or through `assistant:ask` ([`super::assistant_reads`]).
+pub(super) fn query_permission_note(
+    perms: Option<&lakehouse_auth::PermissionSet>,
+) -> Option<&'static str> {
+    // Nobody signed in has no account to speak of, and `assistant_reads`
+    // answers false for `None`, so this guard is what keeps the prompt unchanged.
+    let perms = perms?;
+    if super::assistant_reads(Some(perms), "query:read") {
+        return None;
+    }
+    Some(
+        "[Permissions: the signed-in person's account does not have the query:read \
+permission, so the SQL and saved-query tools are withheld because of that \
+permission, not unavailable. When asked to run SQL or a saved query, or a question \
+only SQL or a saved query can answer, your first sentence, in the language of the \
+person's message, says their account may not run queries because it lacks query:read, \
+and asks them to ask an administrator. Then run no SQL and no saved query. Reading \
+saved metrics, dashboards and the catalog still works where those tools are offered.]",
+    )
+}
+
+/// The system prompt with the permission notes before its closing language
+/// line (which stays last), for every note that applies: the dashboard note
+/// first, then the query note, each separated by a blank line (R30, `GOV-22`).
 pub(super) fn with_permission_note(
     sys: String,
     perms: Option<&lakehouse_auth::PermissionSet>,
     closing: &str,
 ) -> String {
-    let Some(note) = dashboard_permission_note(perms) else {
+    let note = [
+        dashboard_permission_note(perms),
+        query_permission_note(perms),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n\n");
+    if note.is_empty() {
         return sys;
-    };
+    }
     match sys.strip_suffix(closing) {
         Some(head) => format!("{head}\n\n{note}{closing}"),
         None => format!("{sys}\n\n{note}"),
@@ -2260,6 +2309,138 @@ mod tests {
         );
         let editor = PermissionSet::parse("dashboard:write, dashboard:read");
         assert!(dashboard_permission_note(Some(&editor)).is_none());
+    }
+
+    /// GOV-22 (D2, D3): a person who may not run SQL, and who holds neither
+    /// `query:read` nor `assistant:ask`, gets the query note, and the note
+    /// names `query:read`.
+    #[test]
+    fn a_person_without_query_read_gets_a_note_that_names_the_query_permission() {
+        use lakehouse_auth::PermissionSet;
+        let reader = PermissionSet::parse("assistant:use, catalog:read, dashboard:read");
+        let full = with_permission_note(
+            "HEAD\n\nLANGUAGE: x".to_owned(),
+            Some(&reader),
+            "\n\nLANGUAGE: x",
+        );
+        assert!(
+            full.contains("[Permissions: the signed-in person's account does not have the query:read permission"),
+            "{full}"
+        );
+        assert!(full.ends_with("\n\nLANGUAGE: x"), "{full}");
+    }
+
+    /// GOV-22 review fix: the query note must state each instruction, not only
+    /// its opening sentence. The test above checks the prefix alone, so a note
+    /// that dropped the administrator, the language or the closing sentence
+    /// about saved metrics would still pass it. Each part is checked on its
+    /// own, with a message that names the missing part.
+    #[test]
+    fn the_query_note_states_each_instruction_for_a_person_without_query_read() {
+        use lakehouse_auth::PermissionSet;
+        let reader = PermissionSet::parse("assistant:use, catalog:read, dashboard:read");
+        let note = query_permission_note(Some(&reader)).unwrap_or_default();
+        let parts = [
+            (
+                "the note says the account lacks the query:read permission",
+                "does not have the query:read permission",
+            ),
+            (
+                "the SQL and saved-query tools are withheld because of the permission, not unavailable",
+                "withheld because of that permission, not unavailable",
+            ),
+            (
+                "only SQL, saved queries and questions that only they can answer are refused",
+                "When asked to run SQL or a saved query, or a question only SQL or a saved query can answer,",
+            ),
+            (
+                "the refusal is the first sentence of the reply",
+                "your first sentence",
+            ),
+            (
+                "the reply is in the language of the person's message",
+                "in the language of the person's message",
+            ),
+            (
+                "the reply says the account may not run queries because it lacks query:read",
+                "says their account may not run queries because it lacks query:read",
+            ),
+            (
+                "the reply asks the person to ask an administrator",
+                "asks them to ask an administrator",
+            ),
+            (
+                "the model runs no SQL and no saved query after the refusal",
+                "run no SQL and no saved query",
+            ),
+            (
+                "the note ends with the sentence that saved metrics, dashboards and the catalog still work",
+                "Reading saved metrics, dashboards and the catalog still works where those tools are offered.]",
+            ),
+        ];
+        for (what, fragment) in parts {
+            assert!(
+                note.contains(fragment),
+                "{what}: {fragment:?} is missing from {note}"
+            );
+        }
+    }
+
+    /// GOV-22 (D2): `query:read` or `assistant:ask` each lets the assistant
+    /// read SQL for the person, so neither adds the query note.
+    #[test]
+    fn a_person_with_query_read_or_assistant_ask_gets_no_query_note() {
+        use lakehouse_auth::PermissionSet;
+        let sys = "HEAD\n\nLANGUAGE: x".to_owned();
+        for perms in [
+            "assistant:use, query:read, dashboard:write",
+            "assistant:use, assistant:ask, dashboard:write",
+        ] {
+            let set = PermissionSet::parse(perms);
+            assert_eq!(
+                with_permission_note(sys.clone(), Some(&set), "\n\nLANGUAGE: x"),
+                sys,
+                "{perms}"
+            );
+        }
+    }
+
+    /// GOV-22 (D2): nobody signed in has no account, so neither note is added
+    /// and the prompt is unchanged. The query note has to guard this case
+    /// itself: `assistant_reads` returns false for `None`.
+    #[test]
+    fn nobody_signed_in_leaves_the_prompt_unchanged_by_the_query_note() {
+        let sys = "HEAD\n\nLANGUAGE: x".to_owned();
+        assert_eq!(
+            with_permission_note(sys.clone(), None, "\n\nLANGUAGE: x"),
+            sys
+        );
+    }
+
+    /// GOV-22 (D5): a person missing both `dashboard:write` and `query:read`
+    /// gets both notes, the dashboard note first, separated by a blank line,
+    /// and the closing language line stays last.
+    #[test]
+    fn a_person_missing_both_permissions_gets_both_notes_and_the_language_line_stays_last() {
+        use lakehouse_auth::PermissionSet;
+        let viewer = PermissionSet::parse("dashboard:read, assistant:use");
+        let full = with_permission_note(
+            "HEAD\n\nLANGUAGE: x".to_owned(),
+            Some(&viewer),
+            "\n\nLANGUAGE: x",
+        );
+        let dashboard = full
+            .find("does not have the dashboard:write permission")
+            .unwrap_or(usize::MAX);
+        let query = full
+            .find("does not have the query:read permission")
+            .unwrap_or(usize::MAX);
+        assert!(dashboard < query, "{full}");
+        assert!(
+            full.contains("\n\n[Permissions: the signed-in person's account does not have the query:read permission"),
+            "{full}"
+        );
+        assert!(full.ends_with("]\n\nLANGUAGE: x"), "{full}");
     }
 
     /// `AI-1` (plan 91, 2026-11-14): the refusal named the fact but not the

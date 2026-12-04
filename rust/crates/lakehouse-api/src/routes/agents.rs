@@ -646,11 +646,9 @@ pub(crate) fn refuse_own_request(
     principal: &Principal,
 ) -> Result<(), ApiError> {
     match (existing.requested_by_user_id, principal.user_id()) {
-        (Some(requester), Some(decider)) if requester == decider => {
-            Err(ApiError::PermissionDenied(
-                "tidak boleh menyetujui permintaan milik sendiri".to_owned(),
-            ))
-        }
+        (Some(requester), Some(decider)) if requester == decider => Err(
+            ApiError::PermissionDenied("you cannot approve your own request".to_owned()),
+        ),
         _ => Ok(()),
     }
 }

@@ -1014,8 +1014,8 @@ fn without_tool_in_explain(tools: Vec<Value>, newest_user: Option<&str>) -> Vec<
         .collect()
 }
 
-/// R30: the note for a person who cannot change dashboards goes before the
-/// closing language line, which stays last.
+/// R30 and GOV-22: inserts every permission note that applies (the dashboard
+/// note and the query note) before the closing language line, which stays last.
 fn with_permission_note(
     state: &AppState,
     sys: String,

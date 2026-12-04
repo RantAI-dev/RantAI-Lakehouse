@@ -200,9 +200,19 @@ fn size(text: &str) -> (usize, usize) {
 /// one clause, and the base gained two rules. Measured against the ceilings
 /// above: admin Build 80,283 (+329), admin Ask 21,265 (+728), viewer Build
 /// 32,512 (+329). Each is within the 1,500 characters the owner allows.
+///
+/// GOV-22, owner 2026-12-04: the query:read permission note is added only for
+/// a person who cannot read SQL, so it moves the viewer Build total and no
+/// admin total. Measured with the final note, which states the query
+/// instructions in full: viewer Build 33,081 (+569 against 32,512), admin
+/// Build 80,283 and admin Ask 21,265 (both unchanged). The viewer Build
+/// ceiling is the exception to the rule above: it is the measured total
+/// rounded up to the next 64, which is 33,088 (+576 against 32,512), not the
+/// total itself. The owner's limit for this note was 700 characters above
+/// 32,512.
 const ADMIN_BUILD_CEILING: usize = 80_283;
 const ADMIN_ASK_CEILING: usize = 21_265;
-const VIEWER_BUILD_CEILING: usize = 32_512;
+const VIEWER_BUILD_CEILING: usize = 33_088;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

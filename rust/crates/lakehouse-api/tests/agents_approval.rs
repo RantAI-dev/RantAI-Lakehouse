@@ -1066,7 +1066,7 @@ async fn agent_decide_route_refuses_the_requester_approving_their_own_tool_call(
     let body = json_body(resp).await;
     assert_eq!(
         body["error"],
-        json!("permission_denied: tidak boleh menyetujui permintaan milik sendiri")
+        json!("permission_denied: you cannot approve your own request")
     );
 
     // NOTHING changed: the approval is still pending, the run is still
@@ -1124,7 +1124,7 @@ async fn agent_decide_route_refuses_the_requester_rejecting_their_own_tool_call(
     let body = json_body(resp).await;
     assert_eq!(
         body["error"],
-        json!("permission_denied: tidak boleh menyetujui permintaan milik sendiri")
+        json!("permission_denied: you cannot approve your own request")
     );
 
     let approval = lakehouse_store::agents::get_approval(&pool, &approval_id)
@@ -1213,7 +1213,7 @@ async fn a_refused_self_approval_leaves_one_refused_audit_row_and_decides_nothin
     let body = json_body(resp).await;
     assert_eq!(
         body["error"],
-        json!("permission_denied: tidak boleh menyetujui permintaan milik sendiri")
+        json!("permission_denied: you cannot approve your own request")
     );
 
     // Nothing was decided: the approval is still pending, the run still
