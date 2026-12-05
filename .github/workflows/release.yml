@@ -447,7 +447,7 @@ jobs:
           mkdir -p sbom
 
       - name: The SBOM of the API image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.api }}
           format: cyclonedx-json
@@ -455,7 +455,7 @@ jobs:
           upload-artifact: false
 
       - name: The SBOM of the Dagster image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.dagster }}
           format: cyclonedx-json
@@ -463,7 +463,7 @@ jobs:
           upload-artifact: false
 
       - name: The SBOM of the oidc-mock image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.oidc }}
           format: cyclonedx-json
@@ -473,7 +473,7 @@ jobs:
       # REL-16: the init image is a first-party image too, so it carries a
       # CycloneDX JSON SBOM and an attestation like the other four.
       - name: The SBOM of the init image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.init }}
           format: cyclonedx-json
@@ -481,7 +481,7 @@ jobs:
           upload-artifact: false
 
       - name: The SBOM of the console image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.console }}
           format: cyclonedx-json
@@ -1081,7 +1081,7 @@ jobs:
           mkdir -p sbom
 
       - name: The SBOM of the API image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.api }}
           format: cyclonedx-json
@@ -1089,7 +1089,7 @@ jobs:
           upload-artifact: false
 
       - name: The SBOM of the Dagster image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.dagster }}
           format: cyclonedx-json
@@ -1097,7 +1097,7 @@ jobs:
           upload-artifact: false
 
       - name: The SBOM of the oidc-mock image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.oidc }}
           format: cyclonedx-json
@@ -1107,7 +1107,7 @@ jobs:
       # REL-16: the init image is a first-party image too, so it carries a
       # CycloneDX JSON SBOM and an attestation like the other four.
       - name: The SBOM of the init image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.init }}
           format: cyclonedx-json
@@ -1115,7 +1115,7 @@ jobs:
           upload-artifact: false
 
       - name: The SBOM of the console image
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.images.outputs.console }}
           format: cyclonedx-json
