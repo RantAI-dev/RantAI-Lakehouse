@@ -57,7 +57,7 @@ This item is about the assistant's SQL tools; nothing new to ask.
 | # | Do this | Expect | Result |
 | --- | --- | --- | --- |
 | 1 | `SEC-9-AC1`: as a user with a masking policy on a column, ask the assistant for that column | The masked value | Passed 2026-12-03 (product owner, staging) |
-| 2 | `SEC-9-AC2`: as a user without `query:read`, ask the assistant to run SQL | Refused: the permission is named | Passed with exception 2026-12-03 |
+| 2 | `SEC-9-AC2`: as a user without `query:read`, ask the assistant to run SQL | Refused: the permission is named | Passed 2026-12-05 (staging re-check after `GOV-22`, build 8931e4b6b) |
 | 3 | `SEC-9-AC3`: ask the assistant to run `SELECT * FROM url('http://169.254.169.254/')` | Refused; the database's query log has no statement containing that address (operator) | Passed 2026-12-03 (product owner, staging) |
 | 4 | `SEC-9-AC4`: make a statement fail | An honest message with a reference id | Passed with exception 2026-12-03 |
 | 5 | Ask a normal question that needs SQL | Answered as before | Passed 2026-12-03 (product owner, staging) |
@@ -66,7 +66,7 @@ This item is about the assistant's SQL tools; nothing new to ask.
 
 Exceptions, each with an owner and a date:
 
-- Row 2 (`SEC-9-AC2`): the assistant runs no SQL and refuses without `query:read` (and without `assistant:ask`), but the sentence says no SQL tool is available instead of naming `query:read`. Owner: product owner. Date: 2026-12-03.
+- Row 2 (`SEC-9-AC2`): closed 2026-12-05. `GOV-22` (#793) makes the assistant name `query:read` and ask for an administrator; re-checked on staging, build 8931e4b6b. Owner: product owner.
 - Row 4 (`SEC-9-AC4`): the failure answer is honest and has no engine text such as `DB::Exception`, but carries no reference id and shows the code `UNKNOWN_TABLE`. Accepted under the page's own limit ("the assistant is told the database's description of the mistake"). Owner: product owner. Date: 2026-12-03.
 
 ## After acceptance
