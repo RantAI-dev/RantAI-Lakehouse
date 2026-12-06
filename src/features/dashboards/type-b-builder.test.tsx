@@ -90,7 +90,7 @@ describe("ChartBuilder progress bar (BI-16 part B)", () => {
   it("asks for the goal before it can be previewed", async () => {
     renderBuilder({ title: "Visitors", kind: "progress", mart: "mart_visits", measures: ["visitors"], aggregate: "sum" })
     await screen.findByLabelText("Goal number")
-    await screen.findByText(/Fill in Goal number to see real data here/)
+    await screen.findByText(/Fill in Goal number to see your chart/)
     expect(previews).toHaveLength(0)
   })
 })
@@ -148,7 +148,7 @@ describe("ChartBuilder bullet graph (BI-16 part B)", () => {
 
   it("does not preview bands that do not rise", async () => {
     renderBuilder({ title: "One", kind: "bullet", mart: "mart_visits", measures: ["visitors"], aggregate: "sum", bands: [40, 20] })
-    await screen.findByText(/Fill in Band limits, rising to see real data here/)
+    await screen.findByText(/Fill in Band limits, rising to see your chart/)
     expect(previews).toHaveLength(0)
   })
 })

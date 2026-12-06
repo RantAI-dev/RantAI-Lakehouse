@@ -656,7 +656,7 @@ export function ChartBuilder({
     ...(shape.steps.length ? ["steps"] : []),
     ...(shape.bin || shape.breakdownBin ? ["bins"] : []),
   ];
-  const noFieldsHint = isNewSql ? "run the SQL first" : "pick a source first";
+  const noFieldsHint = isNewSql ? "Run the SQL first" : "Pick a source";
   // Required fields still empty: listed in the preview before the user
   // hits Create, and the same list is the save-time error.
   const missing: string[] = isStaticTile
@@ -1240,7 +1240,7 @@ export function ChartBuilder({
             <div className="grid gap-1.5">
             <Label htmlFor="ch-source">Data source <Req /></Label>
             <Select value={source} items={sourceLabels} onValueChange={(v) => onSourceChange(v ?? "")}>
-              <SelectTrigger id="ch-source" aria-required className="w-full"><SelectValue placeholder={canWriteSql ? "pick a mart or SQL source, or write SQL" : "pick a mart or SQL source"} /></SelectTrigger>
+              <SelectTrigger id="ch-source" aria-required className="w-full"><SelectValue placeholder="Pick a mart or SQL source" /></SelectTrigger>
               <SelectContent>
                 <SelectGroup>
                   <SelectLabel>Gold marts</SelectLabel>
@@ -1353,15 +1353,28 @@ export function ChartBuilder({
   // one long column name widened the whole form. Every grid of the form without columns of its own
   // gets a `minmax(0, 1fr)` track, which the container, not the content, sizes.
   // The data panel's content: inline at the left from 1280 px of builder width, else in the "Pick data" sheet.
+  // The panel is one grid with a `minmax(0, 1fr)` track, in the inline panel and in the sheet alike:
+  // the source select's `nowrap` value would otherwise be the track's minimum and push the panel
+  // wider than its column (the sideways scrollbar the narrow inline panel showed). Before a source
+  // is picked, the panel says what fills it, rather than leaving the column empty.
   const dataPanel = (
-    <>
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-4 [&_.grid:not([class*=grid-cols])]:grid-cols-[minmax(0,1fr)]">
       {sourcePanel}
+      {!choice && !isNewSql ? (
+        <div data-slot="data-panel-empty" className="grid justify-items-center gap-3 px-3 pt-10 pb-6 text-center">
+          <span className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground"><Database className="size-5" aria-hidden /></span>
+          <div className="grid gap-1">
+            <p className="text-sm font-medium text-foreground">Columns appear here</p>
+            <p className="text-xs text-muted-foreground">Pick a mart to see its columns.</p>
+          </div>
+        </div>
+      ) : null}
       <ColumnList
         columns={panelColumns} fieldLabel={fieldLabel} textOf={titleText}
         xEmpty={!dimension} valueEmpty={!measureRows[0]?.column} onUse={applyColumnUse}
       />
       {chosenMart ? <p className="px-2 text-xs text-muted-foreground tabular-nums">{formatLocaleNumber(chosenMart.rows)} rows in {chosenMart.name}</p> : null}
-    </>
+    </div>
   );
   const FORM_GRID = "grid min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-5 px-5 py-4 [&_.grid:not([class*=grid-cols])]:grid-cols-[minmax(0,1fr)]";
   /** A group of settings under the main ones of a tab, set apart by a rule. */
@@ -1750,10 +1763,10 @@ export function ChartBuilder({
       <span className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground"><ChartColumn className="size-5" aria-hidden /></span>
       <div className="grid max-w-xs gap-1">
         <p className="text-sm font-medium text-foreground">Your chart appears here</p>
-        <p className="text-sm text-muted-foreground">{`Fill in ${missing.join(", ")} to see real data here.`}</p>
+        <p className="text-balance text-sm text-muted-foreground">{`Fill in ${missing.join(", ")} to see your chart.`}</p>
       </div>
       {!choice && !isNewSql ? (
-        <Button type="button" variant="outline" size="sm" className="@7xl:hidden" onClick={() => setDataSheet(true)}>
+        <Button type="button" variant="outline" size="sm" className="@7xl/builder:hidden" onClick={() => setDataSheet(true)}>
           <Database aria-hidden /> Pick data
         </Button>
       ) : null}
@@ -1829,7 +1842,7 @@ export function ChartBuilder({
     // navbar (4rem) and `main`'s top padding (1.5rem) above, and the frame's `--content-bottom` below.
     // Owner QA 2026-11-14, composer: that bottom room is now just the composer and a small gap, the
     // same token `main` pads with, so the zones end about 14 px above the composer.
-    <div className="@container" data-slot="chart-builder" onPointerDownCapture={markTouched} onKeyDownCapture={markTouched} onInputCapture={markTouched}>
+    <div className="@container/builder" data-slot="chart-builder" onPointerDownCapture={markTouched} onKeyDownCapture={markTouched} onInputCapture={markTouched}>
       <div className="flex flex-col gap-4 @3xl:h-[calc(100dvh-5.5rem-var(--content-bottom,1.5rem))] @3xl:min-h-[30rem] @3xl:transition-[height] @3xl:duration-200 @3xl:ease-out motion-reduce:transition-none">
         {/*
           BI-58 review round 1, SHOULD-FIX 4 and 5 (owner): one action, one button. The back arrow
@@ -1871,12 +1884,12 @@ export function ChartBuilder({
 
         <div className={cn(
           "grid min-h-0 flex-1 gap-4",
-          isStaticTile ? "@3xl:grid-cols-[minmax(0,1fr)_20rem]" : "@3xl:grid-cols-[minmax(0,1fr)_20rem] @7xl:grid-cols-[16rem_minmax(0,1fr)_20rem]",
+          isStaticTile ? "@3xl:grid-cols-[minmax(0,1fr)_20rem]" : "@3xl:grid-cols-[minmax(0,1fr)_20rem] @7xl/builder:grid-cols-[16rem_minmax(0,1fr)_20rem]",
         )}>
           {isStaticTile ? null : (
             <aside
               aria-label="Data" ref={(n) => { panelRefs.current[1] = n; }}
-              className="hidden min-h-0 min-w-0 flex-col gap-4 overflow-y-auto rounded-xl bg-card p-3 ring-1 ring-foreground/6 @7xl:flex"
+              className="hidden min-h-0 min-w-0 overflow-x-hidden overflow-y-auto rounded-xl bg-card p-3 ring-1 ring-foreground/6 @7xl/builder:block"
             >
               {dataPanel}
             </aside>
@@ -1886,7 +1899,7 @@ export function ChartBuilder({
             <div data-slot="canvas-toolbar" className={cn("flex items-center gap-2 border-b border-border/60 px-3", ZONE_HEADER)}>
               {isStaticTile ? null : (
                 <Button
-                  type="button" variant="outline" size="sm" className="max-w-44 shrink-0 @7xl:hidden"
+                  type="button" variant="outline" size="sm" className="max-w-44 shrink-0 @7xl/builder:hidden"
                   aria-haspopup="dialog" aria-label={choice || isNewSql ? `Data: ${sourceLabels[source] ?? source}` : "Pick data"} onClick={() => setDataSheet(true)}
                 >
                   <Database aria-hidden /> <span className="truncate">{choice || isNewSql ? sourceLabels[source] ?? source : "Pick data"}</span>
@@ -1979,7 +1992,7 @@ export function ChartBuilder({
               <SheetTitle className="text-base">Data</SheetTitle>
               <SheetDescription>Pick the source, then click a column to use it.</SheetDescription>
             </SheetHeader>
-            <div ref={sheetPanel} className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-3 pb-6">{dataPanel}</div>
+            <div ref={sheetPanel} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-3 pb-6">{dataPanel}</div>
           </SheetContent>
         </Sheet>
       )}
