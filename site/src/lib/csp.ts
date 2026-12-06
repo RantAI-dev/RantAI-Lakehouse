@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 
 /**
+ * The one third-party origin the site talks to: rantai.dev's cookieless
+ * analytics collector. It serves `/a.js` (script-src) and receives the
+ * visit beacon (connect-src). Nothing else is loaded from it.
+ */
+const ANALYTICS_ORIGIN = "https://www.rantai.dev";
+
+/**
  * The site's Content Security Policy (WEB-5 D18), from rantai-page's
  * `next.config.ts` policy, cut to what this site loads. `bun run build`
  * writes it into every exported page as a `<meta http-equiv>`, first in
@@ -9,7 +16,9 @@ import { createHash } from "node:crypto";
  * websocket, as on rantai-page.
  *
  * - Everything comes from this origin: scripts, styles, fonts, the tiles,
- *   the icons and the scene's chunk. There is no third-party host to allow.
+ *   the icons and the scene's chunk. The only other host is
+ *   `https://www.rantai.dev`, for the analytics collector's script and its
+ *   visit beacon (`script-src` and `connect-src`, nothing more).
  * - Scripts: `'self'` plus the SHA-256 of each inline script on that page,
  *   computed at build time from the exported HTML (`scripts/csp-meta.ts`),
  *   never written by hand. Next's export writes its bootstrap and the page
@@ -36,11 +45,11 @@ import { createHash } from "node:crypto";
 export function contentSecurityPolicy(scriptHashes: readonly string[]): string {
   return [
     "default-src 'self'",
-    ["script-src 'self'", ...scriptHashes.map((h) => `'${h}'`)].join(" "),
+    ["script-src 'self'", ANALYTICS_ORIGIN, ...scriptHashes.map((h) => `'${h}'`)].join(" "),
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self'",
-    "connect-src 'self'",
+    `connect-src 'self' ${ANALYTICS_ORIGIN}`,
     "media-src 'self'",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
