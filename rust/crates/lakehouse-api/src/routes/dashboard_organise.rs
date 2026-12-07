@@ -652,6 +652,7 @@ async fn rebuild_chart(
 pub async fn revert(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
@@ -659,7 +660,15 @@ pub async fn revert(
     crate::routes::dashboard_access::require_can_ever(&state, &principal, Level::Edit).await?;
     let body: RevertBody = parse(&body)?;
     let label = format!("Restored v{}", body.version);
-    restore_version(&state, &principal, body.board.trim(), body.version, &label).await
+    restore_version(
+        &state,
+        &principal,
+        &headers,
+        body.board.trim(),
+        body.version,
+        &label,
+    )
+    .await
 }
 
 /// Write version `number` of dashboard `board` back as a new version labelled
@@ -669,13 +678,15 @@ pub async fn revert(
 ///
 /// # Errors
 ///
-/// As [`revert`]: 400 without a board or a version, 404 for a dashboard the
-/// caller cannot read or a version that is not kept, 422 with a sentence naming
-/// the first thing that no longer holds (nothing is written then), 503 when the
-/// store is unreachable.
+/// As [`revert`]: 400 without a board or a version, 403 when reverting an
+/// embed-enabled dashboard fails embed publisher coverage, 404 for a dashboard
+/// the caller cannot read or a version that is not kept, 422 with a sentence
+/// naming the first thing that no longer holds (nothing is written then), 503
+/// when the store is unreachable.
 pub(crate) async fn restore_version(
     state: &AppState,
     principal: &Principal,
+    headers: &axum::http::HeaderMap,
     id: &str,
     number: u32,
     label: &str,
@@ -702,6 +713,17 @@ pub(crate) async fn restore_version(
     };
     let time = crate::routes::settings::time_context(state).await?;
     let plan = prepare_revert(ch, &stored, id, number, &time).await?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): reverting an embed-enabled board
+    // must pass embed publisher coverage against the post-revert chart set
+    // before any chart or board field is written.
+    crate::dashboard_visibility::check_embed_board_charts_write(
+        state,
+        principal,
+        headers,
+        id,
+        &plan.charts,
+    )
+    .await?;
     // Past this line nothing is refused for the content's sake; a failing
     // write is a store failure and the same request can be sent again.
     // A chart that was in the trash comes out of it here: the new row has the
@@ -795,6 +817,7 @@ pub struct RestoreBody {
 pub async fn trash_restore(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
@@ -854,6 +877,19 @@ pub async fn trash_restore(
             }
         }
         None => {}
+    }
+    // SEC-90 Opus R1 review fix (BLOCKER 1): restoring a chart onto an
+    // embed-enabled board, or restoring a trashed board with `embed_enabled = 1`,
+    // must pass embed publisher coverage before the restore executes.
+    if let Some(kind) = Kind::parse(body.kind.trim()) {
+        crate::dashboard_visibility::check_embed_trash_restore(
+            &state,
+            &principal,
+            &headers,
+            kind == Kind::Board,
+            id,
+        )
+        .await?;
     }
     let outcome = match Kind::parse(body.kind.trim()) {
         Some(Kind::Board) => trash::restore_board(ch, id, &viewer).await,

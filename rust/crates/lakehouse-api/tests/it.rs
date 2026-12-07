@@ -126,6 +126,7 @@ mod dashboard_tenant_scope;
 mod db_roles;
 mod deployment_settings_route;
 mod email_settings_route;
+mod embed_publisher_coverage;
 mod embed_tokens;
 mod explain_rewrite;
 mod frame_check;

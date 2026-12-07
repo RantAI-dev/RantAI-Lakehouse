@@ -420,7 +420,8 @@ export type Shortcuts = { favourites: ShortcutItem[]; recent: ShortcutItem[] }
 /**
  * `GET /api/dashboard/embed-info` (`embed_info_body`,
  * `rust/crates/lakehouse-api/src/routes/dashboard.rs`). When `supported` is
- * false no secret is configured: `reason` says so and there is no
+ * false either no secret is configured or the caller's live data access is
+ * narrower than `Dashboard Viewer`: `reason` says why and there is no
  * `sampleToken`.
  */
 export type EmbedInfo = {

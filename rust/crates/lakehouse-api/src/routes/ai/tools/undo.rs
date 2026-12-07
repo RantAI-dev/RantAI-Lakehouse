@@ -135,6 +135,7 @@ async fn undo(state: &AppState, principal: &Principal, board: &str) -> ApiResult
     restore_version(
         state,
         principal,
+        &axum::http::HeaderMap::new(),
         board,
         back,
         &format!("{ASSISTANT_UNDO_PREFIX}{target}"),
