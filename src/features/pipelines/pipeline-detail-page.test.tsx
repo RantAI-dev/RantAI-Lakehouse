@@ -777,6 +777,10 @@ describe("BLD-12 materialization on the pipeline page", () => {
 
 describe("BLD-27 auto-refresh, freshness sync, lineage focus, and permissions", () => {
   it("polls across multiple ticks while a run is non-terminal and stops once terminal (LH-BLD-1-01, LH-BLD-1-07)", async () => {
+    // BLD-27 review fix (BLOCKER B1): never call Testing Library's waitFor()
+    // while fake timers are active under Bun (it looks up global `jest` and
+    // leaks timer/act state across subsequent tests). Flush with act() and
+    // assert directly, matching the loading-job poll test above.
     jest.useFakeTimers()
     try {
       let polls = 0
@@ -790,27 +794,31 @@ describe("BLD-27 auto-refresh, freshness sync, lineage focus, and permissions", 
       })
       renderPage()
 
-      await waitFor(() => expect(banner().queryByText("Running")).not.toBeNull())
+      await act(async () => {})
+      expect(banner().queryByText("Running")).not.toBeNull()
       expect(polls).toBe(1)
 
       // First poll tick: still running — polling MUST continue (previously stopped after tick 1).
       await act(async () => {
         jest.advanceTimersByTime(4_100)
       })
-      await waitFor(() => expect(polls).toBe(2))
+      await act(async () => {})
+      expect(polls).toBe(2)
       expect(banner().queryByText("Running")).not.toBeNull()
 
       // Second poll tick: run transitions to completed.
       await act(async () => {
         jest.advanceTimersByTime(4_100)
       })
-      await waitFor(() => expect(banner().queryByText("Completed")).not.toBeNull())
+      await act(async () => {})
+      expect(banner().queryByText("Completed")).not.toBeNull()
       const settledPolls = polls
 
       // Subsequent ticks after reaching terminal state must NOT poll again.
       await act(async () => {
         jest.advanceTimersByTime(12_000)
       })
+      await act(async () => {})
       expect(polls).toBe(settledPolls)
     } finally {
       jest.useRealTimers()

@@ -1,15 +1,14 @@
 /**
  * Which confirmed assistant tools change a pipeline the open page may be
- * showing (BLD-27, LH-BLD-2-07). Mirrors `board-change.ts`: when Copilot
- * mutates a pipeline (such as setting or clearing `targetLag`, changing status,
- * schedule, SQL, or triggering/canceling a run), the pipeline page reloads so
- * the Freshness card and run history update without a manual page reload.
+ * showing (BLD-27, LH-BLD-2-07; BLD-27 review fix SHOULD-FIX 1). Mirrors
+ * `board-change.ts`: when Copilot mutates a pipeline (setting or clearing
+ * `targetLag`, creating a pipeline, marking it ready, pausing/resuming its
+ * schedule, or triggering/retrying/canceling a run), the pipeline page reloads
+ * so the Freshness card and run history update without a manual page reload.
  */
 const PIPELINE_TOOLS: ReadonlySet<string> = new Set([
   "set_pipeline_target_lag",
   "create_pipeline",
-  "update_pipeline",
-  "delete_pipeline",
   "mark_pipeline_ready",
   "pause_pipeline",
   "resume_pipeline",

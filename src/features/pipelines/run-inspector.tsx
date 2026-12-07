@@ -160,7 +160,9 @@ export function RunInspector({
   run,
   now,
   lineageFocus,
-  canWrite = true,
+  // BLD-27 review fix (SHOULD-FIX 2): fail closed so any caller omitting
+  // `canWrite` hides Cancel / Re-run actions.
+  canWrite = false,
   onSelectRun,
   onChanged,
 }: {

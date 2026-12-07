@@ -333,13 +333,12 @@ export function getPipelineColumns({
         <DataTableColumnHeader column={column} label="Last Run" />
       ),
       cell: ({ row }) => {
-        // BLD-27 (LH-BLD-1-09): show an honest "—" when a pipeline has never
-        // run or carries an unparseable timestamp, never blank text.
-        const raw = row.original.lastRunAt
-        const label = raw ? formatRelativeTime(raw) : "—"
+        // BLD-27 (LH-BLD-1-09), BLD-27 review fix (SHOULD-FIX 3):
+        // `formatRelativeTime` already returns "—" for missing or unparseable
+        // timestamps, never blank text or "Invalid Date".
         return (
           <span className="text-xs text-muted-foreground whitespace-nowrap">
-            {label && label !== "Invalid Date" ? label : "—"}
+            {formatRelativeTime(row.original.lastRunAt)}
           </span>
         )
       },
