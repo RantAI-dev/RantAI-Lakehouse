@@ -158,7 +158,7 @@ impl EndReason {
 /// `rate_limited`, are retried, the rest are not (`other` is an unclassified
 /// failure and is not retried: an unknown failure is not guessed to be
 /// transient). `permission_missing` and `rate_limited` came with `SRC-3`
-/// (`0097`, slice 1 review BLOCKER 1).
+/// (`0097`, slice 1 review BLOCKER 1); `not_signed_in` with `SRC-50` (`0165`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
@@ -188,6 +188,11 @@ pub enum ErrorClass {
     /// The source limited the rate of requests and still did after the
     /// bounded waits (`SRC-3` decision 13). Retried like `source_busy`.
     RateLimited,
+    /// An OAuth authorization-code connector with no stored refresh token: it
+    /// was signed out (or never signed in), so no token was sent and the
+    /// provider refused nothing (`SRC-50`). Not retried: the answer stays the
+    /// same until a person signs in.
+    NotSignedIn,
 }
 
 impl ErrorClass {
@@ -207,6 +212,7 @@ impl ErrorClass {
             Self::Other => "other",
             Self::PermissionMissing => "permission_missing",
             Self::RateLimited => "rate_limited",
+            Self::NotSignedIn => "not_signed_in",
         }
     }
 
@@ -237,6 +243,7 @@ impl ErrorClass {
             Self::Other => "the failure is not classified",
             Self::PermissionMissing => "the account lacks a permission at the source",
             Self::RateLimited => "the source limited the rate of requests",
+            Self::NotSignedIn => "the connector is not signed in",
         }
     }
 }

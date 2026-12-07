@@ -49,7 +49,7 @@ export const assetService = clickhouseAssetService
  * exported here so a feature imports it from `@/services` rather than from
  * the contract module (`GOV-7 S2 review 2 R2-S1`).
  */
-export type { Asset } from "./contracts/assets"
+export type { Asset, BronzeListingStatus, CatalogListing } from "./contracts/assets"
 // Pipelines is now fully real — list/get/runs/trigger from Dagster,
 // create/generate from Postgres + LLM, cancel/retry/pause/resume are
 // real Dagster mutations. mock/pipelines.ts has been deleted.

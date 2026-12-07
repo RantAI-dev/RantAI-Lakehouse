@@ -1,13 +1,15 @@
-//! `DEC-16` (QA `LH-SRC-7-04`, `SRC-42`): a rule's target — a webhook address
-//! that can carry a token, or an e-mail address — is returned only to a caller
-//! who may manage the rule. `GET /api/alerts` and the assistant's
-//! `list_alert_rules` go through the same helper, so both hide it; two pins
-//! keep the other alert bodies free of it.
+//! `SEC-91` / `LH-EXTRA-12` (amending `DEC-16`, QA `LH-SRC-7-04`, `SRC-42`):
+//! a rule's target — a webhook address that can carry a token, or an e-mail
+//! address — is returned ONLY to the rule's owner or a Platform Admin (`*:*`).
+//! Neither `alert:read` nor a non-owner holding `alert:write` receives the
+//! target. `GET /api/alerts` and the assistant's `list_alert_rules` go through
+//! the same helper, so both enforce the exact same rule; two pins keep the
+//! other alert bodies free of it.
 //!
 //! The `ClickHouse` here is a recording fake holding one stored mart rule whose
-//! target is [`ADDRESS`]. Two callers are minted with exactly `alert:read` and
-//! `alert:read, alert:write`, so the difference in the answer is the permission
-//! and nothing else.
+//! target is [`ADDRESS`] and whose `owner_id` is `owner`. Four callers are
+//! minted (`alert:read`, non-owner `alert:read, alert:write`, owner
+//! `alert:read, alert:write`, and Platform Admin `*:*`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -28,19 +30,20 @@ use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
 
 const RULE: &str = "al_1";
-/// The address the rule sends to; no answer to a caller without `alert:write`
+/// The address the rule sends to; no answer to a non-owner / non-admin caller
 /// may hold it.
 const ADDRESS: &str = "https://hooks.example.com/secret-token";
 
-/// The one stored rule: a mart alert sent to [`ADDRESS`] over a webhook.
-fn rule_row() -> Value {
+/// The one stored rule: a mart alert owned by `owner_id`, sent to [`ADDRESS`]
+/// over a webhook.
+fn rule_row(owner_id: Uuid) -> Value {
     json!({
         "id": RULE, "name": "Orders", "type": "alert", "mart": "mart_orders",
         "measure": "orders", "agg": "sum", "op": ">", "threshold": "10", "board": "",
         "channel": "webhook", "target": ADDRESS, "enabled": "1",
         "created_at": "2026-10-26 00:00:00", "severity": "", "pipeline": "", "metric": "",
         "connector": "", "asset": "", "chart": "", "series": "", "condition": "",
-        "owner_id": "", "filters_json": "",
+        "owner_id": owner_id.to_string(), "filters_json": "",
     })
 }
 
@@ -50,6 +53,7 @@ fn rule_row() -> Value {
 #[derive(Clone)]
 struct FakeCh {
     log: Arc<Mutex<Vec<String>>>,
+    owner_id: Arc<Mutex<Uuid>>,
 }
 
 impl Respond for FakeCh {
@@ -57,8 +61,9 @@ impl Respond for FakeCh {
         let sql = String::from_utf8_lossy(&request.body).into_owned();
         self.log.lock().unwrap().push(sql.clone());
         if sql.contains("FROM console.alert_rule") {
+            let owner_id = *self.owner_id.lock().unwrap();
             return ResponseTemplate::new(200).set_body_json(json!({
-                "meta": [], "data": [rule_row()], "rows": 1
+                "meta": [], "data": [rule_row(owner_id)], "rows": 1
             }));
         }
         ResponseTemplate::new(200).set_body_json(json!({ "meta": [], "data": [], "rows": 0 }))
@@ -72,29 +77,47 @@ struct Fixture {
     log: Arc<Mutex<Vec<String>>>,
     read_only: Uuid,
     writer: Uuid,
+    owner: Uuid,
+    admin: Uuid,
 }
 
-/// An app whose `ClickHouse` is the fake, and the two callers.
+/// An app whose `ClickHouse` is the fake, and the four callers.
 async fn fixture() -> Fixture {
     let log = Arc::new(Mutex::new(Vec::new()));
+    let owner_slot = Arc::new(Mutex::new(Uuid::nil()));
     let fake = FakeCh {
         log: Arc::clone(&log),
+        owner_id: Arc::clone(&owner_slot),
     };
     let ch = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(fake)
         .mount(&ch)
         .await;
-    let env: HashMap<String, String> = HashMap::from([("CH_URL".to_owned(), ch.uri())]);
+    let env: HashMap<String, String> = HashMap::from([
+        ("CH_URL".to_owned(), ch.uri()),
+        (
+            "CATALOG_TENANT_ID".to_owned(),
+            common::CATALOG_TENANT.to_owned(),
+        ),
+    ]);
     let app = spin_up_with_env(&env).await;
     let read_only = create_assistant_principal(&app.pool, "alert:read").await;
     let writer = create_assistant_principal(&app.pool, "alert:read, alert:write").await;
+    let owner = create_assistant_principal(&app.pool, "alert:read, alert:write").await;
+    let admin = create_assistant_principal(&app.pool, "*:*").await;
+    for user in [read_only, writer, owner] {
+        common::in_the_catalog_tenant(&app.pool, user).await;
+    }
+    *owner_slot.lock().unwrap() = owner;
     Fixture {
         app,
         _ch: ch,
         log,
         read_only,
         writer,
+        owner,
+        admin,
     }
 }
 
@@ -164,13 +187,26 @@ async fn get_alerts_hides_the_target_from_a_caller_without_alert_write() {
 }
 
 #[tokio::test]
-async fn get_alerts_returns_the_target_to_a_caller_with_alert_write() {
+async fn get_alerts_hides_the_target_from_a_non_owner_with_alert_write() {
     let f = fixture().await;
     let (status, body) = get(&f, f.writer, "/api/alerts").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let rule = &body["rules"][0];
-    assert_eq!(rule["target"], json!(ADDRESS));
-    assert!(rule.get("targetHidden").is_none(), "{rule}");
+    assert!(rule.get("target").is_none(), "{rule}");
+    assert_eq!(rule["targetHidden"], json!(true));
+    assert!(!body.to_string().contains(ADDRESS), "{body}");
+}
+
+#[tokio::test]
+async fn get_alerts_returns_the_target_to_owner_and_platform_admin() {
+    let f = fixture().await;
+    for who in [f.owner, f.admin] {
+        let (status, body) = get(&f, who, "/api/alerts").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rule = &body["rules"][0];
+        assert_eq!(rule["target"], json!(ADDRESS));
+        assert!(rule.get("targetHidden").is_none(), "{rule}");
+    }
 }
 
 /// SEC-20 follow-up (console internal tables, finding 2026-11-28): the
@@ -190,20 +226,25 @@ async fn an_alert_rule_read_still_returns_the_rule_after_the_internal_table_deny
 }
 
 #[tokio::test]
-async fn the_assistants_rule_list_hides_the_target_from_a_caller_without_alert_write() {
+async fn the_assistants_rule_list_hides_the_target_from_read_only_and_non_owner_writer() {
     let f = fixture().await;
-    let result = list_alert_rules(&f, f.read_only).await;
-    let rule = &result["rules"][0];
-    assert!(rule.get("target").is_none(), "{rule}");
-    assert_eq!(rule["targetHidden"], json!(true));
-    assert!(!result.to_string().contains(ADDRESS), "{result}");
+    for who in [f.read_only, f.writer] {
+        let result = list_alert_rules(&f, who).await;
+        let rule = &result["rules"][0];
+        assert!(rule.get("target").is_none(), "{rule}");
+        assert_eq!(rule["targetHidden"], json!(true));
+        assert!(!result.to_string().contains(ADDRESS), "{result}");
+    }
 }
 
 #[tokio::test]
-async fn the_assistants_rule_list_returns_the_target_to_a_caller_with_alert_write() {
+async fn the_assistants_rule_list_returns_the_target_to_owner_and_platform_admin() {
     let f = fixture().await;
-    let result = list_alert_rules(&f, f.writer).await;
-    assert_eq!(result["rules"][0]["target"], json!(ADDRESS));
+    for who in [f.owner, f.admin] {
+        let result = list_alert_rules(&f, who).await;
+        assert_eq!(result["rules"][0]["target"], json!(ADDRESS));
+        assert!(result["rules"][0].get("targetHidden").is_none(), "{result}");
+    }
 }
 
 /// `SRC-40` D6 (`TC-1695`): a rule's latest delivery — when it last sent, or

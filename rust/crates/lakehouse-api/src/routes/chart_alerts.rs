@@ -277,53 +277,17 @@ pub(crate) async fn stored_rule(state: &AppState, id: &str) -> Result<Option<Ale
         })
 }
 
-/// Keep, of `rules`, the chart rules `principal` may see (`BI-19` C review
-/// SF-5): their own, and, with the alert permission, those on charts they can
-/// see themselves. A chart rule names a chart id, filter values and an owner, so
-/// the alert permission does not widen the list to charts the person cannot
-/// open. Every other rule passes (this is only about the new kind of rule,
-/// which any signed-in person can now save). A store that cannot answer leaves
-/// only their own rules (principle 3).
-pub(crate) async fn visible_to(
-    state: &AppState,
-    rules: Vec<AlertRule>,
-    principal: Option<&Principal>,
-) -> Vec<AlertRule> {
-    if rules.iter().all(|r| r.chart.is_none()) {
-        return rules;
-    }
-    let me = principal.map(|p| p.id.uuid().to_string());
-    let seen: Option<Vec<String>> = match principal.filter(|p| p.has("alert:write")) {
-        Some(p) => match viewer_for(state, p).await {
-            Ok(viewer) => store::list_stored_charts(&state.clickhouse, &viewer)
-                .await
-                .ok()
-                .map(|charts| charts.into_iter().map(|c| c.spec.id).collect()),
-            Err(_) => None,
-        },
-        None => None,
-    };
-    rules
-        .into_iter()
-        .filter(|rule| {
-            let Some(chart) = rule.chart.as_deref() else {
-                return true;
-            };
-            let own = rule.owner_id.is_some() && rule.owner_id == me;
-            own || seen
-                .as_ref()
-                .is_some_and(|ids| ids.iter().any(|id| id == chart))
-        })
-        .collect()
-}
-
-/// Whether `principal` may manage `rule` (C3): the alert permission, or their
-/// own chart rule. With no principal it is `false` (`BI-19` C review SF-4,
-/// principle 3: the guard never opens for an unknown caller).
+/// Whether `principal` may manage `rule` (create/edit/delete — `BI-19` C3):
+/// the `alert:write` permission, or their own chart rule. With no principal it
+/// is `false` (`BI-19` C review SF-4, principle 3: the guard never opens for an
+/// unknown caller).
 ///
-/// `BI-40` D2: the same test decides who may remove a rule (`DELETE`) and who
-/// may test-run it (`POST /api/alerts/test`), so it is named for the rule it
-/// guards rather than for one caller.
+/// `SEC-91` (`LH-EXTRA-12`, amending `DEC-16`): `alert:write` is **not** an
+/// alert administrator. This function governs edit/delete permission ONLY;
+/// seeing a rule's webhook/email target, reading observed values, and
+/// test-running a rule are governed by [`may_see_target`]
+/// (`alert_scope::is_owner_or_admin`), which admits only the rule's owner and
+/// Platform Admin (`*:*`).
 pub(crate) fn may_manage(principal: Option<&Principal>, rule: Option<&AlertRule>) -> bool {
     let Some(principal) = principal else {
         return false;
@@ -333,6 +297,16 @@ pub(crate) fn may_manage(principal: Option<&Principal>, rule: Option<&AlertRule>
             r.chart.is_some()
                 && r.owner_id.as_deref() == Some(principal.id.uuid().to_string().as_str())
         })
+}
+
+/// `SEC-91` (`LH-EXTRA-12`, amending `DEC-16`): whether `principal` may see
+/// `rule`'s webhook/email target, see observed values, or test-run it.
+///
+/// True only for the rule's owner or a Platform Admin (`*:*`) — split out from
+/// [`may_manage`] so non-owner `alert:write` holders cannot read another user's
+/// webhook secrets or run their rules.
+pub(crate) fn may_see_target(principal: Option<&Principal>, rule: Option<&AlertRule>) -> bool {
+    rule.is_some_and(|r| crate::routes::alert_scope::is_owner_or_admin(principal, r))
 }
 
 /// The save guard of `POST` and `PUT /api/alerts` (`BI-19` part C, C3), run
@@ -346,14 +320,24 @@ pub(crate) fn may_manage(principal: Option<&Principal>, rule: Option<&AlertRule>
 ///   an existing **chart** rule that they own: any other id, an unknown one
 ///   included, is 403 (`BI-19` C review C-R1).
 /// - A chart alert needs the chart visible to the caller (404 as for an unknown
-///   one) and, on a restricted dashboard, an own-address target (Q-R12).
+///   one) and, on a restricted dashboard, an own-address target (Q-R12). When
+///   `preserved_hidden_target` is `true` (`SEC-91 review fix`, BLOCKER B1),
+///   Q-R12 is checked against the stored owner's own address rather than
+///   skipped, so a non-owner cannot redirect a hidden webhook or external email
+///   onto a restricted chart.
 /// - Sets `input.owner_id` (`BI-39` D2, `SEC-89`): the saving human caller for
 ///   every `alert` and `digest` rule that is saved, a new one or a changed one
-///   (`BI-19` C review C-R2: a rule is read as whoever ends up owning it, and
-///   its chart/board, filters and target were judged as the caller, so it is
-///   not kept as the previous owner). Service identities cannot create or
-///   update a `digest` rule (`SEC-89`: 400). Event kinds keep the stored
-///   owner; nothing for a new one.
+///   — chart or not (`BI-19` C review C-R2: a rule is read as whoever ends up
+///   owning it, and its chart/board, filters and target were judged as the
+///   caller, so it is not kept as the previous owner). Service identities
+///   cannot create or update a `digest` rule (`SEC-89`: 400).
+///   `SEC-91` / `SEC-89 Opus R1 review fix` (B1): when
+///   `preserved_hidden_target` is `true` (a non-owner `alert:write` caller
+///   submitted an edit with a blank target to preserve a hidden stored target),
+///   ownership stays with `stored.owner_id` (for both `alert` and `digest`
+///   rules) so the editor cannot take ownership and read back the previous
+///   owner's secret webhook/email URL. Event kinds keep the stored owner;
+///   nothing for a new one.
 ///
 /// # Errors
 ///
@@ -365,6 +349,7 @@ pub(crate) async fn authorise_save(
     principal: Option<&Principal>,
     id: Option<&str>,
     stored: Option<&AlertRule>,
+    preserved_hidden_target: bool,
     input: &mut AlertRuleInput,
 ) -> Result<(), ApiError> {
     let chart = input
@@ -401,7 +386,17 @@ pub(crate) async fn authorise_save(
         if !has_write {
             return Err(ApiError::PermissionDenied("alert:write".to_owned()));
         }
-        input.owner_id = Some(uid.to_string());
+        // SEC-89 Opus R1 review fix (B1: keep SEC-91 hidden-target owner
+        // preservation on digest PUT): when a non-owner preserves a hidden
+        // stored target unchanged, keep `stored.owner_id` (or `None` for legacy
+        // ownerless digests so the next run stops closed with `NO_OWNER`) so
+        // the editor cannot take ownership and read back the previous owner's
+        // secret webhook/email URL.
+        input.owner_id = if preserved_hidden_target {
+            stored.and_then(|r| r.owner_id.clone())
+        } else {
+            Some(uid.to_string())
+        };
         return Ok(());
     }
     if chart.is_none() || !kind_is_alert {
@@ -410,9 +405,11 @@ pub(crate) async fn authorise_save(
         }
         // `BI-39` D2: a saved alert rule belongs to whoever saved it last, so
         // `watches_differ` (`owner_id`) starts its state over when the owner
-        // changes — the number is read as somebody else now. Event kinds are
-        // not threshold rules and keep today's owner.
-        input.owner_id = if kind_is_alert {
+        // changes — the number is read as somebody else now.
+        // `SEC-91`: if a non-owner preserved a hidden target unchanged, keep
+        // `stored.owner_id` so the editor cannot read back the secret target.
+        // Event kinds are not threshold rules and keep today's owner.
+        input.owner_id = if kind_is_alert && !preserved_hidden_target {
             Some(me)
         } else {
             stored.and_then(|r| r.owner_id.clone())
@@ -444,21 +441,40 @@ pub(crate) async fn authorise_save(
     let restricted = board_is_restricted(state.pg.as_deref(), &state.clickhouse, &found.board)
         .await
         .unwrap_or(true);
-    if restricted && !own_target {
+    // `SEC-91 review fix` (BLOCKER B1): never skip Q-R12 when preserving a
+    // hidden target; verify the preserved target is the stored owner's own
+    // email address so a non-owner cannot redirect a hidden webhook or external
+    // email onto a restricted chart (or keep one after a board becomes
+    // restricted).
+    let target_allowed_on_restricted = if preserved_hidden_target {
+        match stored.and_then(|r| r.owner_id.as_deref().map(|owner| (owner, r))) {
+            Some((owner, rule)) => targets_only_the_owner(state, owner, rule).await,
+            None => false,
+        }
+    } else {
+        own_target
+    };
+    if restricted && !target_allowed_on_restricted {
         return Err(ApiError::BadRequest(RESTRICTED_SAVE.to_owned()));
     }
-    // BI-19 C review C-R2: the caller owns the rule from this save on.
-    input.owner_id = Some(me);
+    // BI-19 C review C-R2 / SEC-91: the caller owns the rule from this save on
+    // unless they preserved the previous owner's hidden target unchanged.
+    input.owner_id = if preserved_hidden_target {
+        stored.and_then(|r| r.owner_id.clone())
+    } else {
+        Some(me)
+    };
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::may_manage;
+    use super::{may_manage, may_see_target};
 
     /// `BI-19` C review SF-4: with no principal the guard is closed.
     #[test]
     fn a_delete_with_no_principal_is_refused() {
         assert!(!may_manage(None, None));
+        assert!(!may_see_target(None, None));
     }
 }

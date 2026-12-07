@@ -153,6 +153,28 @@ describe("clickhouseAssetService.searchAssets", () => {
   })
 })
 
+describe("clickhouseAssetService.listCatalog (DATA-67)", () => {
+  it("preserves bronzeListing and nullable rows from GET /api/catalog", async () => {
+    const calls = stubFetch(() =>
+      json({
+        assets: [
+          {
+            id: "raw-invoices",
+            tableKey: "bronze.raw_invoices",
+            rows: null,
+          },
+        ],
+        namespaces: [],
+        bronzeListing: "partial",
+      })
+    )
+    const listing = await clickhouseAssetService.listCatalog()
+    expect(calls[0]?.url).toBe("/api/catalog")
+    expect(listing.bronzeListing).toBe("partial")
+    expect(listing.assets[0]?.rows).toBeNull()
+  })
+})
+
 describe("clickhouseAssetService: dropping a table", () => {
   it("asks for the drop status without a count, and with one only when asked", async () => {
     const calls = stubFetch(() => json({ droppable: true, table: "bronze.orders", keptDays: 7 }))

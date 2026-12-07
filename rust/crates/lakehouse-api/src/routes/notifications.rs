@@ -34,6 +34,7 @@
 
 use axum::Extension;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use lakehouse_auth::Principal;
 use lakehouse_core::ApiError;
 use serde_json::{Value, json};
@@ -46,9 +47,11 @@ use crate::state::AppState;
 ///
 /// # Errors
 ///
-/// 500 on a database failure while reading either source table.
+/// 500 on a database failure while reading either source table; 503 if alert
+/// rules cannot be read while scoping open alerts.
 pub async fn list(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<ApiJson<Value>> {
     let Some(pool) = state.pg.as_deref() else {
@@ -60,11 +63,20 @@ pub async fn list(
     // ADM-13 (D10.2), ADM-13 review round 1, B3: openAlerts is empty unless the caller
     // holds alert:read or alert:write; pendingApprovals is empty unless the caller holds
     // agent:approve. Empty list, not an error.
+    // SEC-91 (LH-EXTRA-12): open alerts are filtered through the same AlertScope
+    // as `GET /api/overview/alerts` so forbidden tables/tenants never surface in
+    // the navbar bell.
     let open_alerts: Vec<Value> = if principal.has("alert:read") || principal.has("alert:write") {
-        let alerts = lakehouse_store::overview::list_alerts(pool).await?;
-        alerts
-            .iter()
+        let open: Vec<_> = lakehouse_store::overview::list_alerts(pool)
+            .await?
+            .into_iter()
             .filter(|a| a.status == "open")
+            .collect();
+        let visible =
+            crate::routes::overview::visible_incidents(&state, Some(&principal), &headers, open)
+                .await?;
+        visible
+            .iter()
             .map(|a| {
                 json!({
                     "id": a.id,
@@ -148,7 +160,9 @@ mod tests {
             must_change_password: false,
             role_names: Vec::new(),
         };
-        let ApiJson(body) = list(State(state), Extension(principal)).await.unwrap();
+        let ApiJson(body) = list(State(state), HeaderMap::new(), Extension(principal))
+            .await
+            .unwrap();
 
         assert_eq!(
             body,

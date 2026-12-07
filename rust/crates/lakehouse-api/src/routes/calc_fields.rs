@@ -443,6 +443,7 @@ async fn dependents(
 pub async fn update(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     let parsed = parse_body(&body)?;
@@ -476,56 +477,66 @@ pub async fn update(
         )
         .into());
     }
-    if let Some(group) = &parsed.group {
+    let field = if let Some(group) = &parsed.group {
         group
             .validate(&source.cols)
             .map_err(ApiError::Unprocessable)?;
-        let field = FieldDef {
+        FieldDef {
             formula: group.to_stored(),
             created_by: author_name(principal.as_ref()),
             updated_at: None,
             ..current
-        };
-        fields::save_field(ch, &field)
+        }
+    } else {
+        fields::validate_formula_size(&parsed.formula).map_err(ApiError::BadRequest)?;
+        let siblings = fields::list_fields_for(ch, source.kind, &source.id)
             .await
             .map_err(|failure| classify_ch(&failure))?;
-        return Ok(ApiJson(json!({ "ok": true, "field": field })));
-    }
-    fields::validate_formula_size(&parsed.formula).map_err(ApiError::BadRequest)?;
-    let siblings = fields::list_fields_for(ch, source.kind, &source.id)
-        .await
-        .map_err(|failure| classify_ch(&failure))?;
-    let (level, ty) = fields::check(
-        &parsed.formula,
-        &current.name,
-        &siblings,
-        &source.cols,
-        &time,
-    )
-    .map_err(|problem| unprocessable(&problem))?;
-    if level.as_str() != current.level {
-        let users = dependents(ch, &current, &source, &siblings, (&time, &viewer)).await?;
-        if !users.is_empty() {
-            let into = match level {
-                Level::Aggregate => "an aggregate",
-                Level::Table => "a table calculation",
-                Level::Row | Level::Constant => "a row-level",
-            };
-            return Err(ApiError::Conflict(format!(
-                "this change turns the field into {into} one, but it is used by {}.",
-                users.join(", ")
-            ))
-            .into());
+        let (level, ty) = fields::check(
+            &parsed.formula,
+            &current.name,
+            &siblings,
+            &source.cols,
+            &time,
+        )
+        .map_err(|problem| unprocessable(&problem))?;
+        if level.as_str() != current.level {
+            let users = dependents(ch, &current, &source, &siblings, (&time, &viewer)).await?;
+            if !users.is_empty() {
+                let into = match level {
+                    Level::Aggregate => "an aggregate",
+                    Level::Table => "a table calculation",
+                    Level::Row | Level::Constant => "a row-level",
+                };
+                return Err(ApiError::Conflict(format!(
+                    "this change turns the field into {into} one, but it is used by {}.",
+                    users.join(", ")
+                ))
+                .into());
+            }
         }
-    }
-    let field = FieldDef {
-        formula: parsed.formula,
-        level: level.as_str().to_owned(),
-        ty: ty.as_str().to_owned(),
-        created_by: author_name(principal.as_ref()),
-        updated_at: None,
-        ..current
+        FieldDef {
+            formula: parsed.formula,
+            level: level.as_str().to_owned(),
+            ty: ty.as_str().to_owned(),
+            created_by: author_name(principal.as_ref()),
+            updated_at: None,
+            ..current
+        }
     };
+    // SEC-90 Opus R1 review fix (BLOCKER 1): modifying a calculated field or
+    // value group on a source used by an embed-enabled board must pass
+    // publisher coverage.
+    if let Some(Extension(p)) = principal.as_ref() {
+        crate::dashboard_visibility::check_embed_source_object_write(
+            &state,
+            p,
+            &headers,
+            field.source_kind,
+            &field.source_id,
+        )
+        .await?;
+    }
     fields::save_field(ch, &field)
         .await
         .map_err(|failure| classify_ch(&failure))?;

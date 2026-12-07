@@ -10,6 +10,8 @@
  * inventing their own.
  */
 
+import type { BronzeListingStatus } from "./assets";
+
 /** One server-side group header, when `groupBy` is active. */
 export interface GroupSummary {
   id: string;
@@ -35,6 +37,12 @@ export interface Pagination<T> {
    */
   supported?: boolean;
   reason?: string;
+  /**
+   * `"partial"` when `Lakekeeper`'s `bronze` namespace could not be listed and
+   * the server fell back to `ClickHouse` `bronze_meta` registry rows (`DATA-67`
+   * review fix: reuses `BronzeListingStatus`).
+   */
+  bronzeListing?: BronzeListingStatus;
 }
 
 export interface PaginationQuery {

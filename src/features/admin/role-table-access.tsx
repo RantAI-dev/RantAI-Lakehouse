@@ -180,7 +180,7 @@ export function RoleTableAccessSection({
   /** Set when the role holds `*:*`: the API refuses to narrow it (D4). */
   disabledReason?: string | null
 }) {
-  const assetsState = useService((signal) => assetService.listAssets({}, signal), [])
+  const assetsState = useService((signal) => assetService.listCatalog(signal), [])
   const disabled = Boolean(disabledReason)
   const [addText, setAddText] = React.useState("")
   const [addError, setAddError] = React.useState<string | null>(null)
@@ -196,7 +196,9 @@ export function RoleTableAccessSection({
   )
   const expanded = toggled ?? defaultExpanded
   const assets: readonly CatalogAsset[] =
-    assetsState.status === "success" ? assetsState.data : EMPTY_ASSETS
+    assetsState.status === "success" ? assetsState.data.assets : EMPTY_ASSETS
+  const bronzeListingPartial =
+    assetsState.status === "success" && assetsState.data.bronzeListing === "partial"
   const choices = React.useMemo(() => schemaChoices(assets, grants), [assets, grants])
 
   // `GOV-7` S2 review 1 S1: the rule compares a table without regard to case
@@ -325,6 +327,26 @@ export function RoleTableAccessSection({
                   <p className="text-sm text-amber-700 dark:text-amber-400">
                     The catalog of tables could not be loaded, so only the tables this role already
                     has are listed here. You can still keep or remove them, and add one below.
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={assetsState.reload}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : null}
+              {bronzeListingPartial ? (
+                <div
+                  role="status"
+                  className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3"
+                >
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    Lakekeeper could not be reached, so some Bronze tables may be missing from this
+                    list. You can still grant access to one below as{" "}
+                    <span className="font-mono text-xs">bronze.&lt;table&gt;</span>.
                   </p>
                   <Button
                     type="button"

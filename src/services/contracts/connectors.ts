@@ -1058,6 +1058,7 @@ export type AttemptErrorClass =
   | "other"
   | "permission_missing"
   | "rate_limited"
+  | "not_signed_in"
   | string
 
 /** One attempt at one table of a run. */

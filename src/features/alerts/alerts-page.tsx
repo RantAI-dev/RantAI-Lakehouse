@@ -117,6 +117,9 @@ export function AlertsPage() {
   const rules = state.status === "success" ? state.data : [];
   const runResults = runAction.status === "success" ? runAction.data.results : null;
 
+  // `SEC-91 review fix` (SHOULD-FIX S4)
+  const canWrite = hasPermission("alert:write");
+
   const columns = React.useMemo(
     () =>
       getRuleColumns({
@@ -128,9 +131,10 @@ export function AlertsPage() {
         busy: toggleAction.status === "pending" || runAction.status === "pending",
         boards,
         connectors,
+        canWrite,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [toggleAction.status, runAction.status, boards, connectors]
+    [toggleAction.status, runAction.status, boards, connectors, canWrite]
   )
 
   const tableUrlState = useTableUrlState(RULE_QUERY_KEYS)

@@ -9,7 +9,7 @@
 //! imported. So the orchestrator only learns about a change when the code
 //! location reloads: every write here that changes what should exist (mark
 //! ready, edit, delete, pause, resume) ends by asking it to reload
-//! ([`reload_orchestrator`]). The code location runs `dagster code-server
+//! ([`crate::orchestrator_reloader::OrchestratorReloader`]). The code location runs `dagster code-server
 //! start`, which re-imports its module on reload; the plain `dagster api
 //! grpc` server it used before would not have.
 //!
@@ -2131,26 +2131,6 @@ pub(crate) async fn check_connector_for_definition(
     validate_connector_source(pool, &connector_id, &first.zone, &first.table).await
 }
 
-/// Ask the orchestrator to rebuild its authored jobs. Best effort: the
-/// write that called this has already succeeded, and a failed reload is
-/// reported as `false`, never as the write failing. The reason is logged,
-/// not returned.
-pub async fn reload_orchestrator(state: &AppState) -> bool {
-    match state.dagster.reload_location().await {
-        Ok(outcome) => match outcome.error {
-            None => true,
-            Some(err) => {
-                tracing::warn!(%err, "authored pipelines: orchestrator reload was refused");
-                false
-            }
-        },
-        Err(err) => {
-            tracing::warn!(%err, "authored pipelines: orchestrator unreachable for reload");
-            false
-        }
-    }
-}
-
 /// Whether the orchestrator has a job for pipeline `id` right now.
 pub async fn job_is_loaded(state: &AppState, id: &str) -> bool {
     let name = job_name(id);
@@ -2460,8 +2440,8 @@ pub async fn set_target_lag(
     in_scope(state.pg.as_deref(), &principal, &headers, &id).await?;
     let body: SetTargetLagBody = crate::routes::pipelines::parse_body(&body)?;
     let updated = apply_set_target_lag(&state, &principal, &headers, &id, body.target_lag).await?;
-    let reloaded = reload_orchestrator(&state).await;
-    Ok(ApiJson(with_orchestrator(&updated, reloaded)))
+    state.orchestrator_reloader.request_reload();
+    Ok(ApiJson(with_orchestrator(&updated, false)))
 }
 
 /// The refusal D2 fixes for every pipeline that has no usable author, in
@@ -3015,12 +2995,10 @@ pub async fn update(
     };
     record_pipeline_audit(&state, &principal, "pipeline.update", &id, audit_args).await;
     // A draft has no job; only a runnable pipeline's job has to be rebuilt.
-    let reloaded = if updated.status == "draft" {
-        false
-    } else {
-        reload_orchestrator(&state).await
-    };
-    Ok(ApiJson(with_orchestrator(&updated, reloaded)))
+    if updated.status != "draft" {
+        state.orchestrator_reloader.request_reload();
+    }
+    Ok(ApiJson(with_orchestrator(&updated, false)))
 }
 
 /// `DELETE /api/pipelines/{id}` — delete an authored pipeline. Its past
@@ -3106,10 +3084,10 @@ pub async fn delete(
             // PR #106 review R1 SHOULD-FIX DATA-13 4: forget column lineage when pipeline is deleted
             crate::routes::lineage::columns::forget_pipeline(&state, &id).await;
             record_pipeline_audit(&state, &principal, "pipeline.delete", &id, Value::Null).await;
-            let reloaded = reload_orchestrator(&state).await;
+            state.orchestrator_reloader.request_reload();
             (
                 StatusCode::OK,
-                ApiJson(json!({ "id": id, "deleted": true, "orchestratorReloaded": reloaded })),
+                ApiJson(json!({ "id": id, "deleted": true, "orchestratorReloaded": false })),
             )
                 .into_response()
         }
@@ -3359,12 +3337,10 @@ pub async fn restore_version(
     )
     .await;
     // Drafts have no job; only runnable pipelines need a reload.
-    let reloaded = if updated.status == "draft" {
-        false
-    } else {
-        reload_orchestrator(&state).await
-    };
-    Ok(ApiJson(with_orchestrator(&updated, reloaded)))
+    if updated.status != "draft" {
+        state.orchestrator_reloader.request_reload();
+    }
+    Ok(ApiJson(with_orchestrator(&updated, false)))
 }
 
 /// `GET /api/pipelines/{id}/schedule-ticks` — the schedule's recent

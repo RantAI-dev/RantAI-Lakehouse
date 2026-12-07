@@ -17,3 +17,11 @@ test("a deliberate skip still reads skipped", () => {
 test("an evaluated rule is unchanged", () => {
   assert.equal(formatRunResult({ ...base, value: 5 }), "ok (value 5, not breached)")
 })
+
+test("an omitted observed value reads Value hidden instead of 0 (SEC-91)", () => {
+  assert.equal(formatRunResult({ ...base }), "ok (Value hidden, not breached)")
+  assert.equal(
+    formatRunResult({ ...base, fired: true, delivered: { ok: true } }),
+    "fired (Value hidden) · sent"
+  )
+})

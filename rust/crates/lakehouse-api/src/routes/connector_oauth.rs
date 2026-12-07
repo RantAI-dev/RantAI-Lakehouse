@@ -233,6 +233,30 @@ async fn refresh_token_of(
         .ok()
 }
 
+/// The sentence a run request gets when the connector signs in with `OAuth2`
+/// authorization code and holds no refresh token (`SRC-50` decision 1).
+pub(crate) const NOT_SIGNED_IN: &str =
+    "This connector is not signed in. Sign in on the connector page, then run it.";
+
+/// Refuse to start a run of a signed-out connector (`SRC-50` decision 1).
+///
+/// A connector that is not an `OAuth2` authorization-code one is not asked
+/// anything. Uses the same token lookup as [`status`] (`refresh_token_of`), so
+/// the page and the run agree on what "signed in" means. Runs before any run
+/// row exists, so a refused request leaves no failed run behind.
+///
+/// # Errors
+///
+/// 404 for an unknown connector; 409 with [`NOT_SIGNED_IN`] for a signed-out
+/// one; 503/500 as the store reports.
+pub(crate) async fn require_signed_in(state: &AppState, id: &str) -> Result<(), ApiError> {
+    let info = dial_info_of(state, id).await?;
+    if app_of(&info).is_none() || refresh_token_of(state, &info).await.is_some() {
+        return Ok(());
+    }
+    Err(ApiError::Conflict(NOT_SIGNED_IN.to_owned()))
+}
+
 // ── start ──────────────────────────────────────────────────────────────────
 
 /// `POST /api/connectors/{id}/oauth/start` response.

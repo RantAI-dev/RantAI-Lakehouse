@@ -485,6 +485,11 @@ async fn as_user(
     body: Body,
 ) -> (StatusCode, Value) {
     let user = create_principal_with_permissions(&app.pool, permissions).await;
+    // SEC-90: `app()` configures `CATALOG_TENANT_ID` so signed embeds read from
+    // the catalog tenant. A manager minting a sample token for a board on
+    // shared catalog marts must belong to that tenant too (matching
+    // `ai_embed_tools.rs::manager`).
+    common::in_the_catalog_tenant(&app.pool, user).await;
     let cookie = session_cookie_for_user(&app.pool, user).await;
     send(
         &app.router,
