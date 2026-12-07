@@ -73,6 +73,10 @@ pub struct CatalogSearchSnapshot {
     /// True when a column query hit its row limit: column search covers
     /// only part of the catalog.
     pub column_search_partial: bool,
+    /// True when `Lakekeeper` was unreachable while building this snapshot, so
+    /// the Bronze inventory fell back to `ClickHouse` `bronze_meta` rows
+    /// (`DATA-67`).
+    pub bronze_listing_partial: bool,
 }
 
 impl CatalogSearchSnapshot {
@@ -294,6 +298,7 @@ mod tests {
             columns: HashMap::new(),
             usage: HashMap::new(),
             column_search_partial: false,
+            bronze_listing_partial: false,
         }
     }
 

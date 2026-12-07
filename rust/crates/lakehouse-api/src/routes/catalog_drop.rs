@@ -697,11 +697,20 @@ impl DropJob {
             .await
         {
             Ok(true) => {
+                self.invalidate_catalog_caches().await;
                 audit_after(&self.state, self.event("executed", None)).await;
                 drop_answer(&record, self.rows)
             }
             other => self.settle_not_dropped(&record, other).await,
         }
+    }
+
+    /// Drops the cached `bronze` namespace listing and catalog search copy so
+    /// the Catalog reflects the dropped table immediately without waiting for
+    /// the 30 s / 60 s cache TTLs (`DATA-67` review fix, `SHOULD-FIX S3`).
+    async fn invalidate_catalog_caches(&self) {
+        self.state.bronze_stats_cache.invalidate_table_names();
+        self.state.catalog_search_cache.invalidate().await;
     }
 
     /// The audit record of one drop, with this drop's own fields.
@@ -797,6 +806,7 @@ impl DropJob {
         }
         // The drop happened: the catalog keeps it, so the caller is told the
         // drop succeeded and the record stays.
+        self.invalidate_catalog_caches().await;
         audit_after(&self.state, self.event("executed", None)).await;
         drop_answer(record, self.rows)
     }

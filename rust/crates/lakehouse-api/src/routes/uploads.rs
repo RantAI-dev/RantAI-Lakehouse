@@ -486,7 +486,7 @@ pub struct UploadView {
 impl From<Upload> for UploadView {
     fn from(upload: Upload) -> Self {
         let asset_id = match (upload.status.as_str(), upload.bronze_table.as_deref()) {
-            ("ingested", Some(table)) => Some(table.replace('_', "-")),
+            ("ingested", Some(table)) => Some(crate::bronze_inventory::bronze_slug(table)),
             _ => None,
         };
         Self { upload, asset_id }
@@ -1646,7 +1646,7 @@ impl<'a> Settler<'a> {
                 .await
             }
         };
-        match settled {
+        let result = match settled {
             Ok(Some(updated)) => updated,
             Ok(None) => uploads::get(self.pool, &row.id)
                 .await
@@ -1657,7 +1657,14 @@ impl<'a> Settler<'a> {
                 tracing::warn!(%err, upload_id = %row.id, "a settled load could not be written");
                 row
             }
+        };
+        if matches!(outcome, Outcome::Ingested { .. }) && result.status == "ingested" {
+            // DATA-67: newly ingested Bronze tables must appear in catalog
+            // search immediately rather than waiting for the 30 s snapshot TTL.
+            self.state.bronze_stats_cache.invalidate_table_names();
+            self.state.catalog_search_cache.invalidate().await;
         }
+        result
     }
 }
 

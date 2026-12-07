@@ -565,11 +565,11 @@ async fn fetch_orchestrator_status(
 ) -> OrchestratorQueryProbe {
     match tokio::time::timeout(timeout, dagster.orchestrator_status_with_timeout(timeout)).await {
         Ok(Ok(status)) => OrchestratorQueryProbe::Ok(status),
+        Ok(Err(DgError::Timeout(_))) | Err(_) => OrchestratorQueryProbe::TimedOut,
         Ok(Err(DgError::Transport(err))) if err.is_timeout() => OrchestratorQueryProbe::TimedOut,
         Ok(Err(DgError::Transport(_))) => OrchestratorQueryProbe::Unreachable,
         Ok(Err(DgError::Status(code))) => OrchestratorQueryProbe::UnexpectedStatus(code),
         Ok(Err(DgError::Server(_))) => OrchestratorQueryProbe::QueryFailed,
-        Err(_) => OrchestratorQueryProbe::TimedOut,
     }
 }
 

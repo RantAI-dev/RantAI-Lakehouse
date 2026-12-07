@@ -1785,6 +1785,34 @@ pub async fn dropped_table(pool: &PgPool, table: &str) -> Result<Option<TableDro
     .await?)
 }
 
+/// The drop on record matching a Bronze catalog `slug` (canonical
+/// `replace(bronze_table, '_', '-') == slug` or exact `bronze_table == slug`),
+/// while its window is open (`DATA-67` review fix, `BLOCKER B1`).
+///
+/// Used as a restore fallback when an unregistered Bronze table has no
+/// `bronze_meta` row and has already been soft-deleted from `Lakekeeper`'s
+/// live `bronze` namespace.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] on a database failure.
+pub async fn dropped_table_by_slug(
+    pool: &PgPool,
+    slug: &str,
+) -> Result<Option<TableDrop>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT bronze_table, tenant_id, asset_id, dropped_by, row_count, dropped_at, expires_at \
+           FROM upload_table_drop \
+          WHERE (replace(bronze_table, '_', '-') = $1 OR bronze_table = $1) \
+            AND expires_at > now() \
+          ORDER BY dropped_at DESC, bronze_table \
+          LIMIT 1",
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// Remove the drop on record for `table` ONLY when that row is still the one
 /// the caller read — the removal a restore, a drop the catalog refused and a
 /// drop whose second load check found a load all use (`DATA-55` review U1, U2).

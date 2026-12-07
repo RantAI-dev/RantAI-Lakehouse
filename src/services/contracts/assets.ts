@@ -572,7 +572,27 @@ export type DroppedTableEntry = {
  */
 export type AssetSearchResult = { assets: Asset[]; total: number }
 
+export type BronzeListingStatus = "complete" | "partial" | string
+
+/**
+ * Full response of `GET /api/catalog`: assets, namespaces, optional search
+ * total, and `bronzeListing` (`"partial"` when `Lakekeeper` was unreachable
+ * and the server fell back to `bronze_meta` registry rows, `DATA-67`).
+ */
+export type CatalogListing = {
+  assets: Asset[]
+  namespaces: CatalogNamespace[]
+  total?: number
+  bronzeListing?: BronzeListingStatus
+}
+
 export interface AssetService {
+  /**
+   * Loads the full catalog response including `bronzeListing` so callers
+   * (such as the Roles table-access picker) can surface degraded Bronze
+   * inventory honestly (`DATA-67`).
+   */
+  listCatalog(signal?: AbortSignal): Promise<CatalogListing>
   listAssets(filter: AssetFilter, signal?: AbortSignal): Promise<Asset[]>
   /**
    * The best matches for `term` and how many matched in all (`DATA-41` D3).
