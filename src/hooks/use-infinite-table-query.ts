@@ -48,6 +48,7 @@ export function useInfiniteTableQuery<T>({
   const firstPage = query.data?.pages[0];
   const supported = firstPage?.supported !== false;
   const unsupportedReason = supported ? null : (firstPage?.reason ?? "Not available for this tenant.");
+  const bronzeListing = firstPage?.bronzeListing;
 
   return {
     ...query,
@@ -57,5 +58,6 @@ export function useInfiniteTableQuery<T>({
     loadedCount: rows.length,
     supported,
     unsupportedReason,
+    bronzeListing,
   };
 }

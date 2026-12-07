@@ -90,6 +90,7 @@ mod bi_only_assistant_and_preview;
 mod bi_only_in_place_catalog;
 mod bi_only_query_mode;
 mod breakdown_cap;
+mod bronze_inventory;
 mod catalog_grants;
 mod catalog_restore;
 mod chart_alerts;

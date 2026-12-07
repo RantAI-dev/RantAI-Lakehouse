@@ -1375,6 +1375,7 @@ mod tests {
                     record_count: Some(150),
                     total_bytes: Some(2048),
                 },
+                column_count: 2,
             },
         );
 
@@ -1410,6 +1411,7 @@ mod tests {
                 current_snapshot_id: Some(9_007_199_254_740_993_i64),
                 last_updated_ms: None,
                 stats: TableStats::default(),
+                column_count: 0,
             },
         );
 
@@ -1471,6 +1473,7 @@ mod tests {
                 record_count: Some(100),
                 total_bytes: Some(1024),
             },
+            last_updated_ms: Some(1_700_000_000_000),
             small_file_count: None,
         };
 
@@ -1519,6 +1522,7 @@ mod tests {
             snapshot_count: 0,
             metadata_log_count: 0,
             stats: TableStats::default(),
+            last_updated_ms: None,
             small_file_count: Some(0),
         };
 
