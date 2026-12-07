@@ -513,6 +513,7 @@ async fn a_board_in_the_trash_cannot_be_edited_and_nothing_is_written() {
     let outcome = boards_update(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         body.into(),
     )
     .await;
@@ -540,6 +541,7 @@ async fn another_users_private_board_cannot_be_edited_or_deleted() {
     let update = boards_update(
         State(state.clone()),
         Extension(me.clone()),
+        axum::http::HeaderMap::new(),
         json!({ "id": "b_draft", "name": "Mine now" })
             .to_string()
             .into(),
@@ -1242,6 +1244,7 @@ async fn edit_board(server: &MockServer, body: Value) -> Result<Value, axum::res
     boards_update(
         State(state_for(server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         body.to_string().into(),
     )
     .await
@@ -1714,6 +1717,7 @@ async fn embed_info_for_a_private_board_is_not_found() {
         State(state_for(&server)),
         // BI-19 B2: the Share dialog's embed state is for somebody who manages.
         Extension(person(ME, "dashboard:read, dashboard:write")),
+        axum::http::HeaderMap::new(),
         Query(serde_json::from_value(json!({ "board": "b_draft" })).unwrap()),
     )
     .await;
@@ -1918,6 +1922,7 @@ async fn the_console_save_that_reorders_tabs_stamps_untagged_tiles_with_the_stor
     boards_update(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         body.to_string().into(),
     )
     .await
@@ -1950,6 +1955,7 @@ async fn creating_the_first_tab_stamps_every_tile() {
     boards_update(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         body.to_string().into(),
     )
     .await
@@ -2304,6 +2310,7 @@ async fn a_board_write_gives_every_live_chart_a_box_on_the_first_tab() {
     boards_update(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         body.to_string().into(),
     )
     .await
@@ -2488,6 +2495,7 @@ async fn a_layout_save_by_dragging_records_a_version() {
     boards_update(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         json!({ "id": "b1", "layout": { "c1": { "x": 3, "y": 0, "w": 6, "h": 4 } } })
             .to_string()
             .into(),

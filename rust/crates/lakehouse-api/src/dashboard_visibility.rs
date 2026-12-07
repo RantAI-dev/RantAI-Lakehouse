@@ -31,8 +31,9 @@
 //! no empty-dependency shortcut and no cache that survives a grant change —
 //! grants are read from Postgres on every request.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use axum::http::HeaderMap;
 use lakehouse_auth::Principal;
 use lakehouse_bi::access::{MAX_SCOPE_IDS, TooManyIds, Viewer};
 use lakehouse_bi::sources::{self, SqlSource};
@@ -40,6 +41,8 @@ use lakehouse_bi::specs::ChartKind;
 use lakehouse_bi::store::{self, ChartInput, StoredChartSpec};
 use sqlparser::dialect::ClickHouseDialect;
 
+use crate::policy_engine::{PolicyEngineError, PolicyEngineObligations};
+use crate::sql_rewrite::{ObligationsSource, SystemTablesCatalog, TableKeys};
 use crate::state::AppState;
 use crate::table_access::{self, TableAccess};
 use crate::upstream_error;
@@ -209,6 +212,285 @@ pub(crate) fn narrow(viewer: Viewer, visibility: &TableVisibility) -> Result<Vie
         .with_hidden_sources(visibility.hidden_sources.clone()))
 }
 
+/// `SEC-90` (`LH-GOV-6-02`): fixed, non-leaking refusal reasons when a
+/// dashboard manager's live data view is narrower than what a signed embed
+/// reads as `Dashboard Viewer`. None of these messages ever carry raw upstream
+/// error text, internal policy names, table names, or column names.
+pub(crate) const EMBED_COVERAGE_TABLE_ACCESS: &str = "Signed embeds read as the Dashboard Viewer role, which may access tables on this dashboard that your account cannot.";
+/// `SEC-90` (`LH-GOV-6-02`): refusal when any of the caller's roles has a
+/// column mask or row filter on a table the dashboard reads.
+pub(crate) const EMBED_COVERAGE_OBLIGATIONS: &str = "Signed embeds read as the Dashboard Viewer role, which does not apply your account's column masks or row filters on this dashboard.";
+/// `SEC-90` (`LH-GOV-6-02`): refusal when any table the dashboard reads lies
+/// outside the caller's tenant reach.
+pub(crate) const EMBED_COVERAGE_TENANT_REACH: &str =
+    "Signed embeds read data outside your organisation's reach on this dashboard.";
+/// `SEC-90` (`LH-GOV-6-02`): fail-closed refusal when the dashboard's table
+/// dependencies (or an underlying view definition) cannot be verified.
+pub(crate) const EMBED_COVERAGE_UNVERIFIED_SOURCES: &str =
+    "This dashboard's data sources could not be verified for signed embedding.";
+
+/// Outcome of [`publisher_covers_embed_viewer`] (`SEC-90` / `LH-GOV-6-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EmbedPublisherCoverage {
+    /// Every table the dashboard depends on is readable by the caller with no
+    /// column mask, no row filter, and within the caller's tenant reach.
+    Covered,
+    /// The caller's live view is narrower than `Dashboard Viewer` (or the
+    /// dashboard's data sources could not be verified, failing closed).
+    Refused(&'static str),
+}
+
+/// `SEC-90` (`LH-GOV-6-02`): whether a dashboard manager trying to mint a
+/// `Dashboard Viewer` sample token or turn signed embedding ON covers every
+/// table and row that `Dashboard Viewer` would read on `board_id`.
+///
+/// Signed embeds read as the fixed `Dashboard Viewer` role by design (`WS7` D1,
+/// `BI-26` decision 10). Without this guard, a manager whose own roles carry
+/// "Only these" table restrictions, column masks, row filters, or narrower
+/// tenant reach could escalate their own read access by enabling embedding or
+/// minting a 1-hour sample token.
+///
+/// The check is fail-closed:
+/// 1. Every data chart on `board_id` must resolve cleanly to concrete table
+///    keys (reusing [`stored_chart_table_keys`], the same dependency extractor
+///    `GOV-17` uses). Unparseable SQL, a missing SQL source, or `dictGet`/
+///    `joinGet` refuses.
+/// 2. Every board table must be readable under the caller's current
+///    [`TableAccess`] (`table_access::for_principal`).
+/// 3. None of the caller's roles may carry any column mask or row filter on
+///    any board table (or on any underlying table of a `ClickHouse` view read
+///    by the board), checked through [`PolicyEngineObligations`].
+/// 4. Every board table (and underlying view table) must lie within the
+///    caller's tenant reach (`routes::query::resolve_reach` +
+///    `reachable_names`).
+///
+/// # Errors
+///
+/// Returns a classified [`ApiError`] if the board metadata, grants, policies,
+/// or tenant scope cannot be read, or if `X-Tenant` names a tenant the caller
+/// does not belong to. Never leaks raw upstream error text or policy names.
+pub(crate) async fn publisher_covers_embed_viewer(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    board_id: &str,
+) -> Result<EmbedPublisherCoverage, ApiError> {
+    const MAX_VIEW_DEPTH: usize = 8;
+    let Some(keys) = board_table_keys(state, board_id).await? else {
+        return Ok(EmbedPublisherCoverage::Refused(
+            EMBED_COVERAGE_UNVERIFIED_SOURCES,
+        ));
+    };
+    if keys.is_empty() {
+        return Ok(EmbedPublisherCoverage::Covered);
+    }
+
+    let short_tables = unique_short_tables(&keys);
+    let access = table_access::for_principal(state.pg.as_deref(), principal)
+        .await
+        .map_err(|err| upstream_error::internal_error(&upstream_error::STORE, &err))?;
+    if !tables_allowed(&access, &short_tables) {
+        return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_TABLE_ACCESS));
+    }
+
+    let reach = crate::routes::query::resolve_reach(state, principal, headers).await?;
+    let caller_has_narrow_reach = reach != crate::routes::query::TenantReach::All;
+    let engine = PolicyEngineObligations::from_state(state);
+    let (obligations, views) = engine
+        .prefetch_for_table_keys(&keys, &principal.role_names)
+        .await
+        .map_err(policy_engine_error_to_api)?;
+    if !obligations.applied().is_empty() {
+        return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_OBLIGATIONS));
+    }
+
+    let caller_is_restricted = !access.is_all()
+        || obligations.has_any_obligation(&principal.role_names)
+        || caller_has_narrow_reach;
+    let mut all_short = short_tables.clone();
+    let mut visited: HashSet<String> = short_tables.iter().cloned().collect();
+    let mut pending_tables = short_tables;
+    let mut current_views = views;
+
+    for depth in 0..MAX_VIEW_DEPTH {
+        let Some(view_underlying) =
+            collect_view_underlying_keys(&pending_tables, &current_views, caller_is_restricted)
+        else {
+            return Ok(EmbedPublisherCoverage::Refused(
+                EMBED_COVERAGE_UNVERIFIED_SOURCES,
+            ));
+        };
+        let next_keys: Vec<TableKeys> = view_underlying
+            .into_iter()
+            .filter(|key| visited.insert(key.short.clone()))
+            .collect();
+        if next_keys.is_empty() {
+            break;
+        }
+        let next_short = unique_short_tables(&next_keys);
+        if !tables_allowed(&access, &next_short) {
+            return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_TABLE_ACCESS));
+        }
+        let (next_obligations, next_views) = engine
+            .prefetch_for_table_keys(&next_keys, &principal.role_names)
+            .await
+            .map_err(policy_engine_error_to_api)?;
+        if !next_obligations.applied().is_empty() {
+            return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_OBLIGATIONS));
+        }
+        all_short.extend(next_short.iter().cloned());
+        pending_tables = next_short;
+        current_views = next_views;
+        if depth + 1 == MAX_VIEW_DEPTH && caller_is_restricted {
+            // Bounded expansion hit its limit for a restricted caller: fail closed
+            // if another view layer remains unexpanded.
+            let more =
+                collect_view_underlying_keys(&pending_tables, &current_views, caller_is_restricted);
+            if more.is_none_or(|keys| !keys.is_empty()) {
+                return Ok(EmbedPublisherCoverage::Refused(
+                    EMBED_COVERAGE_UNVERIFIED_SOURCES,
+                ));
+            }
+        }
+    }
+
+    let reachable = crate::routes::query::reachable_names(state, reach, &all_short).await?;
+    if !all_short.iter().all(|table| reachable.contains(table)) {
+        return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_TENANT_REACH));
+    }
+    Ok(EmbedPublisherCoverage::Covered)
+}
+
+/// Collect every deduplicated [`TableKeys`] referenced by `board_id`, from
+/// metadata only. Returns `Ok(None)` when any chart on `board_id` has an
+/// unresolvable dependency (fail closed).
+async fn board_table_keys(
+    state: &AppState,
+    board_id: &str,
+) -> Result<Option<Vec<TableKeys>>, ApiError> {
+    let system = Viewer::system();
+    let (stored, sources) = tokio::try_join!(
+        store::list_stored_charts(&state.clickhouse, &system),
+        sources::list_sources(&state.clickhouse),
+    )
+    .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+    let sources: HashMap<String, SqlSource> = sources
+        .into_iter()
+        .map(|source| (source.id.clone(), source))
+        .collect();
+
+    let is_default = board_id.trim().is_empty() || board_id == store::DEFAULT_BOARD_ID;
+    let mut seen: HashSet<TableKeys> = HashSet::new();
+    let mut out: Vec<TableKeys> = Vec::new();
+    let mut push_keys = |keys: Vec<TableKeys>| {
+        for key in keys {
+            if seen.insert(key.clone()) {
+                out.push(key);
+            }
+        }
+    };
+
+    for chart in &stored {
+        if !chart_on_board(chart, board_id, is_default) {
+            continue;
+        }
+        let Ok(keys) = stored_chart_table_keys(chart, &sources) else {
+            return Ok(None);
+        };
+        push_keys(keys);
+    }
+
+    if is_default {
+        for kpi in lakehouse_bi::specs::kpis() {
+            let Ok(keys) = builtin_table_keys(&kpi.sql, &kpi.mart) else {
+                return Ok(None);
+            };
+            push_keys(keys);
+        }
+        for chart in lakehouse_bi::specs::charts() {
+            let Ok(keys) = builtin_table_keys(&chart.sql, &chart.mart) else {
+                return Ok(None);
+            };
+            push_keys(keys);
+        }
+    }
+
+    Ok(Some(out))
+}
+
+fn chart_on_board(chart: &StoredChartSpec, board_id: &str, is_default: bool) -> bool {
+    if is_default {
+        chart.board.trim().is_empty() || chart.board == store::DEFAULT_BOARD_ID
+    } else {
+        chart.board == board_id
+    }
+}
+
+fn unique_short_tables(keys: &[TableKeys]) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for key in keys {
+        if seen.insert(key.short.as_str()) {
+            out.push(key.short.clone());
+        }
+    }
+    out
+}
+
+/// Resolve any `ClickHouse` `View` / `MaterializedView` in `tables` to the
+/// underlying tables its defining query reads. Returns `None` (fail closed)
+/// when a view's definition is missing or unparseable while the caller has
+/// narrowed table access, any authored obligation, or narrowed tenant reach.
+fn collect_view_underlying_keys(
+    tables: &[String],
+    views: &dyn SystemTablesCatalog,
+    caller_is_restricted: bool,
+) -> Option<Vec<TableKeys>> {
+    let mut seen: HashSet<TableKeys> = HashSet::new();
+    let mut out: Vec<TableKeys> = Vec::new();
+    for table in tables {
+        let Some((engine, definition)) = views.engine_and_definition(table) else {
+            continue;
+        };
+        if engine != "View" && engine != "MaterializedView" {
+            continue;
+        }
+        let Some(def_sql) = definition else {
+            if caller_is_restricted {
+                return None;
+            }
+            continue;
+        };
+        let Ok(underlying) = sql_table_keys(&def_sql) else {
+            if caller_is_restricted {
+                return None;
+            }
+            continue;
+        };
+        for key in underlying {
+            if seen.insert(key.clone()) {
+                out.push(key);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn policy_engine_error_to_api(err: PolicyEngineError) -> ApiError {
+    match err {
+        PolicyEngineError::Store(store_err) => {
+            upstream_error::store(&upstream_error::STORE, &store_err)
+                .into_api_error(upstream_error::FailedAs::ServiceUnavailable)
+        }
+        PolicyEngineError::UnenforceableAuthoredCondition { .. } => {
+            ApiError::Unavailable(crate::policy_engine::engine_error_message(&err).to_owned())
+        }
+        PolicyEngineError::Unparseable => {
+            ApiError::Unprocessable(crate::policy_engine::engine_error_message(&err).to_owned())
+        }
+    }
+}
+
 /// A chart filed with an empty board id belongs to the built-in "Main" board.
 /// `list_stored_charts` normalizes that empty id to `DEFAULT_BOARD_ID`, so both
 /// spellings mean Main here.
@@ -229,6 +511,13 @@ fn mart_key(mart: &str) -> Option<String> {
     (!name.is_empty()).then(|| format!("serving.{name}"))
 }
 
+fn mart_table_keys(mart: &str) -> Option<TableKeys> {
+    mart_key(mart).map(|key| TableKeys {
+        short: key.clone(),
+        full: key,
+    })
+}
+
 /// Every canonical table key a saved chart needs, from its final SQL AND its
 /// structured definition. `Err(())` means a required dependency could not be
 /// resolved (unparseable SQL, missing SQL source, or a data chart with no SQL)
@@ -237,6 +526,16 @@ fn stored_chart_tables(
     chart: &StoredChartSpec,
     sources: &HashMap<String, SqlSource>,
 ) -> Result<Vec<String>, ()> {
+    stored_chart_table_keys(chart, sources)
+        .map(|keys| keys.into_iter().map(|key| key.short).collect())
+}
+
+/// Both short and full [`TableKeys`] a saved chart needs, so three-part
+/// catalog-scoped policies (`BI-44`) are checked alongside two-part grants.
+fn stored_chart_table_keys(
+    chart: &StoredChartSpec,
+    sources: &HashMap<String, SqlSource>,
+) -> Result<Vec<TableKeys>, ()> {
     let mut keys = Vec::new();
     if is_static(chart.spec.kind) {
         // A text/heading/image/web tile genuinely reads no data. There is no
@@ -247,12 +546,12 @@ fn stored_chart_tables(
     // statement is assembled at read time from the source. Follow the source
     // instead of mistaking that for "no dependency" and hiding the board.
     if !chart.spec.sql.trim().is_empty() {
-        keys.extend(sql_tables(&chart.spec.sql)?);
+        keys.extend(sql_table_keys(&chart.spec.sql)?);
     }
-    if let Some(key) = mart_key(&chart.spec.mart) {
+    if let Some(key) = mart_table_keys(&chart.spec.mart) {
         keys.push(key);
     }
-    definition_tables(&chart.def, sources, &mut keys)?;
+    definition_table_keys(&chart.def, sources, &mut keys)?;
     if keys.is_empty() {
         // Neither final SQL, mart nor a source proved a table: cannot show
         // that this data chart reads no governed table (fail closed).
@@ -263,31 +562,31 @@ fn stored_chart_tables(
 
 /// The dependencies a `ChartInput` adds beyond the final SQL: its own source
 /// and joins, and every secondary/combined layer's source and joins.
-fn definition_tables(
+fn definition_table_keys(
     def: &ChartInput,
     sources: &HashMap<String, SqlSource>,
-    keys: &mut Vec<String>,
+    keys: &mut Vec<TableKeys>,
 ) -> Result<(), ()> {
     if let Some(id) = def.sql_source.as_deref() {
-        source_tables(id, sources, keys)?;
+        source_table_keys(id, sources, keys)?;
     }
-    if let Some(key) = mart_key(&def.mart) {
+    if let Some(key) = mart_table_keys(&def.mart) {
         keys.push(key);
     }
     for join in def.shape.joins_list() {
-        if let Some(key) = mart_key(&join.mart) {
+        if let Some(key) = mart_table_keys(&join.mart) {
             keys.push(key);
         }
     }
     for layer in def.shape.layers_list() {
-        if let Some(key) = mart_key(&layer.mart) {
+        if let Some(key) = mart_table_keys(&layer.mart) {
             keys.push(key);
         }
         if let Some(id) = layer.sql_source.as_deref() {
-            source_tables(id, sources, keys)?;
+            source_table_keys(id, sources, keys)?;
         }
         for join in layer.joins.iter().flatten() {
-            if let Some(key) = mart_key(&join.mart) {
+            if let Some(key) = mart_table_keys(&join.mart) {
                 keys.push(key);
             }
         }
@@ -297,23 +596,23 @@ fn definition_tables(
 
 /// Follow one saved SQL source id to the tables its statement reads. A source
 /// that is missing or whose SQL no longer parses is unresolvable (fail closed).
-fn source_tables(
+fn source_table_keys(
     id: &str,
     sources: &HashMap<String, SqlSource>,
-    keys: &mut Vec<String>,
+    keys: &mut Vec<TableKeys>,
 ) -> Result<(), ()> {
     let id = id.trim();
     if id.is_empty() {
         return Ok(());
     }
     let source = sources.get(id).ok_or(())?;
-    keys.extend(sql_tables(&source.sql)?);
+    keys.extend(sql_table_keys(&source.sql)?);
     Ok(())
 }
 
 /// Parse a statement with the ONE parser the policy engine uses; `None` is
 /// "cannot prove this reads no governed table", i.e. fail closed.
-fn sql_tables(sql: &str) -> Result<Vec<String>, ()> {
+fn sql_table_keys(sql: &str) -> Result<Vec<TableKeys>, ()> {
     let dialect = ClickHouseDialect {};
     // GOV-17 review R6: FROM/JOIN tables cannot prove the dependencies of
     // dictionary/join lookups or IN <table>. Reuse the policy engine's
@@ -322,7 +621,11 @@ fn sql_tables(sql: &str) -> Result<Vec<String>, ()> {
     if crate::sql_rewrite::reads_beyond_tables(sql, &dialect).outside_from {
         return Err(());
     }
-    crate::sql_rewrite::referenced_tables(sql, &dialect).ok_or(())
+    crate::sql_rewrite::referenced_table_keys(sql, &dialect).ok_or(())
+}
+
+fn sql_tables(sql: &str) -> Result<Vec<String>, ()> {
+    sql_table_keys(sql).map(|keys| keys.into_iter().map(|key| key.short).collect())
 }
 
 /// Whether every required table key is readable. A key that does not
@@ -340,14 +643,20 @@ fn source_readable(access: &TableAccess, sql: &str) -> bool {
     sql_tables(sql).is_ok_and(|keys| tables_allowed(access, &keys))
 }
 
-fn builtin_tables_allowed(access: &TableAccess, sql: &str, mart: &str) -> bool {
-    let Ok(mut keys) = sql_tables(sql) else {
-        return false;
-    };
-    if let Some(key) = mart_key(mart) {
+fn builtin_table_keys(sql: &str, mart: &str) -> Result<Vec<TableKeys>, ()> {
+    let mut keys = sql_table_keys(sql)?;
+    if let Some(key) = mart_table_keys(mart) {
         keys.push(key);
     }
-    tables_allowed(access, &keys)
+    Ok(keys)
+}
+
+fn builtin_tables_allowed(access: &TableAccess, sql: &str, mart: &str) -> bool {
+    let Ok(keys) = builtin_table_keys(sql, mart) else {
+        return false;
+    };
+    let short: Vec<String> = keys.into_iter().map(|key| key.short).collect();
+    tables_allowed(access, &short)
 }
 
 /// Kinds that render without reading any table (GOV-17's "genuinely static"
@@ -594,5 +903,79 @@ mod tests {
         let viewer = narrow(Viewer::user("u", true), &visibility).unwrap();
         assert!(!viewer.sees_board("b", ""));
         assert!(!viewer.builtin_visible());
+    }
+
+    struct MapViews(HashMap<String, (String, Option<String>)>);
+
+    impl SystemTablesCatalog for MapViews {
+        fn engine_and_definition(&self, table: &str) -> Option<(String, Option<String>)> {
+            self.0.get(table).cloned()
+        }
+    }
+
+    /// `SEC-90`: `ClickHouse` view definitions (`CREATE VIEW ... AS SELECT ...`)
+    /// resolve to their underlying tables, and unreadable definitions fail
+    /// closed whenever the caller has narrowed table access or any obligation.
+    #[test]
+    fn view_underlying_tables_resolve_from_create_view_and_fail_closed_when_unreadable() {
+        let views = MapViews(HashMap::from([
+            (
+                "serving.v_sales".to_owned(),
+                (
+                    "View".to_owned(),
+                    Some(
+                        "CREATE VIEW serving.v_sales (`id` UInt64) AS SELECT id FROM silver.customers"
+                            .to_owned(),
+                    ),
+                ),
+            ),
+            ("serving.v_missing".to_owned(), ("View".to_owned(), None)),
+            (
+                "serving.v_broken".to_owned(),
+                ("MaterializedView".to_owned(), Some("]] not sql".to_owned())),
+            ),
+            (
+                "serving.plain".to_owned(),
+                ("MergeTree".to_owned(), None),
+            ),
+        ]));
+
+        let underlying = collect_view_underlying_keys(
+            &["serving.v_sales".to_owned(), "serving.plain".to_owned()],
+            &views,
+            true,
+        )
+        .unwrap();
+        assert_eq!(unique_short_tables(&underlying), vec!["silver.customers"]);
+
+        // Missing or unparseable view definitions fail closed for any restricted
+        // caller (narrowed table access, any obligation, or narrowed tenant reach).
+        for view in ["serving.v_missing", "serving.v_broken"] {
+            assert!(
+                collect_view_underlying_keys(&[view.to_owned()], &views, true).is_none(),
+                "{view} must fail closed for a restricted caller"
+            );
+            // An unrestricted caller (all tables, no obligations, full reach) is unaffected.
+            assert_eq!(
+                collect_view_underlying_keys(&[view.to_owned()], &views, false),
+                Some(Vec::new())
+            );
+        }
+    }
+
+    /// `SEC-90` / `BI-44`: three-part catalog-scoped table references retain
+    /// both `full` and `short` keys so catalog-scoped policies match.
+    #[test]
+    fn stored_chart_table_keys_preserves_three_part_catalog_names() {
+        let c = chart(
+            "SELECT * FROM erp_pg.public.customers",
+            "",
+            ChartKind::Table,
+        );
+        let keys = stored_chart_table_keys(&c, &HashMap::new()).unwrap();
+        assert!(
+            keys.iter()
+                .any(|k| { k.short == "public.customers" && k.full == "erp_pg.public.customers" })
+        );
     }
 }

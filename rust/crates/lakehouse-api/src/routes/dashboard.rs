@@ -2099,9 +2099,10 @@ async fn file_in_folder(
 pub async fn boards_update(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
-    boards_update_saved_by(state, principal, body, SavedBy::Person).await
+    boards_update_with_headers(state, principal, &headers, body, SavedBy::Person).await
 }
 
 /// Who a board save is for (`PR #748 review BLOCKER 1`). A person's save is
@@ -2120,15 +2121,25 @@ pub(crate) enum SavedBy {
 /// # Errors
 ///
 /// As [`boards_update`].
-#[allow(
-    clippy::too_many_lines,
-    reason = "one ordered pipeline (check everything, then write, then snapshot); the \
-              BI-17 theme check pushed it one line over and splitting it would scatter \
-              the order that keeps a bad save from leaving a board half-edited"
-)]
 pub(crate) async fn boards_update_saved_by(
     state: AppState,
     principal: Principal,
+    body: Bytes,
+    saved_by: SavedBy,
+) -> ApiResult<ApiJson<Value>> {
+    boards_update_with_headers(state, principal, &HeaderMap::new(), body, saved_by).await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered pipeline (check everything, then write, then snapshot); the \
+              BI-17 theme check and SEC-90 embed coverage guard stay inline so a refused \
+              save never leaves a board half-edited"
+)]
+async fn boards_update_with_headers(
+    state: AppState,
+    principal: Principal,
+    headers: &HeaderMap,
     body: Bytes,
     saved_by: SavedBy,
 ) -> ApiResult<ApiJson<Value>> {
@@ -2175,6 +2186,20 @@ pub(crate) async fn boards_update_saved_by(
         parsed.level_needed(),
     )
     .await?;
+    // SEC-90 (LH-GOV-6-02): signed embeds read as `Dashboard Viewer`. Turning
+    // embedding ON (`embed: true`) is refused BEFORE any write when the
+    // caller's own live view is narrower (table restrictions, column masks,
+    // row filters, or tenant reach). Turning embedding OFF (`embed: false`)
+    // narrows access and stays permitted for any `manage` holder.
+    if parsed.embed == Some(true)
+        && let crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) =
+            crate::dashboard_visibility::publisher_covers_embed_viewer(
+                &state, &principal, headers, &id,
+            )
+            .await?
+    {
+        return Err(ApiError::PermissionDenied(reason.to_owned()).into());
+    }
     if let Some(folder_id) = &parsed.folder_id {
         scope.require_on_folder(folder_id.trim(), Level::Edit)?;
     }
@@ -5607,6 +5632,7 @@ pub struct EmbedInfoQuery {
 pub async fn embed_info(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     Query(q): Query<EmbedInfoQuery>,
 ) -> Response {
     if let Err(err) =
@@ -5641,36 +5667,27 @@ pub async fn embed_info(
         }
         Err(err) => return crate::error::ApiRejection(err).into_response(),
     };
-    match embed_info_body(&state, &id, q.chart.as_deref(), &viewer).await {
+    match embed_info_body(
+        &state,
+        &id,
+        q.chart.as_deref(),
+        &viewer,
+        &principal,
+        &headers,
+    )
+    .await
+    {
         Ok(Some(body)) => (StatusCode::OK, ApiJson(body)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             ApiJson(json!({ "error": "not_found" })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ApiJson(upstream_error::report_ch(&upstream_error::DATABASE, &err).to_json()),
-        )
-            .into_response(),
+        Err(err) => crate::error::ApiRejection(err).into_response(),
     }
 }
 
-async fn embed_info_body(
-    state: &AppState,
-    id: &str,
-    chart: Option<&str>,
-    viewer: &Viewer,
-) -> Result<Option<Value>, lakehouse_clickhouse::ChError> {
-    let Some(board) = store::get_board(&state.clickhouse, id, viewer).await? else {
-        return Ok(None);
-    };
-    let enabled = board.embed_enabled.unwrap_or(false);
-    // `ADM-8`: the longest life a token may have comes from the resolver,
-    // so a console's saved limit is what the Share dialog shows.
-    let max_lifetime = crate::runtime_settings::sign_in(state)
-        .await
-        .embed_max_lifetime_secs;
+fn embed_info_access(board: &store::Board, max_lifetime: u64) -> Value {
     // SEC-12: what the Share dialog shows beside the sample token. `null`
     // when nothing has been withdrawn, so the dialog does not print "1970".
     let revoked_before = if board.embed_access.revoked_before == 0 {
@@ -5678,7 +5695,7 @@ async fn embed_info_body(
     } else {
         json!(board.embed_access.revoked_before)
     };
-    let access = json!({
+    json!({
         "maxLifetimeSeconds": max_lifetime,
         "revokedBefore": revoked_before,
         "allowedOrigins": board.embed_access.origins,
@@ -5701,7 +5718,36 @@ async fn embed_info_body(
             .filter(|f| !f.column.is_empty())
             .map(|f| f.column.clone())
             .collect::<std::collections::BTreeSet<_>>(),
-    });
+    })
+}
+
+async fn embed_info_body(
+    state: &AppState,
+    id: &str,
+    chart: Option<&str>,
+    viewer: &Viewer,
+    principal: &Principal,
+    headers: &HeaderMap,
+) -> Result<Option<Value>, ApiError> {
+    let Some(board) = store::get_board(&state.clickhouse, id, viewer)
+        .await
+        .map_err(|err| {
+            upstream_error::ch_error_as(
+                &upstream_error::DATABASE,
+                &err,
+                upstream_error::FailedAs::Internal,
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+    let enabled = board.embed_enabled.unwrap_or(false);
+    // `ADM-8`: the longest life a token may have comes from the resolver,
+    // so a console's saved limit is what the Share dialog shows.
+    let max_lifetime = crate::runtime_settings::sign_in(state)
+        .await
+        .embed_max_lifetime_secs;
+    let access = embed_info_access(&board, max_lifetime);
     let with_access = |mut body: Value| {
         if let (Some(map), Some(extra)) = (body.as_object_mut(), access.as_object()) {
             map.extend(extra.clone());
@@ -5717,6 +5763,20 @@ async fn embed_info_body(
             "reason": crate::routes::embed::EMBEDDING_NOT_CONFIGURED,
         }))));
     };
+    // SEC-90 (LH-GOV-6-02): a sample token executes as `Dashboard Viewer`.
+    // Never mint one for a manager whose own live view is narrower (table
+    // restrictions, column masks, row filters, or tenant reach); report
+    // `supported: false` with an honest reason and omit `sampleToken`.
+    if let crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) =
+        crate::dashboard_visibility::publisher_covers_embed_viewer(state, principal, headers, id)
+            .await?
+    {
+        return Ok(Some(with_access(json!({
+            "enabled": enabled,
+            "supported": false,
+            "reason": reason,
+        }))));
+    }
     let iat = now_unix_seconds();
     // The sample lives an hour, or the configured maximum when that is lower:
     // a sample the API would refuse is no sample.
@@ -5731,7 +5791,14 @@ async fn embed_info_body(
     let named_chart = match chart {
         Some(c)
             if store::list_stored_charts(&state.clickhouse, viewer)
-                .await?
+                .await
+                .map_err(|err| {
+                    upstream_error::ch_error_as(
+                        &upstream_error::DATABASE,
+                        &err,
+                        upstream_error::FailedAs::Internal,
+                    )
+                })?
                 .iter()
                 .any(|s| s.spec.id == c && s.board == id) =>
         {

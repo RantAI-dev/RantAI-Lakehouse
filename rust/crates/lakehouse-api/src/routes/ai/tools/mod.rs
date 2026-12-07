@@ -614,6 +614,9 @@ pub(crate) async fn check_before_approval(
         "enable_embed" => {
             let board = managed_embed_board(state, principal, args, false).await?;
             embed_configured(state)?;
+            // SEC-90 (LH-GOV-6-02): refuse before any approval row is written
+            // when the requester's own live view is narrower than `Dashboard Viewer`.
+            require_embed_publisher_coverage(state, principal, &board.id).await?;
             let sites = arg_string_list(args, "sites")?;
             let sites = lakehouse_bi::embed_access::validate_origins(&sites)
                 .map_err(|err| json!({ "error": err }))?;
@@ -734,6 +737,22 @@ async fn another_approver_exists(
         {
             continue;
         }
+        // SEC-90 (LH-GOV-6-02): an approver whose own view is narrower than
+        // `Dashboard Viewer` cannot replay `enable_embed`, so they do not count.
+        if name == "enable_embed"
+            && !matches!(
+                crate::dashboard_visibility::publisher_covers_embed_viewer(
+                    state,
+                    &candidate,
+                    &axum::http::HeaderMap::new(),
+                    &board,
+                )
+                .await,
+                Ok(crate::dashboard_visibility::EmbedPublisherCoverage::Covered)
+            )
+        {
+            continue;
+        }
         let reach = dashboard_reach(state, Some(&candidate), name, args).await;
         if gate::permission_granted(spec, Some(&candidate.permissions), reach) {
             return true;
@@ -768,6 +787,38 @@ async fn managed_embed_board(
         api_error_reply_on_replay(result)
     } else {
         api_error_reply(result)
+    }
+}
+
+/// `SEC-90` (`LH-GOV-6-02`): refuse `enable_embed` when the caller's live data
+/// view on `board_id` is narrower than `Dashboard Viewer`. Shared by
+/// [`check_before_approval`] (before an approval row is written) and
+/// [`embed::enable_embed`] (on approval replay).
+pub(super) async fn require_embed_publisher_coverage(
+    state: &AppState,
+    principal: Option<&Principal>,
+    board_id: &str,
+) -> Result<(), Value> {
+    let Some(principal) = principal else {
+        return Err(json!({
+            "supported": false,
+            "error": "enable_embed changes a dashboard as the signed-in person, and there is none."
+        }));
+    };
+    let coverage = api_error_reply(
+        crate::dashboard_visibility::publisher_covers_embed_viewer(
+            state,
+            principal,
+            &axum::http::HeaderMap::new(),
+            board_id,
+        )
+        .await,
+    )?;
+    match coverage {
+        crate::dashboard_visibility::EmbedPublisherCoverage::Covered => Ok(()),
+        crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) => {
+            Err(json!({ "supported": false, "error": reason }))
+        }
     }
 }
 

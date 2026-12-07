@@ -268,3 +268,67 @@ describe("ShareDialog: layout and copying", () => {
     expect(screen.queryByText("Copied")).toBeNull()
   })
 })
+
+describe("ShareDialog: embed publisher coverage guard (SEC-90)", () => {
+  const COVERAGE_REASON =
+    "Your role has column masks or row filters on data used by this dashboard, so you cannot enable signed embedding or mint a sample token."
+
+  it("shows the coverage refusal reason instead of 'not configured', omits the sample token, and disables turning embedding on", async () => {
+    stub({
+      enabled: false,
+      supported: false,
+      reason: COVERAGE_REASON,
+      maxLifetimeSeconds: 86400,
+      revokedBefore: null,
+      allowedOrigins: [],
+    })
+    open()
+    await screen.findByText(COVERAGE_REASON)
+    expect(screen.queryByText(/EMBED_SECRET/)).toBeNull()
+    expect(screen.queryByLabelText("Sample token")).toBeNull()
+    const toggle = screen.getByLabelText("Signed embedding") as HTMLButtonElement
+    expect(toggle.getAttribute("aria-disabled") === "true" || toggle.disabled).toBe(true)
+  })
+
+  it("still allows turning embedding off when it is already enabled and the caller is narrower", async () => {
+    const calls = stub(
+      {
+        enabled: true,
+        supported: false,
+        reason: COVERAGE_REASON,
+        maxLifetimeSeconds: 86400,
+        revokedBefore: null,
+        allowedOrigins: [],
+      },
+      () => json({ ok: true }),
+    )
+    open()
+    await screen.findByText(COVERAGE_REASON)
+    expect(screen.queryByLabelText("Sample token")).toBeNull()
+    const toggle = screen.getByLabelText("Signed embedding") as HTMLButtonElement
+    expect(Boolean(toggle.getAttribute("aria-disabled") === "true" || toggle.disabled)).toBe(false)
+    fireEvent.click(toggle)
+    await waitFor(() => expect(writes(calls)).toHaveLength(1))
+    expect(writes(calls)[0]).toEqual({
+      url: "/api/dashboard/boards",
+      method: "PUT",
+      body: { id: "b_1", embed: false },
+    })
+  })
+
+  it("renders a 403 refusal from enabling embedding without the permission_denied prefix", async () => {
+    stub(
+      { ...INFO, enabled: false, sampleToken: undefined },
+      () => json({ error: `permission_denied: ${COVERAGE_REASON}` }, 403),
+    )
+    open()
+    const toggle = await screen.findByLabelText("Signed embedding")
+    await waitFor(() => {
+      expect(Boolean(toggle.getAttribute("aria-disabled") === "true" || (toggle as HTMLButtonElement).disabled)).toBe(false)
+    })
+    fireEvent.click(toggle)
+    await screen.findByText(COVERAGE_REASON)
+    expect(document.body.textContent).not.toMatch(/permission_denied/)
+  })
+})
+

@@ -534,7 +534,13 @@ async fn set_cache_rule(
     let body = json!({ "id": board, "cache": rule.to_json() });
     let bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
     let result = api_result_to_value(
-        dashboard::boards_update(State(state.clone()), Extension(principal.clone()), bytes).await,
+        dashboard::boards_update(
+            State(state.clone()),
+            Extension(principal.clone()),
+            axum::http::HeaderMap::new(),
+            bytes,
+        )
+        .await,
     )
     .await;
     if result.get("error").is_some() {

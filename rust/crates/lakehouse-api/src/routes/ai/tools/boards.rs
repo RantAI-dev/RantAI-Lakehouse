@@ -1542,6 +1542,7 @@ mod tests {
         let result = dashboard::boards_update(
             State(state.clone()),
             Extension(person()),
+            axum::http::HeaderMap::new(),
             encode_body(&json!({ "id": "b1", "name": "By hand" })),
         )
         .await;
