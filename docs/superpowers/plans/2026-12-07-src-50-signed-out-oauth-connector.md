@@ -141,7 +141,36 @@ commit, in the foreground, quoting the commands and counts. Use the shared
 
 ## Handoff
 
-(developer appends here)
+### Handoff (developer, 2026-12-07)
+
+Commits (on `fix/src-50-signed-out-oauth-connector`, base `4e80aee79`):
+- `15e87e9f9` SRC-50 fix(api): a signed-out OAuth connector's run request is refused with 409
+- `317660223` SRC-50 fix(dagster): a run that finds no refresh token is not_signed_in
+- `5d67eb394` SRC-50 fix(console): a signed-out OAuth connector says so and cannot be run
+- `2f29a4691` SRC-50 docs: a signed-out connector cannot be run
+
+Migration: YES, `0165_connector_run_attempt_not_signed_in_class.sql`. `0072`
+constrains `connector_run_attempt.error_class` with `connector_run_attempt_class_check`
+(widened once by `0097`); the new word would be rejected without DROP+ADD.
+
+Commands run (scoped; `CARGO_TARGET_DIR=/home/hv/.cache/lakehouse-qa-target`, `-j1`):
+- `cargo fmt --check`: clean.
+- `cargo clippy -j1 -p lakehouse-store -p lakehouse-api --all-targets -- -D warnings`: finished, no warnings.
+- `cargo test -j1 -p lakehouse-api --test it connector_oauth_flow::`: 22 passed, 0 failed (includes the new `a_signed_out_connector_cannot_be_run_and_leaves_no_run_behind`: 409 with the exact sentence, no `connector_run` row, signed-in and bearer connectors pass the check).
+- `cargo test -j1 -p lakehouse-store --test it connector_run::`: 13 passed, 0 failed (includes the new `NotSignedIn` store/word/sentence test).
+- `bun test` per file: connector-detail-page 45 pass, connector-ingest-panel 100 pass, connector-oauth-panel 11 pass, ga4-ingest-panel 3 pass; 0 fail.
+- `bun run typecheck`: 60 errors, none in `src/features/connectors` or `src/services`; all in files needing packages missing from the shared `node_modules` (e.g. `@tiptap/core`), not from this change. `bun run lint`: 0 errors, 13 warnings (none in touched files).
+- Python venv `/home/hv/.cache/rantai-dagster-venv`, `pytest dispar_orchestrate -q`: first full run 2909 passed, 2 failed, 1 skipped (two tests that pinned the old class list and old exception; updated); the three affected files then re-run: 192 passed. The full suite was not re-run after that fix.
+
+Not verified locally: the workspace-wide Rust run (`cargo clippy --workspace`, `cargo test --workspace`) and the full `bun run test` were not run locally; left to CI by owner decision 2026-12-07.
+
+Deviations from the plan (for the reviewer):
+1. `DiscoveryErrorClass` (`contracts/connectors.ts:871`) was NOT given `not_signed_in`: discovery never raised `OAuthSignInRefused` for a missing token (it resolves secrets through `secret_resolver.resolve_secrets`), its class list is closed on the API side (`0075` CHECK), and the union would claim a word the API cannot send. Only `AttemptErrorClass` has it.
+2. `adapters/rest.py` `AuthSession` also raised `OAuthSignInRefused` for an empty refresh token; it now raises `OAuthNotSignedIn` too (same "no token sent" case); its test was renamed.
+3. The 409 check sits in `launch_ingest` (after the `cdc` return, before the run-lock check), so the assistant's `run_ingest` is covered too.
+4. Per-table refresh/clear in the console are also held back while signed out (they start a run the API now refuses).
+5. The sign-in status reaches the page through a new `onSignedIn` callback on `ConnectorOAuthPanel`, not a second request.
+
 
 ## Review
 
