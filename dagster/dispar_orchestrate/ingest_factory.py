@@ -491,7 +491,9 @@ def _resolve_object_secrets(connector: dict, adapter_name: str, dial: dict) -> d
             # One that is missing or cannot be opened is a connector nobody has
             # signed in to (or whose token was removed): "sign in again", not a
             # rejected setting. The reason is not carried (decision 12).
-            raise rest_adapter.OAuthSignInRefused() from None
+            # SRC-50: said as `OAuthNotSignedIn`, not `OAuthSignInRefused`: no
+            # token was sent, so the provider refused nothing.
+            raise rest_adapter.OAuthNotSignedIn() from None
     return dict(zip(fields, values))
 
 
@@ -879,8 +881,8 @@ def _run_one_object(
     except SecretRefRejected as exc:
         _record(rows=None, status="rejected", error=str(exc))
         raise
-    except rest_adapter.OAuthSignInRefused as exc:
-        # SRC-12 part C: nobody has signed in (no refresh token to read). A failure,
+    except rest_adapter.OAuthNotSignedIn as exc:
+        # SRC-12 part C / SRC-50: nobody has signed in (no refresh token to read). A failure,
         # not a rejected setting; the row names the type only, like every other.
         _record(rows=None, status="failed", error=_classify_exception(exc))
         raise

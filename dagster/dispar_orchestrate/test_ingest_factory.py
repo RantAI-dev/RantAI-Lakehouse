@@ -285,7 +285,7 @@ def test_run_one_object_records_failed_for_a_connector_nobody_signed_in_to(monke
     # SRC-12 part C: an authorization-code connector whose refresh token cannot be
     # read is "sign in again": a failed row naming the type only, then the op fails.
     import dispar_orchestrate.ingest_factory as f
-    from dispar_orchestrate.adapters.rest import OAuthSignInRefused
+    from dispar_orchestrate.adapters.rest import OAuthNotSignedIn
     from dispar_orchestrate.secret_resolver import SecretRefRejected
 
     recorded = []
@@ -304,12 +304,13 @@ def test_run_one_object_records_failed_for_a_connector_nobody_signed_in_to(monke
         "secretRef": "file:/run/secrets/client",
         "secretRefSecondary": "file:/run/secrets/token",
     }
-    with pytest.raises(OAuthSignInRefused):
+    # SRC-50: said as "not signed in", not as the provider's refusal.
+    with pytest.raises(OAuthNotSignedIn):
         f._run_one_object(connector, {"name": "/items", "target": "items"})
     assert recorded[0]["status"] == "failed"
     assert recorded[0]["rows"] is None
     assert "sign in" not in recorded[0]["error"] and "client-secret" not in recorded[0]["error"]
-    assert recorded[0]["error"].endswith("OAuthSignInRefused")
+    assert recorded[0]["error"].endswith("OAuthNotSignedIn")
 
 
 def test_run_one_object_records_failed_and_reraises_on_any_other_exception(monkeypatch) -> None:
