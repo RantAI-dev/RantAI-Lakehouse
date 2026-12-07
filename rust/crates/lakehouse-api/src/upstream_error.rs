@@ -215,7 +215,7 @@ pub fn orchestrator_unreachable(err: &lakehouse_dagster::DgError) -> ApiError {
         None => err.to_string(),
     };
     match err {
-        lakehouse_dagster::DgError::Transport(_) => {
+        lakehouse_dagster::DgError::Transport(_) | lakehouse_dagster::DgError::Timeout(_) => {
             report(&ORCHESTRATOR_UNREACHABLE, Class::Unavailable, &raw)
                 .into_not_ready(CODE_ORCHESTRATOR_UNREACHABLE)
         }
