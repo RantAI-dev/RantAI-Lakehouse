@@ -37,7 +37,9 @@ What it proves (feature page `credentials-done-properly.md`, decisions 6, 7, 8,
      restores loading .
   8. Signing out calls the provider's revocation address with the stored
      refresh token and removes the file; the connector is then "not signed in"
-     and a load fails with `sign_in_refused`. Signing in once more and DELETING
+     and a run request is refused with 409 before any run starts (SRC-50, PR #807
+     review B1; before it, the run started and failed as `sign_in_refused`, which
+     blamed a provider that was never asked). Signing in once more and DELETING
      the connector revokes the new token and leaves no file for the connector.
 
 The provider is a thread of this process (as `src17_alert_delivery_test.py`'s
@@ -389,6 +391,29 @@ def run_ok(connector_id: str, what: str, bronze: str) -> str:
     return run_id
 
 
+NOT_SIGNED_IN = "This connector is not signed in. Sign in on the connector page, then run it."
+
+
+def run_request_refused_when_signed_out(connector_id: str, what: str) -> None:
+    """`SRC-50` decision 1 (PR #807 review B1): a run request for a signed-out
+    authorization-code connector is answered 409 with the fixed sentence, and
+    no run of the connector exists afterwards that did not exist before."""
+    before = {r["runId"] for r in ops.expect_ok(api("GET", f"/api/connectors/{connector_id}/runs"), "GET runs").get("runs", [])}
+    # PR #807 review B1, round 2: not `matrix._post_ingest_run` / `ops.launch_run`; those
+    # raise on any 4xx but 503, so the 409 under test would never reach the checks below.
+    # `api` returns the raw response and an empty body, as the console's Run now sends it.
+    resp = api("POST", f"/api/connectors/{connector_id}/ingest/run")
+    try:
+        message = resp.json().get("error")
+    except ValueError:
+        message = None
+    if resp.status_code != 409 or message != NOT_SIGNED_IN:
+        raise OauthGateFailure(f"{what}: expected 409 {NOT_SIGNED_IN!r}, got {resp.status_code} {resp.text[:200]}")
+    after = {r["runId"] for r in ops.expect_ok(api("GET", f"/api/connectors/{connector_id}/runs"), "GET runs").get("runs", [])}
+    if after != before:
+        raise OauthGateFailure(f"{what}: a refused request still created run(s) {sorted(after - before)}")
+
+
 def run_refused(connector_id: str, provider: "Provider", what: str) -> None:
     """A run that fails with exactly one attempt of class `sign_in_refused`
     and no wait, and a log that holds none of the provider's words."""
@@ -551,7 +576,9 @@ def steps(cid: str, bronze: str, provider: Provider, base: str) -> None:
         raise OauthGateFailure("the refresh token file is still on the volume after signing out")
     if ops.expect_ok(api("GET", f"/api/connectors/{cid}/oauth"), "GET oauth").get("signedIn") is not False:
         raise OauthGateFailure("after signing out the connector should be signed out")
-    run_refused(cid, provider, "load after signing out")
+    # PR #807 review B1 / SRC-50: signed out, a run is refused before it starts; it
+    # no longer fails later as `sign_in_refused` (that class stays for step 7).
+    run_request_refused_when_signed_out(cid, "run request after signing out")
     browser_sign_in(cid, provider)
     last = provider.stored_token_should_be()
     deleted = api("DELETE", f"/api/connectors/{cid}")
