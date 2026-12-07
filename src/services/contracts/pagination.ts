@@ -35,6 +35,11 @@ export interface Pagination<T> {
    */
   supported?: boolean;
   reason?: string;
+  /**
+   * `"partial"` when `Lakekeeper`'s `bronze` namespace could not be listed and
+   * the server fell back to `ClickHouse` `bronze_meta` registry rows (`DATA-67`).
+   */
+  bronzeListing?: "complete" | "partial" | string;
 }
 
 export interface PaginationQuery {

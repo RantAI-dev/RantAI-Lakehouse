@@ -58,6 +58,16 @@ from dispar_orchestrate.bronze_catalog import ClickHouseTarget, register_bronze_
 # database first.
 CATALOG_DB = "icecat_ingest"
 
+
+def bronze_slug(table: str) -> str:
+    """Canonical catalog slug for a Bronze Iceberg table name (`DATA-67`).
+
+    Must match `lakehouse_api::bronze_inventory::bronze_slug` and
+    `ops/fixtures/bronze_slug_cases.json`.
+    """
+    return table.replace("_", "-")
+
+
 # A table name is interpolated into SQL below. `sourceObjects[].target` is
 # stored unvalidated server-side (the console checks it, the API does not),
 # and an upload's table name is the user's, so anything but a plain
@@ -168,7 +178,7 @@ def register_loaded_table(
             columns.append((name, dtype, ""))
 
     register(
-        slug=table.replace("_", "-"),
+        slug=bronze_slug(table),
         title=table.replace("_", " ").title(),
         description=description,
         bronze_table_name=table,
