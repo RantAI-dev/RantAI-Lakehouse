@@ -3710,7 +3710,9 @@ mod tests {
             "Bronze raw tables must not synthesize mart grain advice"
         );
 
-        let custom_db = Ident::new("custom_icecat").unwrap();
+        let Ok(custom_db) = Ident::new("custom_icecat") else {
+            panic!("custom_icecat must be a valid SQL identifier");
+        };
         let live = Live {
             tables: vec![orders_table(), bronze],
             datasets: HashMap::new(),
