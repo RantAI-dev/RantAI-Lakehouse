@@ -334,6 +334,11 @@ pub async fn in_scope(
 /// route that let a caller name `pl-foo` and `pl_foo` would match both,
 /// because the safe-form map is many-to-one by construction.
 ///
+/// Returns the resolved `pipeline_definition.id` on success so callers
+/// (such as `POST /api/pipelines/runs/{runId}/retry` and `/cancel`,
+/// `BLD-26` / `LH-BLD-15-03`) can report the real `pipelineId` without a
+/// second lookup.
+///
 /// # Errors
 ///
 /// Same `ApiError::NotFound` body as [`in_scope`]: the error names the
@@ -355,7 +360,7 @@ pub async fn in_scope_by_safe_name(
     principal: &Principal,
     headers: &HeaderMap,
     suffix: &str,
-) -> ApiResult<()> {
+) -> ApiResult<String> {
     // The pipeline id is `pl-<slug>-<base36-millis>`, the shape
     // `lakehouse_store::pipelines::slug_id`'s doc documents (the store
     // function that mints the id); its safe form is
@@ -381,7 +386,7 @@ pub async fn in_scope_by_safe_name(
     };
     let scope = resolve_caller_scope(principal, headers)?;
     if matches_scope(scope, row_tenant) {
-        return Ok(());
+        return Ok(id);
     }
     // The 404 body names the resolved id (not the safe suffix), so a
     // caller can correlate it against the per-id read of the same row.

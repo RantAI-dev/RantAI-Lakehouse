@@ -672,3 +672,145 @@ def test_the_sensor_name_matches_the_api_chain_sensor_name() -> None:
 def test_no_token_builds_no_chain_sensors() -> None:
     cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="")
     assert build_reupload_chain_sensors([], cfg) == []
+
+
+# ── BLD-26 (`LH-BLD-15-07`): downstream targetLag pipelines in the chain ──
+
+
+def test_a_downstream_target_lag_gold_pipeline_participates_in_the_reupload_chain() -> None:
+    """BLD-26 (`LH-BLD-15-07`): a Bronze-reading starter with `targetLag` stays
+    out of the chain (preserving BLD-2 D3/AC1), while a downstream Gold
+    pipeline with `targetLag` DOES participate in its upstream Silver's
+    re-upload chain: it gets a chain sensor alongside its lag sensor, runs
+    after Silver succeeds, and records `not_run`/`upstream_failed` when
+    Silver fails."""
+    from dispar_orchestrate.authored_factory import build_authored_lag_sensors
+
+    silver = first_pipeline("pl-silver", "orders", target="silver.orders_clean")
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        target_lag={"kind": "lag", "minutes": 5},
+    )
+
+    graph = graph_for(silver, gold)
+    assert "pl-gold" in graph, graph
+    assert graph["pl-gold"]["orders"] == ChainEntry(
+        parents=("pl-silver",), ancestors=("pl-silver",)
+    )
+
+    @job(name="authored__pl_silver")
+    def silver_job() -> None:
+        return None
+
+    @job(name="authored__pl_gold")
+    def gold_job() -> None:
+        return None
+
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    jobs = [(silver, silver_job), (gold, gold_job)]
+
+    chain_sensors = {s.name: s for s in build_reupload_chain_sensors(jobs, cfg)}
+    lag_sensors = {s.name: s for s in build_authored_lag_sensors(jobs, cfg)}
+    assert "authored__pl_silver_chain" in chain_sensors
+    assert "authored__pl_gold_chain" in chain_sensors
+    assert "authored__pl_gold_lag" in lag_sensors
+
+    # 1) Silver succeeds -> Gold chain sensor launches Gold for the re-upload root.
+    base = time.time() - 200
+    roots = [_root_record("R-ok", "orders", base)]
+    silver_ok = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-ok-1",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.SUCCESS,
+            tags={REUPLOAD_ROOT_TAG: "R-ok", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        end_time=base + 10,
+    )
+    ok_ctx = _StubContext(
+        '{"floor": 0, "settled": []}', _StubInstance(roots, [silver_ok])
+    )
+    with patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True) as post_ok:
+        ok_out = list(chain_sensors["authored__pl_gold_chain"]._raw_fn(ok_ctx))
+
+    ok_reqs = [item for item in ok_out if isinstance(item, RunRequest)]
+    assert len(ok_reqs) == 1, ok_out
+    assert ok_reqs[0].run_key == "reupload-chain:R-ok:pl-gold"
+    assert ok_reqs[0].tags == {REUPLOAD_ROOT_TAG: "R-ok", REUPLOAD_TABLE_TAG: "orders"}
+    assert post_ok.call_count == 0, "started/succeeded is recorded once the run exists"
+
+    # 2) Silver fails -> Gold does NOT launch and records not_run/upstream_failed.
+    roots_fail = [_root_record("R-fail", "orders", base + 20)]
+    silver_fail = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-fail-1",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.FAILURE,
+            tags={REUPLOAD_ROOT_TAG: "R-fail", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        end_time=base + 30,
+    )
+    fail_ctx = _StubContext(
+        '{"floor": 0, "settled": []}', _StubInstance(roots_fail, [silver_fail])
+    )
+    with patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True) as post_fail:
+        fail_out = list(chain_sensors["authored__pl_gold_chain"]._raw_fn(fail_ctx))
+
+    assert not [item for item in fail_out if isinstance(item, RunRequest)], fail_out
+    bodies = [call.args[2] for call in post_fail.call_args_list]
+    assert bodies == [
+        {
+            "rootRunId": "R-fail",
+            "sourceTable": "bronze.orders",
+            "outcome": "not_run",
+            "reason": "upstream_failed",
+            "runId": None,
+            "causePipelineId": "pl-silver",
+        }
+    ], bodies
+
+
+def test_a_three_hop_chain_flows_through_a_downstream_target_lag_pipeline() -> None:
+    silver = first_pipeline("pl-silver", "orders", target="silver.orders_clean")
+    mid = pipeline(
+        "pl-mid",
+        target="silver.orders_enriched",
+        inputs=[("silver", "orders_clean")],
+        target_lag={"kind": "lag", "minutes": 5},
+    )
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_kpi",
+        inputs=[("silver", "orders_enriched")],
+    )
+
+    graph = graph_for(silver, mid, gold)
+    assert graph["pl-mid"]["orders"] == ChainEntry(
+        parents=("pl-silver",), ancestors=("pl-silver",)
+    )
+    assert graph["pl-gold"]["orders"] == ChainEntry(
+        parents=("pl-mid",), ancestors=("pl-mid", "pl-silver")
+    )
+
+
+def test_legacy_gold_and_serving_zones_match_in_the_reupload_chain() -> None:
+    silver = first_pipeline("pl-silver", "orders", target="silver.orders_clean")
+    gold_mid = pipeline(
+        "pl-gold-mid",
+        target="gold.orders_summary",
+        inputs=[("silver", "orders_clean")],
+        target_lag={"kind": "lag", "minutes": 5},
+    )
+    serving_final = pipeline(
+        "pl-serving-final",
+        target="serving.orders_final",
+        inputs=[("serving", "orders_summary")],
+    )
+
+    graph = graph_for(silver, gold_mid, serving_final)
+    assert graph["pl-serving-final"]["orders"] == ChainEntry(
+        parents=("pl-gold-mid",), ancestors=("pl-gold-mid", "pl-silver")
+    )
+
