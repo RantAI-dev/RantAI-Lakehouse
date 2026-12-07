@@ -640,10 +640,9 @@ async fn preview_for_roles(
     if let Some(chart) = chart {
         // The chart's own query embeds the normalized SQL and is rewritten
         // for the same roles again, exactly as a stored source's chart is.
+        let read_as = crate::policy_engine::ReadAs::for_roles(roles, placeholders.clone());
         let mut rows =
-            match try_run_spec_sql(ch, gate, &chart.spec.sql, roles, placeholders, obligations)
-                .await
-            {
+            match try_run_spec_sql(ch, gate, &chart.spec.sql, &read_as, obligations).await {
                 Ok(rows) => rows,
                 Err(SpecRunFailure::Refused(message)) => json!({ "error": message }),
                 Err(SpecRunFailure::Tile(answer)) => answer,
@@ -654,14 +653,9 @@ async fn preview_for_roles(
             };
         crate::routes::support::annotate_saved_grain(&mut rows, &chart);
         crate::routes::support::annotate_saved_table(&mut rows, &chart);
-        let shown = crate::routes::support::preview_rows(
-            ch,
-            gate,
-            &chart,
-            &rows,
-            (roles, placeholders, obligations),
-        )
-        .await;
+        let shown =
+            crate::routes::support::preview_rows(ch, gate, &chart, &rows, (&read_as, obligations))
+                .await;
         out["chart"] = json!({
             "spec": render_stored_spec(&chart.spec, ChartSource::Ui),
             "result": rows,

@@ -97,6 +97,11 @@ const PASSWORD_REFUSED: &str = "A password needs 8 to 128 characters.";
 const BODY_SHAPE: &str = "body must be {\"board\": string, \"expiresAt\": \"<RFC 3339 time>\", \"password\"?: string | null, \"newLink\"?: boolean}";
 const BOARD_NOT_FOUND: &str = "dashboard not found.";
 const AUDIT_DOWN: &str = "the audit store is unavailable";
+/// `SEC-88` (`LH-GOV-6-02`): a public link reads data as the live intersection
+/// of its publisher and `Dashboard Viewer`; a service identity has no live user
+/// row and cannot own a link.
+pub(crate) const PUBLIC_LINKS_FOR_PEOPLE: &str =
+    "Public links can only be created or updated by a signed-in user.";
 
 /// How many times the start-up copy tries before it gives up until the next
 /// start, and how long it waits between tries. `ClickHouse` is often not ready
@@ -152,18 +157,25 @@ pub fn spawn_legacy_copy(state: &AppState) {
 
 // ── Reading a link (D3) ──────────────────────────────────────────────────
 
-/// A link that works, and the dashboard it opens.
+/// A link that works, its dashboard, its live publisher, and the resolved
+/// intersection subject + table visibility (`SEC-88`, `LH-GOV-6-02`).
 pub(crate) struct Open {
     pub link: PublicLink,
     pub board: Board,
+    pub creator: Principal,
+    pub read_as: crate::policy_engine::ReadAs,
+    pub visibility: crate::dashboard_visibility::TableVisibility,
 }
 
 /// What a token resolves to.
 pub(crate) enum Resolved {
-    /// The link has not expired, the administrator's switch is on and the
-    /// dashboard is live and outside the personal space.
+    /// The link is live, the administrator's switch is on, the dashboard is
+    /// live and outside the personal space, and its publisher still exists,
+    /// is active, holds `dashboard:read` + `manage` on the board, may
+    /// download, remains in the link's tenant, and both role sets can read
+    /// every table the board uses.
     Open(Box<Open>),
-    /// Anything else. The caller cannot tell which (feature A5).
+    /// Anything else. The caller cannot tell which (feature A5, `SEC-88`).
     Gone,
 }
 
@@ -187,77 +199,123 @@ fn store_failure(err: &lakehouse_store::StoreError) -> ApiError {
     upstream_error::internal_error(&upstream_error::STORE, err)
 }
 
-/// `SEC-50` slice 2 D4/M8: the creator of a public link, as they are now.
+/// Judge a token: the administrator's switch, the link, its live publisher,
+/// the dashboard, and both role sets' table visibility (`SEC-88`,
+/// `LH-GOV-6-02`).
 ///
-/// `None` for a link with no creator (the links that predate the tenant
-/// column, and the links a service identity made) and for a creator who was
-/// deleted or disabled: such a link has no owner, and it reaches nothing
-/// (`GateActor::Ownerless`).
+/// Called by the data route, the unlock route, the map boundary route, and
+/// frame origins so all four agree and fail closed with the same `404
+/// not_found` whenever the link is missing, expired, ownerless, or its
+/// publisher has been disabled, deleted, stripped of `dashboard:read` or
+/// `manage`, denied downloads, removed from the link's tenant, or narrowed
+/// off any table the board uses.
 ///
-/// # Errors
-///
-/// The response a store failure answers with.
-#[allow(
-    clippy::result_large_err,
-    reason = "the Err is a ready Response the caller returns verbatim; boxing it \
-              would change every call site for no gain on the success path"
-)]
-pub(crate) async fn creator_of(
-    state: &AppState,
-    link: &PublicLink,
-) -> Result<Option<Principal>, Response> {
-    let Some(id) = link.created_by else {
-        return Ok(None);
-    };
-    crate::routes::render::principal_of(state, &id.to_string()).await
-}
-
-/// Judge a token: the link, the administrator's switch, then the dashboard.
-///
-/// Fail closed: with no Postgres pool nothing resolves (a 503, not a 404, since
-/// this is an outage and not a link that does not work).
+/// Fail closed: with no `Postgres` pool nothing resolves (a `503`, not a
+/// `404`, since this is an outage and not a link that does not work).
 ///
 /// # Errors
 ///
-/// `503` without a database; otherwise the classified store error. No store
-/// or `ClickHouse` text is in it.
-pub(crate) async fn resolve(state: &AppState, token: &str) -> Result<Resolved, ApiError> {
-    let pool = pool_of(state)?;
+/// `503` without a database; otherwise the classified store or `ClickHouse`
+/// error response. No store or `ClickHouse` text is in it.
+pub(crate) async fn resolve(state: &AppState, token: &str) -> Result<Resolved, Box<Response>> {
+    let err_response = |err: ApiError| Box::new(rejection(err));
+    let pool = pool_of(state).map_err(err_response)?;
     let token = token.trim();
     if token.is_empty() {
         return Ok(Resolved::Gone);
     }
-    if !crate::routes::settings::format_settings(state)
-        .await?
-        .public_links_enabled
-    {
+    let format = crate::routes::settings::format_settings(state)
+        .await
+        .map_err(err_response)?;
+    if !format.public_links_enabled {
         return Ok(Resolved::Gone);
     }
     let Some(link) = public_links::get_live_by_token(pool, token)
         .await
-        .map_err(|err| store_failure(&err))?
+        .map_err(|err| err_response(store_failure(&err)))?
     else {
         return Ok(Resolved::Gone);
     };
+    // SEC-88 (LH-GOV-6-02): fail closed on legacy or ownerless links
+    // (`created_by IS NULL`) — even in a single-tenant deployment — because a
+    // public link must read as a live publisher intersected with
+    // `Dashboard Viewer`.
+    let Some(created_by) = link.created_by else {
+        return Ok(Resolved::Gone);
+    };
+    let Some(creator) = crate::routes::render::principal_of(state, &created_by.to_string())
+        .await
+        .map_err(Box::new)?
+    else {
+        return Ok(Resolved::Gone);
+    };
+    if !creator.has("dashboard:read") {
+        return Ok(Resolved::Gone);
+    }
+    if !crate::routes::settings::may_download(&creator, &format.download_denied_roles) {
+        return Ok(Resolved::Gone);
+    }
+    if let Some(tid) = link.tenant_id
+        && !creator.in_tenant(tid)
+    {
+        return Ok(Resolved::Gone);
+    }
     // The anonymous viewer cannot see a personal-space board, even if a link
     // was issued before it was moved there (`move_board` refuses that move;
     // this is the second lock). A board in the trash is not live.
-    let board = store::get_board(
+    let Some(board) = store::get_board(
         &state.clickhouse,
         &link.board_id,
         &lakehouse_bi::access::Viewer::anonymous(),
     )
     .await
     .map_err(|err| {
-        upstream_error::ch_error_as(
+        err_response(upstream_error::ch_error_as(
             &upstream_error::DATABASE,
             &err,
             upstream_error::FailedAs::Internal,
-        )
-    })?;
-    Ok(board.map_or(Resolved::Gone, |board| {
-        Resolved::Open(Box::new(Open { link, board }))
-    }))
+        ))
+    })?
+    else {
+        return Ok(Resolved::Gone);
+    };
+    // SEC-88: the publisher must still hold `manage` on this board right now
+    // (a restricted mark, removed ACL grant, or revoked `dashboard:write`
+    // immediately stops the link).
+    let scope = match crate::routes::dashboard_access::scope_for_write(state, &creator).await {
+        Ok(scope) => scope,
+        Err(ApiError::PermissionDenied(_)) => return Ok(Resolved::Gone),
+        Err(err) => return Err(err_response(err)),
+    };
+    match scope.require_on_board(&board, Level::Manage) {
+        Ok(()) => {}
+        Err(ApiError::NotFound(_) | ApiError::PermissionDenied(_)) => return Ok(Resolved::Gone),
+        Err(err) => return Err(err_response(err)),
+    }
+    // SEC-88: build the live intersection of the publisher's roles and
+    // `Dashboard Viewer` with the publisher's row-filter placeholders, and
+    // verify BOTH role sets can read every table dependency of this board.
+    let read_as = crate::policy_engine::ReadAs::intersection(
+        vec![
+            creator.role_names.clone(),
+            vec![crate::routes::embed::EMBED_VIEWER_ROLE.to_owned()],
+        ],
+        crate::routes::support::placeholders_for(&creator),
+    );
+    let visibility =
+        crate::dashboard_visibility::resolve_visibility_for_role_sets(state, read_as.role_sets())
+            .await
+            .map_err(err_response)?;
+    if visibility.hides_board(&board.id) {
+        return Ok(Resolved::Gone);
+    }
+    Ok(Resolved::Open(Box::new(Open {
+        link,
+        board,
+        creator,
+        read_as,
+        visibility,
+    })))
 }
 
 /// For a link with a password: `None` when the request carries a live ticket
@@ -375,7 +433,7 @@ pub async fn unlock(
     let open = match resolve(&state, &token).await {
         Ok(Resolved::Open(open)) => open,
         Ok(Resolved::Gone) => return not_found(),
-        Err(err) => return rejection(err),
+        Err(resp) => return *resp,
     };
     let Some(hash) = open.link.password_hash.clone() else {
         return (
@@ -639,6 +697,34 @@ async fn audit(
     .map_err(|_| ApiError::Unavailable(AUDIT_DOWN.to_owned()))
 }
 
+/// Record an audit entry when updating an existing live link rebinds its
+/// publisher or tenant (`SEC-88` / `LH-GOV-6-02`).
+async fn audit_rebind_if_changed(
+    state: &AppState,
+    principal: &Principal,
+    board_id: &str,
+    prev: &PublicLink,
+    creator_id: uuid::Uuid,
+    tenant_id: Option<uuid::Uuid>,
+) -> Result<(), ApiError> {
+    if prev.created_by == Some(creator_id) && prev.tenant_id == tenant_id {
+        return Ok(());
+    }
+    audit(
+        state,
+        principal,
+        "dashboard.public_link_rebind",
+        board_id,
+        json!({
+            "previousCreatedBy": prev.created_by.map(|id| id.to_string()),
+            "createdBy": creator_id.to_string(),
+            "previousTenantId": prev.tenant_id.map(|id| id.to_string()),
+            "tenantId": tenant_id.map(|id| id.to_string()),
+        }),
+    )
+    .await
+}
+
 /// `PUT /api/dashboard/public-link` with `{board, expiresAt, password?,
 /// newLink?}` — make the dashboard's link, or change the one it has.
 ///
@@ -663,6 +749,13 @@ pub async fn put_link(
 ) -> ApiResult<ApiJson<Value>> {
     // Before the body is read: a caller who manages nothing is refused as such.
     crate::routes::dashboard_access::require_can_ever(&state, &principal, Level::Manage).await?;
+    // SEC-88 (LH-GOV-6-02): a public link reads data as the live intersection
+    // of its publisher and `Dashboard Viewer`. A service identity is not a
+    // person and has no live user row, so refuse it here with a 400.
+    let PrincipalId::User(creator_id) = principal.id else {
+        return Err(ApiError::BadRequest(PUBLIC_LINKS_FOR_PEOPLE.to_owned()).into());
+    };
+    crate::routes::settings::require_download(&state, &principal).await?;
     let parsed: PutBody =
         serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest(BODY_SHAPE.to_owned()))?;
     let board = managed_board(&state, &principal, Some(&parsed.board)).await?;
@@ -681,6 +774,11 @@ pub async fn put_link(
         Some(Some(password)) => Some(hashed(password.clone()).await?),
         _ => None,
     };
+    // `SEC-50` slice 2 D4 & `SEC-88`: the link acts as the tenant of the
+    // person who created or updated it — the `X-Tenant` header when they sent
+    // one, else their first tenant. Resolve before writing any audit row so a
+    // forbidden `X-Tenant` fails cleanly.
+    let tenant_id = crate::tenant_scope::resolve(&principal, &headers)?;
     let existing = public_links::get_for_board(pool, &board.id)
         .await
         .map_err(|err| store_failure(&err))?;
@@ -705,20 +803,9 @@ pub async fn put_link(
         json!({ "expiresAt": rfc3339(expires_at), "hasPassword": will_have_password }),
     )
     .await?;
-    let created_by = match principal.id {
-        PrincipalId::User(id) => Some(id),
-        // `created_by` points at a person; a service identity is not one.
-        PrincipalId::Service(_) => None,
-    };
-    // `SEC-50` slice 2 D4: the link acts as the tenant of the person who
-    // made it — the `X-Tenant` header when they sent one, else their first
-    // tenant. A service identity is not a person and has no tenant of its
-    // own, so its link names none (and reads as the creator's first tenant,
-    // which is no tenant at all).
-    let tenant_id = match principal.id {
-        PrincipalId::User(_) => crate::tenant_scope::resolve(&principal, &headers)?,
-        PrincipalId::Service(_) => None,
-    };
+    if !replace && let Some(prev) = existing.as_ref() {
+        audit_rebind_if_changed(&state, &principal, &board.id, prev, creator_id, tenant_id).await?;
+    }
     let saved = if replace {
         // A new link starts from a clean count of wrong tries.
         throttle::clear(pool, &lock_key(&board.id)).await?;
@@ -729,7 +816,7 @@ pub async fn put_link(
                 &store::new_public_token(),
                 expires_at,
                 new_hash.as_deref(),
-                created_by,
+                Some(creator_id),
                 tenant_id,
             )
             .await
@@ -741,9 +828,16 @@ pub async fn put_link(
             (Some(None), _) => PasswordChange::Remove,
             _ => PasswordChange::Keep,
         };
-        let updated = public_links::update(pool, &board.id, expires_at, &change)
-            .await
-            .map_err(|err| store_failure(&err))?;
+        let updated = public_links::update(
+            pool,
+            &board.id,
+            expires_at,
+            &change,
+            Some(creator_id),
+            tenant_id,
+        )
+        .await
+        .map_err(|err| store_failure(&err))?;
         if updated.is_some() && parsed.password.is_some() {
             // A new or removed password restarts the count of wrong tries.
             throttle::clear(pool, &lock_key(&board.id)).await?;

@@ -159,6 +159,12 @@ pub(super) async fn check_before_create(
 ) -> Result<(), Value> {
     requested_days(args)?;
     let board = sharing_board(state, principal, args, false).await?;
+    if let Some(principal) = principal {
+        if !matches!(principal.id, lakehouse_auth::PrincipalId::User(_)) {
+            return Err(json!({ "error": crate::routes::public_links::PUBLIC_LINKS_FOR_PEOPLE }));
+        }
+        super::api_error_reply(crate::routes::settings::require_download(state, principal).await)?;
+    }
     if board.owner_id.is_some() {
         return Err(json!({ "error": lakehouse_bi::store::PERSONAL_NOT_SHAREABLE }));
     }

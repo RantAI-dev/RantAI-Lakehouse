@@ -29,19 +29,26 @@ use crate::routes::support::{
 use crate::state::AppState;
 use crate::upstream_error;
 
-/// WS7 item D1: neither `POST /api/embed/data` nor
-/// `GET /api/public/dashboard/{token}` carries a real principal —
+/// WS7 item D1 (`GOV-7-AC9`): neither `POST /api/embed/data` nor
+/// `GET /api/public/dashboard/{token}` carries a viewer principal —
 /// `Policy::Public`, checked in `route_auth.rs`'s own table-driven loop
-/// against `policy.rs`'s `POLICY_TABLE`. Both are governed as if the
+/// against `policy.rs`'s `POLICY_TABLE`. Signed embeds are governed as if the
 /// viewer held exactly this seeded, least-privileged, dashboard-only role
-/// (`0002_seed_identity.sql:46`), never as an unrestricted principal — a
-/// masking/row-filter policy authored against `"Dashboard Viewer"` (or
-/// against no role at all, which matches nobody) is the only way to
-/// restrict what an external embed/public-link viewer can see through
-/// these two routes. This is a deliberate mapping, documented here, not
-/// an accidental "no principal, so no obligations" fail-open path (WS7
-/// plan Hard Requirement 2).
+/// (`0002_seed_identity.sql:46`), never as an unrestricted principal.
+/// Public links (`SEC-88`, `LH-GOV-6-02`) intersect the publisher's live
+/// roles with this role so a public link can never read more than either the
+/// publisher or `"Dashboard Viewer"`.
 pub(crate) const EMBED_VIEWER_ROLE: &str = "Dashboard Viewer";
+
+/// The [`crate::policy_engine::ReadAs`] subject for a signed embed
+/// (`GOV-7-AC9`): reads strictly as [`EMBED_VIEWER_ROLE`] with no principal
+/// placeholders.
+fn embed_read_as() -> crate::policy_engine::ReadAs {
+    crate::policy_engine::ReadAs::for_roles(
+        &[EMBED_VIEWER_ROLE.to_owned()],
+        crate::sql_rewrite::PlaceholderValues::none(),
+    )
+}
 
 /// `{ jwt, filters? }` — the `POST /api/embed/data` body shape. `filters` is
 /// the dashboard page's filter shape (`BI-26`, plan D4): the values a viewer
@@ -72,10 +79,11 @@ fn token_refused() -> Response {
         .into_response()
 }
 
-/// GOV-17: a public link or signed embed reads as the effective Dashboard
-/// Viewer role, never a new unrestricted principal. Its current table grants
-/// decide whether the named board exists at all: a hidden board gets the same
-/// fixed refusal as an unknown token, with no board or table name.
+/// GOV-17: a signed embed reads as the effective Dashboard Viewer role, never
+/// a new unrestricted principal. Its current table grants decide whether the
+/// named board exists at all: a hidden board gets the same fixed refusal as an
+/// unknown token, with no board or table name. (Public links check both the
+/// publisher's roles and Dashboard Viewer inside `public_links::resolve`.)
 async fn embed_visibility(
     state: &AppState,
     board_id: &str,
@@ -84,12 +92,7 @@ async fn embed_visibility(
     let visibility = crate::dashboard_visibility::resolve_visibility_for_roles(state, &roles)
         .await
         .map_err(|err| Box::new(crate::error::ApiRejection(err).into_response()))?;
-    let hidden = if board_id == store::DEFAULT_BOARD_ID {
-        !visibility.builtin_visible
-    } else {
-        visibility.hidden_boards.iter().any(|id| id == board_id)
-    };
-    if hidden {
+    if visibility.hides_board(board_id) {
         return Err(Box::new(token_refused()));
     }
     Ok(visibility)
@@ -507,6 +510,7 @@ pub async fn data(State(state): State<AppState>, body: Bytes) -> Response {
                 editable: &editable,
             },
             &format,
+            &embed_read_as(),
             &visibility,
         ),
     )
@@ -780,7 +784,7 @@ pub async fn frame_origins(State(state): State<AppState>, body: Bytes) -> Respon
     let parsed = serde_json::from_slice::<FrameBody>(&body).unwrap_or_default();
     let board = match board_for_frame(&state, parsed).await {
         Ok(board) => board,
-        Err(err) => return crate::error::ApiRejection(err).into_response(),
+        Err(resp) => return *resp,
     };
     let Some(board) = board else {
         return frame_answer(&[], &[]);
@@ -803,7 +807,10 @@ fn frame_answer(origins: &[String], content_sites: &[String]) -> Response {
 
 /// The board a frame request names, or `None` for anything that is not a good
 /// token — every refused case gets the same empty answer.
-async fn board_for_frame(state: &AppState, body: FrameBody) -> Result<Option<Board>, ApiError> {
+async fn board_for_frame(
+    state: &AppState,
+    body: FrameBody,
+) -> Result<Option<Board>, Box<Response>> {
     if let Some(jwt) = body.jwt.filter(|s| !s.is_empty()) {
         // BI-26 review fix (SHOULD-FIX) R6: the same checks `data` makes
         // (`verified_claims`, `admit`), not a second copy; a token that would be
@@ -1020,11 +1027,11 @@ pub async fn public_dashboard(
     Path(token): Path<String>,
 ) -> Response {
     let open = match crate::routes::public_links::resolve(&state, &token).await {
-        Ok(crate::routes::public_links::Resolved::Open(open)) => open,
+        Ok(crate::routes::public_links::Resolved::Open(open)) => *open,
         Ok(crate::routes::public_links::Resolved::Gone) => {
             return crate::routes::public_links::not_found();
         }
-        Err(err) => return crate::error::ApiRejection(err).into_response(),
+        Err(resp) => return *resp,
     };
     if let Some(refusal) =
         crate::routes::public_links::check_ticket(&state, &open.link, &headers).await
@@ -1032,26 +1039,19 @@ pub async fn public_dashboard(
         return refusal;
     }
     let board = open.board;
-    // `SEC-50` slice 2 D4/M8: the link acts as the tenant that made it.
-    // The creator is read as they are now; a link with no creator (or with a
-    // creator who is gone) has no owner and reaches nothing.
-    let creator = match crate::routes::public_links::creator_of(&state, &open.link).await {
-        Ok(creator) => creator,
-        Err(response) => return response,
-    };
-    // The creator's own headers: a public link is read by nobody in
-    // particular, so the tenant is the creator's first tenant (D4).
+    // `SEC-50` slice 2 D4 & `SEC-88`: the link acts as its live publisher
+    // within the link's tenant (`AsTenant` when a tenant was recorded, else
+    // `Caller` with no headers so the publisher's live tenant scope applies).
     let no_headers = HeaderMap::new();
-    let actor = match (&creator, open.link.tenant_id) {
-        (Some(principal), Some(tenant_id)) => crate::routes::query::GateActor::AsTenant {
-            principal,
+    let actor = match open.link.tenant_id {
+        Some(tenant_id) => crate::routes::query::GateActor::AsTenant {
+            principal: &open.creator,
             tenant_id: Some(tenant_id),
         },
-        (Some(principal), None) => crate::routes::query::GateActor::Caller {
-            principal,
+        None => crate::routes::query::GateActor::Caller {
+            principal: &open.creator,
             headers: &no_headers,
         },
-        (None, _) => crate::routes::query::GateActor::Ownerless,
     };
 
     let filters = board.filters.clone().unwrap_or_default();
@@ -1066,10 +1066,6 @@ pub async fn public_dashboard(
     let format = match crate::routes::settings::format_settings(&state).await {
         Ok(f) => f,
         Err(err) => return crate::error::ApiRejection(err).into_response(),
-    };
-    let visibility = match embed_visibility(&state, &board_id).await {
-        Ok(visibility) => visibility,
-        Err(response) => return *response,
     };
     let payload = crate::result_cache::scoped(
         crate::result_cache::CacheScope::new(
@@ -1087,7 +1083,8 @@ pub async fn public_dashboard(
             (&time, &state.tile_slots),
             Narrowing::default(),
             &format,
-            &visibility,
+            &open.read_as,
+            &open.visibility,
         ),
     )
     .await;
@@ -1140,7 +1137,7 @@ pub async fn public_map_geojson(
         Ok(crate::routes::public_links::Resolved::Gone) => {
             return crate::routes::public_links::not_found();
         }
-        Err(err) => return crate::error::ApiRejection(err).into_response(),
+        Err(resp) => return *resp,
     };
     map_for_board(&state, &board.id, &id, &headers, &Viewer::anonymous()).await
 }
@@ -1503,14 +1500,14 @@ async fn render_board_payload(
     (time, tile_slots): (&lakehouse_bi::grain::TimeContext, &tokio::sync::Semaphore),
     narrowing: Narrowing<'_>,
     format: &crate::routes::settings::FormatSettings,
+    read_as: &crate::policy_engine::ReadAs,
     visibility: &crate::dashboard_visibility::TableVisibility,
 ) -> Result<(Value, Vec<String>), lakehouse_clickhouse::ChError> {
-    let roles = [EMBED_VIEWER_ROLE.to_owned()];
-    let placeholders = crate::sql_rewrite::PlaceholderValues::none();
     // An embed or a public link is read by nobody in particular: a chart in the
-    // trash or on a personal board is not in it (BI-18 part C, part 2). GOV-17:
-    // it still reads as the EFFECTIVE Dashboard Viewer role's table grants, so
-    // a board that role cannot read is not assembled here either.
+    // trash or on a personal board is not in it (BI-18 part C, part 2). GOV-17
+    // & SEC-88: `visibility` reflects the effective viewer's table grants
+    // (Dashboard Viewer for signed embeds; publisher ∩ Dashboard Viewer for
+    // public links), so hidden boards and sources are excluded here too.
     let viewer = Viewer::anonymous()
         .narrowed_by_tables(visibility.hidden_boards.clone(), visibility.builtin_visible)
         .with_hidden_sources(visibility.hidden_sources.clone());
@@ -1552,8 +1549,7 @@ async fn render_board_payload(
     let layer_runner = crate::routes::layers::RoleRunner {
         ch,
         gate,
-        roles: &roles,
-        placeholders: &placeholders,
+        read_as,
         obligations,
     };
     let layer_ctx = crate::routes::layers::LayerContext {
@@ -1567,11 +1563,11 @@ async fn render_board_payload(
     };
     // BI-4 part A (plan D1/D2): the tiles run up to 6 at once for this
     // request and under the process's `tile_slots`, through the one shared
-    // mechanism (`tile_pool`). Each tile keeps the masks of the embed viewer
-    // role and its own `error` value; the outputs come back in chart order,
-    // the order the sequential loop produced.
+    // mechanism (`tile_pool`). Each tile keeps the masks of `read_as` and its
+    // own `error` value; the outputs come back in chart order, the order the
+    // sequential loop produced.
     let (cols_ref, sources_ref, read_ref, values_ref) = (&cols, &sources, &read, &values);
-    let (roles_ref, placeholders_ref, catalog_ref) = (&roles, &placeholders, &field_catalog);
+    let catalog_ref = &field_catalog;
     let layer_ctx_ref = &layer_ctx;
     let tiles: Vec<futures::future::BoxFuture<'_, (String, Value, Value)>> = stored_for_board
         .iter()
@@ -1618,8 +1614,7 @@ async fn render_board_payload(
                                     gate,
                                     &c.spec.id,
                                     &filtered.sql,
-                                    roles_ref,
-                                    placeholders_ref,
+                                    read_as,
                                     obligations,
                                 ),
                             )
@@ -1634,7 +1629,7 @@ async fn render_board_payload(
                                 gate,
                                 &mut val,
                                 &filtered,
-                                (roles_ref, placeholders_ref, obligations),
+                                (read_as, obligations),
                             )
                             .await;
                             let tile_ctx = crate::routes::layers::LayerContext {
@@ -1899,6 +1894,7 @@ mod typed_filters {
             ),
             Narrowing::default(),
             &crate::routes::settings::FormatSettings::default(),
+            &embed_read_as(),
             &crate::dashboard_visibility::TableVisibility::unrestricted(),
         )
         .await
@@ -2054,6 +2050,7 @@ mod typed_filters {
             ),
             Narrowing::default(),
             &crate::routes::settings::FormatSettings::default(),
+            &embed_read_as(),
             &crate::dashboard_visibility::TableVisibility::unrestricted(),
         )
         .await
@@ -2170,6 +2167,7 @@ mod typed_filters {
             ),
             Narrowing::default(),
             &crate::routes::settings::FormatSettings::default(),
+            &embed_read_as(),
             &crate::dashboard_visibility::TableVisibility::unrestricted(),
         )
         .await
@@ -2278,6 +2276,7 @@ mod typed_filters {
             ),
             Narrowing::default(),
             &crate::routes::settings::FormatSettings::default(),
+            &embed_read_as(),
             &crate::dashboard_visibility::TableVisibility::unrestricted(),
         )
         .await
