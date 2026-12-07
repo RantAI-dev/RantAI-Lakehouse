@@ -2079,6 +2079,302 @@ pub fn lag_json(
     })
 }
 
+/// Default maximum concurrent lag checks in one [`run_batch`] call (`BLD-24`
+/// D4a). Always clamped strictly below the `PostgreSQL` pool's
+/// `max_connections` (`min(4, max_conns / 2)`) so a batch tick can never
+/// starve interactive API requests of connections.
+pub const DEFAULT_BATCH_CONCURRENCY: usize = 4;
+
+/// Default wall-clock budget for one [`run_batch`] call (`BLD-24` D4a):
+/// comfortably below [`CHECK_INTERVAL_SECONDS`] (30 s) and the consolidated
+/// sensor's HTTP timeout so a tick finishes and returns launch decisions
+/// before the next interval starts.
+pub const DEFAULT_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Concurrency and wall-clock time budget for [`run_batch_with_config`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchConfig {
+    /// Maximum number of pipelines evaluated concurrently.
+    pub concurrency: usize,
+    /// Per-call wall-clock time budget.
+    pub budget: std::time::Duration,
+}
+
+impl BatchConfig {
+    /// Production defaults sized strictly below `pool`'s max connections.
+    #[must_use]
+    pub fn for_pool(pool: &PgPool) -> Self {
+        let max_conns = usize::try_from(pool.options().get_max_connections()).unwrap_or(1);
+        let concurrency = DEFAULT_BATCH_CONCURRENCY.min((max_conns / 2).max(1));
+        Self {
+            concurrency,
+            budget: DEFAULT_BATCH_BUDGET,
+        }
+    }
+}
+
+/// One pipeline launch decision returned by [`run_batch`] for the consolidated
+/// `authored_lag_sensor` (`BLD-24` D4a).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchLagDecision {
+    /// Authored pipeline id that produced this decision.
+    pub pipeline_id: String,
+    /// Wire decision word (`"run"`).
+    pub decision: &'static str,
+    /// `Dagster` job name to launch (`authored__<id>`, or an upstream
+    /// `authored__<id>` when a `downstream` upstream must refresh first).
+    pub job_name: String,
+    /// Deterministic `Dagster` run key (`lag:<id>:<hash>:<attempt>`).
+    pub run_key: Option<String>,
+    /// Tags to attach to the `Dagster` `RunRequest`, always including
+    /// `lakehouse/trigger = "lag"` so run trigger classification works with
+    /// the consolidated `authored_lag_sensor`.
+    pub tags: BTreeMap<String, String>,
+    /// Current lag status (`"met" | "behind" | "not_measured"`).
+    pub status: &'static str,
+    /// Measured lag in seconds, when available.
+    pub lag_seconds: Option<i64>,
+    /// Configured numeric target in seconds, when available.
+    pub target_seconds: Option<i32>,
+    /// Consecutive checks that ended `"behind"`.
+    pub behind_streak: i32,
+    /// Fixed classified reason string (never upstream error text).
+    pub reason: Option<String>,
+}
+
+impl BatchLagDecision {
+    fn from_outcome(pipeline_id: String, outcome: LagCheckOutcome) -> Self {
+        let mut tags = BTreeMap::new();
+        tags.insert("lakehouse/trigger".to_owned(), "lag".to_owned());
+        tags.insert("lakehouse/pipeline_id".to_owned(), pipeline_id.clone());
+        Self {
+            pipeline_id,
+            decision: match outcome.decision {
+                Decision::Run => "run",
+                Decision::Wait => "wait",
+            },
+            job_name: outcome.job_name,
+            run_key: outcome.run_key,
+            tags,
+            status: outcome.status.as_str(),
+            lag_seconds: outcome.lag_seconds,
+            target_seconds: outcome.target_seconds,
+            behind_streak: outcome.behind_streak,
+            reason: outcome.reason,
+        }
+    }
+}
+
+/// Result of one consolidated batch target-lag check cycle (`BLD-24` D4a).
+#[derive(Debug, Clone)]
+pub struct BatchLagResult {
+    /// Active lag pipelines whose check finished in this cycle.
+    pub checked: usize,
+    /// Active lag pipelines left unchecked when the per-call time budget
+    /// expired (`0` when the whole fleet fit inside the budget).
+    pub waiting: usize,
+    /// Active lag pipelines whose check failed transiently (not counted in
+    /// `checked` or `waiting`; retried on the next cycle).
+    pub errors: usize,
+    /// `true` when the cycle hit its wall-clock time budget before finishing
+    /// every active lag pipeline.
+    pub budget_exhausted: bool,
+    /// Launchable (`Decision::Run`) decisions for `authored_lag_sensor`.
+    pub decisions: Vec<BatchLagDecision>,
+    /// Outcomes whose `behind_streak` just hit [`pipelines::BEHIND_STREAK_ALERT_AFTER`]
+    /// so the route handler can evaluate behind-target alert rules best-effort.
+    pub alert_candidates: Vec<(String, LagCheckOutcome)>,
+}
+
+async fn evaluate_pipeline_for_batch(
+    pool: &PgPool,
+    dagster: &DgClient,
+    reader: &impl LagTokenReader,
+    pipeline: Pipeline,
+    now: OffsetDateTime,
+) -> Result<(String, LagCheckOutcome), String> {
+    let Some(inputs) = inputs_of(pool, &pipeline).await.map_err(|err| {
+        let _ = store_err(&pipeline.id, "inputs unreadable", err);
+        pipeline.id.clone()
+    })?
+    else {
+        let existing = pipelines::get_lag_state(pool, &pipeline.id)
+            .await
+            .map_err(|err| {
+                let _ = store_err(&pipeline.id, "lag state unreadable", err);
+                pipeline.id.clone()
+            })?;
+        let update = make_lag_update(
+            &pipeline,
+            &CheckState::from_stored(existing.as_ref()),
+            now,
+            LagStatus::NotMeasured.as_str(),
+            0,
+        );
+        pipelines::upsert_lag_state(pool, &update)
+            .await
+            .map_err(|err| {
+                let _ = store_err(&pipeline.id, "lag state unwritable", err);
+                pipeline.id.clone()
+            })?;
+        return Ok((
+            pipeline.id.clone(),
+            LagCheckOutcome {
+                decision: Decision::Wait,
+                run_key: None,
+                job_name: crate::routes::authored_pipelines::job_name(&pipeline.id),
+                status: LagStatus::NotMeasured,
+                lag_seconds: None,
+                target_seconds: None,
+                behind_streak: 0,
+                reason: Some("pipeline source is not a valid <zone>.<table> location".to_owned()),
+            },
+        ));
+    };
+
+    let outcome = run_lag_check(pool, dagster, reader, &pipeline, &inputs, now)
+        .await
+        .map_err(|_err| pipeline.id.clone())?;
+    Ok((pipeline.id, outcome))
+}
+
+/// Evaluate every active (`status = 'ready'`, time-based `target_lag`)
+/// authored pipeline oldest-checked first (`last_check_at ASC NULLS FIRST`)
+/// using [`BatchConfig::for_pool`], and record the cycle outcome in
+/// `pipeline_lag_check_cycle` (`BLD-24` D4a).
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] if listing active lag pipelines or recording
+/// the cycle row in `PostgreSQL` fails. Per-pipeline transient failures are
+/// logged and counted in [`BatchLagResult::errors`] rather than aborting the
+/// rest of the fleet.
+pub async fn run_batch(
+    pool: &PgPool,
+    dagster: &DgClient,
+    reader: &impl LagTokenReader,
+    now: OffsetDateTime,
+) -> Result<BatchLagResult, ApiError> {
+    run_batch_with_config(pool, dagster, reader, now, BatchConfig::for_pool(pool)).await
+}
+
+/// Configurable twin of [`run_batch`] so tests can pin concurrency `K` and the
+/// wall-clock time budget explicitly (`BLD-24` D4a).
+///
+/// Reuses the three-phase transaction-free [`run_lag_check`] (`BLD-22`), so no
+/// `PostgreSQL` connection is held across external network calls. Pull-based
+/// dispatch over `FuturesUnordered` preserves exact oldest-checked-first order
+/// and guarantees at most `config.concurrency.max(1)` evaluations run at once.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] if listing active lag pipelines or recording
+/// the cycle row in `PostgreSQL` fails.
+pub async fn run_batch_with_config(
+    pool: &PgPool,
+    dagster: &DgClient,
+    reader: &impl LagTokenReader,
+    now: OffsetDateTime,
+    config: BatchConfig,
+) -> Result<BatchLagResult, ApiError> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let pipelines = pipelines::list_active_lag_pipelines_ordered(pool)
+        .await
+        .map_err(|err| store_err("batch", "active lag pipelines unreadable", err))?;
+
+    let concurrency = config.concurrency.max(1);
+    let started_wall = tokio::time::Instant::now();
+    let deadline = started_wall + config.budget;
+
+    let mut iter = pipelines.into_iter().peekable();
+    let mut in_flight = FuturesUnordered::new();
+    let mut checked: usize = 0;
+    let mut errors: usize = 0;
+    let mut budget_exhausted = false;
+    let mut decisions: Vec<BatchLagDecision> = Vec::new();
+    let mut alert_candidates: Vec<(String, LagCheckOutcome)> = Vec::new();
+    let mut seen_run_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    loop {
+        while in_flight.len() < concurrency && iter.peek().is_some() {
+            if tokio::time::Instant::now() >= deadline {
+                budget_exhausted = true;
+                break;
+            }
+            if let Some(pipeline) = iter.next() {
+                in_flight.push(evaluate_pipeline_for_batch(
+                    pool, dagster, reader, pipeline, now,
+                ));
+            }
+        }
+        if in_flight.is_empty() {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, in_flight.next()).await {
+            Ok(Some(Ok((pipeline_id, outcome)))) => {
+                checked += 1;
+                if behind_alert_due(outcome.behind_streak) {
+                    alert_candidates.push((pipeline_id.clone(), outcome.clone()));
+                }
+                if outcome.decision == Decision::Run {
+                    let is_new = outcome
+                        .run_key
+                        .as_ref()
+                        .is_none_or(|k| seen_run_keys.insert(k.clone()));
+                    if is_new {
+                        decisions.push(BatchLagDecision::from_outcome(pipeline_id, outcome));
+                    }
+                }
+            }
+            Ok(Some(Err(pipeline_id))) => {
+                errors += 1;
+                tracing::warn!(
+                    pipeline = %pipeline_id,
+                    "target lag batch: skipping pipeline whose check failed; next cycle will retry"
+                );
+            }
+            Ok(None) => break,
+            Err(_elapsed) => {
+                budget_exhausted = true;
+                break;
+            }
+        }
+    }
+
+    let waiting = if budget_exhausted {
+        iter.count() + in_flight.len()
+    } else {
+        0
+    };
+    drop(in_flight);
+
+    let elapsed = time::Duration::try_from(started_wall.elapsed()).unwrap_or(time::Duration::ZERO);
+    let finished_at = now + elapsed;
+    let checked_i32 = i32::try_from(checked).unwrap_or(i32::MAX);
+    let waiting_i32 = i32::try_from(waiting).unwrap_or(i32::MAX);
+    pipelines::record_lag_check_cycle(
+        pool,
+        now,
+        finished_at,
+        checked_i32,
+        waiting_i32,
+        budget_exhausted,
+    )
+    .await
+    .map_err(|err| store_err("batch", "lag check cycle unwritable", err))?;
+
+    Ok(BatchLagResult {
+        checked,
+        waiting,
+        errors,
+        budget_exhausted,
+        decisions,
+        alert_candidates,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -5400,6 +5696,337 @@ mod tests {
         assert_eq!(
             outcome.reason.as_deref(),
             Some("downstream pipelines are triggered by their readers")
+        );
+    }
+
+    struct ConcurrentFakeTokens {
+        delay: std::time::Duration,
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LagTokenReader for ConcurrentFakeTokens {
+        async fn token(&self, input: &InputTable) -> Result<Option<String>, TokenError> {
+            Ok(self.token_at(input).await?.map(|(t, _)| t))
+        }
+
+        async fn token_at(
+            &self,
+            input: &InputTable,
+        ) -> Result<Option<(String, Option<OffsetDateTime>)>, TokenError> {
+            use std::sync::atomic::Ordering;
+            let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_seen.fetch_max(now_active, Ordering::SeqCst);
+            if let Ok(mut guard) = self.order.lock() {
+                guard.push(input.key());
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(("iceberg:1".to_owned(), None)))
+        }
+    }
+
+    async fn seed_batch_lag_pipeline(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        id: &str,
+        source_table: &str,
+        target_table: &str,
+    ) -> Pipeline {
+        let created = pipelines::create_pipeline(
+            pool,
+            &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
+                inputs: Vec::new(),
+                steps: Vec::new(),
+                name: id.to_owned(),
+                kind: "batch".to_owned(),
+                source_zone: "bronze".to_owned(),
+                source_table: source_table.to_owned(),
+                incremental_column: None,
+                transforms: Vec::new(),
+                fbic_enabled: false,
+                target_zone: "silver".to_owned(),
+                target_table: target_table.to_owned(),
+                schedule: "manual".to_owned(),
+                owner: None,
+                description: None,
+                max_retries: None,
+                tenant_id: Some(tenant_id),
+                depends_on: Vec::new(),
+                connector_id: None,
+                id: Some(id.to_owned()),
+                target_lag: Some(TargetLag::Lag { minutes: 5 }),
+                run_as: None,
+            },
+            None,
+        )
+        .await
+        .expect("create batch lag pipeline");
+        pipelines::set_status(pool, &created.id, "ready")
+            .await
+            .expect("activate batch lag pipeline")
+            .expect("batch lag pipeline exists")
+    }
+
+    /// BLD-24 D4a (`LH-BLD-1-12`): 200 active lag pipelines finish in one
+    /// consolidated `run_batch_with_config` call with bounded concurrency `K <= 4`
+    /// and every pipeline's `last_check_at` updated, while recording a clean
+    /// cycle row (`waiting_count = 0`, `budget_exhausted = false`).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_evaluates_200_pipelines_with_bounded_concurrency(pool: PgPool) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (dagster, _server) = dagster_with(&job_name("pl-batch-000"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+
+        let mut ids = Vec::with_capacity(200);
+        for i in 0..200_usize {
+            let id = format!("pl-batch-{i:03}");
+            let src = format!("orders_{i:03}");
+            let dst = format!("silver_{i:03}");
+            seed_batch_lag_pipeline(&pool, tenant_id, &id, &src, &dst).await;
+            ids.push(id);
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::from_millis(2),
+            active: Arc::clone(&active),
+            max_seen: Arc::clone(&max_seen),
+            order: Arc::clone(&order),
+        };
+
+        let now = at(10_000);
+        let result = run_batch_with_config(
+            &pool,
+            &dagster,
+            &reader,
+            now,
+            BatchConfig {
+                concurrency: 4,
+                budget: std::time::Duration::from_secs(20),
+            },
+        )
+        .await
+        .expect("run_batch_with_config");
+
+        assert_eq!(result.checked, 200);
+        assert_eq!(result.waiting, 0);
+        assert_eq!(result.errors, 0);
+        assert!(!result.budget_exhausted);
+        assert_eq!(result.decisions.len(), 200);
+        assert!(
+            result
+                .decisions
+                .iter()
+                .all(|d| d.tags.get("lakehouse/trigger").map(String::as_str) == Some("lag")),
+            "every batch decision must carry lakehouse/trigger = lag"
+        );
+        let observed_max = max_seen.load(Ordering::SeqCst);
+        assert!(
+            observed_max >= 2 && observed_max <= 4,
+            "expected bounded concurrency in 2..=4, saw {observed_max}"
+        );
+
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let states = pipelines::list_lag_states(&pool, &id_refs)
+            .await
+            .expect("list lag states");
+        assert_eq!(states.len(), 200);
+        for id in &ids {
+            assert_eq!(
+                states[id].last_check_at,
+                Some(now),
+                "pipeline {id} must have its last_check_at updated"
+            );
+        }
+
+        let cycle = pipelines::latest_lag_check_cycle(&pool)
+            .await
+            .expect("latest cycle")
+            .expect("cycle recorded");
+        assert_eq!(cycle.checked_count, 200);
+        assert_eq!(cycle.waiting_count, 0);
+        assert!(!cycle.budget_exhausted);
+    }
+
+    /// BLD-24 D4a: when the wall-clock budget expires mid-batch, the cycle
+    /// records `budget_exhausted = true` and `waiting > 0`, and the next cycle
+    /// evaluates the previously unchecked pipelines FIRST (`last_check_at ASC
+    /// NULLS FIRST`) so no pipeline ever starves.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_honors_budget_and_prevents_starvation_oldest_first(pool: PgPool) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let (dagster, _server) = dagster_with(&job_name("pl-starve-0"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+
+        let mut ids = Vec::new();
+        for i in 0..8_usize {
+            let id = format!("pl-starve-{i}");
+            seed_batch_lag_pipeline(
+                &pool,
+                tenant_id,
+                &id,
+                &format!("src_{i}"),
+                &format!("dst_{i}"),
+            )
+            .await;
+            ids.push(id);
+        }
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::from_millis(200),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            order: Arc::clone(&order),
+        };
+
+        let t1 = at(20_000);
+        let first = run_batch_with_config(
+            &pool,
+            &dagster,
+            &reader,
+            t1,
+            BatchConfig {
+                concurrency: 1,
+                budget: std::time::Duration::from_millis(550),
+            },
+        )
+        .await
+        .expect("first budgeted cycle");
+
+        assert!(
+            first.budget_exhausted,
+            "tight budget must exhaust mid-batch"
+        );
+        assert!(first.checked >= 1 && first.checked < 8);
+        assert_eq!(first.checked + first.waiting, 8);
+        assert!(first.waiting > 0);
+
+        let cycle1 = pipelines::latest_lag_check_cycle(&pool)
+            .await
+            .expect("latest cycle")
+            .expect("cycle recorded");
+        assert!(cycle1.budget_exhausted);
+        assert_eq!(
+            usize::try_from(cycle1.waiting_count).unwrap(),
+            first.waiting
+        );
+
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let states_after_first = pipelines::list_lag_states(&pool, &id_refs)
+            .await
+            .expect("states after first cycle");
+        let unchecked_in_first: std::collections::HashSet<String> = ids
+            .iter()
+            .filter(|id| !states_after_first.contains_key(id.as_str()))
+            .map(|id| format!("bronze.src_{}", id.trim_start_matches("pl-starve-")))
+            .collect();
+        assert_eq!(unchecked_in_first.len(), first.waiting);
+
+        order.lock().unwrap().clear();
+        let fast_reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::ZERO,
+            active: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            order: Arc::clone(&order),
+        };
+
+        let second = run_batch_with_config(
+            &pool,
+            &dagster,
+            &fast_reader,
+            t1 + time::Duration::seconds(30),
+            BatchConfig {
+                concurrency: 1,
+                budget: std::time::Duration::from_secs(10),
+            },
+        )
+        .await
+        .expect("second full cycle");
+
+        assert_eq!(second.checked, 8);
+        assert_eq!(second.waiting, 0);
+        assert!(!second.budget_exhausted);
+
+        let second_order = order.lock().unwrap().clone();
+        assert_eq!(second_order.len(), 8);
+        let first_slice: std::collections::HashSet<String> = second_order
+            .iter()
+            .take(unchecked_in_first.len())
+            .cloned()
+            .collect();
+        assert_eq!(
+            first_slice, unchecked_in_first,
+            "previously unchecked pipelines must run FIRST on the next cycle (NULLS FIRST)"
+        );
+    }
+
+    /// BLD-24 D4a: paused and draft pipelines are excluded by `run_batch` and
+    /// never receive a lag-state check row.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_skips_paused_and_draft_pipelines(pool: PgPool) {
+        let (dagster, _server) = dagster_with(&job_name("pl-ready"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-ready", "src_ready", "dst_ready").await;
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-paused", "src_paused", "dst_paused").await;
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-draft", "src_draft", "dst_draft").await;
+
+        sqlx::query("UPDATE pipeline_definition SET status = 'paused' WHERE id = 'pl-paused'")
+            .execute(&pool)
+            .await
+            .expect("pause pipeline");
+        sqlx::query("UPDATE pipeline_definition SET status = 'draft' WHERE id = 'pl-draft'")
+            .execute(&pool)
+            .await
+            .expect("draft pipeline");
+
+        let reader = FakeTokens::new()
+            .with("bronze.src_ready", "iceberg:1")
+            .with("bronze.src_paused", "iceberg:1")
+            .with("bronze.src_draft", "iceberg:1");
+
+        let res = run_batch(&pool, &dagster, &reader, at(30_000))
+            .await
+            .expect("run_batch");
+
+        assert_eq!(res.checked, 1);
+        assert_eq!(res.waiting, 0);
+        assert_eq!(res.decisions.len(), 1);
+        assert_eq!(res.decisions[0].pipeline_id, "pl-ready");
+        assert!(
+            pipelines::get_lag_state(&pool, "pl-ready")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            pipelines::get_lag_state(&pool, "pl-paused")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pipelines::get_lag_state(&pool, "pl-draft")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

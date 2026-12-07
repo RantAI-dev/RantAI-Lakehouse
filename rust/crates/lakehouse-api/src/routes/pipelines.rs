@@ -1758,8 +1758,21 @@ fn run_trigger(r: &DgRun) -> Value {
     };
     if let Some(name) = tag("dagster/schedule_name") {
         json!({ "kind": "schedule", "name": name })
+    } else if tag("lakehouse/trigger").as_deref() == Some("lag") {
+        // BLD-24 D4a: the single consolidated `authored_lag_sensor` tags every
+        // `RunRequest` with `lakehouse/trigger = "lag"` so lag-triggered runs
+        // keep a clear `"sensor"` / `"lag"` trigger label independent of the
+        // per-pipeline `authored__<id>_lag` sensor names it replaced.
+        json!({ "kind": "sensor", "name": "lag" })
     } else if let Some(name) = tag("dagster/sensor_name") {
-        json!({ "kind": "sensor", "name": name })
+        let normalized = if name == authored_pipelines::AUTHORED_LAG_SENSOR_NAME
+            || (name.starts_with("authored__") && name.ends_with("_lag"))
+        {
+            "lag".to_owned()
+        } else {
+            name
+        };
+        json!({ "kind": "sensor", "name": normalized })
     } else if let Some(name) = tag("dagster/backfill") {
         json!({ "kind": "backfill", "name": name })
     } else if r.parent_run_id.is_some() {
@@ -4295,55 +4308,50 @@ async fn authored_status(
     let mut updated = pipelines::set_status(pool(state)?, id, status).await?;
     if let Some(pipeline) = updated.as_mut() {
         pipeline.next_run_at = authored_next_run_at(pipeline, OffsetDateTime::now_utc());
-        // Only `kind: "lag"` builds a polling freshness sensor; a
-        // `downstream` target is refreshed by its readers' checks and is
-        // guarded at the lag-check choke point instead (BLD-18).
-        let has_lag_sensor = matches!(pipeline.target_lag, Some(pipelines::TargetLag::Lag { .. }));
         if paused {
             // Stop BEFORE the reload: the sensors and schedule still exist
             // in the current code location, so their stored instigation
             // state really moves to STOPPED. Stopping after the reload
             // would find no sensor (the Python factory omits it for a
             // `paused` row) and leave the old RUNNING state stored.
-            toggle_authored_automation(state, id, false, has_lag_sensor).await;
+            toggle_authored_automation(state, id, false).await;
             let _ = state
                 .orchestrator_reloader
                 .reload_and_wait(LAUNCH_JOB_WAIT_TIMEOUT)
                 .await;
         } else {
-            // Reload BEFORE starting: a paused pipeline's `_lag` sensor has
-            // no definition in the current code location. Dagster preserves
-            // the stored STOPPED state when the factory re-emits it, and
-            // `default_status=RUNNING` applies only to freshly created
-            // sensors, not to one whose state survived a reload. Starting
-            // first would hit `SensorNotFoundError` and leave it stopped.
+            // Reload BEFORE starting: a paused pipeline's per-pipeline
+            // schedule/sensors have no definition in the current code
+            // location. Dagster preserves stored STOPPED state when the
+            // factory re-emits them, and `default_status=RUNNING` applies
+            // only to freshly created sensors. Starting first would hit
+            // `SensorNotFoundError` and leave them stopped.
             let _ = state
                 .orchestrator_reloader
                 .reload_and_wait(LAUNCH_JOB_WAIT_TIMEOUT)
                 .await;
-            toggle_authored_automation(state, id, true, has_lag_sensor).await;
+            toggle_authored_automation(state, id, true).await;
         }
     }
     Ok(updated)
 }
 
-/// Switch the stored Dagster state of every automation that can launch an
-/// authored pipeline: its cron schedule, its dependency `_after` sensor, the
-/// re-upload chain `_chain` sensor (BLD-14) and — for `targetLag.kind ==
-/// "lag"` — its freshness `_lag` sensor (BLD-18).
+/// Switch the stored `Dagster` state of every per-pipeline automation that can
+/// launch an authored pipeline: its cron schedule, its dependency `_after`
+/// sensor, and the re-upload chain `_chain` sensor (BLD-14).
+///
+/// Target-lag pipelines are evaluated by the single shared
+/// `authored_lag_sensor` (`BLD-24` D4a) which queries `status = 'ready'` live
+/// on every tick, so pausing/resuming one pipeline NEVER stops or starts the
+/// shared lag sensor (and per-pipeline `_lag` sensors no longer exist).
 ///
 /// Each flip is best effort: the status is the record, and a definition that
-/// was never built (no cron schedule, no `dependsOn`, no chain sensor, no
-/// target lag) is not an error. [`lakehouse_dagster::DgClient::set_sensor_running`]
-/// already treats a missing sensor on `running=false` as already stopped; a
-/// missing schedule or a `startSensor` on an undefined sensor comes back as an
-/// `Ok` outcome with `error` set, which is logged here and never surfaced.
-async fn toggle_authored_automation(
-    state: &AppState,
-    id: &str,
-    running: bool,
-    has_lag_sensor: bool,
-) {
+/// was never built (no cron schedule, no `dependsOn`, no chain sensor) is not
+/// an error. [`lakehouse_dagster::DgClient::set_sensor_running`] already treats
+/// a missing sensor on `running=false` as already stopped; a missing schedule
+/// or a `startSensor` on an undefined sensor comes back as an `Ok` outcome
+/// with `error` set, which is logged here and never surfaced.
+async fn toggle_authored_automation(state: &AppState, id: &str, running: bool) {
     // The status is the record; the orchestrator's schedule is what
     // actually fires. Its stored on/off state outlives a reload, so it
     // is switched directly as well as rebuilt. An authored pipeline
@@ -4373,25 +4381,11 @@ async fn toggle_authored_automation(
     {
         tracing::info!(%err, pipeline_id = id, "authored sensor not switched");
     }
-    // BLD-18: the freshness sensor is a THIRD automation. The Python
-    // factory omits it for a `paused` row but keeps its stored instigation
-    // state across reloads, so only an explicit stop here truly stops a
-    // target-lag pipeline's automatic runs.
-    if has_lag_sensor {
-        let lag_sensor = authored_pipelines::lag_sensor_name(id);
-        let lag_switched = state.dagster.set_sensor_running(&lag_sensor, running).await;
-        if let Ok(SensorOutcome {
-            error: Some(err), ..
-        }) = &lag_switched
-        {
-            tracing::info!(%err, pipeline_id = id, "authored lag sensor not switched");
-        }
-    }
-    // BLD-14 D6/D7: the re-upload chain sensor is a fourth automation for
-    // the same pipeline. Its stored state also outlives a reload, so a
-    // paused pipeline would otherwise keep launching the downstream chain.
-    // A pipeline without a chain sensor is tolerated just like a missing
-    // `_after` sensor (SensorNotFoundError on stop, error outcome on start).
+    // BLD-14 D6/D7: the re-upload chain sensor is a third per-pipeline
+    // automation. Its stored state also outlives a reload, so a paused
+    // pipeline would otherwise keep launching the downstream chain. A pipeline
+    // without a chain sensor is tolerated just like a missing `_after` sensor
+    // (SensorNotFoundError on stop, error outcome on start).
     let chain_sensor = authored_pipelines::chain_sensor_name(id);
     let chain_switched = state
         .dagster
@@ -5579,6 +5573,25 @@ mod tests {
 
         r.tags = vec![tag("dagster/sensor_name", "on_bronze")];
         assert_eq!(run_trigger(&r)["kind"], "sensor");
+        assert_eq!(run_trigger(&r)["name"], "on_bronze");
+
+        // BLD-24 D4a: consolidated `authored_lag_sensor` attaches
+        // `lakehouse/trigger = "lag"` so lag runs carry the same trigger
+        // shape as historical per-pipeline `authored__<id>_lag` runs.
+        r.tags = vec![
+            tag(
+                "dagster/sensor_name",
+                authored_pipelines::AUTHORED_LAG_SENSOR_NAME,
+            ),
+            tag("lakehouse/trigger", "lag"),
+        ];
+        let consolidated = run_trigger(&r);
+        assert_eq!(consolidated["kind"], "sensor");
+        assert_eq!(consolidated["name"], "lag");
+
+        r.tags = vec![tag("dagster/sensor_name", "authored__pl_orders_1_lag")];
+        let historical = run_trigger(&r);
+        assert_eq!(historical, consolidated);
     }
 
     #[test]
@@ -10210,14 +10223,14 @@ mod tests {
         }
 
         #[sqlx::test(migrations = "../../migrations")]
-        async fn pausing_a_target_lag_pipeline_stops_its_freshness_sensor_before_the_reload(
+        async fn pausing_a_target_lag_pipeline_does_not_toggle_the_shared_lag_sensor(
             pool: sqlx::PgPool,
         ) {
             let dagster = wiremock::MockServer::start().await;
             mount_lag_automation_mocks(&dagster).await;
             let state = state_with_dagster(&pool, &dagster.uri());
             let pipeline = create_lag_pipeline(&state).await;
-            let lag_sensor = authored_pipelines::lag_sensor_name(&pipeline.id);
+            let legacy_lag_sensor = format!("{}_lag", authored_pipelines::job_name(&pipeline.id));
 
             let response = pause(
                 State(state),
@@ -10240,27 +10253,31 @@ mod tests {
             let requests = dagster.received_requests().await.expect("read requests");
             let bodies = request_bodies(&requests);
             assert!(
-                bodies
+                !bodies.iter().any(|b| b.contains(&legacy_lag_sensor)),
+                "BLD-24 D4a: per-pipeline _lag sensor {legacy_lag_sensor} no longer exists: {bodies:?}"
+            );
+            assert!(
+                !bodies
                     .iter()
-                    .any(|b| b.contains("sensorOrError") && b.contains(&lag_sensor)),
-                "the freshness sensor {lag_sensor} must be looked up for the stop: {bodies:?}"
+                    .any(|b| b.contains(authored_pipelines::AUTHORED_LAG_SENSOR_NAME)),
+                "BLD-24 D4a: pausing one pipeline must never stop the shared authored_lag_sensor: {bodies:?}"
             );
             let stop = bodies
                 .iter()
                 .position(|b| b.contains("stopSensor"))
-                .expect("stopSensor was called");
+                .expect("per-pipeline _after/_chain stopSensor was still called");
             let reload = bodies
                 .iter()
                 .position(|b| b.contains("reloadRepositoryLocation"))
                 .expect("the code location was reloaded");
             assert!(
                 stop < reload,
-                "stop the live sensor before the reload removes its definition: {bodies:?}"
+                "stop per-pipeline sensors before the reload removes their definitions: {bodies:?}"
             );
         }
 
         #[sqlx::test(migrations = "../../migrations")]
-        async fn resuming_a_target_lag_pipeline_reloads_then_starts_its_freshness_sensor(
+        async fn resuming_a_target_lag_pipeline_does_not_toggle_the_shared_lag_sensor(
             pool: sqlx::PgPool,
         ) {
             let dagster = wiremock::MockServer::start().await;
@@ -10270,7 +10287,7 @@ mod tests {
             pipelines::set_status(&pool, &pipeline.id, "paused")
                 .await
                 .expect("the pipeline starts paused");
-            let lag_sensor = authored_pipelines::lag_sensor_name(&pipeline.id);
+            let legacy_lag_sensor = format!("{}_lag", authored_pipelines::job_name(&pipeline.id));
 
             let response = resume(
                 State(state),
@@ -10292,17 +10309,28 @@ mod tests {
 
             let requests = dagster.received_requests().await.expect("read requests");
             let bodies = request_bodies(&requests);
+            assert!(
+                !bodies.iter().any(|b| b.contains(&legacy_lag_sensor)),
+                "BLD-24 D4a: per-pipeline _lag sensor {legacy_lag_sensor} no longer exists: {bodies:?}"
+            );
+            assert!(
+                !bodies
+                    .iter()
+                    .any(|b| b.contains(authored_pipelines::AUTHORED_LAG_SENSOR_NAME)),
+                "BLD-24 D4a: resuming one pipeline must never toggle the shared authored_lag_sensor: {bodies:?}"
+            );
             let reload = bodies
                 .iter()
                 .position(|b| b.contains("reloadRepositoryLocation"))
                 .expect("the code location was reloaded");
+            let after_sensor = authored_pipelines::sensor_name(&pipeline.id);
             let start = bodies
                 .iter()
-                .position(|b| b.contains("startSensor") && b.contains(&lag_sensor))
-                .expect("the freshness sensor was started");
+                .position(|b| b.contains("startSensor") && b.contains(&after_sensor))
+                .expect("per-pipeline _after sensor startSensor was still called");
             assert!(
                 reload < start,
-                "the sensor has no definition until the reload re-emits it: {bodies:?}"
+                "reload before starting per-pipeline sensors: {bodies:?}"
             );
         }
     }

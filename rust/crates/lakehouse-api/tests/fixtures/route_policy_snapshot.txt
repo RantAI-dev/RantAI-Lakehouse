@@ -337,6 +337,7 @@ POST /api/pipelines/events/run-failed RequiresPermission("pipeline:write")
 POST /api/pipelines/events/run-finished RequiresPermission("pipeline:write")
 POST /api/pipelines/generate RequiresPermission("pipeline:write")
 POST /api/pipelines/preview RequiresPermission("pipeline:write")
+POST /api/pipelines/runnable/lag-checks RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/chain-step RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/compile RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/lag-check RequiresPermission("pipeline:read")
@@ -754,6 +755,7 @@ POST /api/pipelines/events/run-failed
 POST /api/pipelines/events/run-finished
 POST /api/pipelines/generate
 POST /api/pipelines/preview
+POST /api/pipelines/runnable/lag-checks
 POST /api/pipelines/runnable/{id}/chain-step
 POST /api/pipelines/runnable/{id}/compile
 POST /api/pipelines/runnable/{id}/lag-check

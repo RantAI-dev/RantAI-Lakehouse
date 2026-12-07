@@ -91,3 +91,10 @@ concurrency:
         value:
           applyLimitPerUniqueValue: true
         limit: 1
+
+# BLD-24 D4a (`LH-BLD-1-12`): evaluate sensors across a thread pool so one
+# slow sensor tick (e.g., `authored_lag_sensor` waiting on its 20 s batch
+# budget, or a network stall on another sensor) cannot block every other
+# sensor in the daemon's single-threaded loop.
+sensors:
+  use_threads: true

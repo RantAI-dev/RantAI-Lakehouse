@@ -939,6 +939,16 @@ freshness_lag_seconds, max_retries, description, depends_on, tenant_id, \
      incremental_column, incremental_strategy, partition_granularity, lookback_hours, \
      published_tables";
 
+/// Same column set as [`PIPELINE_COLUMNS`], qualified with `p.` for queries
+/// that join `pipeline_definition p` with another table carrying overlapping
+/// column names (e.g. `pipeline_lag_state.tenant_id`).
+const PIPELINE_COLUMNS_QUALIFIED: &str = "p.id, p.name, p.kind, p.status, p.owner, p.source, \
+     p.target, p.connector_id, p.source_asset_id, p.target_asset_id, p.schedule, \
+     p.last_run_at, p.next_run_at, p.freshness_lag_seconds, p.max_retries, p.description, \
+     p.depends_on, p.tenant_id, p.target_lag_seconds, p.target_lag_downstream, \
+     p.input_tables, p.run_as, p.incremental_column, p.incremental_strategy, \
+     p.partition_granularity, p.lookback_hours, p.published_tables";
+
 /// `RETURNING` clause for the transactional `create_pipeline` /
 /// `update_pipeline` / `delete_pipeline`-read paths. Wider than
 /// [`PIPELINE_COLUMNS`] so the snapshot (`incremental_column` /
@@ -2572,9 +2582,8 @@ pub struct RunnablePipeline {
     /// every pipeline written before this migration — which is exactly the
     /// "use the schedule" case the factory already implements.
     pub target_lag: Option<TargetLag>,
-    /// BLD-2 review R3 SHOULD-FIX 8: the pipeline's tenant, so
-    /// `authored_factory.build_authored_lag_sensors` can keep a `downstream`
-    /// pipeline of another tenant out of a lag sensor's allowed jobs.
+    /// BLD-2 review R3 SHOULD-FIX 8: the pipeline's tenant, exposed to the
+    /// orchestrator factory so tenant scoping is preserved for authored jobs.
     /// Absent from the wire when unassigned, like [`Pipeline::tenant_id`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<Uuid>,
@@ -3441,6 +3450,160 @@ pub async fn lock_lag_states_ordered(
         map.entry(id.to_string()).or_insert(None);
     }
     Ok(map)
+}
+
+/// How many recent rows [`record_lag_check_cycle`] retains in
+/// `pipeline_lag_check_cycle` (`BLD-24` / migration `0166`). Pruning by `id <=
+/// new_id - LAG_CHECK_CYCLE_RETENTION` keeps the table O(1) to query without
+/// depending on wall-clock time (so tests with synthetic clocks stay clean).
+const LAG_CHECK_CYCLE_RETENTION: i64 = 100;
+
+/// One completed batch lag-check cycle recorded in `pipeline_lag_check_cycle`
+/// (`BLD-24` / migration `0166`).
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct LagCheckCycle {
+    /// Monotonic cycle identifier.
+    pub id: i64,
+    /// When the batch evaluation started.
+    pub started_at: OffsetDateTime,
+    /// When the batch evaluation finished.
+    pub finished_at: OffsetDateTime,
+    /// How many active lag pipelines finished evaluating in this cycle.
+    pub checked_count: i32,
+    /// How many active lag pipelines were left unchecked when the per-call
+    /// time budget expired (`0` when the whole fleet fit inside the budget).
+    pub waiting_count: i32,
+    /// `true` when the cycle hit its wall-clock time budget before finishing
+    /// every active lag pipeline.
+    pub budget_exhausted: bool,
+}
+
+/// Summary read by `lakehouse-api`'s `Dagster` health probe (`BLD-24` D4a) to
+/// detect when batch target-lag checks are falling behind (`waiting_count > 0`
+/// or no recent cycle while active lag pipelines exist past the grace window).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LagHealthSummary {
+    /// Count of active (`status = 'ready'`) authored pipelines with a
+    /// time-based target lag (`target_lag_seconds IS NOT NULL`).
+    pub active_lag_count: usize,
+    /// Most recent creation or version-change timestamp among active lag
+    /// pipelines, used as a grace window before flagging a missing or stale
+    /// cycle.
+    pub last_lag_write_at: Option<OffsetDateTime>,
+    /// Most recent row in `pipeline_lag_check_cycle`, if any cycle has run.
+    pub latest_cycle: Option<LagCheckCycle>,
+}
+
+/// List every active (`status = 'ready'`) authored pipeline with a time-based
+/// target lag (`target_lag_seconds IS NOT NULL`), ordered oldest-checked first
+/// (`last_check_at ASC NULLS FIRST, p.id ASC`) so no pipeline starves when a
+/// batch cycle exhausts its time budget (`BLD-24` D4a).
+///
+/// `paused` and `draft` pipelines are excluded, and `target_lag_downstream`
+/// pipelines are excluded because they are evaluated through their reading
+/// time-lag pipelines rather than polled directly.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn list_active_lag_pipelines_ordered(pool: &PgPool) -> Result<Vec<Pipeline>, StoreError> {
+    let sql = format!(
+        "SELECT {PIPELINE_COLUMNS_QUALIFIED} \
+         FROM pipeline_definition p \
+         LEFT JOIN pipeline_lag_state s ON s.pipeline_id = p.id \
+         WHERE p.status = 'ready' AND p.target_lag_seconds IS NOT NULL \
+         ORDER BY s.last_check_at ASC NULLS FIRST, p.id ASC"
+    );
+    // safe: only the constant `PIPELINE_COLUMNS_QUALIFIED` is formatted in; there are no caller values.
+    let rows: Vec<PipelineRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(Pipeline::from).collect())
+}
+
+/// Persist one batch lag-check cycle outcome to `pipeline_lag_check_cycle` and
+/// prune rows older than [`LAG_CHECK_CYCLE_RETENTION`] cycles (`BLD-24` D4a).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if inserting or pruning fails.
+pub async fn record_lag_check_cycle(
+    pool: &PgPool,
+    started_at: OffsetDateTime,
+    finished_at: OffsetDateTime,
+    checked_count: i32,
+    waiting_count: i32,
+    budget_exhausted: bool,
+) -> Result<LagCheckCycle, StoreError> {
+    let row: LagCheckCycle = sqlx::query_as(
+        "INSERT INTO pipeline_lag_check_cycle \
+             (started_at, finished_at, checked_count, waiting_count, budget_exhausted) \
+         VALUES ($1, $2, $3, $4, $5) \
+         RETURNING id, started_at, finished_at, checked_count, waiting_count, budget_exhausted",
+    )
+    .bind(started_at)
+    .bind(finished_at)
+    .bind(checked_count)
+    .bind(waiting_count)
+    .bind(budget_exhausted)
+    .fetch_one(pool)
+    .await?;
+
+    let prune_before = row.id.saturating_sub(LAG_CHECK_CYCLE_RETENTION);
+    if prune_before > 0 {
+        sqlx::query("DELETE FROM pipeline_lag_check_cycle WHERE id <= $1")
+            .bind(prune_before)
+            .execute(pool)
+            .await?;
+    }
+    Ok(row)
+}
+
+/// Return the most recent batch lag-check cycle, or `None` if no cycle has
+/// been recorded yet (`BLD-24` D4a).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn latest_lag_check_cycle(pool: &PgPool) -> Result<Option<LagCheckCycle>, StoreError> {
+    let row: Option<LagCheckCycle> = sqlx::query_as(
+        "SELECT id, started_at, finished_at, checked_count, waiting_count, budget_exhausted \
+         FROM pipeline_lag_check_cycle \
+         ORDER BY finished_at DESC, id DESC \
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Active lag-pipeline count, most recent lag-pipeline write timestamp, and
+/// latest batch cycle in two lightweight queries (`BLD-24` D4a).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if either query fails.
+pub async fn lag_check_health_summary(pool: &PgPool) -> Result<LagHealthSummary, StoreError> {
+    let (count, last_lag_write_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
+        "SELECT \
+             COUNT(*) FILTER (WHERE status = 'ready' AND target_lag_seconds IS NOT NULL)::bigint, \
+             GREATEST( \
+                 MAX(created_at) FILTER (WHERE status = 'ready' AND target_lag_seconds IS NOT NULL), \
+                 (SELECT MAX(v.changed_at) \
+                    FROM pipeline_definition_version v \
+                    JOIN pipeline_definition p ON p.id = v.pipeline_id \
+                   WHERE p.status = 'ready' AND p.target_lag_seconds IS NOT NULL) \
+             ) \
+         FROM pipeline_definition",
+    )
+    .fetch_one(pool)
+    .await?;
+    let latest_cycle = latest_lag_check_cycle(pool).await?;
+    Ok(LagHealthSummary {
+        active_lag_count: usize::try_from(count).unwrap_or(0),
+        last_lag_write_at,
+        latest_cycle,
+    })
 }
 
 /// Set (or clear, with `None`) a pipeline's target lag — the store half of

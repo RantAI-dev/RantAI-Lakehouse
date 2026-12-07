@@ -5579,3 +5579,143 @@ async fn runnable_skips_corrupt_row_out_of_thousand_without_failing(
     );
     Ok(())
 }
+
+/// BLD-24 D4a: `list_active_lag_pipelines_ordered` returns only `ready`
+/// pipelines with a numeric `target_lag_seconds` (excluding `paused`, `draft`,
+/// `downstream`, and non-lag pipelines), ordered by `last_check_at ASC NULLS
+/// FIRST, id ASC`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn list_active_lag_pipelines_ordered_filters_and_orders_oldest_first(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    use lakehouse_store::pipelines::TargetLag;
+
+    let seed = |name: &str, lag: Option<TargetLag>| {
+        let mut inp = input();
+        inp.name = name.to_owned();
+        inp.target_lag = lag;
+        inp
+    };
+
+    let p_null_b = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-null-b", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create p_null_b");
+    pipelines::set_status(&pool, &p_null_b.id, "ready")
+        .await
+        .expect("ready");
+
+    let p_old = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-old", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create p_old");
+    pipelines::set_status(&pool, &p_old.id, "ready")
+        .await
+        .expect("ready");
+
+    let p_new = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-new", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create p_new");
+    pipelines::set_status(&pool, &p_new.id, "ready")
+        .await
+        .expect("ready");
+
+    // Excluded: paused, draft, downstream, no lag.
+    let p_paused = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-paused", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create paused");
+    pipelines::set_status(&pool, &p_paused.id, "paused")
+        .await
+        .expect("paused");
+
+    let _p_draft = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-draft", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create draft");
+
+    let p_downstream = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-downstream", Some(TargetLag::Downstream)),
+        None,
+    )
+    .await
+    .expect("create downstream");
+    pipelines::set_status(&pool, &p_downstream.id, "ready")
+        .await
+        .expect("ready");
+
+    let p_none = pipelines::create_pipeline(&pool, &seed("lag-none", None), None)
+        .await
+        .expect("create none");
+    pipelines::set_status(&pool, &p_none.id, "ready")
+        .await
+        .expect("ready");
+
+    let t1 = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let t2 = time::OffsetDateTime::from_unix_timestamp(1_800_000_060).unwrap();
+    for (p, ts) in [(&p_old, t1), (&p_new, t2)] {
+        pipelines::upsert_lag_state(
+            &pool,
+            &pipelines::LagStateUpdate {
+                pipeline_id: p.id.clone(),
+                tenant_id: p.tenant_id,
+                consumed_tokens: None,
+                consumed_at: None,
+                pending_since: None,
+                requested_run_key: None,
+                requested_tokens: None,
+                requested_at: None,
+                request_attempt: 0,
+                last_check_at: ts,
+                last_status: "met".to_owned(),
+                behind_streak: 0,
+            },
+        )
+        .await
+        .expect("upsert lag state");
+    }
+
+    let ordered = pipelines::list_active_lag_pipelines_ordered(&pool)
+        .await
+        .expect("list active lag pipelines");
+    let ids: Vec<&str> = ordered.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![p_null_b.id.as_str(), p_old.id.as_str(), p_new.id.as_str()],
+        "NULL last_check_at must come first, then oldest to newest, excluding paused/draft/downstream/non-lag"
+    );
+
+    let t0 = time::OffsetDateTime::from_unix_timestamp(1_800_000_100).unwrap();
+    let cycle =
+        pipelines::record_lag_check_cycle(&pool, t0, t0 + time::Duration::seconds(2), 2, 1, true)
+            .await
+            .expect("record lag check cycle");
+    assert_eq!(cycle.checked_count, 2);
+    assert_eq!(cycle.waiting_count, 1);
+    assert!(cycle.budget_exhausted);
+
+    let summary = pipelines::lag_check_health_summary(&pool)
+        .await
+        .expect("lag check health summary");
+    assert_eq!(summary.active_lag_count, 3);
+    assert!(summary.last_lag_write_at.is_some());
+    assert_eq!(summary.latest_cycle, Some(cycle));
+    Ok(())
+}

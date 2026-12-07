@@ -15,7 +15,7 @@ from dispar_orchestrate.assets import bronze_ingest_job
 from dispar_orchestrate.authored_factory import (
     authored_dependency_sensors,
     authored_jobs,
-    authored_lag_sensors,
+    authored_lag_sensor,
     authored_schedules,
 )
 from dispar_orchestrate.bronze_reconcile import (
@@ -188,9 +188,10 @@ defs = Definitions(
         # can reach, named authored__<id>_chain (the Rust pause/resume
         # toggle stops the same sensor). No token means the list is empty.
         *reupload_chain_sensors,
-        # BLD-2 D6: one lag sensor per authored pipeline with a time-based target lag
-        # (named authored__<safe_id>_lag, running every 30 seconds).
-        *authored_lag_sensors,
+        # BLD-24 D4a (`LH-BLD-1-12`): one consolidated target-lag sensor for
+        # all authored lag pipelines, polling `POST /api/pipelines/runnable/lag-checks`
+        # every 30 seconds instead of N per-pipeline `_lag` sensors.
+        authored_lag_sensor,
         # OPS-37: warns when the run queue stays one below its limit for
         # fifteen minutes. It starts no run — the warning is the skipped
         # tick's reason — see `run_queue_sensor.py`'s module doc for why

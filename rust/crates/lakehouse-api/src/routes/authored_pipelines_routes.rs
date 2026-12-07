@@ -81,8 +81,12 @@ pub(crate) fn routes() -> Router<AppState> {
 /// `PUT /api/pipelines/{id}`: clearing the lag (`AC8`) is a value that
 /// route's "absent means unchanged" body cannot express.
 pub(crate) fn target_lag_routes() -> Router<AppState> {
-    // The two lag doors are one feature: the runnable one is orchestrator-only, the {id} one is a person's setting.
+    // The lag doors are one feature: the runnable ones are orchestrator-only, the {id} one is a person's setting.
     Router::new()
+        .route(
+            "/api/pipelines/runnable/lag-checks",
+            axum::routing::post(super::authored_pipelines::lag_checks),
+        )
         .route(
             "/api/pipelines/runnable/{id}/lag-check",
             axum::routing::post(super::authored_pipelines::lag_check),

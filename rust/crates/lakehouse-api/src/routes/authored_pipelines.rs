@@ -153,18 +153,15 @@ pub fn chain_sensor_name(id: &str) -> String {
     format!("{}_chain", job_name(id))
 }
 
-/// The target-lag (freshness) sensor name `authored_factory.py` gives a
-/// pipeline whose `targetLag.kind == "lag"` (`lag_sensor_name` there).
+/// Name of the single consolidated `Dagster` target-lag sensor built by
+/// `dagster/dispar_orchestrate/authored_factory.py` (`BLD-24` D4a,
+/// `LH-BLD-1-12`).
 ///
-/// BLD-18: pausing must stop this sensor explicitly, next to the cron
-/// schedule and the dependency `_after` sensor. Dagster keeps a sensor's
-/// stored RUNNING/STOPPED state across a code-location reload, so the
-/// Python `paused` skip alone cannot silence a sensor that was already
-/// running before the reload.
-#[must_use]
-pub fn lag_sensor_name(id: &str) -> String {
-    format!("{}_lag", job_name(id))
-}
+/// Replaces per-pipeline `authored__<id>_lag` sensors so sensor daemon work
+/// stays `O(1)` regardless of fleet size. Because this sensor is shared by
+/// every authored lag pipeline, pause/resume never toggles it — `run_batch`
+/// filters `status = 'ready'` live on every tick.
+pub const AUTHORED_LAG_SENSOR_NAME: &str = "authored_lag_sensor";
 
 /// The id part of an `authored__<id>` Dagster job name (the prefix every
 /// authored factory job carries, see [`job_name`]). Used by the
@@ -2281,38 +2278,7 @@ pub async fn lag_check(
     )
     .await?;
     if crate::pipeline_lag::behind_alert_due(outcome.behind_streak) {
-        // Plan D9: the alert rides the check that completes the streak.
-        // SEC-10: the sender checks every webhook target and never follows
-        // a redirect, like every other rule evaluation in this crate.
-        let http = state.webhook_sender();
-        let email =
-            lakehouse_notify::EmailSender::new(crate::runtime_settings::email(&state).await.smtp());
-        let silence_source: Option<Box<dyn lakehouse_alerts::SilenceSource>> =
-            state.pg.as_deref().map(|pg| {
-                Box::new(crate::routes::alerts::ApiSilenceSource { pg })
-                    as Box<dyn lakehouse_alerts::SilenceSource>
-            });
-        // BLD-2 review R3 BLOCKER 1 / decision R14: pass check's reason to alert
-        if let Err(err) = lakehouse_alerts::evaluate_pipeline_behind_target(
-            &state.clickhouse,
-            &http,
-            &email,
-            &id,
-            outcome.lag_seconds,
-            outcome.target_seconds,
-            outcome.reason.as_deref(),
-            silence_source.as_deref(),
-        )
-        .await
-        {
-            // Best-effort, and deliberately NOT turned into a 5xx: the
-            // check's decision and its state row are already written, so a
-            // refusal here would make the sensor repeat a check that has
-            // run — the streak would advance twice for one tick. The gap
-            // is logged rather than hidden, and the next streak fires
-            // again from zero.
-            tracing::warn!(%err, pipeline_id = %id, "target lag: the behind-target alert rules could not be evaluated");
-        }
+        maybe_fire_behind_target_alert(&state, &id, &outcome).await;
     }
     Ok(ApiJson(json!({
         "decision": match outcome.decision {
@@ -2326,6 +2292,98 @@ pub async fn lag_check(
         "targetSeconds": outcome.target_seconds,
         "behindStreak": outcome.behind_streak,
         "reason": outcome.reason,
+    })))
+}
+
+async fn maybe_fire_behind_target_alert(
+    state: &AppState,
+    pipeline_id: &str,
+    outcome: &crate::pipeline_lag::LagCheckOutcome,
+) {
+    // Plan D9: the alert rides the check that completes the streak.
+    // SEC-10: the sender checks every webhook target and never follows
+    // a redirect, like every other rule evaluation in this crate.
+    let http = state.webhook_sender();
+    let email =
+        lakehouse_notify::EmailSender::new(crate::runtime_settings::email(state).await.smtp());
+    let silence_source: Option<Box<dyn lakehouse_alerts::SilenceSource>> =
+        state.pg.as_deref().map(|pg| {
+            Box::new(crate::routes::alerts::ApiSilenceSource { pg })
+                as Box<dyn lakehouse_alerts::SilenceSource>
+        });
+    // BLD-2 review R3 BLOCKER 1 / decision R14: pass check's reason to alert
+    if let Err(err) = lakehouse_alerts::evaluate_pipeline_behind_target(
+        &state.clickhouse,
+        &http,
+        &email,
+        pipeline_id,
+        outcome.lag_seconds,
+        outcome.target_seconds,
+        outcome.reason.as_deref(),
+        silence_source.as_deref(),
+    )
+    .await
+    {
+        // Best-effort, and deliberately NOT turned into a 5xx: the
+        // check's decision and its state row are already written, so a
+        // refusal here would make the sensor repeat a check that has
+        // run — the streak would advance twice for one tick. The gap
+        // is logged rather than hidden, and the next streak fires
+        // again from zero.
+        tracing::warn!(%err, pipeline_id = %pipeline_id, "target lag: the behind-target alert rules could not be evaluated");
+    }
+}
+
+/// `POST /api/pipelines/runnable/lag-checks` — consolidated batch target-lag
+/// check for every active (`status = 'ready'`, numeric `target_lag`) authored
+/// pipeline (`BLD-24` D4a, `LH-BLD-1-12` & `LH-EXTRA-16`).
+///
+/// Called once every [`crate::pipeline_lag::CHECK_INTERVAL_SECONDS`] seconds
+/// by the single consolidated `authored_lag_sensor` instead of `N` serial
+/// per-pipeline `_lag` sensors. Evaluates pipelines oldest-checked first
+/// (`last_check_at ASC NULLS FIRST`) with bounded concurrency strictly below
+/// the `PostgreSQL` pool size and a per-call wall-clock time budget, records
+/// the cycle outcome in `pipeline_lag_check_cycle` for `/api/health`, and
+/// returns the launch decisions (`jobName`, `pipelineId`, `runKey`, `tags`).
+///
+/// Orchestrator-only, matching [`runnable`] and [`lag_check`]: `POLICY_TABLE`
+/// enforces the `pipeline:read` floor, and this handler refuses anyone who is
+/// neither a service identity nor a Platform Admin (`403`).
+///
+/// # Errors
+///
+/// `403` for a caller that is neither the orchestrator's service identity nor
+/// a Platform Admin; `503` when no `PostgreSQL` pool is configured; `500` on
+/// a database failure reading active lag pipelines or recording the cycle row.
+pub async fn lag_checks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<ApiJson<Value>> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(&principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity runs batch target-lag checks".to_owned(),
+        )
+        .into());
+    }
+    let pool = crate::routes::pipelines::pool(&state)?;
+    let batch = crate::pipeline_lag::run_batch(
+        pool,
+        &state.dagster,
+        &crate::pipeline_lag::StateTokenReader { state: &state },
+        time::OffsetDateTime::now_utc(),
+    )
+    .await?;
+    for (pipeline_id, outcome) in &batch.alert_candidates {
+        maybe_fire_behind_target_alert(&state, pipeline_id, outcome).await;
+    }
+    Ok(ApiJson(json!({
+        "checked": batch.checked,
+        "waiting": batch.waiting,
+        "errors": batch.errors,
+        "budgetExhausted": batch.budget_exhausted,
+        "decisions": batch.decisions,
     })))
 }
 
@@ -3615,13 +3673,8 @@ mod tests {
             "authored__pl_ui_check_flow_mumidzub"
         );
         assert_eq!(schedule_name("pl-a-1"), "authored__pl_a_1_schedule");
-        // BLD-18: the same sanitize rule gives the freshness sensor's name;
-        // the pause/resume route has to know it to stop/start it in Dagster.
-        assert_eq!(lag_sensor_name("pl-a-1"), "authored__pl_a_1_lag");
-        assert_eq!(
-            lag_sensor_name("pl-ui-check-flow-mumidzub"),
-            "authored__pl_ui_check_flow_mumidzub_lag"
-        );
+        // BLD-24 D4a: one consolidated sensor replaces per-pipeline `_lag` sensors.
+        assert_eq!(AUTHORED_LAG_SENSOR_NAME, "authored_lag_sensor");
     }
 
     /// R3 plan 2a: a 3-cycle `A → B → C → A` is caught when the user
