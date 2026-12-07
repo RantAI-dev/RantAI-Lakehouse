@@ -992,23 +992,26 @@ pub async fn run_lag_check(
         });
     }
 
-    // BLD-22 / LH-EXTRA-16: Split the lag check into three phases so a
-    // `PostgreSQL` pool connection and row locks are NEVER held across
-    // external network calls (`Dagster`, `ClickHouse`, `Iceberg`).
+    // BLD-22 / LH-EXTRA-16 (and BLD-22 review fix SHOULD-FIX S4): Split the lag
+    // check into three phases so a `PostgreSQL` pool connection and row locks
+    // are NEVER held across external network calls (`Dagster`, `ClickHouse`,
+    // `Iceberg`).
     //
-    // Phase 1 — short read transaction (no network calls): fetch the upstream
-    // chain, current lag-state snapshots, and each non-paused upstream's
-    // inputs, then commit and drop the connection before any network I/O.
-    let (chain, all_ids, mut initial_states, upstream_inputs) = {
+    // Phase 1 — plain read-only transaction (no row locks, no placeholder
+    // inserts, no network calls): fetch the upstream chain, current lag-state
+    // snapshots via plain `SELECT`, and each non-paused upstream's inputs, then
+    // commit and drop the connection before any network I/O. Missing-row
+    // seeding and `FOR UPDATE` locking happen in Phase 3.
+    let (chain, all_ids, phase1_snapshot, upstream_inputs) = {
         let mut read_tx = pool
             .begin()
             .await
             .map_err(|err| store_err(&pipeline.id, "transaction begin failed", err))?;
 
-        sqlx::query("SET LOCAL lock_timeout = '5s'")
+        sqlx::query("SET TRANSACTION READ ONLY")
             .execute(&mut *read_tx)
             .await
-            .map_err(|err| store_err(&pipeline.id, "set lock_timeout failed", err))?;
+            .map_err(|err| store_err(&pipeline.id, "set read-only transaction failed", err))?;
 
         sqlx::query("SET LOCAL statement_timeout = '8s'")
             .execute(&mut *read_tx)
@@ -1024,10 +1027,9 @@ pub async fn run_lag_check(
             .chain(chain.iter().map(|u| u.id.clone()))
             .collect();
 
-        let initial_states =
-            pipelines::lock_lag_states_ordered(&mut read_tx, &all_ids, pipeline.tenant_id)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "ordered lock failed", err))?;
+        let initial_states = pipelines::read_lag_states_ordered_conn(&mut read_tx, &all_ids)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "lag state snapshot read failed", err))?;
 
         let mut upstream_inputs = std::collections::BTreeMap::new();
         for u_pipe in &chain {
@@ -1047,6 +1049,9 @@ pub async fn run_lag_check(
 
         (chain, all_ids, initial_states, upstream_inputs)
     };
+    // BLD-22 review fix (BLOCKER B1): keep `phase1_snapshot` intact for the
+    // Phase 3 compare-and-swap check; Phase 2 consumes a mutable working copy.
+    let mut initial_states = phase1_snapshot.clone();
 
     // Phase 2 — external network calls and decision logic (NO `PostgreSQL`
     // connection or row lock held). Still bounded by the 8s timeout so a
@@ -1146,9 +1151,10 @@ pub async fn run_lag_check(
             ));
         };
 
-    // Phase 3 — short write transaction (no network calls): lock rows in
-    // canonical id order (`BLD-2` R12) to serialize concurrent writers without
-    // deadlocks, apply all staged state updates, and commit immediately.
+    // Phase 3 — short write transaction (no network calls): seed missing rows
+    // and lock rows in canonical id order (`BLD-2` R12) to serialize concurrent
+    // writers without deadlocks, verify nothing changed since Phase 1, apply
+    // staged state updates, and commit immediately.
     if !pending_writes.is_empty() {
         let mut write_tx = pool
             .begin()
@@ -1165,9 +1171,47 @@ pub async fn run_lag_check(
             .await
             .map_err(|err| store_err(&pipeline.id, "set statement_timeout failed", err))?;
 
-        let _ = pipelines::lock_lag_states_ordered(&mut write_tx, &all_ids, pipeline.tenant_id)
-            .await
-            .map_err(|err| store_err(&pipeline.id, "ordered lock failed", err))?;
+        let current_states =
+            pipelines::lock_lag_states_ordered(&mut write_tx, &all_ids, pipeline.tenant_id)
+                .await
+                .map_err(|err| store_err(&pipeline.id, "ordered lock failed", err))?;
+
+        // BLD-22 review fix (BLOCKER B1): reject stale staged writes if ANY row
+        // in the chain was inserted, updated, or deleted between Phase 1 and
+        // Phase 3. Rolling back without writing `pending_writes` guarantees a
+        // newer concurrent update is never clobbered, and returning a
+        // classified `Wait` outcome lets the next tick re-evaluate cleanly.
+        if current_states != phase1_snapshot {
+            tracing::info!(
+                pipeline = %pipeline.id,
+                "target lag: lag state changed concurrently during network phase; skipping stale write"
+            );
+            write_tx
+                .rollback()
+                .await
+                .map_err(|err| store_err(&pipeline.id, "write transaction rollback failed", err))?;
+            let current_self = current_states.get(&pipeline.id).and_then(Option::as_ref);
+            let status = current_self.and_then(|s| s.last_status.as_deref()).map_or(
+                LagStatus::NotMeasured,
+                |st| match st {
+                    "met" => LagStatus::Met,
+                    "behind" => LagStatus::Behind,
+                    _ => LagStatus::NotMeasured,
+                },
+            );
+            return Ok(LagCheckOutcome {
+                decision: Decision::Wait,
+                run_key: None,
+                job_name,
+                status,
+                lag_seconds: None,
+                target_seconds,
+                behind_streak: 0,
+                reason: Some(
+                    "superseded by a concurrent lag state update; retry on next check".to_owned(),
+                ),
+            });
+        }
 
         for update in &pending_writes {
             pipelines::upsert_lag_state_conn(&mut write_tx, update)

@@ -397,16 +397,24 @@ describe("the pipeline page's trigger (BLD-11 / BLD-18)", () => {
     expect(screen.queryByRole("button", { name: /mark ready/i })).toBeNull()
   })
 
-  it("when orchestratorJob is null and runs fail to load, the banner says the orchestrator could not read the catalog", async () => {
+  // BLD-22 review fix (SHOULD-FIX S2): when `/runs` fails and `orchestratorJob`
+  // is null, report only what was observed rather than claiming proof that the
+  // catalog read failed.
+  it("when orchestratorJob is null and runs fail to load, the banner reports the observed error honestly", async () => {
     const missingJob: PipelineDetail = { ...PIPELINE, orchestratorJob: null }
     stubApi({ status: () => "completed", pipeline: missingJob, runsError: "orchestrator unavailable" })
     renderPage()
 
     expect(
-      await screen.findByText(/The orchestrator could not read the pipeline catalog/i, undefined, {
-        timeout: 8000,
-      })
+      await screen.findByText(
+        /Runs could not be loaded and the orchestrator has no job for this pipeline; the orchestrator may be unreachable or unable to read the catalog/i,
+        undefined,
+        {
+          timeout: 8000,
+        }
+      )
     ).toBeTruthy()
+    expect(screen.queryByText(/The orchestrator could not read the pipeline catalog/i)).toBeNull()
     expect(screen.queryByText("The orchestrator is loading this pipeline's job.")).toBeNull()
   })
 })

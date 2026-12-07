@@ -565,6 +565,18 @@ class CompiledRun:
     # table. `None` when talking to an older API that omits `target`.
     target_zone: str | None = None
     target_table: str | None = None
+    # BLD-22 review fix (SHOULD-FIX S1): live materialization settings from
+    # `compile_pipeline`, so a job loaded from a cached catalog never applies
+    # stale incremental/partition rules to newly compiled SQL. Optional for
+    # backward compatibility with an older API that omits them;
+    # `incremental_column_present` distinguishes an explicit JSON `null` from
+    # an omitted key.
+    kind: str | None = None
+    incremental_column: str | None = None
+    incremental_column_present: bool = False
+    incremental_strategy: str | None = None
+    partition_granularity: str | None = None
+    lookback_hours: int | None = None
 
 
 def _published_sqls(
@@ -688,6 +700,40 @@ def _compiled_sql(cfg: AuthoredPipelineConfig, pipeline_id: str) -> CompiledRun:
             raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
         target_zone = t_zone
         target_table = t_table
+    # BLD-22 review fix (SHOULD-FIX S1): parse and validate live incremental
+    # settings returned by `compile_pipeline` so stale cached catalog rules
+    # never apply old merge/partition settings to newly compiled SQL.
+    kind: str | None = None
+    if "kind" in body and body["kind"] is not None:
+        raw_kind = body["kind"]
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        kind = raw_kind
+    incremental_column: str | None = None
+    incremental_column_present = "incrementalColumn" in body
+    if incremental_column_present:
+        raw_col = body["incrementalColumn"]
+        if raw_col is not None and not isinstance(raw_col, str):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        incremental_column = raw_col
+    incremental_strategy: str | None = None
+    if "incrementalStrategy" in body and body["incrementalStrategy"] is not None:
+        raw_strategy = body["incrementalStrategy"]
+        if not isinstance(raw_strategy, str) or not raw_strategy.strip():
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        incremental_strategy = raw_strategy
+    partition_granularity: str | None = None
+    if "partitionGranularity" in body and body["partitionGranularity"] is not None:
+        raw_granularity = body["partitionGranularity"]
+        if not isinstance(raw_granularity, str) or not raw_granularity.strip():
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        partition_granularity = raw_granularity
+    lookback_hours: int | None = None
+    if "lookbackHours" in body and body["lookbackHours"] is not None:
+        raw_lookback = body["lookbackHours"]
+        if isinstance(raw_lookback, bool) or not isinstance(raw_lookback, int):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        lookback_hours = raw_lookback
     return CompiledRun(
         sql=body["sql"],
         reads_iceberg=body["readsIceberg"],
@@ -695,6 +741,12 @@ def _compiled_sql(cfg: AuthoredPipelineConfig, pipeline_id: str) -> CompiledRun:
         on_column_change=on_column_change,
         target_zone=target_zone,
         target_table=target_table,
+        kind=kind,
+        incremental_column=incremental_column,
+        incremental_column_present=incremental_column_present,
+        incremental_strategy=incremental_strategy,
+        partition_granularity=partition_granularity,
+        lookback_hours=lookback_hours,
     )
 
 
@@ -1040,15 +1092,42 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         # — then ask the API once, then commit output first. Nothing staged is
         # visible to a reader, and on a first run the live table does not
         # exist yet (F4).
+        #
+        # BLD-22 review fix (SHOULD-FIX S1): apply live incremental settings
+        # returned by `compile_pipeline` over the cached `definition` so a job
+        # loaded from a cached catalog never applies stale merge/partition
+        # rules to newly compiled SQL.
         prepared: list[PreparedWrite] = []
-        output_config = IncrementalConfig.from_payload(
+        cached_payload = {
             # The runnable payload carries `kind` at the TOP level
             # (RunnablePipeline.kind) and the materialization fields on
             # `definition`. Merge them so a legacy definition dict that
             # has no `kind` still runs as the full rebuild it always did.
-            {**definition, "kind": pipeline.get("kind", definition.get("kind"))},
-            bool(context.op_config.get("full_refresh", False)),
-        )
+            **definition,
+            "kind": pipeline.get("kind", definition.get("kind")),
+        }
+        live_payload = dict(cached_payload)
+        if run.kind is not None:
+            live_payload["kind"] = run.kind
+        if run.incremental_column is not None or run.incremental_column_present:
+            live_payload["incrementalColumn"] = run.incremental_column
+        if run.incremental_strategy is not None:
+            live_payload["incrementalStrategy"] = run.incremental_strategy
+        if run.partition_granularity is not None:
+            live_payload["partitionGranularity"] = run.partition_granularity
+        if run.lookback_hours is not None:
+            live_payload["lookbackHours"] = run.lookback_hours
+        full_refresh = bool(context.op_config.get("full_refresh", False))
+        cached_config = IncrementalConfig.from_payload(cached_payload, full_refresh)
+        output_config = IncrementalConfig.from_payload(live_payload, full_refresh)
+        if output_config != cached_config:
+            context.log.warning(
+                "authored pipeline %r incremental config changed since code-location load "
+                "(cached=%r, live=%r); applying live incremental config",
+                pipeline["id"],
+                cached_config,
+                output_config,
+            )
         try:
             prepared.append(
                 prepare_write(

@@ -1590,3 +1590,94 @@ async fn compile_pipeline_returns_live_target_zone_and_table() {
         "{body}"
     );
 }
+
+/// BLD-22 review fix (SHOULD-FIX S1): `POST /api/pipelines/runnable/{id}/compile`
+/// returns the live incremental settings (`kind`, `incrementalColumn`,
+/// `incrementalStrategy`, `partitionGranularity`, `lookbackHours`) alongside
+/// `target`, reflecting updates made after code-location load so a cached
+/// catalog never applies stale merge/partition rules to newly compiled SQL.
+#[tokio::test]
+async fn compile_pipeline_returns_live_incremental_settings_after_update() {
+    let (router, pool, cookie, _engine) = app().await;
+    let tenant = first_tenant_of(&pool, "fajar@meridian.example").await;
+    let id = seed_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(tenant),
+    )
+    .await;
+
+    // Initial compile reflects the seeded batch defaults.
+    let (status, initial) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["kind"].as_str(), Some("batch"), "{initial}");
+    assert!(initial["incrementalColumn"].is_null(), "{initial}");
+    assert_eq!(
+        initial["incrementalStrategy"].as_str(),
+        Some("append"),
+        "{initial}"
+    );
+    assert_eq!(
+        initial["partitionGranularity"].as_str(),
+        Some("day"),
+        "{initial}"
+    );
+    assert_eq!(initial["lookbackHours"].as_i64(), Some(0), "{initial}");
+
+    // Update the pipeline to incremental with partition_replace + lookback.
+    let def = pipelines::get_definition(&pool, &id)
+        .await
+        .expect("get_definition")
+        .expect("seeded definition");
+    pipelines::update_pipeline(
+        &pool,
+        &id,
+        &pipelines::UpdatePipelineInput {
+            kind: "incremental".to_owned(),
+            source_zone: def.source_zone,
+            source_table: def.source_table,
+            incremental_column: Some("updated_at".to_owned()),
+            incremental_strategy: "partition_replace".to_owned(),
+            partition_granularity: "month".to_owned(),
+            lookback_hours: 48,
+            transforms: def.transforms,
+            inputs: def.inputs,
+            steps: def.steps,
+            published: None,
+            on_column_change: None,
+            fbic_enabled: def.fbic_enabled,
+            target_zone: def.target_zone,
+            target_table: def.target_table,
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            depends_on: None,
+            connector_id: pipelines::ConnectorChange::Keep,
+            run_as: pipelines::RunAsChange::Keep,
+        },
+        None,
+    )
+    .await
+    .expect("update pipeline incremental settings");
+
+    let (status, updated) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["kind"].as_str(), Some("incremental"), "{updated}");
+    assert_eq!(
+        updated["incrementalColumn"].as_str(),
+        Some("updated_at"),
+        "{updated}"
+    );
+    assert_eq!(
+        updated["incrementalStrategy"].as_str(),
+        Some("partition_replace"),
+        "{updated}"
+    );
+    assert_eq!(
+        updated["partitionGranularity"].as_str(),
+        Some("month"),
+        "{updated}"
+    );
+    assert_eq!(updated["lookbackHours"].as_i64(), Some(48), "{updated}");
+}

@@ -2633,8 +2633,10 @@ pub async fn compile_pipeline(
         // BLD-17 D4: one entry per published step, in the stored order.
         "published": published,
         "onColumnChange": definition.on_column_change,
-        // BLD-12: the materialization config travels with the compiled SQL
-        // so the orchestrator needs only one call to know HOW to write.
+        // BLD-12 & BLD-22 review fix (SHOULD-FIX S1): the live materialization
+        // config travels with the compiled SQL alongside `target`, so an
+        // orchestrator running from a cached catalog applies live merge and
+        // partition rules rather than stale rules captured at load time.
         "kind": pipeline.kind,
         "incrementalColumn": definition.incremental_column,
         "incrementalStrategy": definition.incremental_strategy,

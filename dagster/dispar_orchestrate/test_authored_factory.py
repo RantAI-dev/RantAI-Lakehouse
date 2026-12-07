@@ -3862,3 +3862,186 @@ class CachedCatalogAndRuntimeTargetTest(unittest.TestCase):
         self.assertEqual(prepare_args[1], "serving")
         self.assertEqual(prepare_args[2], "new_live_table")
         mocked_sync.assert_called_once_with("serving", "new_live_table", ctx.log)
+
+    def test_compiled_sql_parses_live_incremental_settings_and_explicit_null_column(self) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): `_compiled_sql` parses live
+        # incremental fields and distinguishes explicit `null` from omission.
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "sql": "SELECT id, updated_at FROM silver.orders",
+            "readsIceberg": False,
+            "kind": "incremental",
+            "incrementalColumn": "updated_at",
+            "incrementalStrategy": "partition_replace",
+            "partitionGranularity": "month",
+            "lookbackHours": 48,
+            "target": {"zone": "serving", "table": "orders_live"},
+        }
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            compiled = authored_factory._compiled_sql(_cfg(), "pl-s1")
+
+        self.assertEqual(compiled.kind, "incremental")
+        self.assertEqual(compiled.incremental_column, "updated_at")
+        self.assertTrue(compiled.incremental_column_present)
+        self.assertEqual(compiled.incremental_strategy, "partition_replace")
+        self.assertEqual(compiled.partition_granularity, "month")
+        self.assertEqual(compiled.lookback_hours, 48)
+
+        # Explicit JSON `null` sets `incremental_column_present = True`.
+        resp.json.return_value = {
+            "sql": "SELECT id FROM silver.orders",
+            "readsIceberg": False,
+            "kind": "batch",
+            "incrementalColumn": None,
+            "incrementalStrategy": "append",
+            "partitionGranularity": "day",
+            "lookbackHours": 0,
+        }
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            cleared = authored_factory._compiled_sql(_cfg(), "pl-s1")
+        self.assertEqual(cleared.kind, "batch")
+        self.assertIsNone(cleared.incremental_column)
+        self.assertTrue(cleared.incremental_column_present)
+
+    def test_compiled_sql_refuses_invalid_incremental_field_types_without_retry(self) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): malformed incremental field types
+        # raise `AuthoredEnforceRefused` (non-retryable).
+        for bad_field in (
+            {"kind": 123},
+            {"incrementalColumn": 42},
+            {"incrementalStrategy": ""},
+            {"partitionGranularity": ["day"]},
+            {"lookbackHours": True},
+            {"lookbackHours": "24"},
+        ):
+            resp = mock.Mock(status_code=200)
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {
+                "sql": "SELECT id FROM silver.orders",
+                "readsIceberg": False,
+                **bad_field,
+            }
+            with (
+                mock.patch.object(authored_factory.requests, "post", return_value=resp),
+                self.assertRaises(authored_factory.AuthoredEnforceRefused),
+            ):
+                authored_factory._compiled_sql(_cfg(), "pl-s1-bad")
+
+    def test_op_applies_live_incremental_settings_from_compile_pipeline_over_stale_cache(
+        self,
+    ) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): cached catalog says batch/append,
+        # live `compile_pipeline` says incremental/partition_replace/month/48h.
+        from dagster import build_op_context
+        from dispar_orchestrate.incremental_write import IncrementalConfig
+
+        cached_pipeline = _ready_pipeline(
+            incrementalColumn=None,
+            incrementalStrategy="append",
+            partitionGranularity="day",
+            lookbackHours=0,
+        )
+        cached_pipeline["kind"] = "batch"
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id, updated_at FROM silver.orders",
+            reads_iceberg=False,
+            target_zone="silver",
+            target_table="orders_clean",
+            kind="incremental",
+            incremental_column="updated_at",
+            incremental_column_present=True,
+            incremental_strategy="partition_replace",
+            partition_granularity="month",
+            lookback_hours=48,
+        )
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        fake_mat = mock.Mock(rows=7)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(
+                authored_factory, "prepare_write", return_value=fake_prepared
+            ) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 7)
+        passed_config = mocked_prepare.call_args.args[5]
+        self.assertEqual(
+            passed_config,
+            IncrementalConfig(
+                kind="incremental",
+                column="updated_at",
+                strategy="partition_replace",
+                partition_granularity="month",
+                lookback_hours=48,
+                full_refresh=False,
+            ),
+        )
+
+    def test_op_clears_cached_incremental_column_when_live_compile_switches_to_batch(
+        self,
+    ) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): cached catalog says incremental with
+        # `updated_at`, live `compile_pipeline` switched back to `batch` with
+        # `incrementalColumn: null`. The stale cached cursor column must be cleared.
+        from dagster import build_op_context
+        from dispar_orchestrate.incremental_write import IncrementalConfig
+
+        cached_pipeline = _ready_pipeline(
+            incrementalColumn="updated_at",
+            incrementalStrategy="partition_replace",
+            partitionGranularity="month",
+            lookbackHours=48,
+        )
+        cached_pipeline["kind"] = "incremental"
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id FROM silver.orders",
+            reads_iceberg=False,
+            kind="batch",
+            incremental_column=None,
+            incremental_column_present=True,
+            incremental_strategy="append",
+            partition_granularity="day",
+            lookback_hours=0,
+        )
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        fake_mat = mock.Mock(rows=3)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(
+                authored_factory, "prepare_write", return_value=fake_prepared
+            ) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 3)
+        passed_config = mocked_prepare.call_args.args[5]
+        self.assertEqual(
+            passed_config,
+            IncrementalConfig(
+                kind="batch",
+                column=None,
+                strategy="append",
+                partition_granularity="day",
+                lookback_hours=0,
+                full_refresh=False,
+            ),
+        )
+

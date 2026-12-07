@@ -3291,6 +3291,60 @@ pub async fn upsert_lag_state_conn(
     Ok(PipelineLagState::from(row))
 }
 
+/// BLD-22 review fix (SHOULD-FIX S4): read lag states for every id in `ids`
+/// on an existing connection via a plain `SELECT` — no placeholder
+/// `INSERT ... ON CONFLICT` and no `FOR UPDATE` row locks.
+///
+/// Phase 1 of `run_lag_check` takes a consistent read-only snapshot before
+/// releasing the `PostgreSQL` connection for Phase 2 external network I/O;
+/// missing-row seeding and `FOR UPDATE` locking happen in Phase 3 via
+/// [`lock_lag_states_ordered`].
+///
+/// Matches [`lock_lag_states_ordered`]'s return contract so Phase 3 can
+/// compare the re-locked map directly against the Phase 1 snapshot (`PartialEq`
+/// on [`PipelineLagState`]):
+/// - keys are every deduplicated id in sorted order,
+/// - a missing row or a row whose `last_check_at IS NULL` maps to `None`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if a query fails.
+pub async fn read_lag_states_ordered_conn(
+    conn: &mut sqlx::PgConnection,
+    ids: &[String],
+) -> Result<std::collections::BTreeMap<String, Option<PipelineLagState>>, StoreError> {
+    let mut ordered: Vec<&str> = ids.iter().map(String::as_str).collect();
+    ordered.sort_unstable();
+    ordered.dedup();
+    if ordered.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+
+    let sql = format!(
+        "SELECT {LAG_STATE_COLUMNS} FROM pipeline_lag_state WHERE pipeline_id = ANY($1) \
+         ORDER BY pipeline_id"
+    );
+    // safe: only the constant `LAG_STATE_COLUMNS` is formatted in; values are bound.
+    let rows: Vec<LagStateRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&ordered)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut map = std::collections::BTreeMap::new();
+    for row in rows {
+        let pid = row.pipeline_id.clone();
+        let state = if row.last_check_at.is_none() {
+            None
+        } else {
+            Some(PipelineLagState::from(row))
+        };
+        map.insert(pid, state);
+    }
+    for id in &ordered {
+        map.entry((*id).to_owned()).or_insert(None);
+    }
+    Ok(map)
+}
+
 /// BLD-2 review R3 BLOCKER 2 / decision R12; BLD-2 review R4 SHOULD-FIX 1:
 /// lock P's row AND every U row of the chain in ONE statement before any
 /// read-modify-write, so two overlapping checks can never hold the same

@@ -3697,6 +3697,78 @@ async fn lock_lag_states_ordered_waits_for_the_first_sorted_id_before_locking_a_
     Ok(())
 }
 
+/// BLD-22 review fix (SHOULD-FIX S4): `read_lag_states_ordered_conn` works
+/// inside a `READ ONLY` transaction without inserting placeholder rows or
+/// taking `FOR UPDATE` locks, and returns the exact same map shape as
+/// `lock_lag_states_ordered` so Phase 3 can compare them directly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn read_lag_states_ordered_conn_is_read_only_and_matches_lock_snapshot(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    for id in ["pl-z", "pl-a"] {
+        let mut inp = input();
+        inp.id = Some(id.to_owned());
+        inp.name = id.to_owned();
+        pipelines::create_pipeline(&pool, &inp, None)
+            .await
+            .expect("create pipeline");
+    }
+
+    let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10_000);
+    pipelines::upsert_lag_state(
+        &pool,
+        &pipelines::LagStateUpdate {
+            pipeline_id: "pl-a".to_owned(),
+            tenant_id: None,
+            consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-1"})),
+            consumed_at: Some(now),
+            pending_since: None,
+            requested_run_key: None,
+            requested_tokens: None,
+            requested_at: None,
+            request_attempt: 0,
+            last_check_at: now,
+            last_status: "met".to_owned(),
+            behind_streak: 0,
+        },
+    )
+    .await
+    .expect("seed pl-a lag state");
+
+    let ids = vec!["pl-z".to_owned(), "pl-a".to_owned(), "pl-a".to_owned()];
+
+    let mut read_tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *read_tx)
+        .await?;
+    let snapshot = pipelines::read_lag_states_ordered_conn(&mut read_tx, &ids)
+        .await
+        .expect("read-only snapshot succeeds");
+    read_tx.commit().await?;
+
+    // Plain read must NOT have inserted a placeholder row for `pl-z`.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM pipeline_lag_state WHERE pipeline_id = 'pl-z'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(count, 0, "read-only snapshot must not seed missing rows");
+
+    let keys: Vec<&str> = snapshot.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["pl-a", "pl-z"]);
+    assert!(snapshot["pl-a"].is_some());
+    assert!(snapshot["pl-z"].is_none());
+
+    // Re-locking in Phase 3 via `lock_lag_states_ordered` yields an equal map.
+    let mut write_tx = pool.begin().await?;
+    let locked = pipelines::lock_lag_states_ordered(&mut write_tx, &ids, None)
+        .await
+        .expect("lock snapshot succeeds");
+    assert_eq!(locked, snapshot);
+    write_tx.rollback().await?;
+    Ok(())
+}
+
 // ── BLD-1 part 1 D1/D3/D13: inputs, steps and input_tables ────────────
 
 /// The `input_tables` column, read raw: D11's readers use exactly this
