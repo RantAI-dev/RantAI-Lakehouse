@@ -304,6 +304,8 @@ pub const AUDIT_TABLE: &[(&str, &str, Coverage)] = &[
     ("PUT", "/api/pipelines/{id}/target-lag", Coverage::Handler { action: "pipeline.target_lag.set", resource_kind: "pipeline" }),
     ("DELETE", "/api/pipelines/{id}", Coverage::Handler { action: "pipeline.delete", resource_kind: "pipeline" }),
     ("POST", "/api/pipelines/runnable/{id}/lag-check", Coverage::Excluded { reason: EX_LAG_CHECK }),
+    // BLD-24 D4a: consolidated batch twin of `/{id}/lag-check`, called on a schedule by `authored_lag_sensor`.
+    ("POST", "/api/pipelines/runnable/lag-checks", Coverage::Excluded { reason: EX_LAG_CHECK }),
     ("POST", "/api/pipelines/runnable/{id}/compile", Coverage::Excluded { reason: EX_READ_LIKE }),
     ("POST", "/api/pipelines/runnable/{id}/publish-check", Coverage::Excluded { reason: EX_PUBLISH_CHECK }),
     ("POST", "/api/pipelines/runnable/{id}/chain-step", Coverage::Excluded { reason: EX_MACHINE }),
