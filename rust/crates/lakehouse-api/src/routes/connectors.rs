@@ -4215,6 +4215,10 @@ async fn launch_ingest(
             "reason": cdc_ingest_run_unsupported_reason(),
         })));
     }
+    // `SRC-50` decision 1: a signed-out OAuth connector has no token to send,
+    // so a run would only fail and be blamed on the provider. Refused before
+    // any run is stopped or created.
+    super::connector_oauth::require_signed_in(&state, &id).await?;
     // A stream connector (Kafka) has no per-table batch to refresh or clear: its
     // consumer owns the rows. Said honestly instead of ignoring the body.
     if request.is_some() && spec.ingest_mode.as_deref() == Some("stream") {
