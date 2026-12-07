@@ -2003,7 +2003,8 @@ impl From<GateRefusal> for ReadFailure {
 
 /// Current aggregate value for an alert rule's `mart`/`measure`/`agg`.
 /// Ports `currentValue`, through [`mart_statement`]. `owner` is the person the
-/// rule reads as (`BI-39` D1): `None` for a rule saved before owners existed.
+/// rule reads as (`BI-39` D1, `SEC-89` Opus R1 review fix S2): `None` stops
+/// closed with [`NO_OWNER`].
 async fn current_value(
     ch: &ChClient,
     gate: &dyn SqlGate,
@@ -2198,13 +2199,14 @@ enum DigestFailure {
     /// The gate says the digest cannot run (owner gone, missing, or lost
     /// permission): record `Stopped` and never emit the board name.
     Stop(&'static str),
-    /// A `ClickHouse` read failed while loading the board or its tiles.
-    Clickhouse(#[allow(dead_code)] ChError),
+    /// A `ClickHouse` read failed while loading the board or its tiles
+    /// (`SEC-89` Opus R1 review fix S1: drop unused `ChError` payload).
+    Clickhouse,
 }
 
 impl From<ChError> for DigestFailure {
-    fn from(err: ChError) -> Self {
-        Self::Clickhouse(err)
+    fn from(_: ChError) -> Self {
+        Self::Clickhouse
     }
 }
 
@@ -2223,8 +2225,9 @@ async fn digest_text(
     // A digest goes to whoever the rule names (a mailbox, a webhook), not to a
     // signed-in viewer, so a dashboard in a personal space, or in the trash, is
     // "not found" here, and its charts are not listed (BI-18 part C, part 2).
-    // The API's `SqlGate::check_digest` has already verified the live owner can
-    // see this board before `digest_text` runs (`SEC-89`).
+    // Invariant (`SEC-89` Opus R1 review fix S3): loading the board/charts with
+    // `Viewer::anonymous()` is safe ONLY because `SqlGate::check_digest` runs
+    // first and verifies the live owner can see the board and its tables.
     let viewer = lakehouse_bi::access::Viewer::anonymous();
     let Some(board) = lakehouse_bi::store::get_board(ch, board_id, &viewer).await? else {
         return Ok("Dashboard not found.".to_owned());
@@ -3619,7 +3622,7 @@ async fn send_digest(
             }
         }
         Err(DigestFailure::Stop(reason)) => stop(state, rule, reason).await,
-        Err(DigestFailure::Clickhouse(_)) => {
+        Err(DigestFailure::Clickhouse) => {
             if let Some(state) = state {
                 state.record_failed(&rule.id, DIGEST_BUILD_FAILED).await;
             }

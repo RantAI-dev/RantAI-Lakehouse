@@ -1399,3 +1399,133 @@ async fn sec89_alert_test_route_enforces_digest_read_as_owner_and_board_visibili
         "ownerless digest test run must execute zero tile SQL"
     );
 }
+
+async fn get_alerts(h: &Harness, cookie: &str) -> Value {
+    let resp = h
+        .app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/alerts")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn find_rule<'a>(listed: &'a Value, id: &str) -> &'a Value {
+    listed["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("rule {id} missing from {listed}"))
+}
+
+fn blank_digest_put(id: &str, name: &str, hour: u8) -> Value {
+    json!({
+        "id": id, "name": name, "type": "digest", "board": BOARD,
+        "channel": "webhook", "target": "",
+        "schedule": { "kind": "daily", "hour": hour, "minute": 30 },
+        "timeZone": "UTC",
+    })
+}
+
+/// `SEC-89 Opus R1 review fix` (B1: keep `SEC-91` hidden-target owner
+/// preservation on digest `PUT`): a non-owner with `alert:write` who `PUT`s an
+/// existing digest with a blank `target` preserves both the stored secret
+/// webhook URL and the stored `owner_id` (or `None` for a legacy ownerless
+/// digest), so a subsequent `GET /api/alerts` still hides the target instead of
+/// revealing the previous owner's webhook via ownership takeover.
+#[tokio::test]
+async fn sec89_digest_put_with_blank_target_preserves_owner_and_hides_target() {
+    const SECRET_WEBHOOK: &str = "https://93.184.216.34/sec89-secret-digest-hook";
+    const LEGACY_DIGEST: &str = "al_sec89_legacy_digest";
+
+    let h = harness(
+        vec![board_row(BOARD, BOARD_NAME, "")],
+        vec![kpi_chart_row("c_kpi", BOARD, "Active Customers", MART)],
+        vec![],
+    )
+    .await;
+    let perms = "dashboard:read,alert:read,alert:write";
+    let alice = create_user(&h.app.pool, perms, CATALOG_TENANT).await;
+    let bob = create_user(&h.app.pool, perms, CATALOG_TENANT).await;
+    let alice_id = alice.id.to_string();
+
+    let mut owned = digest_rule_row(RULE_DIGEST, BOARD, &alice_id, SECRET_WEBHOOK);
+    owned["channel"] = json!("webhook");
+    let mut legacy = digest_rule_row(LEGACY_DIGEST, BOARD, "", SECRET_WEBHOOK);
+    legacy["channel"] = json!("webhook");
+    h.fake.rules.lock().unwrap().extend([owned, legacy]);
+
+    // Non-owner User B PUTs User A's digest with a blank target.
+    let (status, updated) = send_json_request(
+        &h,
+        "PUT",
+        "/api/alerts",
+        ("cookie", &bob.cookie),
+        blank_digest_put(RULE_DIGEST, "Executive Digest Rescheduled", 9),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        updated["rule"]["ownerId"].as_str(),
+        Some(alice_id.as_str()),
+        "blank-target digest PUT must keep User A as owner: {updated}"
+    );
+    assert_eq!(updated["rule"]["targetHidden"], json!(true), "{updated}");
+    assert!(updated["rule"].get("target").is_none(), "{updated}");
+    assert!(!updated.to_string().contains(SECRET_WEBHOOK), "{updated}");
+
+    // Stored ClickHouse row kept User A as owner and preserved the secret URL.
+    {
+        let rules = h.fake.rules.lock().unwrap();
+        let stored = rules.iter().find(|r| r["id"] == RULE_DIGEST).unwrap();
+        assert_eq!(stored["name"], json!("Executive Digest Rescheduled"));
+        assert_eq!(stored["owner_id"], json!(alice_id));
+        assert_eq!(stored["target"], json!(SECRET_WEBHOOK));
+    }
+
+    // Subsequent GET as User B still hides User A's webhook URL; User A sees it.
+    let bob_listed = get_alerts(&h, &bob.cookie).await;
+    let bob_view = find_rule(&bob_listed, RULE_DIGEST);
+    assert_eq!(bob_view["ownerId"].as_str(), Some(alice_id.as_str()));
+    assert_eq!(bob_view["targetHidden"], json!(true), "{bob_view}");
+    assert!(bob_view.get("target").is_none(), "{bob_view}");
+    assert!(!bob_listed.to_string().contains(SECRET_WEBHOOK));
+
+    let alice_listed = get_alerts(&h, &alice.cookie).await;
+    let alice_view = find_rule(&alice_listed, RULE_DIGEST);
+    assert_eq!(alice_view["target"], json!(SECRET_WEBHOOK), "{alice_view}");
+    assert!(alice_view.get("targetHidden").is_none(), "{alice_view}");
+
+    // Legacy ownerless digest edited with blank target stays ownerless (`None`)
+    // and still stops closed with `NO_OWNER` on the next run.
+    let (status, legacy_updated) = send_json_request(
+        &h,
+        "PUT",
+        "/api/alerts",
+        ("cookie", &bob.cookie),
+        blank_digest_put(LEGACY_DIGEST, "Legacy Digest Renamed", 10),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{legacy_updated}");
+    assert!(legacy_updated["rule"].get("ownerId").is_none());
+    assert_eq!(legacy_updated["rule"]["targetHidden"], json!(true));
+    assert!(!legacy_updated.to_string().contains(SECRET_WEBHOOK));
+    let (run_status, run_body) = run_rule_via_scheduler(&h, LEGACY_DIGEST).await;
+    assert_eq!(run_status, StatusCode::OK, "{run_body}");
+    assert_eq!(
+        run_body["results"][0]["skipped"],
+        json!(NO_OWNER),
+        "{run_body}"
+    );
+}
