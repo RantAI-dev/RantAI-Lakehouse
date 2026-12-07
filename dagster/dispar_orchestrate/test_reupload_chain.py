@@ -681,10 +681,13 @@ def test_a_downstream_target_lag_gold_pipeline_participates_in_the_reupload_chai
     """BLD-26 (`LH-BLD-15-07`): a Bronze-reading starter with `targetLag` stays
     out of the chain (preserving BLD-2 D3/AC1), while a downstream Gold
     pipeline with `targetLag` DOES participate in its upstream Silver's
-    re-upload chain: it gets a chain sensor alongside its lag sensor, runs
-    after Silver succeeds, and records `not_run`/`upstream_failed` when
-    Silver fails."""
-    from dispar_orchestrate.authored_factory import build_authored_lag_sensors
+    re-upload chain: it gets a chain sensor alongside the consolidated
+    `authored_lag_sensor` (BLD-24 D4a), runs after Silver succeeds, and
+    records `not_run`/`upstream_failed` when Silver fails."""
+    from dispar_orchestrate.authored_factory import (
+        AUTHORED_LAG_SENSOR_NAME,
+        build_authored_lag_sensor,
+    )
 
     silver = first_pipeline("pl-silver", "orders", target="silver.orders_clean")
     gold = pipeline(
@@ -712,10 +715,13 @@ def test_a_downstream_target_lag_gold_pipeline_participates_in_the_reupload_chai
     jobs = [(silver, silver_job), (gold, gold_job)]
 
     chain_sensors = {s.name: s for s in build_reupload_chain_sensors(jobs, cfg)}
-    lag_sensors = {s.name: s for s in build_authored_lag_sensors(jobs, cfg)}
+    # BLD-24 D4a replaced per-pipeline `authored__<id>_lag` sensors with the
+    # single consolidated `authored_lag_sensor` targeting all authored jobs.
+    lag_sensor = build_authored_lag_sensor([job_def for _, job_def in jobs], cfg)
     assert "authored__pl_silver_chain" in chain_sensors
     assert "authored__pl_gold_chain" in chain_sensors
-    assert "authored__pl_gold_lag" in lag_sensors
+    assert lag_sensor.name == AUTHORED_LAG_SENSOR_NAME
+    assert "authored__pl_gold" in {j.name for j in lag_sensor.jobs}
 
     # 1) Silver succeeds -> Gold chain sensor launches Gold for the re-upload root.
     base = time.time() - 200
