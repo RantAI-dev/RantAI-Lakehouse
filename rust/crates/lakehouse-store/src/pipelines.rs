@@ -2565,6 +2565,40 @@ pub async fn list_runnable_pipelines(pool: &PgPool) -> Result<Vec<RunnablePipeli
     Ok(out)
 }
 
+/// Count of runnable (`ready` or `paused`) authored pipelines and the most
+/// recent creation or version-change timestamp among them, in one lightweight
+/// query (`OPS-42`, `LH-EXTRA-16`).
+///
+/// Used by `lakehouse-api`'s `Dagster` health probe to detect drift between
+/// runnable authored pipelines in `PostgreSQL` and loaded `authored__*` jobs
+/// in the code location, while honouring a grace window after a recent write.
+/// `pipeline_definition` records `created_at` (not `updated_at`), while edits
+/// stamp `pipeline_definition_version.changed_at`; `GREATEST` across both
+/// covers creates and updates without adding a schema migration.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn runnable_pipeline_health_summary(
+    pool: &PgPool,
+) -> Result<(usize, Option<OffsetDateTime>), StoreError> {
+    let (count, last_write_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
+        "SELECT \
+             COUNT(*) FILTER (WHERE status IN ('ready', 'paused'))::bigint, \
+             GREATEST( \
+                 MAX(created_at) FILTER (WHERE status IN ('ready', 'paused')), \
+                 (SELECT MAX(v.changed_at) \
+                    FROM pipeline_definition_version v \
+                    JOIN pipeline_definition p ON p.id = v.pipeline_id \
+                   WHERE p.status IN ('ready', 'paused')) \
+             ) \
+         FROM pipeline_definition",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok((usize::try_from(count).unwrap_or(0), last_write_at))
+}
+
 /// Recorded dedup of a single orchestrator-emitted pipeline-run event
 /// (the `run_failure_sensor` in `dagster/dispar_orchestrate/pipeline_events.py`
 /// posts each one to `POST /api/pipelines/events/run-failed`, which calls

@@ -54,6 +54,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lakehouse_clickhouse::{ChClient, ChError};
+use lakehouse_dagster::{DgClient, DgError, LocationLoadResult, OrchestratorStatus};
+use lakehouse_store::PgPool;
 use object_store::ObjectStore;
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -81,6 +83,15 @@ use lakehouse_core::secret::{SecretError, SecretResolver};
 /// this one. One bound, one place (AGENTS.md rule 4).
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Grace and staleness threshold (seconds) for `Dagster` code-location
+/// loading, required daemon heartbeats, and authored-pipeline drift (`OPS-42`).
+const DAGSTER_STALE_SECS: i32 = 120;
+
+/// Required `Dagster` daemon types checked by [`evaluate_dagster_health`]
+/// (`OPS-42`). Checked in this fixed order so the reported reason is
+/// deterministic when more than one daemon is missing or stale.
+const REQUIRED_DAEMONS: &[&str] = &["SCHEDULER", "SENSOR", "QUEUED_RUN_COORDINATOR"];
+
 /// One service's health, as this probe set can honestly report it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,12 +102,15 @@ pub struct ServiceHealth {
     /// Human-readable display name, e.g. `"ClickHouse (Hot analytical
     /// store)"`.
     pub name: &'static str,
-    /// `true` only when a probe actually ran and it succeeded. `false` for
-    /// both an unconfigured (unprobed) service AND a probed-but-failing
-    /// one — callers distinguish those two cases via [`Self::checked`],
-    /// never by `ok` alone (an unconfigured service must never count
-    /// toward "unhealthy").
+    /// `true` only when a probe actually ran and reported healthy. `false` for
+    /// unconfigured (unprobed), degraded, and unhealthy services — callers
+    /// distinguish those states via [`Self::health_label`] or [`Self::checked`]
+    /// and [`Self::degraded`], never by `ok` alone.
     pub ok: bool,
+    /// `true` when a probe ran and found the service reachable but operating
+    /// with reduced capability or lag (`OPS-42`, e.g. `Dagster` code location
+    /// still loading past grace window or authored-pipeline drift).
+    pub degraded: bool,
     /// `true` only when this service's URL was configured and a probe
     /// actually ran this request. `false` means "unknown" — no probe
     /// happened at all, not "probed and failed."
@@ -112,24 +126,29 @@ pub struct ServiceHealth {
     /// unconfigured service, when this row was built).
     pub checked_at: String,
     /// A short, classified failure reason (never raw upstream error text —
-    /// see [`classify_ch_error`]'s doc comment for why). `None` on success
-    /// or when unconfigured.
+    /// see [`classify_ch_error`]'s doc comment for why). `None` on healthy,
+    /// degraded, or unconfigured rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Fixed, classified explanation for a `degraded` or `unhealthy` service
+    /// (`OPS-42`, never raw upstream error text). Surfaced on
+    /// `GET /api/ops/services` and omitted when `None` (healthy or unknown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl ServiceHealth {
-    /// WS1's `Health` vocabulary (`"healthy" | "degraded" | "unhealthy" |
-    /// "unknown"`, `src/lib/status.ts:57`) as this probe set can honestly
-    /// produce it: no probe here ever reports `"degraded"` (every probe is
-    /// a binary reachability check), so this is a three-way, not
-    /// four-way, map.
+    /// WS1's four-way `Health` vocabulary (`"healthy" | "degraded" |
+    /// "unhealthy" | "unknown"`, `src/lib/status.ts:74`). `OPS-42` promotes
+    /// `"degraded"` to a first-class state produced by the `Dagster`
+    /// orchestrator probe.
     #[must_use]
     pub fn health_label(&self) -> &'static str {
-        match (self.checked, self.ok) {
-            (false, _) => "unknown",
-            (true, true) => "healthy",
-            (true, false) => "unhealthy",
+        match (self.checked, self.degraded, self.ok) {
+            (false, _, _) => "unknown",
+            (true, true, _) => "degraded",
+            (true, false, true) => "healthy",
+            (true, false, false) => "unhealthy",
         }
     }
 }
@@ -143,11 +162,13 @@ fn unknown(id: &'static str, name: &'static str, now: OffsetDateTime) -> Service
         id,
         name,
         ok: false,
+        degraded: false,
         checked: false,
         latency_ms: None,
         version: None,
         checked_at: checked_at_iso(now),
         error: None,
+        reason: None,
     }
 }
 
@@ -159,15 +180,41 @@ fn unhealthy(
     latency_ms: Option<i64>,
     error: impl Into<String>,
 ) -> ServiceHealth {
+    let reason = error.into();
     ServiceHealth {
         id,
         name,
         ok: false,
+        degraded: false,
         checked: true,
         latency_ms,
         version: None,
         checked_at: checked_at_iso(now),
-        error: Some(error.into()),
+        error: Some(reason.clone()),
+        reason: Some(reason),
+    }
+}
+
+/// A probed service that is reachable but degraded (`OPS-42`).
+fn degraded(
+    id: &'static str,
+    name: &'static str,
+    now: OffsetDateTime,
+    latency_ms: Option<i64>,
+    version: Option<String>,
+    reason: impl Into<String>,
+) -> ServiceHealth {
+    ServiceHealth {
+        id,
+        name,
+        ok: false,
+        degraded: true,
+        checked: true,
+        latency_ms,
+        version,
+        checked_at: checked_at_iso(now),
+        error: None,
+        reason: Some(reason.into()),
     }
 }
 
@@ -183,11 +230,13 @@ fn healthy(
         id,
         name,
         ok: true,
+        degraded: false,
         checked: true,
         latency_ms,
         version,
         checked_at: checked_at_iso(now),
         error: None,
+        reason: None,
     }
 }
 
@@ -220,13 +269,227 @@ fn classify_ch_error(err: &ChError) -> String {
     }
 }
 
-// `probe_dagster` (below) dials `/server_info` with a raw `reqwest::Client`
-// rather than going through `DgClient` — the plan's own test signature
-// (`probe_dagster(&reqwest::Client::new(), url)`) calls for a bare client,
-// and `/server_info` is a plain REST endpoint, not the GraphQL surface
-// `DgClient`/`DgError` model. `DgError` is therefore never produced on
-// this path, so there is no `classify_dg_error` twin here to keep — one
-// would be dead code, which this workspace's lints deny.
+/// Outcome of probing `Dagster`'s `/server_info` endpoint (`OPS-42`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerInfoProbe {
+    Reachable { version: Option<String> },
+    UnexpectedStatus(u16),
+    Unreachable,
+    TimedOut,
+}
+
+/// Outcome of `DgClient::orchestrator_status` (`OPS-42`).
+///
+/// Carries only structured status or classified failure kinds — never raw
+/// upstream GraphQL or `reqwest` error text (`AGENTS.md` principle 4 /
+/// `SEC-11`).
+#[derive(Debug, Clone, PartialEq)]
+enum OrchestratorQueryProbe {
+    Ok(OrchestratorStatus),
+    UnexpectedStatus(u16),
+    Unreachable,
+    QueryFailed,
+    TimedOut,
+}
+
+/// Pure verdict produced by [`evaluate_dagster_health`] (`OPS-42`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DagsterVerdict {
+    Healthy {
+        version: Option<String>,
+    },
+    Degraded {
+        version: Option<String>,
+        reason: String,
+    },
+    Unhealthy {
+        reason: String,
+    },
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Unix seconds in f64 have sub-microsecond precision for current epochs, matching Dagster's Float timestamps"
+)]
+fn unix_secs_f64(ts: OffsetDateTime) -> f64 {
+    ts.unix_timestamp() as f64
+}
+
+/// Check every required `Dagster` daemon in [`REQUIRED_DAEMONS`] order and
+/// return the first classified unhealthy reason if any heartbeat is missing or
+/// older than [`DAGSTER_STALE_SECS`].
+fn check_required_daemons(status: &OrchestratorStatus, now_unix: f64) -> Option<String> {
+    let stale_limit_secs = f64::from(DAGSTER_STALE_SECS);
+    for required_daemon in REQUIRED_DAEMONS {
+        let heartbeat = status
+            .daemons
+            .iter()
+            .find(|d| d.daemon_type == *required_daemon)
+            .and_then(|d| d.last_heartbeat_time);
+        match heartbeat {
+            None => {
+                return Some(format!(
+                    "orchestrator daemon heartbeat missing ({required_daemon})"
+                ));
+            }
+            Some(ts) if !ts.is_finite() || (now_unix - ts) > stale_limit_secs => {
+                return Some(format!(
+                    "orchestrator daemon heartbeat stale ({required_daemon})"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
+/// Return a classified degraded reason when `PostgreSQL` reports runnable
+/// authored pipelines that are not yet loaded as `authored__*` jobs in
+/// `Dagster` and the write grace window ([`DAGSTER_STALE_SECS`]) has elapsed.
+fn check_authored_pipeline_drift(
+    loaded_jobs: &[String],
+    runnable_pipelines: Option<(usize, Option<OffsetDateTime>)>,
+    now: OffsetDateTime,
+) -> Option<String> {
+    let (runnable_count, last_write_at) = runnable_pipelines?;
+    if runnable_count == 0 {
+        return None;
+    }
+    let loaded_authored = loaded_jobs
+        .iter()
+        .filter(|name| name.starts_with("authored__"))
+        .count();
+    if loaded_authored >= runnable_count {
+        return None;
+    }
+    let past_grace = match last_write_at {
+        Some(ts) => (now - ts) > time::Duration::seconds(i64::from(DAGSTER_STALE_SECS)),
+        None => true,
+    };
+    past_grace
+        .then(|| format!("authored pipelines not loaded ({loaded_authored} of {runnable_count})"))
+}
+
+/// Pure health verdict for `Dagster` (`OPS-42`), combining `/server_info`
+/// reachability, [`OrchestratorStatus`] (code-location load status, required
+/// daemon heartbeats, loaded jobs), runnable authored pipeline summary
+/// `(runnable_count, last_write_at)`, and the current timestamp `now`.
+///
+/// Rules:
+/// - **Unhealthy** when `/server_info` fails or times out; GraphQL fails or
+///   times out; the workspace failed to resolve, any code location failed to
+///   load (`PythonError` / error typename), or `expected_location` is missing;
+///   or any required daemon (`SCHEDULER`, `SENSOR`,
+///   `QUEUED_RUN_COORDINATOR`) heartbeat is missing or older than 120 s.
+/// - **Degraded** when the code location has been `LOADING` for > 120 s; or
+///   when `N > 0` authored pipelines are runnable in `PostgreSQL` but fewer
+///   than `N` `authored__*` jobs are loaded in `Dagster` and
+///   `now - last_write_at > 120 s` (grace window after a recent write).
+/// - **Healthy** otherwise.
+///
+/// Every returned `reason` is a fixed, classified string — never raw
+/// upstream error text (`AGENTS.md` principle 4 / `SEC-11`).
+fn evaluate_dagster_health(
+    server_info: &ServerInfoProbe,
+    orchestrator: &OrchestratorQueryProbe,
+    expected_location: &str,
+    runnable_pipelines: Option<(usize, Option<OffsetDateTime>)>,
+    now: OffsetDateTime,
+) -> DagsterVerdict {
+    let version = match server_info {
+        ServerInfoProbe::Reachable { version } => version.clone(),
+        ServerInfoProbe::TimedOut => {
+            return DagsterVerdict::Unhealthy {
+                reason: "orchestrator probe timed out".to_owned(),
+            };
+        }
+        ServerInfoProbe::Unreachable => {
+            return DagsterVerdict::Unhealthy {
+                reason: "unreachable".to_owned(),
+            };
+        }
+        ServerInfoProbe::UnexpectedStatus(code) => {
+            return DagsterVerdict::Unhealthy {
+                reason: format!("unexpected response ({code})"),
+            };
+        }
+    };
+
+    let status = match orchestrator {
+        OrchestratorQueryProbe::Ok(status) => status,
+        OrchestratorQueryProbe::TimedOut => {
+            return DagsterVerdict::Unhealthy {
+                reason: "orchestrator probe timed out".to_owned(),
+            };
+        }
+        OrchestratorQueryProbe::Unreachable => {
+            return DagsterVerdict::Unhealthy {
+                reason: "unreachable".to_owned(),
+            };
+        }
+        OrchestratorQueryProbe::UnexpectedStatus(code) => {
+            return DagsterVerdict::Unhealthy {
+                reason: format!("unexpected response ({code})"),
+            };
+        }
+        OrchestratorQueryProbe::QueryFailed => {
+            return DagsterVerdict::Unhealthy {
+                reason: "orchestrator query failed".to_owned(),
+            };
+        }
+    };
+
+    if !status.workspace_ok
+        || status
+            .locations
+            .iter()
+            .any(|loc| loc.load_result == Some(LocationLoadResult::Error))
+    {
+        return DagsterVerdict::Unhealthy {
+            reason: "code location failed to load".to_owned(),
+        };
+    }
+
+    let Some(expected) = status
+        .locations
+        .iter()
+        .find(|loc| loc.name == expected_location)
+    else {
+        return DagsterVerdict::Unhealthy {
+            reason: "code location missing".to_owned(),
+        };
+    };
+
+    let is_loading = expected.load_status == "LOADING";
+    if !is_loading && expected.load_result != Some(LocationLoadResult::Loaded) {
+        return DagsterVerdict::Unhealthy {
+            reason: "code location failed to load".to_owned(),
+        };
+    }
+
+    let now_unix = unix_secs_f64(now);
+    if let Some(reason) = check_required_daemons(status, now_unix) {
+        return DagsterVerdict::Unhealthy { reason };
+    }
+
+    if is_loading
+        && (!expected.updated_timestamp.is_finite()
+            || (now_unix - expected.updated_timestamp) > f64::from(DAGSTER_STALE_SECS))
+    {
+        return DagsterVerdict::Degraded {
+            version,
+            reason: "code location still loading".to_owned(),
+        };
+    }
+
+    if let Some(reason) =
+        check_authored_pipeline_drift(&status.loaded_jobs, runnable_pipelines, now)
+    {
+        return DagsterVerdict::Degraded { version, reason };
+    }
+
+    DagsterVerdict::Healthy { version }
+}
 
 async fn probe_clickhouse(ch: &ChClient) -> ServiceHealth {
     let now = OffsetDateTime::now_utc();
@@ -265,56 +528,127 @@ async fn probe_clickhouse(ch: &ChClient) -> ServiceHealth {
     }
 }
 
-/// `url` is the full `.../server_info` URL (not a base) — callers already
-/// hold `Config::dagster_url` (the GraphQL endpoint) and derive this by
-/// replacing its `/graphql` suffix, same derivation `DgClient::is_alive`
-/// already does internally.
-async fn probe_dagster(http: &reqwest::Client, url: &str) -> ServiceHealth {
+async fn fetch_server_info(
+    http: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> ServerInfoProbe {
+    let attempt = tokio::time::timeout(timeout, async {
+        let resp = http.get(url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Ok::<_, reqwest::Error>(ServerInfoProbe::UnexpectedStatus(status.as_u16()));
+        }
+        let version = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("dagster_version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            });
+        Ok(ServerInfoProbe::Reachable { version })
+    })
+    .await;
+    match attempt {
+        Ok(Ok(probe)) => probe,
+        Ok(Err(err)) if err.is_timeout() => ServerInfoProbe::TimedOut,
+        Ok(Err(_)) => ServerInfoProbe::Unreachable,
+        Err(_) => ServerInfoProbe::TimedOut,
+    }
+}
+
+async fn fetch_orchestrator_status(
+    dagster: &DgClient,
+    timeout: Duration,
+) -> OrchestratorQueryProbe {
+    match tokio::time::timeout(timeout, dagster.orchestrator_status_with_timeout(timeout)).await {
+        Ok(Ok(status)) => OrchestratorQueryProbe::Ok(status),
+        Ok(Err(DgError::Transport(err))) if err.is_timeout() => OrchestratorQueryProbe::TimedOut,
+        Ok(Err(DgError::Transport(_))) => OrchestratorQueryProbe::Unreachable,
+        Ok(Err(DgError::Status(code))) => OrchestratorQueryProbe::UnexpectedStatus(code),
+        Ok(Err(DgError::Server(_))) => OrchestratorQueryProbe::QueryFailed,
+        Err(_) => OrchestratorQueryProbe::TimedOut,
+    }
+}
+
+async fn fetch_runnable_pipelines(
+    pg: Option<&PgPool>,
+    timeout: Duration,
+) -> Option<(usize, Option<OffsetDateTime>)> {
+    let pool = pg?;
+    tokio::time::timeout(
+        timeout,
+        lakehouse_store::pipelines::runnable_pipeline_health_summary(pool),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+}
+
+/// Probe `Dagster` with an explicit timeout (`OPS-42`). Runs `/server_info`,
+/// `DgClient::orchestrator_status_with_timeout`, and (when configured) the
+/// runnable-pipeline summary concurrently so the whole probe stays bounded by
+/// `timeout`.
+async fn probe_dagster_with_timeout(
+    http: &reqwest::Client,
+    server_info_url: &str,
+    dagster: &DgClient,
+    pg: Option<&PgPool>,
+    timeout: Duration,
+) -> ServiceHealth {
     let now = OffsetDateTime::now_utc();
     let started = Instant::now();
-    let attempt = tokio::time::timeout(PROBE_TIMEOUT, http.get(url).send()).await;
+    let (server_info, orchestrator, runnable_pipelines) = tokio::join!(
+        fetch_server_info(http, server_info_url, timeout),
+        fetch_orchestrator_status(dagster, timeout),
+        fetch_runnable_pipelines(pg, timeout),
+    );
     let elapsed = elapsed_millis(started.elapsed());
-    match attempt {
-        Ok(Ok(resp)) if resp.status().is_success() => {
-            let version = resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|body| {
-                    body.get("dagster_version")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                });
-            healthy(
-                "dagster",
-                "Dagster (Orchestration)",
-                now,
-                Some(elapsed),
-                version,
-            )
-        }
-        Ok(Ok(resp)) => unhealthy(
+    match evaluate_dagster_health(
+        &server_info,
+        &orchestrator,
+        dagster.location(),
+        runnable_pipelines,
+        now,
+    ) {
+        DagsterVerdict::Healthy { version } => healthy(
             "dagster",
             "Dagster (Orchestration)",
             now,
             Some(elapsed),
-            format!("unexpected response ({})", resp.status().as_u16()),
+            version,
         ),
-        Ok(Err(_)) => unhealthy(
+        DagsterVerdict::Degraded { version, reason } => degraded(
             "dagster",
             "Dagster (Orchestration)",
             now,
             Some(elapsed),
-            "unreachable",
+            version,
+            reason,
         ),
-        Err(_) => unhealthy(
+        DagsterVerdict::Unhealthy { reason } => unhealthy(
             "dagster",
             "Dagster (Orchestration)",
             now,
             Some(elapsed),
-            "timed out",
+            reason,
         ),
     }
+}
+
+/// `server_info_url` is the full `.../server_info` URL (not a base) — callers
+/// already hold `Config::dagster_url` (the GraphQL endpoint) and derive this
+/// by replacing its `/graphql` suffix, same derivation `DgClient::is_alive`
+/// already does internally.
+async fn probe_dagster(
+    http: &reqwest::Client,
+    server_info_url: &str,
+    dagster: &DgClient,
+    pg: Option<&PgPool>,
+) -> ServiceHealth {
+    probe_dagster_with_timeout(http, server_info_url, dagster, pg, PROBE_TIMEOUT).await
 }
 
 /// Strips everything from the first `/` after the scheme's `://` onward
@@ -661,7 +995,12 @@ pub async fn probe_all(state: &AppState) -> Vec<ServiceHealth> {
     );
     let (ch, dagster, lakekeeper, rustfs, openfga, trino) = tokio::join!(
         probe_clickhouse(&state.clickhouse),
-        probe_dagster(&http, &dagster_server_info_url),
+        probe_dagster(
+            &http,
+            &dagster_server_info_url,
+            &state.dagster,
+            state.pg.as_deref(),
+        ),
         probe_lakekeeper_if_configured(&http, &state.config.lakekeeper_catalog_uri),
         probe_rustfs(&state.config),
         probe_openfga_if_configured(&http, state.config.openfga_url.as_deref()),
@@ -737,9 +1076,97 @@ mod tests {
 
     use super::*;
 
+    fn healthy_orchestrator_graphql_body(now_unix: f64) -> serde_json::Value {
+        json!({
+            "data": {
+                "workspaceOrError": {
+                    "__typename": "Workspace",
+                    "locationEntries": [
+                        {
+                            "name": "dispar_orchestrate.definitions",
+                            "loadStatus": "LOADED",
+                            "updatedTimestamp": now_unix - 10.0,
+                            "locationOrLoadError": { "__typename": "RepositoryLocation" }
+                        }
+                    ]
+                },
+                "instance": {
+                    "daemonHealth": {
+                        "allDaemonStatuses": [
+                            {
+                                "daemonType": "SCHEDULER",
+                                "required": true,
+                                "lastHeartbeatTime": now_unix - 5.0,
+                                "lastHeartbeatErrors": []
+                            },
+                            {
+                                "daemonType": "SENSOR",
+                                "required": true,
+                                "lastHeartbeatTime": now_unix - 5.0,
+                                "lastHeartbeatErrors": []
+                            },
+                            {
+                                "daemonType": "QUEUED_RUN_COORDINATOR",
+                                "required": true,
+                                "lastHeartbeatTime": now_unix - 5.0,
+                                "lastHeartbeatErrors": []
+                            }
+                        ]
+                    }
+                },
+                "repositoriesOrError": {
+                    "__typename": "RepositoryConnection",
+                    "nodes": [
+                        {
+                            "name": "__repository__",
+                            "jobs": [
+                                { "name": "ingest_job" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+    }
+
+    fn healthy_orchestrator_status(now_unix: f64) -> OrchestratorStatus {
+        use lakehouse_dagster::{CodeLocationStatus, DaemonStatus};
+        OrchestratorStatus {
+            workspace_ok: true,
+            locations: vec![CodeLocationStatus {
+                name: "dispar_orchestrate.definitions".to_owned(),
+                load_status: "LOADED".to_owned(),
+                updated_timestamp: now_unix - 10.0,
+                load_result: Some(LocationLoadResult::Loaded),
+            }],
+            daemons: vec![
+                DaemonStatus {
+                    daemon_type: "SCHEDULER".to_owned(),
+                    required: true,
+                    last_heartbeat_time: Some(now_unix - 10.0),
+                    last_heartbeat_error_count: 0,
+                },
+                DaemonStatus {
+                    daemon_type: "SENSOR".to_owned(),
+                    required: true,
+                    last_heartbeat_time: Some(now_unix - 10.0),
+                    last_heartbeat_error_count: 0,
+                },
+                DaemonStatus {
+                    daemon_type: "QUEUED_RUN_COORDINATOR".to_owned(),
+                    required: true,
+                    last_heartbeat_time: Some(now_unix - 10.0),
+                    last_heartbeat_error_count: 0,
+                },
+            ],
+            loaded_jobs: vec!["ingest_job".to_owned()],
+        }
+    }
+
     #[tokio::test]
     async fn dagster_probe_reports_version_from_server_info() {
         let server = MockServer::start().await;
+        let now_unix = unix_secs_f64(OffsetDateTime::now_utc());
         Mock::given(method("GET"))
             .and(path("/server_info"))
             .respond_with(
@@ -747,14 +1174,30 @@ mod tests {
             )
             .mount(&server)
             .await;
+        // OPS-42: Dagster health now requires a healthy GraphQL orchestrator
+        // status alongside `/server_info`; mount both so a green probe reflects
+        // loaded code location + fresh required daemon heartbeats.
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(healthy_orchestrator_graphql_body(now_unix)),
+            )
+            .mount(&server)
+            .await;
+        let dg = DgClient::new(format!("{}/graphql", server.uri()));
         let health = probe_dagster(
             &reqwest::Client::new(),
             &format!("{}/server_info", server.uri()),
+            &dg,
+            None,
         )
         .await;
         assert!(health.ok);
+        assert_eq!(health.health_label(), "healthy");
         assert_eq!(health.version.as_deref(), Some("1.13.17"));
         assert!(health.error.is_none());
+        assert!(health.reason.is_none());
     }
 
     #[tokio::test]
@@ -762,12 +1205,296 @@ mod tests {
         // An unroutable address -- the probe must time out inside its own
         // 3s bound, not hang the whole probe_all() call, and must never
         // format the wrapped reqwest::Error (would leak host/port).
-        let health = probe_dagster(&reqwest::Client::new(), "http://127.0.0.1:1/server_info").await;
+        let dg = DgClient::new("http://127.0.0.1:1/graphql".to_owned());
+        let health = probe_dagster(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:1/server_info",
+            &dg,
+            None,
+        )
+        .await;
         assert!(!health.ok);
         let err = health.error.as_deref().unwrap();
         assert!(
             !err.contains("127.0.0.1"),
             "leaked the dialed address: {err}"
+        );
+    }
+
+    /// OPS-42: a `PythonError` code-location load failure makes Dagster
+    /// `unhealthy` with a fixed classified reason and NEVER leaks raw
+    /// traceback/message text into `reason` or `error`.
+    #[tokio::test]
+    async fn dagster_probe_python_error_location_is_unhealthy_without_leaking_raw_text() {
+        let server = MockServer::start().await;
+        let now_unix = unix_secs_f64(OffsetDateTime::now_utc());
+        Mock::given(method("GET"))
+            .and(path("/server_info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "dagster_version": "1.13.20" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "workspaceOrError": {
+                        "__typename": "Workspace",
+                        "locationEntries": [
+                            {
+                                "name": "dispar_orchestrate.definitions",
+                                "loadStatus": "LOADED",
+                                "updatedTimestamp": now_unix - 10.0,
+                                "locationOrLoadError": {
+                                    "__typename": "PythonError",
+                                    "message": "Traceback: postgres://secret@db/app failed"
+                                }
+                            }
+                        ]
+                    },
+                    "instance": {
+                        "daemonHealth": {
+                            "allDaemonStatuses": [
+                                { "daemonType": "SCHEDULER", "required": true, "lastHeartbeatTime": now_unix - 5.0, "lastHeartbeatErrors": [] },
+                                { "daemonType": "SENSOR", "required": true, "lastHeartbeatTime": now_unix - 5.0, "lastHeartbeatErrors": [] },
+                                { "daemonType": "QUEUED_RUN_COORDINATOR", "required": true, "lastHeartbeatTime": now_unix - 5.0, "lastHeartbeatErrors": [] }
+                            ]
+                        }
+                    },
+                    "repositoriesOrError": {
+                        "__typename": "RepositoryConnection",
+                        "nodes": []
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let dg = DgClient::new(format!("{}/graphql", server.uri()));
+        let health = probe_dagster(
+            &reqwest::Client::new(),
+            &format!("{}/server_info", server.uri()),
+            &dg,
+            None,
+        )
+        .await;
+        assert!(!health.ok);
+        assert!(!health.degraded);
+        assert_eq!(health.health_label(), "unhealthy");
+        assert_eq!(
+            health.reason.as_deref(),
+            Some("code location failed to load")
+        );
+        let serialized = serde_json::to_string(&health).unwrap();
+        assert!(!serialized.contains("Traceback"));
+        assert!(!serialized.contains("postgres://secret"));
+    }
+
+    /// OPS-42: a GraphQL timeout after a healthy `/server_info` produces
+    /// `unhealthy` with `"orchestrator probe timed out"`.
+    #[tokio::test]
+    async fn dagster_probe_graphql_timeout_is_unhealthy_with_classified_reason() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/server_info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "dagster_version": "1.13.20" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_json(json!({ "data": {} })),
+            )
+            .mount(&server)
+            .await;
+
+        let dg = DgClient::new(format!("{}/graphql", server.uri()));
+        let health = probe_dagster_with_timeout(
+            &reqwest::Client::new(),
+            &format!("{}/server_info", server.uri()),
+            &dg,
+            None,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(!health.ok);
+        assert!(!health.degraded);
+        assert_eq!(health.health_label(), "unhealthy");
+        assert_eq!(
+            health.reason.as_deref(),
+            Some("orchestrator probe timed out")
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_flags_stale_sensor_heartbeat_as_unhealthy() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let mut status = healthy_orchestrator_status(now_unix);
+        // SENSOR heartbeat 10 minutes (600s) old.
+        status.daemons[1].last_heartbeat_time = Some(now_unix - 600.0);
+
+        let verdict = evaluate_dagster_health(
+            &ServerInfoProbe::Reachable {
+                version: Some("1.13.20".to_owned()),
+            },
+            &OrchestratorQueryProbe::Ok(status),
+            "dispar_orchestrate.definitions",
+            None,
+            now,
+        );
+        assert_eq!(
+            verdict,
+            DagsterVerdict::Unhealthy {
+                reason: "orchestrator daemon heartbeat stale (SENSOR)".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_flags_missing_required_daemon_heartbeat_as_unhealthy() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let mut status = healthy_orchestrator_status(now_unix);
+        status.daemons[2].last_heartbeat_time = None;
+
+        let verdict = evaluate_dagster_health(
+            &ServerInfoProbe::Reachable {
+                version: Some("1.13.20".to_owned()),
+            },
+            &OrchestratorQueryProbe::Ok(status),
+            "dispar_orchestrate.definitions",
+            None,
+            now,
+        );
+        assert_eq!(
+            verdict,
+            DagsterVerdict::Unhealthy {
+                reason: "orchestrator daemon heartbeat missing (QUEUED_RUN_COORDINATOR)".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_flags_missing_code_location_as_unhealthy() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let mut status = healthy_orchestrator_status(now_unix);
+        status.locations.clear();
+
+        let verdict = evaluate_dagster_health(
+            &ServerInfoProbe::Reachable {
+                version: Some("1.13.20".to_owned()),
+            },
+            &OrchestratorQueryProbe::Ok(status),
+            "dispar_orchestrate.definitions",
+            None,
+            now,
+        );
+        assert_eq!(
+            verdict,
+            DagsterVerdict::Unhealthy {
+                reason: "code location missing".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_respects_loading_grace_window() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+
+        let mut loading_fresh = healthy_orchestrator_status(now_unix);
+        loading_fresh.locations[0].load_status = "LOADING".to_owned();
+        loading_fresh.locations[0].load_result = None;
+        loading_fresh.locations[0].updated_timestamp = now_unix - 30.0;
+        assert_eq!(
+            evaluate_dagster_health(
+                &ServerInfoProbe::Reachable {
+                    version: Some("1.13.20".to_owned()),
+                },
+                &OrchestratorQueryProbe::Ok(loading_fresh),
+                "dispar_orchestrate.definitions",
+                None,
+                now,
+            ),
+            DagsterVerdict::Healthy {
+                version: Some("1.13.20".to_owned()),
+            }
+        );
+
+        let mut loading_stuck = healthy_orchestrator_status(now_unix);
+        loading_stuck.locations[0].load_status = "LOADING".to_owned();
+        loading_stuck.locations[0].load_result = None;
+        loading_stuck.locations[0].updated_timestamp = now_unix - 180.0;
+        assert_eq!(
+            evaluate_dagster_health(
+                &ServerInfoProbe::Reachable {
+                    version: Some("1.13.20".to_owned()),
+                },
+                &OrchestratorQueryProbe::Ok(loading_stuck),
+                "dispar_orchestrate.definitions",
+                None,
+                now,
+            ),
+            DagsterVerdict::Degraded {
+                version: Some("1.13.20".to_owned()),
+                reason: "code location still loading".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_detects_authored_pipeline_drift_after_grace_window() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let status = healthy_orchestrator_status(now_unix);
+        let old_write = now - time::Duration::seconds(180);
+
+        let verdict = evaluate_dagster_health(
+            &ServerInfoProbe::Reachable {
+                version: Some("1.13.20".to_owned()),
+            },
+            &OrchestratorQueryProbe::Ok(status),
+            "dispar_orchestrate.definitions",
+            Some((5, Some(old_write))),
+            now,
+        );
+        assert_eq!(
+            verdict,
+            DagsterVerdict::Degraded {
+                version: Some("1.13.20".to_owned()),
+                reason: "authored pipelines not loaded (0 of 5)".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_allows_authored_pipeline_mismatch_within_grace_window() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let status = healthy_orchestrator_status(now_unix);
+        let recent_write = now - time::Duration::seconds(45);
+
+        let verdict = evaluate_dagster_health(
+            &ServerInfoProbe::Reachable {
+                version: Some("1.13.20".to_owned()),
+            },
+            &OrchestratorQueryProbe::Ok(status),
+            "dispar_orchestrate.definitions",
+            Some((5, Some(recent_write))),
+            now,
+        );
+        assert_eq!(
+            verdict,
+            DagsterVerdict::Healthy {
+                version: Some("1.13.20".to_owned()),
+            }
         );
     }
 
@@ -879,11 +1606,13 @@ mod tests {
                 id: "trino",
                 name: "trino",
                 ok,
+                degraded: false,
                 checked,
                 latency_ms: None,
                 version: None,
                 checked_at: "2026-11-23T00:00:00Z".to_owned(),
                 error: None,
+                reason: None,
             }
         }
 
@@ -936,6 +1665,10 @@ mod tests {
     fn health_label_maps_checked_and_ok_correctly() {
         let now = OffsetDateTime::now_utc();
         assert_eq!(unknown("x", "X", now).health_label(), "unknown");
+        assert_eq!(
+            degraded("x", "X", now, None, None, "slow").health_label(),
+            "degraded"
+        );
         assert_eq!(
             unhealthy("x", "X", now, None, "down").health_label(),
             "unhealthy"
