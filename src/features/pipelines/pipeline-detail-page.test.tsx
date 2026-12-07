@@ -32,6 +32,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, jest, mock, spyOn } from "bun:test"
 import { AuthProvider } from "@/features/auth/auth-provider"
 import type { PipelineDetail, PipelineRun } from "@/services/contracts/pipelines"
+import { notifyPipelinesChanged } from "./pipeline-events"
 import { PipelineDetailPage } from "./pipeline-detail-page"
 
 const originalFetch = global.fetch
@@ -129,6 +130,10 @@ type Stub = {
   /** Pipeline ids sent to the pause/resume routes (BLD-18). */
   paused?: string[]
   resumed?: string[]
+  /** Permissions for `/api/auth/me` (BLD-27, LH-BLD-1-11). Defaults to read+write for operator tests. */
+  permissions?: string[]
+  /** Override runs list response (BLD-27, LH-BLD-1-01/07/09). */
+  runs?: () => PipelineRun[]
 }
 
 /** Every `POST .../trigger` body, so a full refresh can be pinned. */
@@ -142,7 +147,14 @@ function stubApi(stub: Stub) {
     const path = String(input)
     const method = init?.method ?? "GET"
     if (path.includes("/api/auth/me")) {
-      return json({ id: "u1", name: "Operator", email: null, roles: [], permissions: ["pipeline:read"], tenants: [] })
+      return json({
+        id: "u1",
+        name: "Operator",
+        email: null,
+        roles: [],
+        permissions: stub.permissions ?? ["pipeline:read", "pipeline:write"],
+        tenants: [],
+      })
     }
     if (path.endsWith("/api/pipelines/pl-connector-1/status") && method === "POST") {
       current = stub.readyPipeline ?? { ...current, status: "ready" }
@@ -171,7 +183,10 @@ function stubApi(stub: Stub) {
       if (stub.triggerError) return json({ error: stub.triggerError }, 409)
       return json(run("running"))
     }
-    if (path.endsWith("/api/pipelines/pl-connector-1/runs")) return json({ runs: [run(stub.status())], unavailable: null })
+    if (path.endsWith("/api/pipelines/pl-connector-1/runs")) {
+      const list = stub.runs ? stub.runs() : [run(stub.status())]
+      return json({ runs: list, unavailable: null })
+    }
     if (path.includes("/runs/run-0001/logs")) {
       return json({ lines: stub.logLines ?? [], cursor: "0", truncated: false })
     }
@@ -600,7 +615,7 @@ describe("the pipeline page's lineage link (WEB-3 S3-D9)", () => {
     stubApi({ status: () => "completed" })
     renderPage()
     const link = await screen.findByRole("link", { name: "open in Lineage" })
-    expect(link.getAttribute("href")).toBe("/lineage?focus=pl-connector-1")
+    expect(link.getAttribute("href")).toBe("/lineage?focus=silver.northwind_orders")
   })
 })
 
@@ -757,5 +772,106 @@ describe("BLD-12 materialization on the pipeline page", () => {
     renderPage()
     await screen.findByRole("button", { name: /run now/i })
     expect(screen.queryByRole("button", { name: /full refresh/i })).toBeNull()
+  })
+})
+
+describe("BLD-27 auto-refresh, freshness sync, lineage focus, and permissions", () => {
+  it("polls across multiple ticks while a run is non-terminal and stops once terminal (LH-BLD-1-01, LH-BLD-1-07)", async () => {
+    jest.useFakeTimers()
+    try {
+      let polls = 0
+      const sequence: PipelineRun["status"][] = ["running", "running", "completed"]
+      stubApi({
+        status: () => {
+          const next = sequence[Math.min(polls, sequence.length - 1)]
+          polls += 1
+          return next
+        },
+      })
+      renderPage()
+
+      await waitFor(() => expect(banner().queryByText("Running")).not.toBeNull())
+      expect(polls).toBe(1)
+
+      // First poll tick: still running — polling MUST continue (previously stopped after tick 1).
+      await act(async () => {
+        jest.advanceTimersByTime(4_100)
+      })
+      await waitFor(() => expect(polls).toBe(2))
+      expect(banner().queryByText("Running")).not.toBeNull()
+
+      // Second poll tick: run transitions to completed.
+      await act(async () => {
+        jest.advanceTimersByTime(4_100)
+      })
+      await waitFor(() => expect(banner().queryByText("Completed")).not.toBeNull())
+      const settledPolls = polls
+
+      // Subsequent ticks after reaching terminal state must NOT poll again.
+      await act(async () => {
+        jest.advanceTimersByTime(12_000)
+      })
+      expect(polls).toBe(settledPolls)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it("refreshes the Freshness card immediately when Copilot mutates the pipeline (LH-BLD-2-07)", async () => {
+    const before: PipelineDetail = { ...PIPELINE, targetLag: null, lag: null }
+    const after: PipelineDetail = {
+      ...PIPELINE,
+      targetLag: { kind: "lag", minutes: 15 },
+      lag: { status: "not_measured", lagSeconds: null, lastCheckAt: null, reason: "Waiting for first check" },
+    }
+    stubApi({ status: () => "completed", details: [before, after] })
+    renderPage()
+
+    const freshness = await screen.findByRole("region", { name: "Freshness" })
+    expect(within(freshness).getByText("Not configured")).toBeTruthy()
+
+    act(() => {
+      notifyPipelinesChanged()
+    })
+
+    await waitFor(() => expect(within(freshness).getByText("15 minutes")).toBeTruthy())
+  })
+
+  it("links the Lineage button to the output dataset key instead of the pipeline id (LH-BLD-15-08)", async () => {
+    search = "tab=runs"
+    stubApi({ status: () => "completed" })
+    renderPage()
+
+    const lineageBtn = await screen.findByText("Lineage")
+    expect(lineageBtn.closest("a")?.getAttribute("href")).toBe("/lineage?focus=silver.northwind_orders")
+  })
+
+  it("renders legacy Dagster pipeline Last run fallback and honest dashes (LH-BLD-1-09)", async () => {
+    const legacy: PipelineDetail = {
+      ...PIPELINE,
+      id: "legacy_job",
+      engine: "dagster",
+      definition: null,
+      target: null,
+      lastRunAt: "2026-10-23T04:00:00.000Z",
+    }
+    stubApi({ status: () => "completed", pipeline: legacy, runs: () => [] })
+    renderPage()
+
+    expect(await screen.findByText("No finished run yet")).toBeTruthy()
+    expect(screen.queryByText("No run in the orchestrator's history")).toBeNull()
+  })
+
+  it("hides write actions when caller lacks pipeline:write while keeping read-only view intact (LH-BLD-1-11)", async () => {
+    search = "tab=runs"
+    stubApi({ status: () => "failed", permissions: ["pipeline:read"] })
+    renderPage()
+
+    expect(await screen.findByRole("heading", { name: PIPELINE.name })).toBeTruthy()
+    expect((await screen.findByText("Lineage")).closest("a")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: /run now/i })).toBeNull()
+    expect(screen.queryByRole("button", { name: /more actions/i })).toBeNull()
+    expect(screen.queryByRole("button", { name: /re-run/i })).toBeNull()
+    expect(screen.queryByRole("button", { name: /configure target lag/i })).toBeNull()
   })
 })

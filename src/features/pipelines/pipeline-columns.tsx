@@ -332,11 +332,17 @@ export function getPipelineColumns({
       header: ({ column }) => (
         <DataTableColumnHeader column={column} label="Last Run" />
       ),
-      cell: ({ row }) => (
-        <span className="text-xs text-muted-foreground whitespace-nowrap">
-          {row.original.lastRunAt ? formatRelativeTime(row.original.lastRunAt) : "Never"}
-        </span>
-      ),
+      cell: ({ row }) => {
+        // BLD-27 (LH-BLD-1-09): show an honest "—" when a pipeline has never
+        // run or carries an unparseable timestamp, never blank text.
+        const raw = row.original.lastRunAt
+        const label = raw ? formatRelativeTime(raw) : "—"
+        return (
+          <span className="text-xs text-muted-foreground whitespace-nowrap">
+            {label && label !== "Invalid Date" ? label : "—"}
+          </span>
+        )
+      },
       enableColumnFilter: true,
       enableSorting: true,
       meta: {
