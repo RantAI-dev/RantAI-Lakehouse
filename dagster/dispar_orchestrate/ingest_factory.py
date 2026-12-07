@@ -338,6 +338,10 @@ SERIAL_TAG = "lakehouse/serial"
 SERIAL_JOB_NAMES = frozenset(
     {
         "bronze_maintenance_job",
+        # DATA-68 (LH-GOV-6-04 / LH-EXTRA-14): two concurrent catalog
+        # reconciliations would inspect and insert into the same
+        # `lake.bronze_meta.*` tables, so runs serialize behind one another.
+        "bronze_registry_reconcile_job",
         "capacity_snapshot_job",
         "discover_job",
         "gold_export_job",
