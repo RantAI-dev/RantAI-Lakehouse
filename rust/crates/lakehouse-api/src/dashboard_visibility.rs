@@ -231,6 +231,68 @@ pub(crate) async fn resolve_visibility_for_role_sets(
     })
 }
 
+/// Collect every canonical table key (`"schema.table"`) required by dashboard
+/// `board_id` (its stored charts, SQL sources, and — for `DEFAULT_BOARD_ID` —
+/// the built-in tiles).
+///
+/// Returns `Ok(None)` when any chart's dependencies cannot be resolved (so the
+/// caller fails closed), or `Ok(Some(keys))` with the deduplicated list.
+///
+/// # Errors
+///
+/// A classified store error (never upstream text) when `ClickHouse` metadata
+/// cannot be read.
+pub(crate) async fn board_table_dependencies(
+    state: &AppState,
+    board_id: &str,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let canonical = store::canonical_board_id(board_id);
+    let system = Viewer::system();
+    let (stored, sources) = tokio::try_join!(
+        store::list_stored_charts(&state.clickhouse, &system),
+        sources::list_sources(&state.clickhouse),
+    )
+    .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+    let sources: HashMap<String, SqlSource> = sources
+        .into_iter()
+        .map(|source| (source.id.clone(), source))
+        .collect();
+
+    let mut tables = Vec::new();
+    for chart in stored
+        .iter()
+        .filter(|c| store::canonical_board_id(&c.board) == canonical)
+    {
+        let Ok(keys) = stored_chart_tables(chart, &sources) else {
+            return Ok(None);
+        };
+        tables.extend(keys);
+    }
+    if canonical == store::DEFAULT_BOARD_ID {
+        for kpi in lakehouse_bi::specs::kpis() {
+            let Ok(keys) = sql_tables(&kpi.sql) else {
+                return Ok(None);
+            };
+            tables.extend(keys);
+            if let Some(key) = mart_key(&kpi.mart) {
+                tables.push(key);
+            }
+        }
+        for chart in lakehouse_bi::specs::charts() {
+            let Ok(keys) = sql_tables(&chart.sql) else {
+                return Ok(None);
+            };
+            tables.extend(keys);
+            if let Some(key) = mart_key(&chart.mart) {
+                tables.push(key);
+            }
+        }
+    }
+    tables.sort();
+    tables.dedup();
+    Ok(Some(tables))
+}
+
 /// Attach a resolved visibility decision to a request viewer. Called by the
 /// one resolver in `dashboard_access` so every HTTP and assistant read that
 /// goes through `viewer_for`/`scope_for_write` is narrowed consistently.

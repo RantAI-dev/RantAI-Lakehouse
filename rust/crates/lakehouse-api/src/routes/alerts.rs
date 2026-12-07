@@ -712,6 +712,16 @@ async fn authorise_digest_board(
     if !is_digest {
         return Ok(());
     }
+    let Some(principal) = principal else {
+        return Err(ApiError::unauthorized());
+    };
+    // SEC-89: digests read as their live human owner intersected with
+    // `Dashboard Viewer`, so service identities cannot create or update one.
+    if !matches!(principal.id, PrincipalId::User(_)) {
+        return Err(ApiError::BadRequest(
+            crate::routes::chart_alerts::DIGESTS_FOR_PEOPLE.to_owned(),
+        ));
+    }
     let board = input
         .board
         .as_deref()
@@ -719,20 +729,25 @@ async fn authorise_digest_board(
         .filter(|b| !b.is_empty())
         .or_else(|| stored.as_ref().and_then(|r| r.board.as_deref()))
         .unwrap_or_default();
-    if board.is_empty() || board == lakehouse_bi::store::DEFAULT_BOARD_ID {
+    if board.is_empty() {
         return Ok(());
     }
-    let Some(principal) = principal else {
-        return Err(ApiError::unauthorized());
-    };
     let viewer = crate::routes::dashboard_access::viewer_for(state, principal).await?;
-    let seen = lakehouse_bi::store::get_board(&state.clickhouse, board, &viewer)
-        .await
-        .map_err(|err| crate::routes::dashboard_folders::classify_ch_error(&err))?;
-    if seen.is_none() {
-        return Err(ApiError::NotFound(
-            crate::routes::dashboard_organise::BOARD_NOT_FOUND.to_owned(),
-        ));
+    if board == lakehouse_bi::store::DEFAULT_BOARD_ID {
+        if !viewer.sees_builtin_board() {
+            return Err(ApiError::NotFound(
+                crate::routes::dashboard_organise::BOARD_NOT_FOUND.to_owned(),
+            ));
+        }
+    } else {
+        let seen = lakehouse_bi::store::get_board(&state.clickhouse, board, &viewer)
+            .await
+            .map_err(|err| crate::routes::dashboard_folders::classify_ch_error(&err))?;
+        if seen.is_none() {
+            return Err(ApiError::NotFound(
+                crate::routes::dashboard_organise::BOARD_NOT_FOUND.to_owned(),
+            ));
+        }
     }
     let restricted = crate::routes::dashboard_access::board_is_restricted(
         state.pg.as_deref(),
@@ -1284,28 +1299,20 @@ impl StateSource for ApiStateSource<'_> {
 }
 
 /// [`SqlGate`] over the shared policy engine
-/// (`policy_engine::rewrite_sql_for_roles`, the path tiles, embeds and
-/// Query Studio use).
+/// (`policy_engine::rewrite_sql_for_read_as`, the path public links, tiles,
+/// embeds and Query Studio use).
 ///
-/// `BI-39` D1: a rule saved now reads as the person who saved it — their roles,
-/// masking and row filters, and the principal/tenant placeholders — the same
-/// rewrite a dashboard read as that person gets. A rule saved before owners
-/// existed carries none, and keeps the least-privileged "Dashboard Viewer" role
-/// it always had, the mapping `embed.rs` documents for public dashboards (`BI-39`
-/// D4); a digest passes no owner for the same reason (`BI-39` D1, out of scope).
-/// A refusal is the engine's fixed, non-leaking message.
+/// `SEC-89` (`LH-GOV-6-02`): every SQL-backed alert rule (`mart`, `metric`)
+/// and scheduled `digest` reads as the live intersection of its owner's roles
+/// and `Dashboard Viewer` (`ReadAs::intersection`) with the owner's
+/// `__principal_id__` / tenant placeholders and tenant reach. An ownerless
+/// rule (`owner_id = None`) stops with [`lakehouse_alerts::NO_OWNER`] rather
+/// than falling back to `Dashboard Viewer`.
 ///
-/// `SEC-50` slice 2 T7 (M1): the TENANT gate runs first, through the same
-/// [`crate::routes::query::StatementGate`] every other slice-2 site asks —
-/// an alert is one more way to read the shared catalog, and it must not
-/// read it from a tenant that may not (`SEC-20`). The actor is the one
-/// `SEC-50` names for the path that built this gate: the deployment's
-/// catalog tenant for `/api/alerts/run` (D3), the calling person for the
-/// assistant's `run_alert_rule` (M6, R4).
-///
-/// The state, not a `pg`/`ch` pair: the gate needs the pool
-/// (`CATALOG_TENANT_ID`, the tenant count) as well as the engine, and
-/// `SEC-50` slice 2 M1 is exactly that the sites carry the whole state.
+/// `SEC-50` slice 2 T7 (M1): the TENANT gate runs for both the calling actor
+/// (`self.actor`: the deployment's catalog tenant for `/api/alerts/run`, or
+/// the signed-in caller for `POST /api/alerts/test` / `run_alert_rule`) AND
+/// the rule's live owner.
 pub(in crate::routes) struct ApiSqlGate<'a> {
     pub(in crate::routes) state: &'a AppState,
     pub(in crate::routes) actor: crate::routes::query::GateActor<'a>,
@@ -1315,6 +1322,23 @@ pub(in crate::routes) struct ApiSqlGate<'a> {
 /// a check that could not run, so the rule's state is left alone (C2) and the
 /// sentence is recorded.
 const OWNER_UNREADABLE: &str = "The person who set this alert could not be read.";
+
+/// Fixed sentence recorded when a digest's board visibility or tenant reach
+/// cannot be checked due to a transient store error (`SEC-89`).
+const DIGEST_CHECK_UNAVAILABLE: &str = "The digest's dashboard could not be checked right now.";
+
+/// Build the `SEC-89` effective `ReadAs` context for `principal`: the live
+/// intersection of the owner's roles and `Dashboard Viewer`, with the owner's
+/// row-filter placeholders (`__principal_id__`, `__principal_tenant_ids__`).
+fn read_as_for_owner(principal: &Principal) -> crate::policy_engine::ReadAs {
+    crate::policy_engine::ReadAs::intersection(
+        vec![
+            principal.role_names.clone(),
+            vec![crate::routes::embed::EMBED_VIEWER_ROLE.to_owned()],
+        ],
+        crate::routes::support::placeholders_for(principal),
+    )
+}
 
 /// Plan 1f: [`LateSource`] backed by Postgres (for the SLA row) and a
 /// pre-fetched map of last-success epoch seconds per pipeline id
@@ -1371,91 +1395,192 @@ impl LateSource for ApiLateSource<'_> {
 #[async_trait::async_trait]
 impl SqlGate for ApiSqlGate<'_> {
     async fn gate(&self, owner: Option<&str>, sql: &str) -> Result<String, GateRefusal> {
-        // `SEC-50` slice 2 T7 (M1/M2): the tenant gate first, before the
-        // rewrite and before the engine. A refusal keeps the gate's own
-        // fixed sentence (never upstream text, `AGENTS.md` principle 4) as
-        // the `Err`, which the alerts crate records as the rule's failed
-        // check (`lakehouse-alerts` `lib.rs`, `run_one` → `settle`) and
-        // then goes on with the next rule — one tenant's refusal must not
-        // stop the deployment's other rules.
+        // SEC-89: load the live owner first; an ownerless SQL rule stops
+        // immediately with `NO_OWNER` and NEVER falls back to `Dashboard Viewer`.
+        let principal = self.load_live_owner(owner).await?;
+        // `SEC-50` slice 2 T7 (M1/M2): check the calling actor's tenant reach
+        // AND the live owner's tenant reach before rewriting or querying.
         crate::routes::query::StatementGate::clickhouse(self.state, self.actor)
             .check(sql)
             .await
             .map_err(|err| GateRefusal::Refused(err.to_string()))?;
-        let Some(owner) = owner else {
-            // `BI-39` D4: a rule saved before owners existed reads as the role
-            // every alert used to, and a digest keeps it (`BI-39` D1).
-            return self
-                .rewrite(
-                    sql,
-                    &[crate::routes::embed::EMBED_VIEWER_ROLE.to_owned()],
-                    &crate::sql_rewrite::PlaceholderValues::none(),
-                )
-                .await;
+        let empty_headers = HeaderMap::new();
+        crate::routes::query::StatementGate::clickhouse(
+            self.state,
+            crate::routes::query::GateActor::Caller {
+                principal: &principal,
+                headers: &empty_headers,
+            },
+        )
+        .check(sql)
+        .await
+        .map_err(|err| GateRefusal::Refused(err.to_string()))?;
+        let read_as = read_as_for_owner(&principal);
+        self.rewrite(sql, &read_as).await
+    }
+
+    async fn check_digest(&self, owner: Option<&str>, board_id: &str) -> Result<(), GateRefusal> {
+        let principal = self.load_live_owner(owner).await?;
+        // SEC-89: the owner must still hold `dashboard:read` and be able to
+        // see the board through dashboard ACLs right now.
+        if !principal.has("dashboard:read") {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        }
+        let canonical_board = lakehouse_bi::store::canonical_board_id(board_id);
+        let viewer = crate::routes::dashboard_access::viewer_for(self.state, &principal)
+            .await
+            .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        if canonical_board == lakehouse_bi::store::DEFAULT_BOARD_ID {
+            if !viewer.sees_builtin_board() {
+                return Err(GateRefusal::Stop(
+                    lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+                ));
+            }
+        } else {
+            let found =
+                lakehouse_bi::store::get_board(&self.state.clickhouse, canonical_board, &viewer)
+                    .await
+                    .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+            let Some(board) = found else {
+                return Err(GateRefusal::Stop(
+                    lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+                ));
+            };
+            // A personal-space dashboard is never sent outside the console.
+            if board.owner_id.as_deref().is_some_and(|o| !o.is_empty()) {
+                return Err(GateRefusal::Stop(
+                    lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+                ));
+            }
+        }
+        // BI-19 B1 review R6: fail closed, a store that cannot answer counts as
+        // restricted (the digest stops, never sent).
+        let restricted = crate::routes::dashboard_access::board_is_restricted(
+            self.state.pg.as_deref(),
+            &self.state.clickhouse,
+            canonical_board,
+        )
+        .await
+        .unwrap_or(true);
+        if restricted {
+            return Err(GateRefusal::Stop(lakehouse_alerts::DIGEST_BOARD_RESTRICTED));
+        }
+        // SEC-89 / GOV-17: verify BOTH the owner's role set AND `Dashboard Viewer`
+        // can read every table dependency of this board before emitting its name.
+        let read_as = read_as_for_owner(&principal);
+        let visibility = crate::dashboard_visibility::resolve_visibility_for_role_sets(
+            self.state,
+            read_as.role_sets(),
+        )
+        .await
+        .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        if visibility.hides_board(canonical_board) {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        }
+        // SEC-89 / SEC-20: verify both the live owner and the calling actor can
+        // reach every table dependency of this board before emitting its name.
+        self.check_digest_tenant_reach(&principal, canonical_board)
+            .await
+    }
+}
+
+impl ApiSqlGate<'_> {
+    /// Load the rule's live owner fresh on every evaluation (`BI-39` D1/D5,
+    /// `SEC-89`): missing `owner_id` stops with [`lakehouse_alerts::NO_OWNER`],
+    /// missing/disabled user stops with [`lakehouse_alerts::OWNER_GONE`], and
+    /// missing `alert:write` stops with [`lakehouse_alerts::OWNER_NO_PERMISSION`].
+    async fn load_live_owner(&self, owner: Option<&str>) -> Result<Principal, GateRefusal> {
+        let Some(owner) = owner.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Err(GateRefusal::Stop(lakehouse_alerts::NO_OWNER));
         };
-        // `BI-39` D1/D5: the rule reads as its owner, and a person who cannot
-        // be read stops it rather than falling back to a wider or narrower
-        // view. `principal_of` is the reader the PDF, the reports and chart
-        // alerts already use — one copy (rule 4).
         let principal = match crate::routes::render::principal_of(self.state, owner).await {
             Ok(Some(principal)) => principal,
             Ok(None) => return Err(GateRefusal::Stop(lakehouse_alerts::OWNER_GONE)),
             Err(_) => return Err(GateRefusal::Refused(OWNER_UNREADABLE.to_owned())),
         };
-        // `BI-39` D5: the permission is what allowed a rule to send to somebody
-        // other than its owner (feature C3), so a rule does not outlive it. A
-        // rule sent only to the owner's own address does not need it, and such
-        // a rule is the chart kind — read by `routes::chart_alerts`, never
-        // through this gate — because a mart or metric rule is only ever saved
-        // by somebody holding `alert:write` (`chart_alerts::authorise_save`).
         if !principal.has("alert:write") {
             return Err(GateRefusal::Stop(lakehouse_alerts::OWNER_NO_PERMISSION));
         }
-        let placeholders = crate::sql_rewrite::PlaceholderValues {
-            principal_id: Some(principal.id.uuid().to_string()),
-            principal_tenant_ids: principal
-                .tenant_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-        };
-        self.rewrite(sql, &principal.role_names, &placeholders)
+        Ok(principal)
+    }
+
+    /// Verify tenant reach for both the digest's live owner and the calling
+    /// actor (`self.actor`) against every table dependency of `canonical_board`.
+    async fn check_digest_tenant_reach(
+        &self,
+        owner: &Principal,
+        canonical_board: &str,
+    ) -> Result<(), GateRefusal> {
+        use crate::routes::query::TenantReach;
+
+        let empty_headers = HeaderMap::new();
+        let owner_reach = crate::routes::query::resolve_reach(self.state, owner, &empty_headers)
             .await
+            .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        if owner_reach == TenantReach::NoTenant {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        }
+        let actor_reach = crate::routes::query::reach_for_actor(self.state, self.actor)
+            .await
+            .map_err(|err| GateRefusal::Refused(err.to_string()))?;
+        if actor_reach == TenantReach::NoTenant {
+            return Err(GateRefusal::Refused(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE.to_owned(),
+            ));
+        }
+        if matches!(owner_reach, TenantReach::All) && matches!(actor_reach, TenantReach::All) {
+            return Ok(());
+        }
+        let deps =
+            crate::dashboard_visibility::board_table_dependencies(self.state, canonical_board)
+                .await
+                .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        let Some(tables) = deps else {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        };
+        if tables.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) =
+            crate::routes::query::check_tables_against_reach(self.state, owner_reach, &tables).await
+        {
+            return Err(match err {
+                ApiError::NotFound(_) | ApiError::Unprocessable(_) => {
+                    GateRefusal::Stop(lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE)
+                }
+                _ => GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()),
+            });
+        }
+        crate::routes::query::check_tables_against_reach(self.state, actor_reach, &tables)
+            .await
+            .map_err(|err| GateRefusal::Refused(err.to_string()))?;
+        Ok(())
     }
 
-    async fn board_restricted(&self, board_id: &str) -> bool {
-        // BI-19 B1 review R6: fail closed, a store that cannot answer counts as
-        // restricted (the digest is skipped, not sent).
-        crate::routes::dashboard_access::board_is_restricted(
-            self.state.pg.as_deref(),
-            &self.state.clickhouse,
-            board_id,
-        )
-        .await
-        .unwrap_or(true)
-    }
-}
-
-impl ApiSqlGate<'_> {
-    /// `sql` rewritten for exactly `roles` and `placeholders` — the one call to
-    /// the shared policy engine, so the owner's path and the legacy path cannot
-    /// drift apart (rule 4).
+    /// `sql` rewritten for `read_as` (`owner ∩ Dashboard Viewer`) — the one
+    /// call to the shared policy engine (`SEC-89`).
     async fn rewrite(
         &self,
         sql: &str,
-        roles: &[String],
-        placeholders: &crate::sql_rewrite::PlaceholderValues,
+        read_as: &crate::policy_engine::ReadAs,
     ) -> Result<String, GateRefusal> {
         let obligations = crate::policy_engine::PolicyEngineObligations::new(
             self.state.pg.as_deref(),
             &self.state.clickhouse,
         );
-        crate::policy_engine::rewrite_sql_for_roles(
+        crate::policy_engine::rewrite_sql_for_read_as(
             sql,
             &sqlparser::dialect::ClickHouseDialect {},
             crate::sql_rewrite::Engine::ClickHouse,
-            roles,
-            placeholders,
+            read_as,
             &obligations,
         )
         .await
@@ -2431,6 +2556,8 @@ mod tests {
                 "enabled": "1",
                 "created_at": "",
                 "severity": "high",
+                // SEC-89: owned by seeded Bayu Pratama (`alert:write`, `meridian-group`).
+                "owner_id": "33333333-3333-4333-8333-000000000002",
             })
         }
 
@@ -3101,6 +3228,11 @@ mod sql_gate_enforcement {
             .mount(&server)
             .await;
         let state = state_for(&pool, &server.uri());
+        // SEC-89: every owned rule intersects with `Dashboard Viewer`, so even
+        // an owner whose own role has no mask still receives `Dashboard Viewer`'s
+        // mask.
+        let role = format!("SEC-89 Plain {}", Uuid::new_v4());
+        let owner = user_with_role(&pool, &role, "dashboard:read, alert:write", "active").await;
         let gate = ApiSqlGate {
             // `SEC-50` slice 2 T7: the run route acts as the catalog tenant.
             state: &state,
@@ -3109,7 +3241,7 @@ mod sql_gate_enforcement {
 
         let governed = gate
             .gate(
-                None,
+                Some(&owner.to_string()),
                 "SELECT email, sum(amount) AS v FROM serving.mart_x GROUP BY email",
             )
             .await
@@ -3128,13 +3260,18 @@ mod sql_gate_enforcement {
     ) -> sqlx::Result<()> {
         let server = MockServer::start().await;
         let state = state_for(&pool, &server.uri());
+        let role = format!("SEC-89 Refused {}", Uuid::new_v4());
+        let owner = user_with_role(&pool, &role, "dashboard:read, alert:write", "active").await;
         let gate = ApiSqlGate {
             state: &state,
             actor: crate::routes::query::GateActor::CatalogTenant,
         };
 
         let err = gate
-            .gate(None, "SELECT * FROM url('http://example.com/x.csv', 'CSV')")
+            .gate(
+                Some(&owner.to_string()),
+                "SELECT * FROM url('http://example.com/x.csv', 'CSV')",
+            )
             .await
             .expect_err("a table function is refused");
 
@@ -3146,7 +3283,8 @@ mod sql_gate_enforcement {
         Ok(())
     }
 
-    // ── `BI-39` T2: an owned rule reads as its owner (D1), and D5 ────────
+    // ── `BI-39` T2 / `SEC-89`: owned rules intersect owner ∩ Dashboard Viewer;
+    //    ownerless rules stop closed ────────────────────────────────────────
 
     /// Seed a mask policy for `role` over `serving.mart_x`, masking `column`.
     async fn mask_for(pool: &PgPool, role: &str, column: &str) {
@@ -3170,7 +3308,8 @@ mod sql_gate_enforcement {
         .expect("seeding the governing policy must succeed");
     }
 
-    /// A person whose role is named `role` and carries `permissions`.
+    /// A person whose role is named `role`, carries `permissions`, and belongs
+    /// to [`CATALOG_TENANT`].
     async fn user_with_role(pool: &PgPool, role: &str, permissions: &str, status: &str) -> Uuid {
         let role_id = Uuid::new_v4();
         sqlx::query(
@@ -3200,6 +3339,13 @@ mod sql_gate_enforcement {
             .execute(pool)
             .await
             .expect("attach the role");
+        let catalog_tenant: Uuid = CATALOG_TENANT.parse().expect("valid catalog tenant uuid");
+        sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
+            .bind(user)
+            .bind(catalog_tenant)
+            .execute(pool)
+            .await
+            .expect("attach the catalog tenant");
         user
     }
 
@@ -3227,12 +3373,12 @@ mod sql_gate_enforcement {
         server
     }
 
-    /// `BI-39` D1: the statement of a rule saved by somebody is rewritten with
-    /// that person's roles — their mask, not the Dashboard Viewer role's; and a
-    /// rule saved before owners existed (`None`) keeps the viewer role's mask
-    /// (D4).
+    /// `SEC-89` (`LH-GOV-6-02`): an owned rule's statement is rewritten for the
+    /// live intersection of its owner's roles and `Dashboard Viewer` (union of
+    /// masks from both role sets), while an ownerless legacy rule (`None`)
+    /// stops closed with `NO_OWNER` instead of falling back to `Dashboard Viewer`.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn an_owned_rules_statement_is_rewritten_for_its_owner_and_a_legacy_one_for_the_viewer(
+    async fn an_owned_rules_statement_intersects_owner_and_viewer_and_ownerless_stops(
         pool: PgPool,
     ) -> sqlx::Result<()> {
         // A role of its own: the seeded ones are fixed, and a policy names a
@@ -3258,22 +3404,15 @@ mod sql_gate_enforcement {
             "the owner's own mask must apply: {owned}"
         );
         assert!(
-            !owned.contains("replaceRegexpOne(toString(`email`)"),
-            "the Dashboard Viewer role's mask must not apply to the owner: {owned}"
+            owned.contains("replaceRegexpOne(toString(`email`)"),
+            "Dashboard Viewer's mask must ALSO apply under SEC-89 intersection: {owned}"
         );
 
         let legacy = gate
             .gate(None, sql)
             .await
-            .expect("a rule saved before owners existed is rewritten");
-        assert!(
-            legacy.contains("replaceRegexpOne(toString(`email`)"),
-            "the fixed viewer role's mask still applies to a legacy rule: {legacy}"
-        );
-        assert!(
-            !legacy.contains("replaceRegexpOne(toString(`phone`)"),
-            "a legacy rule does not read as the owner: {legacy}"
-        );
+            .expect_err("SEC-89: an ownerless rule must stop closed, never fall back to viewer");
+        assert_eq!(legacy, GateRefusal::Stop(lakehouse_alerts::NO_OWNER));
         Ok(())
     }
 
@@ -3379,6 +3518,10 @@ mod alert_run_tenant_scope {
     }
 
     /// One enabled mart rule, in the shape `row_to_rule` reads.
+    ///
+    /// Owned by seeded Bayu Pratama (`Data Engineer`, `alert:write`, member of
+    /// `meridian-group` = `CATALOG_TENANT`) so `SEC-89`'s live-owner check
+    /// passes and these tests exercise `SEC-50`'s tenant gate.
     fn rule_row(id: &str, mart: &str) -> Value {
         json!({
             "id": id,
@@ -3398,6 +3541,7 @@ mod alert_run_tenant_scope {
             "enabled": "1",
             "created_at": "",
             "severity": "high",
+            "owner_id": "33333333-3333-4333-8333-000000000002",
         })
     }
 

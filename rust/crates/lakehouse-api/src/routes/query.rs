@@ -623,7 +623,10 @@ where
 /// sentence of [`JOB_NEEDS_CATALOG_TENANT`] for a job with no user in a
 /// deployment that holds several tenants and no `CATALOG_TENANT_ID`;
 /// 503 when the deployment's own answers cannot be read.
-async fn reach_for_actor(state: &AppState, actor: GateActor<'_>) -> Result<TenantReach, ApiError> {
+pub(crate) async fn reach_for_actor(
+    state: &AppState,
+    actor: GateActor<'_>,
+) -> Result<TenantReach, ApiError> {
     match actor {
         GateActor::Caller { principal, headers } => resolve_reach(state, principal, headers).await,
         GateActor::AsTenant {

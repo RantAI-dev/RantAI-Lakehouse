@@ -49,7 +49,8 @@ fn plain_rule() -> Value {
         "channel": "email", "target": "bayu@meridian.example", "enabled": "1",
         "created_at": "2026-11-02 00:00:00", "severity": "", "pipeline": "", "metric": "",
         "connector": "", "asset": "", "chart": "", "series": "", "condition": "",
-        "owner_id": "", "filters_json": "[]",
+        // SEC-89: owned by seeded Bayu Pratama (`alert:write`, `meridian-group`).
+        "owner_id": "33333333-3333-4333-8333-000000000002", "filters_json": "[]",
     })
 }
 

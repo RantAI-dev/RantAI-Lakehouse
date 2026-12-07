@@ -580,6 +580,9 @@ mod tests {
                     "enabled": "1",
                     "created_at": "",
                     "severity": "high",
+                    // SEC-89: owned by seeded Bayu Pratama so the caller's own
+                    // tenant refusal (SEC-20) is reached instead of NO_OWNER.
+                    "owner_id": "33333333-3333-4333-8333-000000000002",
                 }],
                 "rows": 1,
             })))
