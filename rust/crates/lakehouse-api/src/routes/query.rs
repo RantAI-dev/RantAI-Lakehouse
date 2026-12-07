@@ -554,19 +554,6 @@ pub(crate) enum GateActor<'a> {
     /// The deployment's own catalog tenant: a job with no user (an
     /// alert, the scheduled Gold export, an embed token).
     CatalogTenant,
-    /// `SEC-50` slice 2 M8: a site whose owner is gone — a public link
-    /// whose creator was deleted, disabled or never existed.
-    ///
-    /// The reach is `All` when the deployment holds a single tenant (there
-    /// is no other tenant's table to reach, so the link behaves as it did
-    /// before the gate) and `NoTenant` otherwise: a deployment with
-    /// several tenants has no owner to act as, and failing closed is the
-    /// only honest answer.
-    ///
-    /// The tenant count is the same one [`GateActor::CatalogTenant`] reads,
-    /// and the no-database rule is R5's: a deployment that cannot count its
-    /// tenants refuses (a 503, with `SEC-20`'s own sentence).
-    Ownerless,
     /// `SEC-50` slice 2 T1: the unrestricted gate, for the unit tests
     /// that run a statement against a mock engine.
     ///
@@ -680,40 +667,9 @@ async fn reach_for_actor(state: &AppState, actor: GateActor<'_>) -> Result<Tenan
             let tenant_count = deployment_tenant_count(state).await?;
             catalog_tenant_reach(tenant_count, state.config.catalog_tenant_id)
         }
-        GateActor::Ownerless => {
-            // `SEC-50` slice 2 M8: the same count the job-with-no-user
-            // actor reads, and the same no-database rule (R5).
-            let tenant_count = deployment_tenant_count(state).await?;
-            ownerless_reach(tenant_count)
-        }
         #[cfg(test)]
         GateActor::Unrestricted => Ok(TenantReach::All),
     }
-}
-
-/// `SEC-50` slice 2 M8: the reach of a site whose owner is gone, as a pure
-/// function of the one answer it needs.
-///
-/// A deployment with a single tenant holds no other tenant's table to reach,
-/// so the link behaves exactly as it did before the gate — D2's "one tenant
-/// behaves as before". A deployment with several tenants has no owner to act
-/// as, and the site reaches nothing: failing closed is the only honest
-/// answer, and it is the same one a caller in no tenant gets.
-///
-/// `None` means there is no database to count in, so the deployment cannot
-/// say that it holds a single tenant — and cannot say that it holds several
-/// either. That is R5's rule: the deployment refuses, with `SEC-20`'s own
-/// sentence for that state.
-fn ownerless_reach(tenant_count: Option<i64>) -> Result<TenantReach, ApiError> {
-    let Some(tenant_count) = tenant_count else {
-        return Err(ApiError::Unavailable(
-            crate::routes::catalog::COULD_NOT_VERIFY_TENANT_COUNT.to_owned(),
-        ));
-    };
-    if tenant_count <= 1 {
-        return Ok(TenantReach::All);
-    }
-    Ok(TenantReach::NoTenant)
 }
 
 /// `SEC-50` D3: the reach of a job with no user, as a pure function of
@@ -7856,7 +7812,7 @@ mod sec50_gate_tests {
 
     use super::{
         CLICKHOUSE_DIALECT, GateActor, JOB_NEEDS_CATALOG_TENANT, StatementGate, TenantReach,
-        catalog_tenant_reach, gate_statement, ownerless_reach, reach_for_actor,
+        catalog_tenant_reach, gate_statement, reach_for_actor,
     };
     use crate::config::Config;
     use crate::state::AppState;
@@ -8137,69 +8093,6 @@ mod sec50_gate_tests {
         Ok(())
     }
 
-    /// `SEC-50` slice 2 M8: a site whose owner is gone reaches everything
-    /// in a deployment with one tenant — there is no other tenant's table
-    /// to reach — and nothing at all in a deployment with several.
-    #[test]
-    fn an_ownerless_site_reaches_everything_in_a_one_tenant_deployment() {
-        assert_eq!(
-            ownerless_reach(Some(1)).expect("a deployment with one tenant"),
-            TenantReach::All
-        );
-    }
-
-    #[test]
-    fn an_ownerless_site_reaches_nothing_in_a_deployment_with_several_tenants() {
-        assert_eq!(
-            ownerless_reach(Some(4)).expect("a deployment with several tenants"),
-            TenantReach::NoTenant
-        );
-    }
-
-    /// `SEC-50` slice 2 M8 with R5: a deployment that cannot count its
-    /// tenants refuses, with `SEC-20`'s own sentence for that state (a
-    /// 503) — not D6's, which names a setting to set.
-    #[test]
-    fn an_ownerless_site_is_refused_in_a_deployment_that_cannot_count_its_tenants() {
-        let err = ownerless_reach(None)
-            .expect_err("a deployment that cannot say how many tenants it holds");
-        assert_eq!(err.status(), 503);
-        assert_eq!(
-            err.to_string(),
-            crate::routes::catalog::COULD_NOT_VERIFY_TENANT_COUNT
-        );
-    }
-
-    /// `SEC-50` slice 2 M8, over a real deployment: the ownerless actor
-    /// refuses another tenant's upload table, and lets a deployment with
-    /// one tenant through.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn an_ownerless_site_is_refused_for_another_tenants_upload_table(
-        pool: PgPool,
-    ) -> sqlx::Result<()> {
-        let mut env = HashMap::new();
-        env.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
-        env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
-        env.insert("CATALOG_TENANT_ID".to_owned(), CATALOG_TENANT.to_string());
-        let state = AppState::new(Config::from_map(&env).expect("valid config from a map"));
-
-        let claimed = claim_table(&pool, OTHER_TENANT, CLAIMED_TABLE, "upload-other")
-            .await
-            .expect("claim the upload table for the other tenant");
-        assert!(claimed, "the other tenant must hold the claim");
-
-        let refused = gate_statement(
-            &state,
-            STATEMENT,
-            &sqlparser::dialect::ClickHouseDialect {},
-            GateActor::Ownerless,
-        )
-        .await
-        .expect_err("another tenant's upload table");
-        assert_eq!(refused.to_string(), REFUSAL);
-        Ok(())
-    }
-
     /// `SEC-50` slice 2 T1: the unrestricted gate reaches everything without
     /// a database — a `*:*` principal passes `SEC-20`'s own rule — so a test
     /// that is about the runner and not about the gate needs no deployment.
@@ -8221,7 +8114,7 @@ mod sec50_gate_tests {
     #[tokio::test]
     async fn the_gate_resolves_the_reach_once_for_a_request() {
         let state = state_without_a_database();
-        let gate = StatementGate::new(&state, GateActor::Ownerless, &CLICKHOUSE_DIALECT);
+        let gate = StatementGate::new(&state, GateActor::CatalogTenant, &CLICKHOUSE_DIALECT);
         assert!(!gate.reach_resolved(), "the reach is resolved lazily");
         // A statement that names no table asks the deployment nothing.
         gate.check("SELECT 1")
@@ -8241,7 +8134,7 @@ mod sec50_gate_tests {
     #[tokio::test]
     async fn a_refused_gate_refuses_the_next_statement_the_same_way() {
         let state = state_without_a_database();
-        let gate = StatementGate::new(&state, GateActor::Ownerless, &CLICKHOUSE_DIALECT);
+        let gate = StatementGate::new(&state, GateActor::CatalogTenant, &CLICKHOUSE_DIALECT);
         let first = gate
             .check(STATEMENT)
             .await

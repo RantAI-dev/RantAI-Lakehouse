@@ -360,10 +360,16 @@ export function ConnectorIngestPanel({
   waitingTables,
   onResumed,
   onRunEnded,
+  signInReason = null,
 }: {
   connectorId: string
   connectorName: string
   layout?: "page" | "embedded"
+  /**
+   * Why Run now is off while an OAuth connector is signed out (`SRC-50`); `null` for any other
+   * connector and while the sign-in status is loading. The page reads it from the sign-in panel.
+   */
+  signInReason?: string | null
   onTableCount?: (count: number) => void
   /** Called after Resume lifted a pause (`SRC-11`), so the page reloads the connector and the pause goes. */
   onResumed?: () => void
@@ -412,6 +418,7 @@ export function ConnectorIngestPanel({
       waitingTables={waitingTables}
       onResumed={onResumed}
       onRunEnded={onRunEnded}
+      signInReason={signInReason}
     />
   )
 }
@@ -426,6 +433,7 @@ function IngestEditor({
   waitingTables,
   onResumed,
   onRunEnded,
+  signInReason,
 }: {
   connectorId: string
   connectorName: string
@@ -436,6 +444,7 @@ function IngestEditor({
   waitingTables?: ReadonlySet<string>
   onResumed?: () => void
   onRunEnded?: (run: ConnectorRun) => void
+  signInReason: string | null
 }) {
   const adapter = spec.adapter ?? ""
   const isCdc = adapter === "cdc"
@@ -626,6 +635,8 @@ function IngestEditor({
   function tableActionBlock(name: string): string | null {
     if (!saved.some((t) => t.name === name) || dirty) return "Save your changes before refreshing or clearing a table."
     if (pausedReason) return `Paused: ${pausedReason}`
+    // `SRC-50`: a refresh or a clear starts a run, which the API refuses while signed out.
+    if (signInReason) return signInReason
     if (runState.watching) return "A run of this connector is going; wait for it to finish."
     if (waitingTables?.has(name)) {
       return "This table waits for a schema decision; approve or resolve the change on the Schema changes tab first."
@@ -948,11 +959,13 @@ function IngestEditor({
       blockedReason={
         pausedReason
           ? `Paused: ${pausedReason}`
-          : dirty
-            ? "Save your changes before running."
-            : !isStream && saved.length === 0
-              ? "Save at least one table to run."
-              : null
+          : signInReason
+            ? signInReason
+            : dirty
+              ? "Save your changes before running."
+              : !isStream && saved.length === 0
+                ? "Save at least one table to run."
+                : null
       }
     />
   )
@@ -1404,6 +1417,8 @@ const ERROR_CLASS_LABEL: Record<string, string> = {
   other: "Failed for another reason",
   permission_missing: "The account lacks a permission at the source",
   rate_limited: "The source limited the rate of requests",
+  // `SRC-50`: no token was sent, so this is not the provider's refusal.
+  not_signed_in: "The connector is not signed in",
 }
 
 /** The retried classes, for the word beside them; the others fail at once. */

@@ -355,6 +355,170 @@ pub struct RoleRewrite {
     pub obligations: Vec<&'static str>,
 }
 
+/// Who a governed read executes as (`SEC-88`, `LH-GOV-6-02`).
+///
+/// Ordinary requests read as one role set (the signed-in caller's roles, or
+/// `Dashboard Viewer` for a signed embed). A public dashboard link reads as the
+/// live **intersection** of its publisher's current roles and
+/// `Dashboard Viewer`:
+///
+/// - **Table access ("Only these")** is checked against EACH role set in
+///   [`Self::role_sets`] independently; a table is readable only when EVERY set
+///   allows it. Flattening both into one slice would union their table grants
+///   (`table_access.rs`), letting an unrestricted `Dashboard Viewer` widen a
+///   narrowed publisher.
+/// - **Column masks and row filters** apply across [`Self::obligation_roles`]
+///   (the union of every role set), because [`PolicyEngineObligations`] already
+///   unions masks and `AND`s row filters across every matching role.
+/// - **Row-filter placeholders** (`__principal_id__`,
+///   `__principal_tenant_ids__`) come from [`Self::placeholders`] (the
+///   publisher's values on a public link; empty on a signed embed).
+#[derive(Debug, Clone)]
+pub struct ReadAs {
+    role_sets: Vec<Vec<String>>,
+    obligation_roles: Vec<String>,
+    placeholders: sql_rewrite::PlaceholderValues,
+}
+
+impl ReadAs {
+    /// A single-actor read (signed-in principal or `Dashboard Viewer` signed
+    /// embed).
+    #[must_use]
+    pub fn for_roles(roles: &[String], placeholders: sql_rewrite::PlaceholderValues) -> Self {
+        Self::intersection(vec![roles.to_vec()], placeholders)
+    }
+
+    /// An intersection across several role sets — e.g. `[creator_roles,
+    /// [EMBED_VIEWER_ROLE]]` for a public dashboard link (`SEC-88`).
+    ///
+    /// Every role set must independently allow a table for it to be readable,
+    /// while masks and row filters from every role in every set all apply.
+    #[must_use]
+    pub fn intersection(
+        role_sets: Vec<Vec<String>>,
+        placeholders: sql_rewrite::PlaceholderValues,
+    ) -> Self {
+        let mut obligation_roles = Vec::new();
+        for set in &role_sets {
+            for role in set {
+                if !obligation_roles.contains(role) {
+                    obligation_roles.push(role.clone());
+                }
+            }
+        }
+        Self {
+            role_sets,
+            obligation_roles,
+            placeholders,
+        }
+    }
+
+    /// Each role set that must independently pass table-access enforcement.
+    #[must_use]
+    pub fn role_sets(&self) -> &[Vec<String>] {
+        &self.role_sets
+    }
+
+    /// The deduplicated union of every role across [`Self::role_sets`], used
+    /// for mask and row-filter obligation lookup.
+    #[must_use]
+    pub fn obligation_roles(&self) -> &[String] {
+        &self.obligation_roles
+    }
+
+    /// Row-filter placeholder values bound to this read.
+    #[must_use]
+    pub fn placeholders(&self) -> &sql_rewrite::PlaceholderValues {
+        &self.placeholders
+    }
+}
+
+/// The shared rewrite for a [`ReadAs`] subject, also reporting which
+/// obligations it applied (`SEC-88`, `LH-GOV-6-02`).
+///
+/// Table access is checked against every role set in `read_as.role_sets()`
+/// independently so an unrestricted role set never widens a narrowed one.
+/// Column masks and row filters are then prefetched and enforced over
+/// `read_as.obligation_roles()` using `read_as.placeholders()`.
+///
+/// # Errors
+/// [`EnforcementError::Engine`] if obligations or table access cannot be
+/// resolved; [`EnforcementError::TableNotReadable`] if any role set in
+/// `read_as` does not include a table the statement reads;
+/// [`EnforcementError::Unresolvable`] if a narrowed role set's statement
+/// names sources that cannot be resolved to tables; and
+/// [`EnforcementError::Rewrite`] if `sql` fails classification or
+/// substitution once obligations are known.
+pub async fn rewrite_sql_for_read_as_reporting<D: Dialect + Sync>(
+    sql: &str,
+    dialect: &D,
+    engine: sql_rewrite::Engine,
+    read_as: &ReadAs,
+    obligations_source: &PolicyEngineObligations<'_>,
+) -> Result<RoleRewrite, EnforcementError> {
+    // Both keys per table: a policy authored on a 3-part external catalog
+    // binds to that catalog only, while a 2-part policy still binds to the
+    // same table in every catalog (`BI-44` slice 2).
+    let keys =
+        sql_rewrite::referenced_table_keys(sql, dialect).ok_or(PolicyEngineError::Unparseable)?;
+    // GOV-7 D5 & SEC-88: what each role set may read at all is settled BEFORE
+    // any obligation is prefetched, so a hidden table never reaches the mask
+    // path (which would answer "no policy", not "hidden"). Checking each set
+    // separately implements table-access intersection across role sets.
+    for roles in read_as.role_sets() {
+        let access = obligations_source.table_access(roles).await?;
+        if !access.is_all() {
+            match hidden_read(sql, dialect, &access) {
+                Some(HiddenRead::Table(table)) => {
+                    return Err(EnforcementError::TableNotReadable(table));
+                }
+                Some(HiddenRead::Listing) => return Err(EnforcementError::Unresolvable),
+                None => {}
+            }
+        }
+    }
+    let obl_roles = read_as.obligation_roles();
+    let (obligations, views) = obligations_source
+        .prefetch_for_table_keys(&keys, obl_roles)
+        .await?;
+    // QS-10 (LH-QS-2-05), D4: read what the rewrite is about to apply before
+    // handing the obligations to `enforce` — it borrows them, so nothing is
+    // consumed and the report stays truthful.
+    let applied = obligations.applied();
+    let sql = sql_rewrite::enforce(
+        sql,
+        dialect,
+        engine,
+        obl_roles,
+        read_as.placeholders(),
+        &obligations,
+        &views,
+    )?;
+    Ok(RoleRewrite {
+        sql,
+        obligations: applied,
+    })
+}
+
+/// The shared rewrite's SQL for a [`ReadAs`] subject, for callers that do not
+/// report obligations (`SEC-88`).
+///
+/// # Errors
+/// Every [`EnforcementError`] [`rewrite_sql_for_read_as_reporting`] can return.
+pub async fn rewrite_sql_for_read_as<D: Dialect + Sync>(
+    sql: &str,
+    dialect: &D,
+    engine: sql_rewrite::Engine,
+    read_as: &ReadAs,
+    obligations_source: &PolicyEngineObligations<'_>,
+) -> Result<String, EnforcementError> {
+    Ok(
+        rewrite_sql_for_read_as_reporting(sql, dialect, engine, read_as, obligations_source)
+            .await?
+            .sql,
+    )
+}
+
 /// The shared rewrite, also reporting which obligations it applied.
 ///
 /// # Errors
@@ -373,44 +537,8 @@ pub async fn rewrite_sql_for_roles_reporting<D: Dialect + Sync>(
     placeholders: &sql_rewrite::PlaceholderValues,
     obligations_source: &PolicyEngineObligations<'_>,
 ) -> Result<RoleRewrite, EnforcementError> {
-    // Both keys per table: a policy authored on a 3-part external catalog
-    // binds to that catalog only, while a 2-part policy still binds to the
-    // same table in every catalog (`BI-44` slice 2).
-    let keys =
-        sql_rewrite::referenced_table_keys(sql, dialect).ok_or(PolicyEngineError::Unparseable)?;
-    // GOV-7 D5: what the principal may read at all is settled BEFORE any
-    // obligation is prefetched, so a hidden table never reaches the mask
-    // path (which would answer "no policy", not "hidden").
-    let access = obligations_source.table_access(roles).await?;
-    if !access.is_all() {
-        match hidden_read(sql, dialect, &access) {
-            Some(HiddenRead::Table(table)) => {
-                return Err(EnforcementError::TableNotReadable(table));
-            }
-            Some(HiddenRead::Listing) => return Err(EnforcementError::Unresolvable),
-            None => {}
-        }
-    }
-    let (obligations, views) = obligations_source
-        .prefetch_for_table_keys(&keys, roles)
-        .await?;
-    // QS-10 (LH-QS-2-05), D4: read what the rewrite is about to apply before
-    // handing the obligations to `enforce` — it borrows them, so nothing is
-    // consumed and the report stays truthful.
-    let applied = obligations.applied();
-    let sql = sql_rewrite::enforce(
-        sql,
-        dialect,
-        engine,
-        roles,
-        placeholders,
-        &obligations,
-        &views,
-    )?;
-    Ok(RoleRewrite {
-        sql,
-        obligations: applied,
-    })
+    let read_as = ReadAs::for_roles(roles, placeholders.clone());
+    rewrite_sql_for_read_as_reporting(sql, dialect, engine, &read_as, obligations_source).await
 }
 
 /// The shared rewrite's SQL, for callers that do not report obligations.
@@ -843,19 +971,25 @@ impl<'a> PolicyEngineObligations<'a> {
             .any(|c| c.roles.iter().any(|r| roles.contains(r))))
     }
 
-    /// `(engine, create_table_query)` for every table in `tables`, from
-    /// `system.tables`, in one batched query — an entry absent from the
-    /// result (query failure, or the table genuinely unknown) is simply
-    /// missing from the returned map, matching
-    /// [`sql_rewrite::SystemTablesCatalog::engine_and_definition`]'s own
-    /// `None`-for-unknown contract.
-    async fn engine_and_definitions(
+    /// Fallible variant of [`Self::engine_and_definitions`] (`SEC-90 Opus R1
+    /// review fix`, SHOULD-FIX 1): returns `Err` when `ClickHouse` cannot
+    /// answer the `system.tables` query, so fail-closed callers can distinguish
+    /// a lookup outage from "the table is not a view".
+    ///
+    /// # Errors
+    ///
+    /// Returns [`lakehouse_clickhouse::ChError`] if the `ClickHouse`
+    /// `system.tables` query fails.
+    async fn try_engine_and_definitions(
         &self,
         tables: &[String],
-    ) -> std::collections::HashMap<String, (String, Option<String>)> {
+    ) -> Result<
+        std::collections::HashMap<String, (String, Option<String>)>,
+        lakehouse_clickhouse::ChError,
+    > {
         let pairs: Vec<(&str, &str)> = tables.iter().filter_map(|t| t.split_once('.')).collect();
         if pairs.is_empty() {
-            return std::collections::HashMap::new();
+            return Ok(std::collections::HashMap::new());
         }
         let list = pairs
             .iter()
@@ -883,9 +1017,7 @@ impl<'a> PolicyEngineObligations<'a> {
             "SELECT database, name, engine, create_table_query FROM system.tables \
              WHERE (database, name) IN ({list}){by_name}"
         );
-        let Ok(rows) = self.ch.rows(&sql, None).await else {
-            return std::collections::HashMap::new();
-        };
+        let rows = self.ch.rows(&sql, None).await?;
         let mut out: std::collections::HashMap<String, (String, Option<String>)> =
             std::collections::HashMap::new();
         for r in &rows {
@@ -916,7 +1048,77 @@ impl<'a> PolicyEngineObligations<'a> {
                 out.insert(key, (engine.to_owned(), create));
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// `(engine, create_table_query)` for every table in `tables`, from
+    /// `system.tables`, in one batched query — an entry absent from the
+    /// result (query failure, or the table genuinely unknown) is simply
+    /// missing from the returned map, matching
+    /// [`sql_rewrite::SystemTablesCatalog::engine_and_definition`]'s own
+    /// `None`-for-unknown contract.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "kept for policy_engine unit tests; production callers go through prefetch_views"
+        )
+    )]
+    async fn engine_and_definitions(
+        &self,
+        tables: &[String],
+    ) -> std::collections::HashMap<String, (String, Option<String>)> {
+        self.try_engine_and_definitions(tables)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Prefetch `ClickHouse` `system.tables` view metadata for `tables`
+    /// (`SEC-90 Opus R1 review fix`, SHOULD-FIX 1 & 2). Records
+    /// [`PrefetchedViews::lookup_failed`] when the `system.tables` query fails
+    /// so fail-closed callers never mistake an engine outage for "no views".
+    pub async fn prefetch_views(&self, tables: &[String]) -> PrefetchedViews {
+        match self.try_engine_and_definitions(tables).await {
+            Ok(entries) => PrefetchedViews {
+                entries,
+                lookup_failed: false,
+            },
+            Err(_) => PrefetchedViews {
+                entries: std::collections::HashMap::new(),
+                lookup_failed: true,
+            },
+        }
+    }
+
+    /// Prefetch only `Postgres` policy obligations for `keys` and `roles`,
+    /// without touching `ClickHouse` (`SEC-90 Opus R1 review fix`, SHOULD-FIX 2:
+    /// lets callers that already resolved board tables and view definitions once
+    /// evaluate multiple candidate approvers without repeating `ClickHouse` reads).
+    ///
+    /// # Errors
+    /// [`PolicyEngineError`] per [`Self::obligations_for_async`] and
+    /// [`Self::has_any_obligation_async`].
+    pub async fn prefetch_obligations_for_table_keys(
+        &self,
+        keys: &[sql_rewrite::TableKeys],
+        roles: &[String],
+    ) -> Result<PrefetchedObligations, PolicyEngineError> {
+        let has_any = self.has_any_obligation_async(roles).await?;
+        let mut obligations = std::collections::HashMap::new();
+        for key in keys {
+            if let Some(obl) = self.obligations_for_async(&key.short, roles).await? {
+                obligations.insert(key.short.clone(), obl);
+            }
+            if key.full != key.short
+                && let Some(obl) = self.obligations_for_async(&key.full, roles).await?
+            {
+                obligations.insert(key.full.clone(), obl);
+            }
+        }
+        Ok(PrefetchedObligations {
+            map: obligations,
+            has_any,
+        })
     }
 
     /// Resolves everything [`sql_rewrite::enforce`] needs for `tables`
@@ -966,27 +1168,12 @@ impl<'a> PolicyEngineObligations<'a> {
         keys: &[sql_rewrite::TableKeys],
         roles: &[String],
     ) -> Result<(PrefetchedObligations, PrefetchedViews), PolicyEngineError> {
-        let has_any = self.has_any_obligation_async(roles).await?;
-        let mut obligations = std::collections::HashMap::new();
-        for key in keys {
-            if let Some(obl) = self.obligations_for_async(&key.short, roles).await? {
-                obligations.insert(key.short.clone(), obl);
-            }
-            if key.full != key.short
-                && let Some(obl) = self.obligations_for_async(&key.full, roles).await?
-            {
-                obligations.insert(key.full.clone(), obl);
-            }
-        }
+        let obligations = self
+            .prefetch_obligations_for_table_keys(keys, roles)
+            .await?;
         let short_tables: Vec<String> = keys.iter().map(|key| key.short.clone()).collect();
-        let views = self.engine_and_definitions(&short_tables).await;
-        Ok((
-            PrefetchedObligations {
-                map: obligations,
-                has_any,
-            },
-            PrefetchedViews(views),
-        ))
+        let views = self.prefetch_views(&short_tables).await;
+        Ok((obligations, views))
     }
 
     /// Why a statement that already failed gave no rows, when the viewer's own
@@ -1008,17 +1195,34 @@ impl<'a> PolicyEngineObligations<'a> {
         columns: &[String],
         roles: &[String],
     ) -> Option<AccessCause> {
+        let read_as = ReadAs::for_roles(roles, sql_rewrite::PlaceholderValues::none());
+        self.access_cause_for(sql, dialect, columns, &read_as).await
+    }
+
+    /// [`Self::access_cause`] for a [`ReadAs`] subject (`SEC-88`), checking
+    /// table access against every role set and masks across the combined
+    /// obligation roles.
+    pub async fn access_cause_for<D: Dialect + Sync>(
+        &self,
+        sql: &str,
+        dialect: &D,
+        columns: &[String],
+        read_as: &ReadAs,
+    ) -> Option<AccessCause> {
         let tables = sql_rewrite::referenced_tables(sql, dialect)?;
-        let access = self.table_access(roles).await.ok()?;
-        if matches!(
-            hidden_read(sql, dialect, &access),
-            Some(HiddenRead::Table(_))
-        ) {
-            return Some(AccessCause::HiddenTable);
+        for roles in read_as.role_sets() {
+            let access = self.table_access(roles).await.ok()?;
+            if matches!(
+                hidden_read(sql, dialect, &access),
+                Some(HiddenRead::Table(_))
+            ) {
+                return Some(AccessCause::HiddenTable);
+            }
         }
-        let (obligations, _views) = self.prefetch_for_tables(&tables, roles).await.ok()?;
+        let obl_roles = read_as.obligation_roles();
+        let (obligations, _views) = self.prefetch_for_tables(&tables, obl_roles).await.ok()?;
         for table in &tables {
-            let Some(found) = obligations.obligations_for(table, roles) else {
+            let Some(found) = obligations.obligations_for(table, obl_roles) else {
                 continue;
             };
             if found
@@ -1090,12 +1294,27 @@ impl ObligationsSource for PrefetchedObligations {
 }
 
 /// The sync `sql_rewrite::SystemTablesCatalog` adapter over
-/// [`PolicyEngineObligations::engine_and_definitions`]'s prefetched result.
-pub struct PrefetchedViews(std::collections::HashMap<String, (String, Option<String>)>);
+/// [`PolicyEngineObligations::prefetch_views`]'s prefetched result.
+pub struct PrefetchedViews {
+    entries: std::collections::HashMap<String, (String, Option<String>)>,
+    /// `SEC-90 Opus R1 review fix` (SHOULD-FIX 1): `true` when the
+    /// `ClickHouse` `system.tables` query failed, so fail-closed callers
+    /// (such as embed publisher coverage) refuse restricted callers instead
+    /// of mistaking an engine outage for "no views".
+    lookup_failed: bool,
+}
+
+impl PrefetchedViews {
+    /// Whether the `ClickHouse` `system.tables` query failed during prefetch.
+    #[must_use]
+    pub const fn lookup_failed(&self) -> bool {
+        self.lookup_failed
+    }
+}
 
 impl SystemTablesCatalog for PrefetchedViews {
     fn engine_and_definition(&self, table: &str) -> Option<(String, Option<String>)> {
-        self.0.get(table).cloned()
+        self.entries.get(table).cloned()
     }
 }
 

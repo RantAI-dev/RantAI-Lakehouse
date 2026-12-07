@@ -223,6 +223,36 @@ describe("the alert rule page (WEB-7 T7)", () => {
     expect(screen.queryByText("You cannot change this rule")).toBeNull()
   })
 
+  // SEC-91 (amending DEC-16): a non-owner holding `alert:write` receives
+  // `targetHidden: true`, may still edit the rule, sees a clear placeholder,
+  // and can save without entering a new target so the backend preserves the
+  // stored one.
+  it("lets an alert:write user edit a rule with a hidden target and save with blank target (SEC-91)", async () => {
+    permissions = ["alert:read", "alert:write"]
+    const hiddenRule: AlertRule = { ...RULE, target: undefined, targetHidden: true }
+    stubReads([hiddenRule])
+    const update = spyOn(alertRuleService, "updateRule").mockResolvedValue(hiddenRule)
+    render(<AlertRulePage ruleId="al_1234" />)
+
+    const name = (await screen.findByDisplayValue("Visitors in Bali")) as HTMLInputElement
+    const targetInput = screen.getByPlaceholderText(
+      "Hidden — leave blank to keep current target"
+    ) as HTMLInputElement
+    expect(targetInput.value).toBe("")
+
+    fireEvent.change(name, { target: { value: "Visitors renamed" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update.mock.calls[0]?.[0]).toMatchObject({
+      id: "al_1234",
+      name: "Visitors renamed",
+      channel: "email",
+    })
+    expect(update.mock.calls[0]?.[0]?.target ?? "").toBe("")
+    await waitFor(() => expect(pushed).toEqual(["/alerts?tab=rules"]))
+  })
+
   it("says which field is missing instead of saving", async () => {
     stubReads()
     const create = spyOn(alertRuleService, "createRule").mockResolvedValue(RULE)

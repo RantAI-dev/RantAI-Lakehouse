@@ -10,6 +10,7 @@ pub mod audit_compaction;
 pub mod audit_coverage;
 pub mod auth;
 pub mod bounded;
+pub mod bronze_inventory;
 pub mod bronze_stats_cache;
 pub mod capture_lag;
 pub mod catalog_search_cache;

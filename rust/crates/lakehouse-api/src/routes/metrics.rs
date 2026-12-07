@@ -550,6 +550,7 @@ pub async fn create(
 pub async fn update(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     let parsed: MetricBody = parse(&body)?;
@@ -570,6 +571,18 @@ pub async fn update(
     .await?;
     let def = definition(parsed, &source, current.name.clone(), current.id.clone());
     let (mut def, _ok) = checked(&state, def, &source).await?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): modifying a metric on a source used
+    // by an embed-enabled board must pass embed publisher coverage.
+    if let Some(Extension(p)) = principal.as_ref() {
+        crate::dashboard_visibility::check_embed_source_object_write(
+            &state,
+            p,
+            &headers,
+            current.source_kind,
+            &current.source_id,
+        )
+        .await?;
+    }
     def.created_by = author_name(principal.as_ref());
     metrics::save_metric(ch, &def)
         .await
@@ -787,6 +800,7 @@ pub(crate) async fn value_query(
     )
     .for_board(None, Vec::new())
     .with_zone(time.zone());
+    let read_as = crate::policy_engine::ReadAs::for_roles(&principal.role_names, placeholders);
     let (_, mut answer) = crate::result_cache::scoped(
         scope,
         crate::routes::support::run_spec_sql(
@@ -799,8 +813,7 @@ pub(crate) async fn value_query(
             ),
             &chart.spec.id,
             &filtered.sql,
-            &principal.role_names,
-            &placeholders,
+            &read_as,
             &obligations,
         ),
     )
@@ -945,6 +958,7 @@ pub async fn create_segment(
 pub async fn update_segment(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     let parsed: SegmentBody = parse(&body)?;
@@ -965,6 +979,18 @@ pub async fn update_segment(
     .await?;
     let mut def = segment_definition(parsed, &source, current.name.clone(), current.id.clone());
     check_segment(&state, &def, &source).await?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): modifying a segment on a source
+    // used by an embed-enabled board must pass embed publisher coverage.
+    if let Some(Extension(p)) = principal.as_ref() {
+        crate::dashboard_visibility::check_embed_source_object_write(
+            &state,
+            p,
+            &headers,
+            current.source_kind,
+            &current.source_id,
+        )
+        .await?;
+    }
     def.created_by = author_name(principal.as_ref());
     metrics::save_segment(ch, &def)
         .await

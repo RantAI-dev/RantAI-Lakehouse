@@ -375,3 +375,28 @@ describe("AssetDetailPage connect dialog (reczz28d1eZjrBAZ)", () => {
     expect(screen.getByText(/POST \/api\/query\/run/)).toBeTruthy()
   })
 })
+
+describe("AssetDetailPage unregistered Bronze table (DATA-67)", () => {
+  it("renders rows: null as an em-dash instead of fabricating 0", async () => {
+    stubApi({
+      id: "raw-invoices",
+      name: "Raw Invoices",
+      namespace: "primer",
+      type: "iceberg-table",
+      layer: "raw",
+      tier: "warm",
+      format: "Apache Iceberg (Parquet)",
+      rows: null,
+      sizeBytes: null,
+      freshnessLagSeconds: null,
+      lastUpdated: null,
+      tableName: "raw_invoices",
+      tableKey: "bronze.raw_invoices",
+    })
+    renderPage()
+    expect(await screen.findByText("Raw Invoices")).toBeTruthy()
+    const rowsTerm = screen.getByText("Rows")
+    const rowsDef = rowsTerm.nextElementSibling
+    expect(rowsDef?.textContent).toBe("—")
+  })
+})

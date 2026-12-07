@@ -109,6 +109,10 @@ beyond the spec. The planner's recommendation is the Default.
   requires, per vendor; a signed-in connector cannot be moved to another provider (create a
   new one); two runs of one connector at once can race on a provider that
   rotates refresh tokens.
+- A signed-out OAuth connector cannot be run (the API answers 409 and the
+  console holds Run now back); its header says "Not signed in" in place of the
+  health from the last test, and a run that still finds no token (a schedule)
+  is recorded as `not_signed_in`, not as the provider's refusal (`SRC-50`).
 
 ## Acceptance checklist
 

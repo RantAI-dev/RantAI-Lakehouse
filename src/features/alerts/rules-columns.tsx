@@ -179,10 +179,17 @@ type RuleColumnsOptions = {
   readonly busy: boolean
   readonly boards: { id: string; name: string }[]
   readonly connectors: { id: string; name: string }[]
+  /**
+   * `SEC-91`: whether the signed-in caller holds `alert:write`. A non-owner
+   * with `alert:write` receives `targetHidden: true` from the API, may still
+   * toggle/edit/delete visible rules (the backend preserves the stored target),
+   * and may NOT test-run another user's rule.
+   */
+  readonly canWrite?: boolean
 }
 
 export function getRuleColumns(options: RuleColumnsOptions): ColumnDef<Rule>[] {
-  const { onEdit, onToggle, onRun, onDelete, busy, boards, connectors } = options
+  const { onEdit, onToggle, onRun, onDelete, busy, boards, connectors, canWrite = false } = options
 
   return [
     {
@@ -328,13 +335,12 @@ export function getRuleColumns(options: RuleColumnsOptions): ColumnDef<Rule>[] {
       header: "Status",
       cell: ({ row }) => {
         const r = row.original
-        // DEC-16 (QA LH-SRC-7-04, SRC-42): `targetHidden` is the API's own
-        // per-rule answer that this caller may not manage the rule, so the
-        // switch is not offered at all — only the state, as text (`SRC-40`
-        // D9, which replaces #485's D19 "shown but disabled"). Keying it on
-        // `alert:write` alone would take the switch from the owner of a chart
-        // alert, whom the API lets switch their own rule.
-        if (r.targetHidden === true) {
+        // `SEC-91` (amending `DEC-16`): a caller may toggle a rule when they
+        // hold `alert:write` OR when the API returned its target (they own the
+        // chart rule or are Platform Admin `*:*`). A non-owner with
+        // `alert:read` only has neither, so the switch is omitted.
+        const canManage = canWrite || r.targetHidden !== true
+        if (!canManage) {
           return (
             <span className="text-xs text-muted-foreground">
               {r.enabled ? "Active" : "Disabled"}
@@ -365,22 +371,29 @@ export function getRuleColumns(options: RuleColumnsOptions): ColumnDef<Rule>[] {
       header: () => <span className="sr-only">Actions</span>,
       cell: ({ row }) => {
         const r = row.original
-        // DEC-16 (QA LH-SRC-7-04, SRC-42): testing, editing and deleting are
-        // all refused by the API for a rule this caller may not manage.
-        if (r.targetHidden === true) return null
+        // `SEC-91` (amending `DEC-16`): editing and deleting need `alert:write`
+        // (or owning a chart rule, where the target is returned). Test-running
+        // is restricted strictly to the rule owner or Platform Admin (`*:*`) —
+        // the exact same condition under which the API exposes the target
+        // (`targetHidden !== true`).
+        const canManage = canWrite || r.targetHidden !== true
+        const canTestRun = r.targetHidden !== true
+        if (!canManage) return null
 
         return (
           <div className="flex items-center justify-end gap-1">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => onRun(r.id)}
-              disabled={busy}
-              title="Test run now"
-              aria-label="Test run now"
-            >
-              <Send className="size-4" />
-            </Button>
+            {canTestRun ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => onRun(r.id)}
+                disabled={busy}
+                title="Test run now"
+                aria-label="Test run now"
+              >
+                <Send className="size-4" />
+              </Button>
+            ) : null}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -397,10 +410,12 @@ export function getRuleColumns(options: RuleColumnsOptions): ColumnDef<Rule>[] {
                 <DropdownMenuItem onClick={() => onEdit(r)}>
                   Edit configuration
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => onRun(r.id)} disabled={busy}>
-                  <Play className="mr-2 size-4" />
-                  Execute test run
-                </DropdownMenuItem>
+                {canTestRun ? (
+                  <DropdownMenuItem onClick={() => onRun(r.id)} disabled={busy}>
+                    <Play className="mr-2 size-4" />
+                    Execute test run
+                  </DropdownMenuItem>
+                ) : null}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   className="text-destructive focus:text-destructive"

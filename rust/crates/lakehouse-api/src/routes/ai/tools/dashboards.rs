@@ -723,7 +723,28 @@ fn tab_of_chart<'a>(board: &'a store::Board, chart_id: &str) -> Option<&'a str> 
 }
 
 pub(super) async fn create_chart(
+    state: &AppState,
+    viewer: &Viewer,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+    id: Option<String>,
+    time: &lakehouse_bi::grain::TimeContext,
+) -> Value {
+    create_chart_inner(
+        &state.clickhouse,
+        Some(state),
+        viewer,
+        principal,
+        args,
+        id,
+        time,
+    )
+    .await
+}
+
+async fn create_chart_inner(
     ch: &ChClient,
+    state: Option<&AppState>,
     viewer: &Viewer,
     principal: Option<&Principal>,
     args: &Map<String, Value>,
@@ -738,31 +759,48 @@ pub(super) async fn create_chart(
         // QA `LH-BI-5-01` (`BI-45`, plan D5): the save runs its statement
         // under the caller's limit; a limit that ends it is the tile's answer
         // with its `limit`, so the model can say it.
-        Ok(spec) => match insert_chart_checked(ch, &spec).await {
-            Ok(()) => {
-                place_new_chart(ch, &spec.board, &spec.spec.id).await;
-                snapshot_as(ch, &spec.board, principal).await;
-                let caps = caps_in_statement(&input, &spec.spec.sql);
-                let mut reply = json!({
-                "created": true,
-                "id": spec.spec.id,
-                "title": spec.spec.title,
-                "kind": spec.spec.kind,
-                "mart": spec.spec.mart,
-                "board": spec.board,
-                "definition": definition_digest(&input, caps),
-                "url": "/dashboards",
-                "note": "Chart tersimpan & langsung tampil di halaman Dashboards.",
-                });
-                // F5: the reply is told the cap as a number, so the turn can
-                // say it without parsing the digest's sentence.
-                if let Some(cap) = default_cap(&input, caps) {
-                    reply["defaultCap"] = json!(cap);
-                }
-                reply
+        Ok(spec) => {
+            // SEC-90 Opus R1 review fix (BLOCKER 1): adding a chart onto an
+            // already embed-enabled board must pass embed publisher coverage.
+            if let (Some(state), Some(principal)) = (state, principal)
+                && let Err(reply) = super::api_error_reply(
+                    crate::dashboard_visibility::check_embed_chart_write(
+                        state,
+                        principal,
+                        &axum::http::HeaderMap::new(),
+                        &spec,
+                    )
+                    .await,
+                )
+            {
+                return reply;
             }
-            Err(failure) => failure_as_tool_reply(failure),
-        },
+            match insert_chart_checked(ch, &spec).await {
+                Ok(()) => {
+                    place_new_chart(ch, &spec.board, &spec.spec.id).await;
+                    snapshot_as(ch, &spec.board, principal).await;
+                    let caps = caps_in_statement(&input, &spec.spec.sql);
+                    let mut reply = json!({
+                    "created": true,
+                    "id": spec.spec.id,
+                    "title": spec.spec.title,
+                    "kind": spec.spec.kind,
+                    "mart": spec.spec.mart,
+                    "board": spec.board,
+                    "definition": definition_digest(&input, caps),
+                    "url": "/dashboards",
+                    "note": "Chart tersimpan & langsung tampil di halaman Dashboards.",
+                    });
+                    // F5: the reply is told the cap as a number, so the turn can
+                    // say it without parsing the digest's sentence.
+                    if let Some(cap) = default_cap(&input, caps) {
+                        reply["defaultCap"] = json!(cap);
+                    }
+                    reply
+                }
+                Err(failure) => failure_as_tool_reply(failure),
+            }
+        }
         Err(err) => upstream_error::bi(&upstream_error::DATABASE, &err).to_json(),
     }
 }
@@ -922,8 +960,30 @@ async fn prepare_chart(
 ///
 /// The error the tool would return when the draft cannot be built.
 pub(super) async fn check_chart_draft(
-    ch: &ChClient,
+    state: &AppState,
     viewer: &Viewer,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+    id: Option<String>,
+    time: &lakehouse_bi::grain::TimeContext,
+) -> Result<ChartDraft, Value> {
+    check_chart_draft_inner(
+        &state.clickhouse,
+        Some(state),
+        viewer,
+        principal,
+        args,
+        id,
+        time,
+    )
+    .await
+}
+
+async fn check_chart_draft_inner(
+    ch: &ChClient,
+    state: Option<&AppState>,
+    viewer: &Viewer,
+    principal: Option<&Principal>,
     args: &Map<String, Value>,
     id: Option<String>,
     time: &lakehouse_bi::grain::TimeContext,
@@ -931,6 +991,19 @@ pub(super) async fn check_chart_draft(
     let PreparedChart { input, .. } = prepare_chart(ch, viewer, id.as_deref(), args, time).await?;
     match store::spec_from_input(ch, &input, ChartSource::Ai, "ai", id, time).await {
         Ok(spec) => {
+            // SEC-90 Opus R1 review fix (BLOCKER 1): refuse the draft before
+            // offering a Confirm card when the save would fail embed coverage.
+            if let (Some(state), Some(principal)) = (state, principal) {
+                super::api_error_reply(
+                    crate::dashboard_visibility::check_embed_chart_write(
+                        state,
+                        principal,
+                        &axum::http::HeaderMap::new(),
+                        &spec,
+                    )
+                    .await,
+                )?;
+            }
             let caps = caps_in_statement(&input, &spec.spec.sql);
             Ok(ChartDraft {
                 definition: definition_digest(&input, caps),
@@ -950,7 +1023,26 @@ pub(super) struct ChartDraft {
 }
 
 pub(super) async fn update_chart(
+    state: &AppState,
+    viewer: &Viewer,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+    time: &lakehouse_bi::grain::TimeContext,
+) -> Value {
+    update_chart_inner(
+        &state.clickhouse,
+        Some(state),
+        viewer,
+        principal,
+        args,
+        time,
+    )
+    .await
+}
+
+async fn update_chart_inner(
     ch: &ChClient,
+    state: Option<&AppState>,
     viewer: &Viewer,
     principal: Option<&Principal>,
     args: &Map<String, Value>,
@@ -969,6 +1061,22 @@ pub(super) async fn update_chart(
     };
     match store::spec_from_input(ch, &input, ChartSource::Ai, "ai", Some(id), time).await {
         Ok(spec) => {
+            // SEC-90 Opus R1 review fix (BLOCKER 1): editing or moving a chart
+            // onto an already embed-enabled board must pass embed publisher
+            // coverage before freezing layout or writing the chart row.
+            if let (Some(state), Some(principal)) = (state, principal)
+                && let Err(reply) = super::api_error_reply(
+                    crate::dashboard_visibility::check_embed_chart_write(
+                        state,
+                        principal,
+                        &axum::http::HeaderMap::new(),
+                        &spec,
+                    )
+                    .await,
+                )
+            {
+                return reply;
+            }
             // The new row takes a new version, which sorts the chart last on
             // a board where its tile has no stored box. When the chart stays
             // on its board, the board is boxed first so the tile stays where
@@ -1319,6 +1427,38 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    async fn create_chart(
+        ch: &ChClient,
+        viewer: &Viewer,
+        principal: Option<&Principal>,
+        args: &Map<String, Value>,
+        id: Option<String>,
+        time: &lakehouse_bi::grain::TimeContext,
+    ) -> Value {
+        super::create_chart_inner(ch, None, viewer, principal, args, id, time).await
+    }
+
+    async fn update_chart(
+        ch: &ChClient,
+        viewer: &Viewer,
+        principal: Option<&Principal>,
+        args: &Map<String, Value>,
+        time: &lakehouse_bi::grain::TimeContext,
+    ) -> Value {
+        super::update_chart_inner(ch, None, viewer, principal, args, time).await
+    }
+
+    #[allow(dead_code)]
+    async fn check_chart_draft(
+        ch: &ChClient,
+        viewer: &Viewer,
+        args: &Map<String, Value>,
+        id: Option<String>,
+        time: &lakehouse_bi::grain::TimeContext,
+    ) -> Result<ChartDraft, Value> {
+        super::check_chart_draft_inner(ch, None, viewer, None, args, id, time).await
+    }
 
     /// The tests' stand-in for `super::viewer_for`: the baseline reading, as
     /// no rule exists in a unit test.

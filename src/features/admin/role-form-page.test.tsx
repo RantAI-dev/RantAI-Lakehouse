@@ -92,6 +92,7 @@ type Stub = {
   /** The policy rows the Access rules read answers (`GOV-9` D4). */
   policies?: Policy[]
   catalogStatus?: number
+  bronzeListing?: string
   accessStatus?: number
   policiesStatus?: number
   tableAccessAnswer?: () => Response
@@ -113,6 +114,7 @@ function stubApi({
   mePermissions = ["identity:write"],
   policies = [],
   catalogStatus = 200,
+  bronzeListing,
   accessStatus = 200,
   policiesStatus = 200,
   tableAccessAnswer,
@@ -149,7 +151,11 @@ function stubApi({
     }
     if (method === "GET" && path.includes("/api/catalog")) {
       if (catalogStatus !== 200) return json({ error: "Catalog unavailable" }, catalogStatus)
-      return json({ assets, namespaces: [] })
+      return json({
+        assets,
+        namespaces: [],
+        ...(bronzeListing ? { bronzeListing } : {}),
+      })
     }
     if (method === "GET" && path.includes("/api/identity/roles")) return json(roles)
     if (method !== "GET") {
@@ -915,5 +921,34 @@ describe("RoleEditPage: long identifiers stay inside the picker (WEB-13)", () =>
     await waitFor(() =>
       expect(writes.map((write) => write.path)).toEqual(["/api/identity/roles/r1"])
     )
+  })
+})
+
+describe("RoleEditPage: Bronze inventory and partial Lakekeeper notice (DATA-67)", () => {
+  it("offers an unregistered Bronze table with rows: null under bronze", async () => {
+    stubApi({
+      access: { scope: "listed", grants: [] },
+      assets: [
+        {
+          id: "raw-invoices",
+          namespace: "primer",
+          tableKey: "bronze.raw_invoices",
+          rows: null,
+        },
+      ],
+    })
+    renderPage(<RoleEditPage />)
+    fireEvent.click(await screen.findByRole("button", { name: "Expand bronze" }))
+    expect(await screen.findByRole("checkbox", { name: "bronze.raw_invoices" })).toBeTruthy()
+    expect(screen.queryByText(/Lakekeeper could not be reached/)).toBeNull()
+  })
+
+  it("shows an honest notice when bronzeListing is partial", async () => {
+    stubApi({
+      access: { scope: "listed", grants: [] },
+      bronzeListing: "partial",
+    })
+    renderPage(<RoleEditPage />)
+    expect(await screen.findByText(/Lakekeeper could not be reached/)).toBeTruthy()
   })
 })

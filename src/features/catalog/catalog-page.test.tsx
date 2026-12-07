@@ -99,6 +99,8 @@ let permissions: string[] = ["catalog:read"]
 let assetList: Asset[] = ASSET_LIST
 /** The dropped tables the API answers with. */
 let droppedTables: unknown[] = []
+/** Optional bronzeListing wire status (`"partial"` when Lakekeeper is unreachable, DATA-67). */
+let bronzeListing: string | undefined
 
 function stubApi() {
   spyOn(globalThis, "fetch").mockImplementation((async (
@@ -115,6 +117,7 @@ function stubApi() {
         pageSize: 5,
         page: 1,
         items: assetList,
+        ...(bronzeListing ? { bronzeListing } : {}),
       })
     }
     if (target.startsWith("/api/catalog/dropped/tables")) {
@@ -123,7 +126,7 @@ function stubApi() {
     if (target.startsWith("/api/catalog")) {
       return namespacesFail
         ? json({ error: "unavailable" }, 503)
-        : json({ assets: [], namespaces: [NAMESPACE] })
+        : json({ assets: [], namespaces: [NAMESPACE], ...(bronzeListing ? { bronzeListing } : {}) })
     }
     return json({ error: "not stubbed" }, 404)
   }) as unknown as typeof fetch)
@@ -167,6 +170,7 @@ beforeEach(() => {
   permissions = ["catalog:read"]
   assetList = ASSET_LIST
   droppedTables = []
+  bronzeListing = undefined
   namespacesFail = false
   setWindowWidth(1280)
   // The table remembers its layout per user, so a leftover one would decide
@@ -453,5 +457,39 @@ describe("the Catalog's refusal", () => {
     ).toBeTruthy()
     expect(screen.queryByText("Service unavailable")).toBeNull()
     expect(listCalls).toHaveLength(1)
+  })
+})
+
+describe("the Catalog's Lakekeeper Bronze inventory (DATA-67)", () => {
+  it("renders a Bronze table with rows: null cleanly without crashing", async () => {
+    assetList = [
+      {
+        ...ASSET,
+        id: "raw-invoices",
+        name: "Raw Invoices",
+        namespace: "primer",
+        type: "iceberg-table",
+        layer: "raw",
+        tier: "warm",
+        rows: null,
+        sizeBytes: null,
+        freshnessLagSeconds: null,
+        lastUpdated: null,
+        tableKey: "bronze.raw_invoices",
+      },
+    ]
+    renderPage()
+
+    expect(await screen.findByText("Raw Invoices")).toBeTruthy()
+    expect(screen.getByText("bronze.raw_invoices")).toBeTruthy()
+    expect(screen.queryByText(/Lakekeeper could not be reached/)).toBeNull()
+  })
+
+  it("shows an honest notice when bronzeListing is partial", async () => {
+    bronzeListing = "partial"
+    renderPage()
+
+    expect(await screen.findByText(/Lakekeeper could not be reached/)).toBeTruthy()
+    expect(screen.getByText("Orders Silver")).toBeTruthy()
   })
 })

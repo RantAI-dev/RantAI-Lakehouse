@@ -116,16 +116,19 @@ async fn fill_own_address(
 }
 
 pub(super) async fn list_alert_rules(state: &AppState, principal: Option<&Principal>) -> Value {
+    let headers = axum::http::HeaderMap::new();
     match lakehouse_alerts::list_rules(&state.clickhouse).await {
-        // `SRC-7` review BLOCKER 1: the copilot lists through the same
-        // filter as `GET /api/alerts`, else it is a way around it. `BI-39` D9:
-        // through the same helper too, so a chart rule arrives with its chart's
-        // name (`chartTitle`, `dashboardTitle`) and the assistant can say which
-        // chart an alert is on.
-        Ok(rules) => match crate::routes::alerts::listed_rules(state, principal, rules).await {
-            Ok(rules) => json!({ "rules": rules }),
-            Err(err) => json!({ "error": err.to_string() }),
-        },
+        // `SRC-7` review BLOCKER 1 & `SEC-91`: the copilot lists through the
+        // same unified `AlertScope` filter and target-redacting serializer as
+        // `GET /api/alerts`, else it is a way around them. `BI-39` D9: through
+        // the same helper too, so a chart rule arrives with its chart's name
+        // (`chartTitle`, `dashboardTitle`).
+        Ok(rules) => {
+            match crate::routes::alerts::listed_rules(state, principal, &headers, rules).await {
+                Ok(rules) => json!({ "rules": rules }),
+                Err(err) => json!({ "error": err.to_string() }),
+            }
+        }
         // SEC-11: the database's own text goes to the log under a reference id.
         Err(err) => upstream_error::report_ch(&upstream_error::DATABASE, &err).to_json(),
     }
@@ -153,7 +156,13 @@ pub(super) async fn create_alert_rule(
     match crate::routes::alerts::save_rule_with_checks(state, principal, &headers, None, &mut input)
         .await
     {
-        Ok(rule) => json!({ "ok": true, "rule": rule }),
+        Ok(rule) => match crate::routes::alerts::rule_json_for(principal, &rule) {
+            Ok(rule_json) => json!({ "ok": true, "rule": rule_json }),
+            Err(err) => {
+                tracing::warn!(%err, rule_id = %rule.id, "an alert rule could not be serialized");
+                json!({ "error": "the alert rule could not be serialized" })
+            }
+        },
         Err(err) => json!({ "error": err.to_string() }),
     }
 }
@@ -178,6 +187,8 @@ pub(super) async fn update_alert_rule(
     // watches something else happens inside the same function.
     // `SEC-50` slice 2 D7a (M7): the update guard inside it carries the tenant
     // gate, as in `create_alert_rule`.
+    // `SEC-91`: serialize through `rule_json_for` so a preserved hidden target
+    // is never echoed back to a non-owner `alert:write` editor.
     let headers = axum::http::HeaderMap::new();
     match crate::routes::alerts::save_rule_with_checks(
         state,
@@ -188,7 +199,13 @@ pub(super) async fn update_alert_rule(
     )
     .await
     {
-        Ok(rule) => json!({ "ok": true, "rule": rule }),
+        Ok(rule) => match crate::routes::alerts::rule_json_for(principal, &rule) {
+            Ok(rule_json) => json!({ "ok": true, "rule": rule_json }),
+            Err(err) => {
+                tracing::warn!(%err, rule_id = %rule.id, "an alert rule could not be serialized");
+                json!({ "error": "the alert rule could not be serialized" })
+            }
+        },
         Err(err) => json!({ "error": err.to_string() }),
     }
 }
@@ -202,9 +219,12 @@ pub(super) async fn delete_alert_rule(
     if id.is_empty() {
         return json!({ "error": "id is required" });
     }
-    // `SRC-7` review BLOCKER 2: as `DELETE /api/alerts`; the copilot would
-    // otherwise delete another tenant's connector rule.
-    if let Err(err) = crate::routes::alerts::authorise_existing_rule(state, principal, &id).await {
+    let headers = axum::http::HeaderMap::new();
+    // `SRC-7` review BLOCKER 2 & `SEC-91`: as `DELETE /api/alerts`; the
+    // copilot would otherwise delete an invisible or another tenant's rule.
+    if let Err(err) =
+        crate::routes::alerts::authorise_existing_rule(state, principal, &headers, &id).await
+    {
         return json!({ "error": err.to_string() });
     }
     match lakehouse_alerts::delete_rule(&state.clickhouse, &id).await {
@@ -226,11 +246,13 @@ pub(super) async fn run_alert_rule(
     if id.is_empty() {
         return json!({ "error": "id is required" });
     }
-    // `BI-40` D2/D7: the assistant runs through the same guard as the person's
-    // test route. The tool's `alert:write` (`registry.rs`) says it may run *an*
-    // alert; this says it may run *this* one — the rule is in what the caller's
-    // list shows, the `SRC-7` D7 scope check passes, and it is theirs to manage.
-    if let Err(err) = crate::routes::alerts::authorise_rule_test(state, principal, &id).await {
+    let headers = axum::http::HeaderMap::new();
+    // `BI-40` D2/D7 & `SEC-91`: the assistant runs through the same guard as
+    // `POST /api/alerts/test`. The rule must be visible under `AlertScope`,
+    // manageable, and owned by the caller or run by `*:*`.
+    if let Err(err) =
+        crate::routes::alerts::authorise_rule_test(state, principal, &headers, &id).await
+    {
         return json!({ "error": err.to_string() });
     }
     // `BI-40` D4: one helper for one rule, shared with `/api/alerts/run` and the
@@ -245,7 +267,6 @@ pub(super) async fn run_alert_rule(
     // `export_gold_mart` uses for its own tool call. A service identity or a
     // call with no principal is a job with no user and acts as the catalog's
     // tenant (D3), through the same one helper.
-    let headers = axum::http::HeaderMap::new();
     let actor = crate::routes::gold::gold_export_gate_actor(principal, &headers);
     match crate::routes::alerts::run_one(state, Some(&id), actor).await {
         Ok(results) => json!({ "ran": results.len(), "results": results }),
@@ -543,10 +564,11 @@ mod tests {
         AppState::new(Config::from_map(&env).expect("a valid test Config"))
     }
 
-    /// `SEC-50` slice 2 T7 (M6, R4): a person's `run_alert_rule` is gated as
-    /// that person. A member of a tenant that does not own the shared
-    /// catalog is refused with `SEC-20`'s own sentence, and the mart is never
-    /// read — the copilot is not a way around the gate.
+    /// `SEC-50` slice 2 T7 (M6, R4) & `SEC-91`: a person's `run_alert_rule` is
+    /// gated as that person. A member of a tenant that does not own the shared
+    /// catalog cannot see the rule (`AlertScope` hides it as 404 before
+    /// evaluation even starts) and the mart is never read — the copilot is not
+    /// a way around the gate.
     #[sqlx::test(migrations = "../../migrations")]
     async fn run_alert_rule_reads_as_the_person_who_asked(pool: sqlx::PgPool) -> sqlx::Result<()> {
         use lakehouse_auth::{PermissionSet, PrincipalId};
@@ -556,11 +578,9 @@ mod tests {
 
         /// The tenant the seeded deployment holds besides the catalog's.
         const OTHER_TENANT: &str = "11111111-1111-4111-8111-000000000002";
-        /// `SEC-20`'s refusal of `serving.mart_x`, byte for byte.
-        const REFUSAL: &str =
-            "Table not found or not available to your organisation: serving.mart_x";
 
         let server = MockServer::start().await;
+        let owner_id = Uuid::from_u128(9);
         Mock::given(method("POST"))
             .and(body_string_contains("FROM console.alert_rule"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -580,6 +600,7 @@ mod tests {
                     "enabled": "1",
                     "created_at": "",
                     "severity": "high",
+                    "owner_id": owner_id.to_string(),
                 }],
                 "rows": 1,
             })))
@@ -596,7 +617,7 @@ mod tests {
         args.insert("id".to_owned(), json!("al-mine"));
         let state = state_in(&pool, &server.uri());
         let person = Principal {
-            id: PrincipalId::User(Uuid::from_u128(9)),
+            id: PrincipalId::User(owner_id),
             tenant_ids: vec![OTHER_TENANT.parse().expect("a seeded tenant id")],
             display_name: "Other tenant".to_owned(),
             permissions: PermissionSet::parse("alert:write"),
@@ -607,8 +628,7 @@ mod tests {
 
         let result = run_alert_rule(&state, Some(&person), &args).await;
 
-        assert_eq!(result["results"][0]["failed"], REFUSAL, "{result}");
-        assert_eq!(result["results"][0]["fired"], false, "{result}");
+        assert_eq!(result["error"], json!("alert rule not found."), "{result}");
         let asked = server
             .received_requests()
             .await
@@ -618,6 +638,85 @@ mod tests {
                 .iter()
                 .any(|r| String::from_utf8_lossy(&r.body).contains("FROM serving.")),
             "the refusal precedes the engine: the mart must not be read"
+        );
+        Ok(())
+    }
+
+    /// `SEC-91` (`LH-EXTRA-12`): even within the same reachable catalog tenant,
+    /// a non-owner holding `alert:write` is refused from running someone else's
+    /// alert rule through the assistant, and the mart is never read.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_alert_rule_refuses_non_owner_alert_write(pool: sqlx::PgPool) -> sqlx::Result<()> {
+        use lakehouse_auth::{PermissionSet, PrincipalId};
+        use uuid::Uuid;
+        use wiremock::matchers::{body_string_contains, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const CATALOG_TENANT: &str = "11111111-1111-4111-8111-000000000001";
+        let owner_id = Uuid::from_u128(100);
+        let non_owner_id = Uuid::from_u128(101);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM console.alert_rule"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "meta": [],
+                "data": [{
+                    "id": "al-other",
+                    "name": "Owner Rule",
+                    "type": "alert",
+                    "mart": "mart_x",
+                    "measure": "v",
+                    "agg": "sum",
+                    "op": ">",
+                    "threshold": "10",
+                    "board": "",
+                    "channel": "email",
+                    "target": "owner@example.com",
+                    "enabled": "1",
+                    "created_at": "",
+                    "severity": "high",
+                    "owner_id": owner_id.to_string(),
+                }],
+                "rows": 1,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let mut args = Map::new();
+        args.insert("id".to_owned(), json!("al-other"));
+        let state = state_in(&pool, &server.uri());
+        let non_owner = Principal {
+            id: PrincipalId::User(non_owner_id),
+            tenant_ids: vec![CATALOG_TENANT.parse().expect("a seeded tenant id")],
+            display_name: "Other Engineer".to_owned(),
+            permissions: PermissionSet::parse("alert:read, alert:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+
+        let result = run_alert_rule(&state, Some(&non_owner), &args).await;
+
+        assert!(
+            result["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("Only the rule owner or a platform administrator")),
+            "{result}"
+        );
+        let asked = server
+            .received_requests()
+            .await
+            .expect("mock records requests");
+        assert!(
+            !asked
+                .iter()
+                .any(|r| String::from_utf8_lossy(&r.body).contains("FROM serving.")),
+            "non-owner test run must be refused before reading the mart"
         );
         Ok(())
     }

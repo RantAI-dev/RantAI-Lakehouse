@@ -27,8 +27,7 @@ import {
 } from "@/hooks/use-table-url-state"
 import { useService } from "@/hooks/use-service"
 import { useWindowWidth } from "@/hooks/use-window-width"
-import { assetService } from "@/services"
-import type { Asset } from "@/services/contracts/assets"
+import { assetService, type Asset } from "@/services"
 import { toServiceError } from "@/services/errors"
 import {
   activeFilterValues,
@@ -150,6 +149,7 @@ export function CatalogPage() {
     refetch,
     supported,
     unsupportedReason,
+    bronzeListing,
   } = useInfiniteTableQuery<Asset>({
     queryKey: assetsQueryKey,
     queryFn: (page, signal) =>
@@ -429,6 +429,25 @@ export function CatalogPage() {
               />
             </DataTableAdvancedToolbar>
             {activeNamespace ? <NamespaceLine namespace={activeNamespace} /> : null}
+            {!isLoading && bronzeListing === "partial" ? (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm text-amber-700 dark:text-amber-400"
+              >
+                <span>
+                  Lakekeeper could not be reached, so Bronze tables shown here come from the
+                  metadata registry only and may be incomplete.
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void refetch()}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : null}
             {isLoading ? (
               <CatalogTableSkeleton />
             ) : rows.length === 0 ? (

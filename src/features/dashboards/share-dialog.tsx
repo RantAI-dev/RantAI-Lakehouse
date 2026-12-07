@@ -11,6 +11,7 @@ import { apiFetch } from "@/services/http";
 // BI-19 part A review fix (SHOULD-FIX) R4: features import `@/services` only.
 import { dashboardService, type EmbedInfo } from "@/services";
 import { copyText as copyToClipboard } from "@/lib/copy-text";
+import { readableErrorMessage } from "@/lib/notify-message";
 import { PublicLinkPanel } from "./public-link-panel";
 import { PeoplePanel } from "./people-panel";
 import { AllowedSitesEditor, WithdrawTokens } from "./embed-access-panel";
@@ -22,7 +23,12 @@ async function putBoard(body: Record<string, unknown>): Promise<Record<string, u
   const res = await apiFetch("/api/dashboard/boards", {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  return (await res.json()) as Record<string, unknown>;
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const raw = typeof data.error === "string" ? data.error : `Request failed (${res.status}).`;
+    throw new Error(readableErrorMessage(raw));
+  }
+  return data;
 }
 
 // SEC-12: until the first answer arrives the dialog offers no sample token or
@@ -57,6 +63,7 @@ export function ShareDialog({
   const embedEnabled = info.enabled;
   const sampleToken = info.sampleToken ?? "";
   const [busy, setBusy] = React.useState(false);
+  const [embedError, setEmbedError] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState<string | false>(false);
   const [copyFailed, setCopyFailed] = React.useState(false);
 
@@ -65,6 +72,7 @@ export function ShareDialog({
     if (!open) return;
     let cancelled = false;
     setCopied(false);
+    setEmbedError(null);
     setInfoState("loading");
     void (async () => {
       const loaded = await fetchEmbedInfo(board);
@@ -77,11 +85,14 @@ export function ShareDialog({
 
   async function setEmbed(enable: boolean) {
     setBusy(true);
+    setEmbedError(null);
     try {
       await putBoard({ id: board, embed: enable });
       const loaded = await fetchEmbedInfo(board);
       setInfo(loaded ?? EMPTY_INFO);
       setInfoState(loaded ? "ready" : "failed");
+    } catch (err) {
+      setEmbedError(err instanceof Error ? err.message : "Could not update signed embedding.");
     } finally { setBusy(false); }
   }
 
@@ -96,6 +107,8 @@ export function ShareDialog({
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const signedPreviewUrl = sampleToken ? `${origin}/embed/signed/${sampleToken}` : "";
+  const notConfigured = infoState === "ready" && !info.supported && (!info.reason || info.reason === "embedding is not configured");
+  const unsupportedReason = infoState === "ready" && !info.supported && !notConfigured ? info.reason : undefined;
 
   const copyLabel = (k: string, label: string) => (
     <>
@@ -121,16 +134,24 @@ export function ShareDialog({
                 <p className="text-sm font-medium">Signed embedding</p>
                 <p className="text-xs text-muted-foreground">Your app signs a token per viewer, with locked filters.</p>
               </div>
-              <Switch checked={embedEnabled} disabled={busy || (infoState === "ready" && !info.supported)}
+              <Switch checked={embedEnabled} disabled={busy || notConfigured || (Boolean(unsupportedReason) && !embedEnabled)}
                 onCheckedChange={(v) => void setEmbed(v)} aria-label="Signed embedding" />
             </div>
 
             {infoState === "failed" ? (
               <p role="alert" className="text-[11px] text-destructive">The signed-embedding state could not be loaded. Close and reopen this dialog to try again.</p>
             ) : null}
-            {infoState === "ready" && !info.supported ? (
+            {embedError ? (
+              <p role="alert" className="text-[11px] text-destructive">{embedError}</p>
+            ) : null}
+            {notConfigured ? (
               <p role="status" className="text-[11px] text-amber-600 dark:text-amber-400">
                 Signed embedding is not configured on this server (<code className="rounded bg-muted px-1 font-mono">EMBED_SECRET</code> is not set).
+              </p>
+            ) : null}
+            {unsupportedReason ? (
+              <p role="status" className="text-[11px] text-amber-600 dark:text-amber-400">
+                {unsupportedReason}
               </p>
             ) : null}
 
@@ -153,7 +174,14 @@ export function ShareDialog({
                 </div>
 
                 <EmbedSettingsPanel board={board} info={info} origin={origin} canWrite={canWrite} onInfo={setInfo} />
+              </div>
+            ) : null}
 
+            {/* SEC-90 Opus R1 review fix (SHOULD-FIX 3): keep token withdrawal available
+                for any manager when embedding is already enabled, even if publisher
+                coverage withholds the sample token (still hidden when not configured). */}
+            {embedEnabled && infoState === "ready" && !notConfigured ? (
+              <div className="pt-1">
                 <WithdrawTokens board={board} revokedBefore={info.revokedBefore}
                   onRevokedAll={(at) => setInfo((cur) => ({ ...cur, revokedBefore: at }))} />
               </div>

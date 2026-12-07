@@ -273,8 +273,10 @@ pub async fn list(
 async fn save(
     state: &AppState,
     principal: &Principal,
+    headers: &HeaderMap,
     body: SourceBody,
     id: String,
+    is_update: bool,
     gate: &crate::routes::query::StatementGate<'_>,
 ) -> Result<SqlSource, ApiError> {
     let title = clean_title(&body.title)?;
@@ -285,6 +287,21 @@ async fn save(
     let viewer = crate::routes::dashboard_access::viewer_for_write(state, principal).await?;
     if !folder_id.is_empty() && !viewer.sees_folder(&folder_id, "") {
         return Err(ApiError::BadRequest("folder not found.".to_owned()));
+    }
+    // SEC-90 Opus R1 review fix (BLOCKER 1): rewriting a SQL source used by an
+    // embed-enabled board must pass embed publisher coverage against the new
+    // SQL before checking or committing the write.
+    if is_update {
+        let normalized = check_sql_source(&body.sql)
+            .map_err(|r| ApiError::Unprocessable(r.message().to_owned()))?;
+        crate::dashboard_visibility::check_embed_source_write(
+            state,
+            principal,
+            headers,
+            &id,
+            &normalized,
+        )
+        .await?;
     }
     let (normalized, rewritten) = checked_and_rewritten(state, principal, &body.sql, gate).await?;
     let columns = probe_columns(&state.clickhouse, &rewritten).await?;
@@ -326,8 +343,10 @@ pub async fn create(
     let source = save(
         &state,
         &principal,
+        &headers,
         body,
         sources::new_source_id(),
+        false,
         // `SEC-50` slice 2 M4: the source is saved as the caller, so it is
         // gated as the caller — with the request's headers.
         &crate::routes::query::StatementGate::clickhouse(
@@ -348,7 +367,9 @@ pub async fn create(
 ///
 /// # Errors
 ///
-/// As [`create`], plus 400 without an id and 404 for an unknown one.
+/// As [`create`], plus 400 without an id, 403 when updating a source used by
+/// an embed-enabled board fails embed publisher coverage, and 404 for an
+/// unknown id.
 pub async fn update(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -373,8 +394,10 @@ pub async fn update(
     let source = save(
         &state,
         &principal,
+        &headers,
         body,
         id,
+        true,
         // `SEC-50` slice 2 M4: the source is saved as the caller, so it is
         // gated as the caller — with the request's headers.
         &crate::routes::query::StatementGate::clickhouse(
@@ -640,10 +663,9 @@ async fn preview_for_roles(
     if let Some(chart) = chart {
         // The chart's own query embeds the normalized SQL and is rewritten
         // for the same roles again, exactly as a stored source's chart is.
+        let read_as = crate::policy_engine::ReadAs::for_roles(roles, placeholders.clone());
         let mut rows =
-            match try_run_spec_sql(ch, gate, &chart.spec.sql, roles, placeholders, obligations)
-                .await
-            {
+            match try_run_spec_sql(ch, gate, &chart.spec.sql, &read_as, obligations).await {
                 Ok(rows) => rows,
                 Err(SpecRunFailure::Refused(message)) => json!({ "error": message }),
                 Err(SpecRunFailure::Tile(answer)) => answer,
@@ -654,14 +676,9 @@ async fn preview_for_roles(
             };
         crate::routes::support::annotate_saved_grain(&mut rows, &chart);
         crate::routes::support::annotate_saved_table(&mut rows, &chart);
-        let shown = crate::routes::support::preview_rows(
-            ch,
-            gate,
-            &chart,
-            &rows,
-            (roles, placeholders, obligations),
-        )
-        .await;
+        let shown =
+            crate::routes::support::preview_rows(ch, gate, &chart, &rows, (&read_as, obligations))
+                .await;
         out["chart"] = json!({
             "spec": render_stored_spec(&chart.spec, ChartSource::Ui),
             "result": rows,
