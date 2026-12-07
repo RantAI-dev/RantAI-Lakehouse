@@ -476,7 +476,7 @@ describe("the Catalog's Lakekeeper Bronze inventory (DATA-67)", () => {
         freshnessLagSeconds: null,
         lastUpdated: null,
         tableKey: "bronze.raw_invoices",
-      } as unknown as Asset,
+      },
     ]
     renderPage()
 

@@ -895,3 +895,401 @@ async fn upload_load_completion_invalidates_catalog_search_cache_immediately() {
         "search cache was not invalidated upon upload completion: {after}"
     );
 }
+
+// ── 5. Drop & restore an unregistered Lakekeeper Bronze table (DATA-67 review fix BLOCKER B1, S3) ──
+
+async fn post_json(
+    router: &axum::Router,
+    uri: &str,
+    cookie: &str,
+    tenant: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("cookie", cookie);
+    if let Some(t) = tenant {
+        builder = builder.header("x-tenant", t);
+    }
+    let resp = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 4 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+struct StatefulBronzeList(Arc<Mutex<bool>>);
+
+impl Respond for StatefulBronzeList {
+    fn respond(&self, _request: &MockRequest) -> ResponseTemplate {
+        let live = *self.0.lock().unwrap();
+        let identifiers = if live {
+            vec![json!({ "namespace": ["bronze"], "name": "raw_invoices" })]
+        } else {
+            Vec::new()
+        };
+        ResponseTemplate::new(200).set_body_json(json!({ "identifiers": identifiers }))
+    }
+}
+
+struct StatefulBronzeTable {
+    live: Arc<Mutex<bool>>,
+    body: String,
+}
+
+impl Respond for StatefulBronzeTable {
+    fn respond(&self, _request: &MockRequest) -> ResponseTemplate {
+        if *self.live.lock().unwrap() {
+            ResponseTemplate::new(200).set_body_string(self.body.clone())
+        } else {
+            ResponseTemplate::new(404).set_body_string(
+                r#"{"error":{"message":"no such table","type":"NoSuchTableException","code":404}}"#,
+            )
+        }
+    }
+}
+
+struct StatefulDropResponder(Arc<Mutex<bool>>);
+
+impl Respond for StatefulDropResponder {
+    fn respond(&self, _request: &MockRequest) -> ResponseTemplate {
+        *self.0.lock().unwrap() = false;
+        ResponseTemplate::new(204)
+    }
+}
+
+struct StatefulDeletedList(Arc<Mutex<bool>>);
+
+impl Respond for StatefulDeletedList {
+    fn respond(&self, _request: &MockRequest) -> ResponseTemplate {
+        let mut tabulars = vec![json!({
+            "id": "t-other-1",
+            "name": "other_tenant_raw",
+            "namespace": ["bronze"],
+            "typ": "table",
+            "warehouse-id": "wh-1",
+            "created-at": "2026-10-01T00:00:00Z",
+            "deleted-at": "2026-10-16T08:00:00Z",
+            "expiration-date": "2099-01-01T00:00:00Z"
+        })];
+        if !*self.0.lock().unwrap() {
+            tabulars.push(json!({
+                "id": "t-unreg-1",
+                "name": "raw_invoices",
+                "namespace": ["bronze"],
+                "typ": "table",
+                "warehouse-id": "wh-1",
+                "created-at": "2026-10-01T00:00:00Z",
+                "deleted-at": "2026-10-16T08:00:00Z",
+                "expiration-date": "2099-01-01T00:00:00Z"
+            }));
+        }
+        ResponseTemplate::new(200).set_body_json(json!({ "tabulars": tabulars }))
+    }
+}
+
+struct StatefulUndropResponder(Arc<Mutex<bool>>);
+
+impl Respond for StatefulUndropResponder {
+    fn respond(&self, _request: &MockRequest) -> ResponseTemplate {
+        *self.0.lock().unwrap() = true;
+        ResponseTemplate::new(204)
+    }
+}
+
+async fn start_drop_restore_unregistered_stack() -> (MockServer, MockServer, TestApp) {
+    let ch = MockServer::start().await;
+    // Empty bronze_meta registry: `raw_invoices` exists ONLY in Lakekeeper.
+    Mock::given(method("POST"))
+        .respond_with(ch_rows(&[], &[]))
+        .mount(&ch)
+        .await;
+
+    let lk = MockServer::start().await;
+    mount_lakekeeper_config(&lk).await;
+    let live = Arc::new(Mutex::new(true));
+    let fields = vec![
+        json!({ "id": 1, "name": "id", "required": true, "type": "long" }),
+        json!({ "id": 2, "name": "invoice_code", "required": false, "type": "string" }),
+        json!({ "id": 3, "name": "_dlt_load_id", "required": false, "type": "string" }),
+    ];
+    let table_body = iceberg_table_json("raw_invoices", &fields, 4096);
+
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces/bronze/tables"))
+        .respond_with(StatefulBronzeList(Arc::clone(&live)))
+        .mount(&lk)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces/bronze/tables/raw_invoices"))
+        .respond_with(StatefulBronzeTable {
+            live: Arc::clone(&live),
+            body: table_body,
+        })
+        .mount(&lk)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces/bronze/tables/other_tenant_raw"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            r#"{"error":{"message":"no such table","type":"NoSuchTableException","code":404}}"#,
+        ))
+        .mount(&lk)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/management/v1/warehouse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "warehouses": [{ "id": "wh-1", "name": "default" }]
+        })))
+        .mount(&lk)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/management/v1/warehouse/wh-1/delete-profile"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&lk)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/catalog/v1/wh-1/namespaces/bronze/tables/raw_invoices",
+        ))
+        .respond_with(StatefulDropResponder(Arc::clone(&live)))
+        .mount(&lk)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/management/v1/warehouse/wh-1/deleted-tabulars"))
+        .respond_with(StatefulDeletedList(Arc::clone(&live)))
+        .mount(&lk)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/management/v1/warehouse/wh-1/deleted-tabulars/undrop",
+        ))
+        .respond_with(StatefulUndropResponder(Arc::clone(&live)))
+        .mount(&lk)
+        .await;
+
+    let env = HashMap::from([
+        ("CH_URL".to_owned(), ch.uri()),
+        ("LAKEKEEPER_CATALOG_URI".to_owned(), lk.uri()),
+        ("LAKEKEEPER_BASE_URI".to_owned(), lk.uri()),
+        ("LAKEKEEPER_WAREHOUSE".to_owned(), "default".to_owned()),
+        (
+            "LAKEKEEPER_READ_TOKEN_FILE".to_owned(),
+            token_file("read-drop-restore.jwt"),
+        ),
+        (
+            "LAKEKEEPER_ADMIN_TOKEN_FILE".to_owned(),
+            token_file("admin-drop-restore.jwt"),
+        ),
+        ("CATALOG_TENANT_ID".to_owned(), CATALOG_TENANT.to_owned()),
+        ("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned()),
+    ]);
+    let app = spin_up_with_env(&env).await;
+    (ch, lk, app)
+}
+
+async fn seed_drop_restore_tenants(pool: &sqlx::PgPool) {
+    let tenant_a = Uuid::parse_str(CATALOG_TENANT).unwrap();
+    let tenant_b = Uuid::parse_str(OTHER_TENANT).unwrap();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, slug, plan, residency) \
+         VALUES ($1, 'Tenant B', 'tenant-b', 'standard', 'id') ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant_b)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        uploads::claim_table(pool, tenant_a, "raw_invoices", "up-unreg-1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        uploads::claim_table(pool, tenant_b, "other_tenant_raw", "up-other-1")
+            .await
+            .unwrap()
+    );
+    uploads::record_table_drop(
+        pool,
+        &uploads::NewTableDrop {
+            bronze_table: "other_tenant_raw",
+            tenant_id: tenant_b,
+            asset_id: "other-tenant-raw",
+            dropped_by: "Other User",
+            row_count: None,
+            kept_seconds: 604_800,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("foreign drop recorded");
+}
+
+async fn assert_dropped_restore_guards(
+    router: &axum::Router,
+    pool: &sqlx::PgPool,
+    governor_cookie: &str,
+) {
+    // Narrowed `"Only these"` role WITH grant can inspect; WITHOUT grant gets 404.
+    let allowed_user =
+        member_in_tenant(pool, CATALOG_TENANT, "catalog:read, governance:write").await;
+    narrow_user(pool, allowed_user, &[("bronze", "raw_invoices")]).await;
+    let allowed_cookie = session_cookie_for_user(pool, allowed_user).await;
+    let (status, allowed_body) = get_json(
+        router,
+        "/api/catalog/raw-invoices/restore",
+        &allowed_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed_body}");
+    assert_eq!(allowed_body["restorable"], json!(true));
+
+    let denied_user =
+        member_in_tenant(pool, CATALOG_TENANT, "catalog:read, governance:write").await;
+    narrow_user(pool, denied_user, &[("bronze", "other_table")]).await;
+    let denied_cookie = session_cookie_for_user(pool, denied_user).await;
+    let (status, body) = get_json(
+        router,
+        "/api/catalog/raw-invoices/restore",
+        &denied_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = post_json(
+        router,
+        "/api/catalog/raw-invoices/restore",
+        &denied_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Tenant isolation: another tenant's dropped unregistered table answers 404.
+    for uri in [
+        "/api/catalog/other-tenant-raw/restore",
+        "/api/catalog/bronze.other_tenant_raw/restore",
+    ] {
+        let (status, body) = get_json(router, uri, governor_cookie, Some(CATALOG_TENANT)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "GET {uri}: {body}");
+        let (status, body) = post_json(router, uri, governor_cookie, Some(CATALOG_TENANT)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "POST {uri}: {body}");
+    }
+}
+
+/// `DATA-67` review fix (`BLOCKER B1`, `SHOULD-FIX S3`): an unregistered
+/// `Lakekeeper`-only Bronze table claimed by an upload can be dropped,
+/// inspected for restore (by both canonical slug and `bronze.<table>`),
+/// and restored cleanly while enforcing tenant reach and `"Only these"` role
+/// table access and invalidating the catalog search cache on both drop and
+/// restore.
+#[tokio::test]
+async fn unregistered_lakekeeper_table_can_be_dropped_inspected_and_restored_with_cache_invalidation_and_guards()
+ {
+    let (_ch, _lk, TestApp { router, pool }) = start_drop_restore_unregistered_stack().await;
+    seed_drop_restore_tenants(&pool).await;
+
+    let governor = member_in_tenant(&pool, CATALOG_TENANT, "catalog:read, governance:write").await;
+    let governor_cookie = session_cookie_for_user(&pool, governor).await;
+
+    // 1. Prime the 30 s catalog search cache while `raw_invoices` is live.
+    let (status, before_drop) = get_json(
+        &router,
+        "/api/catalog?q=raw_invoices",
+        &governor_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before_drop}");
+    assert!(
+        asset_ids(&before_drop).contains(&"raw-invoices".to_owned()),
+        "expected raw-invoices in catalog search before drop: {before_drop}"
+    );
+
+    // 2. Drop the unregistered Bronze table.
+    let (status, dropped) = post_json(
+        &router,
+        "/api/catalog/raw-invoices/drop",
+        &governor_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dropped}");
+    assert_eq!(dropped["ok"], json!(true));
+    assert_eq!(dropped["table"], json!("bronze.raw_invoices"));
+
+    // 3. SHOULD-FIX S3: search cache was invalidated immediately on drop.
+    let (status, after_drop) = get_json(
+        &router,
+        "/api/catalog?q=raw_invoices",
+        &governor_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_drop}");
+    assert!(
+        !asset_ids(&after_drop).contains(&"raw-invoices".to_owned()),
+        "dropped table must vanish from search immediately without waiting for TTL: {after_drop}"
+    );
+
+    // 4. BLOCKER B1: restore status works by BOTH canonical slug and `bronze.<table>`.
+    for uri in [
+        "/api/catalog/raw-invoices/restore",
+        "/api/catalog/bronze.raw_invoices/restore",
+    ] {
+        let (status, restore_status) =
+            get_json(&router, uri, &governor_cookie, Some(CATALOG_TENANT)).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {restore_status}");
+        assert_eq!(
+            restore_status["restorable"],
+            json!(true),
+            "{uri}: {restore_status}"
+        );
+    }
+
+    // 5. Enforce narrowed `"Only these"` role table access + cross-tenant isolation.
+    assert_dropped_restore_guards(&router, &pool, &governor_cookie).await;
+
+    // 6. BLOCKER B1: POST /api/catalog/raw-invoices/restore restores cleanly (200 OK).
+    let (status, restored) = post_json(
+        &router,
+        "/api/catalog/raw-invoices/restore",
+        &governor_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["ok"], json!(true));
+
+    // 7. SHOULD-FIX S3: search cache was invalidated immediately on restore.
+    let (status, after_restore) = get_json(
+        &router,
+        "/api/catalog?q=raw_invoices",
+        &governor_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_restore}");
+    assert!(
+        asset_ids(&after_restore).contains(&"raw-invoices".to_owned()),
+        "restored table must reappear in search immediately without waiting for TTL: {after_restore}"
+    );
+
+    // 8. After restore, status reports that the table exists again.
+    let (status, post_restore_status) = get_json(
+        &router,
+        "/api/catalog/raw-invoices/restore",
+        &governor_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{post_restore_status}");
+    assert_eq!(post_restore_status["restorable"], json!(false));
+    assert_eq!(post_restore_status["reason"], json!("the table exists"));
+}

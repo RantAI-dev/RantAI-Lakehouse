@@ -57,9 +57,12 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::catalog::{annotation_pool, catalog_tenant_refusal, validate_annotation_id};
+use super::catalog::{
+    annotation_pool, catalog_tenant_refusal, ensure_key_in_reach, ensure_key_readable_with,
+    is_unrestricted, table_access_for, validate_annotation_id,
+};
 use super::catalog_drop::{audit_after, audit_first};
-use super::catalog_profile::bronze_table_name;
+use crate::bronze_inventory::{RestoreResolution, resolve_with_dropped_fallback};
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::lakehouse_catalog::{self, CatalogAccessError};
@@ -162,11 +165,52 @@ enum Target {
     },
 }
 
-async fn target(state: &AppState, id: &str) -> Result<Target, ApiError> {
+/// Resolves the restore target for `id` and enforces tenant reach (`SEC-20`),
+/// drop-record tenant ownership, and role table access (`GOV-7` D6) before
+/// revealing whether restore is configured or supported (`DATA-67` review fix,
+/// `BLOCKER B1`).
+async fn resolve_authorized_target(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<Target, ApiError> {
+    let access = table_access_for(state, principal).await?;
     if id.starts_with("silver.") || id.starts_with("serving.") {
+        ensure_key_in_reach(state, principal, headers, Some(id)).await?;
+        if !access.is_all() {
+            ensure_key_readable_with(&access, id)?;
+        }
         return Ok(Target::Unsupported(NOT_ICEBERG));
     }
-    let table = bronze_table_name(state, id).await?;
+    // DATA-67 review fix (BLOCKER B1): resolve live (`bronze_meta` + Lakekeeper)
+    // first, then fall back to unexpired `upload_table_drop` records so dropped
+    // unregistered Bronze tables remain inspectable and restorable throughout
+    // their 7-day soft-delete window.
+    let resolved = resolve_with_dropped_fallback(state, id).await?;
+    let table = resolved.table_name().to_owned();
+    let key = (!table.is_empty()).then(|| format!("{BRONZE_NAMESPACE}.{table}"));
+    ensure_key_in_reach(state, principal, headers, key.as_deref()).await?;
+    if let RestoreResolution::DroppedUpload(ref drop_record) = resolved
+        && !is_unrestricted(principal)
+    {
+        // Fail closed when a dropped-record fallback names another tenant's
+        // upload or a row whose tenant was deleted (`tenant_id IS NULL`).
+        let active_tenant = crate::tenant_scope::resolve(principal, headers)?;
+        let owned_by_caller = match (drop_record.tenant_id, active_tenant) {
+            (Some(drop_tid), Some(caller_tid)) => drop_tid == caller_tid,
+            _ => false,
+        };
+        if !owned_by_caller {
+            return Err(ApiError::NotFound("Asset not found".to_owned()));
+        }
+    }
+    // GOV-7 D6: a hidden asset's restore status/action answers the same 404 as
+    // an unknown id — checked before returning `Unsupported(NOT_CONFIGURED)`.
+    if !access.is_all() {
+        let access_key = key.as_deref().unwrap_or("bronze.");
+        ensure_key_readable_with(&access, access_key)?;
+    }
     if table.is_empty() {
         return Ok(Target::Unsupported(NO_TABLE));
     }
@@ -324,10 +368,7 @@ pub async fn status(
         return Ok(ApiJson(json!({ "supported": false, "reason": reason })));
     }
     validate_annotation_id(&id)?;
-    // GOV-7 D6: a hidden asset's restore status answers the same 404 as an
-    // unknown id.
-    crate::routes::catalog::ensure_asset_readable(&state, &principal, &id).await?;
-    let (admin, table) = match target(&state, &id).await? {
+    let (admin, table) = match resolve_authorized_target(&state, &principal, &headers, &id).await? {
         Target::Ready { admin, table } => (admin, table),
         Target::Unsupported(reason) => {
             return Ok(ApiJson(json!({ "supported": false, "reason": reason })));
@@ -380,11 +421,7 @@ pub async fn restore(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
-    // GOV-7 D6: a hidden asset's restore answers the same 404 as an unknown
-    // id, exactly as the status read above does.
-    crate::routes::catalog::ensure_asset_readable(&state, &principal, &id).await?;
-    let pool = annotation_pool(&state)?.clone();
-    let (admin, table) = match target(&state, &id).await? {
+    let (admin, table) = match resolve_authorized_target(&state, &principal, &headers, &id).await? {
         Target::Ready { admin, table } => (admin, table),
         Target::Unsupported(reason) if reason == NOT_CONFIGURED => {
             return Err(ApiError::Unavailable(NOT_CONFIGURED.to_owned()).into());
@@ -396,6 +433,7 @@ pub async fn restore(
             .into());
         }
     };
+    let pool = annotation_pool(&state)?.clone();
     let (assessment, warehouse) = inspect(&state, &admin, &table).await?;
     let (tabular, expires_at) = match assessment {
         Assessment::Exists => {
@@ -603,6 +641,11 @@ impl RestoreJob {
                 "restore: no record of the drop was read, so this restore clears none; the next read heals a leftover"
             );
         }
+        // DATA-67 review fix (SHOULD-FIX S3): drop the cached `bronze`
+        // namespace listing and catalog search copy so the restored table
+        // reappears in Catalog immediately without waiting for TTL.
+        self.state.bronze_stats_cache.invalidate_table_names();
+        self.state.catalog_search_cache.invalidate().await;
         audit_after(&self.state, self.event("executed", None)).await;
     }
 

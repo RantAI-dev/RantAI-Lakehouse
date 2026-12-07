@@ -1494,10 +1494,25 @@ fn now_millis() -> i64 {
     i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
+// DATA-67 review fix (SHOULD-FIX S1, S2): build `CachedTableStats` from the
+// lightweight `TableSummary` so catalog list and search-copy enrichment read
+// `current_snapshot()`'s timestamp and visible column count without
+// materializing full snapshot history, schema versions, or table properties.
+fn cached_stats_from_summary(summary: &lakehouse_iceberg::rest::TableSummary) -> CachedTableStats {
+    CachedTableStats {
+        total_bytes: summary.stats.total_bytes,
+        last_updated_ms: summary.last_updated_ms,
+        column_count: Some(summary.column_count),
+    }
+}
+
+// DATA-67 review fix (SHOULD-FIX S1): read `current_snapshot()`'s timestamp
+// (`current_snapshot_ms`) rather than `snapshots.last()` so a rollback reports
+// the snapshot the table actually serves.
 fn cached_stats_from_detail(detail: &lakehouse_iceberg::rest::TableDetail) -> CachedTableStats {
     CachedTableStats {
         total_bytes: detail.stats.total_bytes,
-        last_updated_ms: crate::bronze_inventory::latest_snapshot_ms(detail),
+        last_updated_ms: crate::bronze_inventory::current_snapshot_ms(detail),
         column_count: Some(crate::bronze_inventory::visible_iceberg_columns(detail).len()),
     }
 }
@@ -1612,10 +1627,12 @@ where
             let client = client.clone();
             let ident = TableIdent::new(bronze_ns.clone(), table_name);
             async move {
-                rest::load_table_detail(&client, &ident)
+                // DATA-67 review fix (SHOULD-FIX S2): lightweight summary read
+                // instead of `load_table_detail`.
+                rest::load_table_summary(&client, &ident)
                     .await
                     .ok()
-                    .map(|detail| cached_stats_from_detail(&detail))
+                    .map(|summary| cached_stats_from_summary(&summary))
             }
         }
     })

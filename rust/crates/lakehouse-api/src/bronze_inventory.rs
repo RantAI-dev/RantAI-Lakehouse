@@ -93,14 +93,14 @@ pub fn visible_iceberg_columns(detail: &rest::TableDetail) -> Vec<(String, Strin
         .collect()
 }
 
-/// Commit timestamp (epoch milliseconds) of the latest snapshot in `detail`,
-/// if any. `rest::TableDetail::snapshots` is sorted oldest-first.
+/// Commit timestamp (epoch milliseconds) of the table's `current_snapshot()`,
+/// if any (`DATA-67` review fix, `SHOULD-FIX S1`).
+///
+/// Uses [`rest::TableDetail::last_updated_ms`] rather than `snapshots.last()`
+/// so a rollback reports the snapshot the table currently serves.
 #[must_use]
-pub fn latest_snapshot_ms(detail: &rest::TableDetail) -> Option<i64> {
-    detail
-        .snapshots
-        .last()
-        .map(|snapshot| snapshot.timestamp_ms)
+pub fn current_snapshot_ms(detail: &rest::TableDetail) -> Option<i64> {
+    detail.last_updated_ms
 }
 
 /// Formats an epoch-millisecond timestamp as an RFC 3339 UTC string
@@ -309,16 +309,19 @@ pub fn unregistered_bronze_tables<S1: std::hash::BuildHasher, S2: std::hash::Bui
     out
 }
 
-/// Resolves a Bronze catalog identifier — either a slug (e.g. `sales-2026`) or
-/// a qualified key (`bronze.sales_2026`) — against `ClickHouse` `bronze_meta`
-/// and `Lakekeeper`'s `bronze` namespace.
+/// Resolves a live Bronze catalog identifier — either a slug (e.g.
+/// `sales-2026`) or a qualified key (`bronze.sales_2026`) — against
+/// `ClickHouse` `bronze_meta` and `Lakekeeper`'s `bronze` namespace.
 ///
 /// Primary `bronze_meta` precedence (`DATA-40` / `DATA-42`) is preserved when
-/// the dataset is registered, and dropped-but-registered tables still resolve
-/// through `bronze_meta` so restore (`DATA-55`) keeps working. When no
-/// `bronze_meta` row exists, `Lakekeeper`'s `bronze` namespace is queried so
-/// unregistered Iceberg tables resolve identically for profile, sample, drop,
-/// and table-access/tenant-reach checks.
+/// the dataset is registered. When no `bronze_meta` row exists, `Lakekeeper`'s
+/// live `bronze` namespace is queried so unregistered `Iceberg` tables resolve
+/// identically for profile, sample, drop, and table-access/tenant-reach checks.
+///
+/// For restore (`DATA-55`), use [`resolve_with_dropped_fallback`], which also
+/// checks unexpired `PostgreSQL` `upload_table_drop` records when a dropped
+/// unregistered Bronze table is no longer in `Lakekeeper`'s live namespace
+/// (`DATA-67` review fix, `BLOCKER B1`).
 ///
 /// # Errors
 ///
@@ -356,6 +359,77 @@ pub async fn resolve(state: &AppState, id: &str) -> Result<ResolvedBronze, ApiEr
     }
 
     Err(ApiError::NotFound("Asset not found".to_owned()))
+}
+
+/// How a Bronze restore identifier was resolved (`DATA-67` review fix,
+/// `BLOCKER B1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreResolution {
+    /// Resolved through `ClickHouse` `bronze_meta` or `Lakekeeper`'s live
+    /// `bronze` namespace.
+    Live(ResolvedBronze),
+    /// Resolved through an unexpired `PostgreSQL` `upload_table_drop` record
+    /// for an unregistered Bronze table that was soft-deleted from
+    /// `Lakekeeper`.
+    DroppedUpload(lakehouse_store::uploads::TableDrop),
+}
+
+impl RestoreResolution {
+    /// Physical Bronze table name in `Lakekeeper`'s `bronze` namespace.
+    #[must_use]
+    pub fn table_name(&self) -> &str {
+        match self {
+            Self::Live(resolved) => &resolved.table_name,
+            Self::DroppedUpload(record) => &record.bronze_table,
+        }
+    }
+}
+
+/// Resolves a Bronze identifier for `GET`/`POST /api/catalog/{id}/restore`
+/// (`DATA-67` review fix, `BLOCKER B1`).
+///
+/// Tries [`resolve`] (`bronze_meta` + `Lakekeeper`'s live `bronze` namespace)
+/// first. When live resolution returns [`ApiError::NotFound`], falls back to
+/// unexpired `PostgreSQL` `upload_table_drop` records (matching exact
+/// `bronze_table` for `bronze.<table>` or canonical `bronze_slug(bronze_table)`
+/// for a slug id) so an unregistered Bronze table dropped via
+/// `routes::catalog_drop` remains inspectable and restorable throughout its
+/// 7-day soft-delete window.
+///
+/// Callers must still enforce tenant reach (`SEC-20`), drop-record tenant
+/// ownership, and role table access (`GOV-7`) on the returned resolution.
+///
+/// # Errors
+///
+/// Returns [`ApiError::NotFound`] when neither live resolution nor unexpired
+/// `upload_table_drop` records match `id`, or a classified `ClickHouse` /
+/// `PostgreSQL` error when either lookup fails.
+pub async fn resolve_with_dropped_fallback(
+    state: &AppState,
+    id: &str,
+) -> Result<RestoreResolution, ApiError> {
+    match resolve(state, id).await {
+        Ok(found) => return Ok(RestoreResolution::Live(found)),
+        Err(ApiError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+
+    let Some(pool) = state.pg.as_deref() else {
+        return Err(ApiError::NotFound("Asset not found".to_owned()));
+    };
+
+    let dropped = if let Some(raw_table) = id.strip_prefix("bronze.") {
+        if raw_table.is_empty() {
+            return Err(ApiError::NotFound("Asset not found".to_owned()));
+        }
+        lakehouse_store::uploads::dropped_table(pool, raw_table).await?
+    } else {
+        lakehouse_store::uploads::dropped_table_by_slug(pool, id).await?
+    };
+
+    dropped
+        .map(RestoreResolution::DroppedUpload)
+        .ok_or_else(|| ApiError::NotFound("Asset not found".to_owned()))
 }
 
 /// Loads full `Iceberg` table detail from `Lakekeeper`'s `bronze` namespace for
