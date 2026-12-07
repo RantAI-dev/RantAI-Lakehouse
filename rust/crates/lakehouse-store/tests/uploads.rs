@@ -37,10 +37,11 @@ use lakehouse_store::uploads::{
     ClaimFolder, ClaimedTable, LimitOutcome, LoadClaim, LoadLimits, LoadMode, MarkOutcome,
     NewReceiving, NewTableDrop, NewUpload, TableClaim, Upload, UploadPart, attach_run, claim_table,
     delete, dropped_table, find_by_sha256, forget_table_drop_at, get, get_by_run_id,
-    heal_table_drop, insert, list, list_claims, list_dropped_tables, loading_into,
-    loads_under_limits, mark_finished, mark_finished_with_bad_values, mark_group_within_limits,
-    mark_ingesting, mark_ingesting_within_limits, record_table_drop, table_being_loaded,
-    table_claim, table_claimed, table_claims, upload_in_tenants,
+    heal_table_drop, insert, list, list_all_dropped_tables, list_claims, list_dropped_tables,
+    loading_into, loads_under_limits, mark_finished, mark_finished_with_bad_values,
+    mark_group_within_limits, mark_ingesting, mark_ingesting_within_limits, record_table_drop,
+    table_being_loaded, table_claim, table_claim_holder, table_claimed, table_claims,
+    upload_in_tenants,
 };
 use lakehouse_store::uploads::{
     LARGE_LOAD_BYTES, count_receiving, find_by_parts_digest, finish_receiving, insert_receiving,
@@ -3618,5 +3619,95 @@ async fn loading_into_lists_only_the_uploads_loading_into_that_table(
         loading_into(&pool, "nobody_raw").await.unwrap().is_empty(),
         "a table nothing loads into lists nothing"
     );
+    Ok(())
+}
+
+/// `DATA-69` (`LH-EXTRA-07`): `table_claim_holder` returns the claiming tenant
+/// regardless of who asks, and `None` for an unclaimed name or a claim whose
+/// tenant was deleted (`tenant_id IS NULL`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn table_claim_holder_returns_owning_tenant_or_none(pool: PgPool) -> sqlx::Result<()> {
+    let tenant_a = tenant(&pool, "uploads-holder-a").await;
+    assert_eq!(table_claim_holder(&pool, "unclaimed").await.unwrap(), None);
+
+    claim(&pool, tenant_a, "orders", "up-1").await;
+    assert_eq!(
+        table_claim_holder(&pool, "orders").await.unwrap(),
+        Some(tenant_a)
+    );
+
+    sqlx::query("UPDATE upload_table_claim SET tenant_id = NULL WHERE bronze_table = 'orders'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        table_claim_holder(&pool, "orders").await.unwrap(),
+        None,
+        "a tenantless claim has no holder"
+    );
+    Ok(())
+}
+
+/// `DATA-69` (`LH-EXTRA-07`): `list_all_dropped_tables` lists unexpired drops
+/// across every tenant, newest first, bounded by `limit`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn list_all_dropped_tables_returns_unexpired_drops_across_all_tenants(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let tenant_a = tenant(&pool, "uploads-all-drops-a").await;
+    let tenant_b = tenant(&pool, "uploads-all-drops-b").await;
+    claim(&pool, tenant_a, "orders_a", "up-1").await;
+    claim(&pool, tenant_b, "orders_b", "up-2").await;
+    claim(&pool, tenant_b, "expired_b", "up-3").await;
+
+    record_table_drop(
+        &pool,
+        &new_drop("orders_a", tenant_a, "orders-a", "Admin", Some(1)),
+    )
+    .await
+    .unwrap()
+    .expect("orders_a recorded");
+    record_table_drop(
+        &pool,
+        &new_drop("orders_b", tenant_b, "orders-b", "Admin", Some(2)),
+    )
+    .await
+    .unwrap()
+    .expect("orders_b recorded");
+    record_table_drop(
+        &pool,
+        &new_drop("expired_b", tenant_b, "expired-b", "Admin", Some(3)),
+    )
+    .await
+    .unwrap()
+    .expect("expired_b recorded");
+
+    sqlx::query(
+        "UPDATE upload_table_drop SET dropped_at = now() - interval '1 hour' \
+         WHERE bronze_table = 'orders_a'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE upload_table_drop SET expires_at = now() - interval '1 second' \
+         WHERE bronze_table = 'expired_b'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let all = list_all_dropped_tables(&pool, 100).await.unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|r| r.bronze_table.as_str())
+            .collect::<Vec<_>>(),
+        vec!["orders_b", "orders_a"],
+        "unexpired rows across both tenants, newest first"
+    );
+
+    let limited = list_all_dropped_tables(&pool, 1).await.unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].bronze_table, "orders_b");
     Ok(())
 }
