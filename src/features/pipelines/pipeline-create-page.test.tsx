@@ -79,6 +79,7 @@ let ordersRawSchema: { name: string; type: string }[] | null = null
  */
 let catalogAssets: { id: string; name: string; namespace: string }[] = []
 let catalogSchemas: Record<string, { name: string; dataType: string }[]> = {}
+let catalogRefusals: Record<string, string> = {}
 /** BLD-17: what `GET /api/governance/quality` lists. */
 let qualityRules: Record<string, unknown>[] = []
 
@@ -117,6 +118,7 @@ beforeEach(() => {
   ordersRawSchema = null
   catalogAssets = []
   catalogSchemas = {}
+  catalogRefusals = {}
   qualityRules = []
   ingestTargets = [
     { name: "public.orders", target: "orders" },
@@ -199,6 +201,9 @@ beforeEach(() => {
     }
     if (url.startsWith("/api/catalog/")) {
       const id = decodeURIComponent(url.split("/api/catalog/")[1] ?? "")
+      if (catalogRefusals[id]) {
+        return jsonResponse({ supported: false, reason: catalogRefusals[id] })
+      }
       const schema = catalogSchemas[id]
       if (!schema) return jsonResponse({ error: "asset not found" }, 404)
       return jsonResponse({ id, schema })
@@ -342,11 +347,11 @@ async function saveAndRead(method: "POST" | "PUT") {
  * output.
  */
 async function fillNewPipeline() {
-  fireEvent.change(screen.getByPlaceholderText("orders_hourly_rollup"), { target: { value: "orders_clean" } })
+  fireEvent.change(screen.getByPlaceholderText("orders_curated"), { target: { value: "orders_clean" } })
   fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_raw" } })
   await addDedupeStep()
   selectOutput()
-  fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "orders_clean" } })
+  fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "orders_clean" } })
 }
 
 /** Adds a form step and its one dedupe operation on `id`. */
@@ -555,9 +560,9 @@ describe("the zone and column pickers in the pipeline editor", () => {
     // in for them is gone.
     const list = await screen.findByRole("list", { name: "Columns of this table" })
     expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "id long",
-      "updated_at timestamp",
-      "status string",
+      "id Int64",
+      "updated_at DateTime",
+      "status String",
     ])
     expect(screen.queryByText("Columns appear here once the table exists")).toBeNull()
     // A form step reading the input picks from those columns, not free text.
@@ -616,7 +621,7 @@ describe("the connector page's Create pipeline entry (BLD-7)", () => {
 
   it("sends the chosen table as the input and the connector's load as the pipeline's upstream", async () => {
     renderEditor()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly_rollup"), { target: { value: "northwind_orders_clean" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_curated"), { target: { value: "northwind_orders_clean" } })
     await waitFor(() => expect(tablePicker()).toBeTruthy())
     await act(async () => {})
     chooseOption(tablePicker(), "orders")
@@ -627,7 +632,7 @@ describe("the connector page's Create pipeline entry (BLD-7)", () => {
     fireEvent.change(await screen.findByPlaceholderText("order_id"), { target: { value: "id" } })
     fireEvent.click(screen.getByRole("button", { name: /add transform/i }))
     selectOutput()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "northwind_orders" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "northwind_orders" } })
 
     const body = await saveAndRead("POST")
     expect(body.inputs).toEqual([{ name: "orders", zone: "bronze", table: "orders" }])
@@ -751,10 +756,10 @@ describe("FBIC and the plain copy in the pipeline editor (BLD-10)", () => {
 
   /** Fills the name, the input and the output; no step. */
   async function fillWithoutStep() {
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly_rollup"), { target: { value: "orders_clean" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_curated"), { target: { value: "orders_clean" } })
     fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_raw" } })
     selectOutput()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "orders_clean" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "orders_clean" } })
     await waitFor(() => expect(plainCopySwitch()).toBeTruthy())
   }
 
@@ -1213,7 +1218,7 @@ describe("required-field indicators in the pipeline editor (UX-1-R8)", () => {
 
     selectOutput()
     expect((await screen.findByRole("combobox", { name: "Output zone" })).getAttribute("aria-required")).toBe("true")
-    expect((screen.getByPlaceholderText("orders_hourly") as HTMLInputElement).getAttribute("aria-required")).toBe("true")
+    expect((screen.getByPlaceholderText("orders_out") as HTMLInputElement).getAttribute("aria-required")).toBe("true")
   })
 
   it("requires a step's reads and marks the operations group and operation arguments", async () => {
@@ -1254,7 +1259,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
    * reads one of them offers the columns.
    */
   async function twoKnownInputs() {
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly_rollup"), { target: { value: "form_steps" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_curated"), { target: { value: "form_steps" } })
     fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_raw" } })
     fireEvent.click(screen.getByRole("button", { name: "Add input" }))
     fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "stock_raw" } })
@@ -1282,7 +1287,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
     chooseLastOption(screen.getByRole("combobox", { name: /orders_raw's column/ }), "id")
 
     selectOutput()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "form_steps_out" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "form_steps_out" } })
 
     const body = await saveAndRead("POST")
     expect(body.steps).toEqual([
@@ -1325,7 +1330,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
     chooseLastOption(screen.getByRole("combobox", { name: /orders_raw's column/ }), "id")
 
     selectOutput()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "form_steps_out" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "form_steps_out" } })
 
     const body = await saveAndRead("POST")
     expect(body.steps).toEqual([
@@ -1393,7 +1398,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
 
   it("sends a filter's any as match, and its conditions as rows", async () => {
     renderEditor()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly_rollup"), { target: { value: "form_filter" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_curated"), { target: { value: "form_filter" } })
     fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_raw" } })
     await screen.findByText("updated_at")
     fireEvent.click(screen.getByRole("button", { name: /^Filter$/ }))
@@ -1404,7 +1409,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
     fireEvent.change(screen.getByRole("textbox", { name: /Value/ }), { target: { value: "1" } })
 
     selectOutput()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "form_filter_out" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "form_filter_out" } })
 
     const body = await saveAndRead("POST")
     expect(body.steps).toEqual([
@@ -1444,7 +1449,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
     chooseLastOption(screen.getByRole("combobox", { name: /stock_raw's column/ }), "id")
     chooseLastOption(screen.getByRole("combobox", { name: /orders_raw's column/ }), "id")
     selectOutput()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "form_400_type_out" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "form_400_type_out" } })
 
     await saveAndRead("POST")
 
@@ -1469,7 +1474,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
     chooseLastOption(screen.getByRole("combobox", { name: /stock_raw's column/ }), "id")
     chooseLastOption(screen.getByRole("combobox", { name: /orders_raw's column/ }), "id")
     selectOutput()
-    fireEvent.change(screen.getByPlaceholderText("orders_hourly"), { target: { value: "form_400_out" } })
+    fireEvent.change(screen.getByPlaceholderText("orders_out"), { target: { value: "form_400_out" } })
 
     await saveAndRead("POST")
 
@@ -2030,5 +2035,51 @@ targetLag:
     fireEvent.click(screen.getByRole("button", { name: "Apply" }))
     const why = await screen.findByRole("status", { name: "Why it cannot be saved yet" })
     expect(why.textContent).toContain("A pipeline fed by a connector reads one input: remove this one.")
+  })
+})
+
+describe("BLD-27 pipeline editor UX hygiene (LH-BLD-1-02/03/04/05/08)", () => {
+  it("uses neutral placeholders without _hourly on pipeline name and output table (LH-BLD-1-02)", async () => {
+    renderEditor()
+    const nameInput = screen.getByLabelText(/Pipeline name/) as HTMLInputElement
+    expect(nameInput.placeholder).not.toContain("_hourly")
+
+    const outputGroup = screen.getByRole("group", { name: "Output" })
+    fireEvent.click(within(outputGroup).getByRole("button"))
+    const outputInput = (await screen.findByLabelText(/Output table/)) as HTMLInputElement
+    expect(outputInput.placeholder).not.toContain("_hourly")
+  })
+
+  it("normalizes Bronze Iceberg column types consistently with ClickHouse types (LH-BLD-1-03)", async () => {
+    renderEditor()
+    fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_raw" } })
+    const list = await screen.findByRole("list", { name: "Columns of this table" })
+    expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "id Int64",
+      "updated_at DateTime",
+      "status String",
+    ])
+  })
+
+  it("uses 1-based step labels and shows the SQL input alias hint (LH-BLD-1-04, LH-BLD-1-05)", async () => {
+    renderEditor()
+    fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_raw" } })
+    fireEvent.click(screen.getByRole("button", { name: /^SQL$/ }))
+    expect(await screen.findByText("Step 1 · SQL")).toBeTruthy()
+    expect(screen.queryByText(/Step 0/)).toBeNull()
+    expect(document.body.textContent).toContain("FROM orders_raw")
+
+    fireEvent.click(screen.getByRole("button", { name: /^SQL$/ }))
+    expect(await screen.findByText("Step 2 · SQL")).toBeTruthy()
+  })
+
+  it("shows an honest refusal notice when a Silver/Gold input table is inaccessible (LH-BLD-1-08)", async () => {
+    catalogRefusals["silver.secret_orders"] = "Catalog is not scoped to one tenant."
+    renderEditor()
+    chooseLastOption(screen.getByRole("combobox", { name: "Zone" }), "Silver")
+    fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "secret_orders" } })
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("Catalog is not scoped to one tenant")
+    expect((screen.getByPlaceholderText("orders_events") as HTMLInputElement).value).toBe("secret_orders")
   })
 })

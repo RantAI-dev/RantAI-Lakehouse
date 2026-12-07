@@ -257,13 +257,15 @@ async fn a_public_link_tile_with_the_same_engine_error_stays_fixed() {
     // link sends the request on to the board read, which fails over the
     // stand-in with the planted engine error.
     let token = "p_author_exception_live_link";
+    let creator =
+        create_principal_with_permissions(&app.pool, "dashboard:read,dashboard:write").await;
     lakehouse_store::public_links::replace(
         &app.pool,
         "b_author_exception",
         token,
         time::OffsetDateTime::now_utc() + time::Duration::days(1),
         None,
-        None,
+        Some(creator),
         None,
     )
     .await

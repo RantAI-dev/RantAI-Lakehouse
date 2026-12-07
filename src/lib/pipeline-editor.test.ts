@@ -26,6 +26,7 @@ import {
   errorItemId,
   errorTarget,
   formColumns,
+  formatColumnType,
   hasProblems,
   initialColumnChange,
   isUsableName,
@@ -379,20 +380,39 @@ describe("the preview (D16)", () => {
     expect(earlier && earlierBefore && previewKey(earlier) === previewKey(earlierBefore)).toBe(true)
   })
 
-  it("turns the API's rows of arrays into records keyed by column", () => {
-    expect(
-      previewAsRecords({
-        columns: [
-          { name: "id", type: "Int64" },
-          { name: "name", type: "Nullable(String)" },
-        ],
-        rows: [[1, "a"], [2, null]],
-        truncated: false,
-      }).rows
-    ).toEqual([
-      { id: 1, name: "a" },
-      { id: 2, name: null },
+  it("turns the API's rows of arrays into records keyed by column and normalizes column types (BLD-27, LH-BLD-1-03)", () => {
+    const records = previewAsRecords({
+      columns: [
+        { name: "id", type: "Int64" },
+        { name: "name", type: "Nullable(String)" },
+        { name: "amount", type: "long" },
+      ],
+      rows: [[1, "a", 10], [2, null, 20]],
+      truncated: false,
+    })
+    expect(records.columns).toEqual([
+      { name: "id", type: "Int64" },
+      { name: "name", type: "String" },
+      { name: "amount", type: "Int64" },
     ])
+    expect(records.rows).toEqual([
+      { id: 1, name: "a", amount: 10 },
+      { id: 2, name: null, amount: 20 },
+    ])
+  })
+
+  it("formats Iceberg and ClickHouse column types consistently via formatColumnType (BLD-27, LH-BLD-1-03)", () => {
+    expect(formatColumnType("long")).toBe("Int64")
+    expect(formatColumnType("int")).toBe("Int32")
+    expect(formatColumnType("string")).toBe("String")
+    expect(formatColumnType("double")).toBe("Float64")
+    expect(formatColumnType("float")).toBe("Float32")
+    expect(formatColumnType("boolean")).toBe("Bool")
+    expect(formatColumnType("timestamp")).toBe("DateTime")
+    expect(formatColumnType("decimal(10, 2)")).toBe("Decimal(10, 2)")
+    expect(formatColumnType("Nullable(Int64)")).toBe("Int64")
+    expect(formatColumnType("LowCardinality(Nullable(String))")).toBe("String")
+    expect(formatColumnType("UInt64")).toBe("UInt64")
   })
 })
 

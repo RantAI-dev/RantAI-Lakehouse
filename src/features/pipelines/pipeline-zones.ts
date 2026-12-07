@@ -54,3 +54,38 @@ export function catalogNamespaceForZone(zone: string): string | null {
 export function catalogAssetId(namespace: string, table: string): string {
   return `${namespace}.${table}`
 }
+
+/**
+ * The `/lineage?focus=` key for a pipeline's output table (BLD-27,
+ * LH-BLD-15-08).
+ *
+ * `/lineage` expects a `<zone>.<table>` dataset key (`silver.my_table`,
+ * `serving.my_mart`), not a pipeline id (`pl-...`). Prefers the authored
+ * definition's target zone/table (normalizing legacy `gold` to `serving`),
+ * then `pipeline.target`, and falls back to `pipeline.id` only when no output
+ * table is known (e.g. a Dagster job with no declared target).
+ */
+export function lineageFocusKey(pipeline: {
+  id: string
+  target?: string | null
+  definition?: { targetZone?: string | null; targetTable?: string | null } | null
+}): string {
+  const zone = pipeline.definition?.targetZone?.trim() ?? ""
+  const table = pipeline.definition?.targetTable?.trim() ?? ""
+  if (zone && table) {
+    const normalizedZone = catalogNamespaceForZone(zone) ?? zone
+    return catalogAssetId(normalizedZone, table)
+  }
+  const target = pipeline.target?.trim() ?? ""
+  if (target) {
+    const dot = target.indexOf(".")
+    if (dot > 0) {
+      const targetZone = target.slice(0, dot)
+      const targetTable = target.slice(dot + 1)
+      const normalizedZone = catalogNamespaceForZone(targetZone) ?? targetZone
+      return catalogAssetId(normalizedZone, targetTable)
+    }
+    return target
+  }
+  return pipeline.id
+}

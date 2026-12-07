@@ -138,6 +138,7 @@ def register_loaded_table(
     *,
     description: str,
     author: str,
+    columns: list[tuple[str, str, str]] | None = None,
     ch: ClickHouseTarget | None = None,
     ch_exec: Callable[[ClickHouseTarget, str], str] = ch_exec,
     ensure_catalog_database: Callable[[ClickHouseTarget, str], None] = ensure_catalog_database,
@@ -149,6 +150,13 @@ def register_loaded_table(
     `description` and `author` are the caller's: they say who loaded the
     table. They end up in the shared catalog, so a caller keeps anything it
     would not show every reader of the catalog out of them.
+
+    `columns` is optional: when omitted (`None`), columns are read through
+    `DESCRIBE TABLE` on ClickHouse's `DataLakeCatalog` database (the normal
+    ingest/upload path). A caller that already read the table's Iceberg
+    schema from Lakekeeper metadata (`bronze_reconcile.py`, DATA-68) may
+    pass `columns` directly so the catalog registration uses that schema
+    without a second `DESCRIBE TABLE` round-trip.
 
     # Errors
 
@@ -170,12 +178,13 @@ def register_loaded_table(
     # because its table name arrives through `bronze`, so the rule is kept by
     # hand here.
     total = int(ch_exec(ch, f"SELECT count() FROM {bronze} WHERE 1") or "0")
-    columns: list[tuple[str, str, str]] = []
-    for line in ch_exec(ch, f"DESCRIBE TABLE {bronze} FORMAT TSV").splitlines():
-        name, _, rest = line.partition("\t")
-        dtype = rest.split("\t", 1)[0]
-        if name and dtype and not name.startswith("_dlt_"):
-            columns.append((name, dtype, ""))
+    if columns is None:
+        columns = []
+        for line in ch_exec(ch, f"DESCRIBE TABLE {bronze} FORMAT TSV").splitlines():
+            name, _, rest = line.partition("\t")
+            dtype = rest.split("\t", 1)[0]
+            if name and dtype and not name.startswith("_dlt_"):
+                columns.append((name, dtype, ""))
 
     register(
         slug=bronze_slug(table),

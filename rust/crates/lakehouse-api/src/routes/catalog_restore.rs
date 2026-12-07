@@ -52,20 +52,21 @@ use lakehouse_core::ApiError;
 use lakehouse_iceberg::rest::{self, RestError};
 use lakehouse_store::PgPool;
 use lakehouse_store::audit::NewAuditEvent;
-use lakehouse_store::uploads;
+use lakehouse_store::uploads::{self, TableClaim};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::catalog::{
-    annotation_pool, catalog_tenant_refusal, ensure_key_in_reach, ensure_key_readable_with,
-    is_unrestricted, table_access_for, validate_annotation_id,
+    annotation_pool, asset_not_found, catalog_tenant_refusal, ensure_key_readable_with,
+    table_access_for, validate_annotation_id,
 };
 use super::catalog_drop::{audit_after, audit_first};
 use crate::bronze_inventory::{RestoreResolution, resolve_with_dropped_fallback};
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::lakehouse_catalog::{self, CatalogAccessError};
+use crate::routes::query::{TenantReach, resolve_reach, table_is_reachable};
 use crate::state::AppState;
 
 /// The namespace Bronze datasets' Iceberg tables live in.
@@ -165,10 +166,11 @@ enum Target {
     },
 }
 
-/// Resolves the restore target for `id` and enforces tenant reach (`SEC-20`),
-/// drop-record tenant ownership, and role table access (`GOV-7` D6) before
-/// revealing whether restore is configured or supported (`DATA-67` review fix,
-/// `BLOCKER B1`).
+/// Resolves the restore target for `id` and enforces tenant reach via the one
+/// [`ensure_restore_in_reach`] guard (`DATA-69` + `DATA-67` Opus R2 review
+/// fix: unify restore reach guard with `DATA-69`) and role table access
+/// (`GOV-7` D6) before revealing whether restore is configured or supported
+/// (`DATA-67` review fix, `BLOCKER B1`).
 async fn resolve_authorized_target(
     state: &AppState,
     principal: &Principal,
@@ -177,7 +179,7 @@ async fn resolve_authorized_target(
 ) -> Result<Target, ApiError> {
     let access = table_access_for(state, principal).await?;
     if id.starts_with("silver.") || id.starts_with("serving.") {
-        ensure_key_in_reach(state, principal, headers, Some(id)).await?;
+        ensure_restore_in_reach(state, principal, headers, RestoreScope::Unclaimable).await?;
         if !access.is_all() {
             ensure_key_readable_with(&access, id)?;
         }
@@ -189,25 +191,20 @@ async fn resolve_authorized_target(
     // their 7-day soft-delete window.
     let resolved = resolve_with_dropped_fallback(state, id).await?;
     let table = resolved.table_name().to_owned();
-    let key = (!table.is_empty()).then(|| format!("{BRONZE_NAMESPACE}.{table}"));
-    ensure_key_in_reach(state, principal, headers, key.as_deref()).await?;
-    if let RestoreResolution::DroppedUpload(ref drop_record) = resolved
-        && !is_unrestricted(principal)
-    {
-        // Fail closed when a dropped-record fallback names another tenant's
-        // upload or a row whose tenant was deleted (`tenant_id IS NULL`).
-        let active_tenant = crate::tenant_scope::resolve(principal, headers)?;
-        let owned_by_caller = match (drop_record.tenant_id, active_tenant) {
-            (Some(drop_tid), Some(caller_tid)) => drop_tid == caller_tid,
-            _ => false,
-        };
-        if !owned_by_caller {
-            return Err(ApiError::NotFound("Asset not found".to_owned()));
-        }
-    }
+    let scope = match &resolved {
+        RestoreResolution::Live(_) if table.is_empty() => RestoreScope::Unclaimable,
+        RestoreResolution::Live(_) => RestoreScope::LiveBronze(&table),
+        RestoreResolution::DroppedUpload(_) => RestoreScope::DroppedUpload(&table),
+    };
+    // DATA-67 Opus R2 review fix (unify restore reach guard with DATA-69):
+    // apply the single `ensure_restore_in_reach` guard to both live and
+    // dropped-record paths before role table access and before `NO_TABLE` /
+    // `NOT_CONFIGURED` so out-of-reach tables cannot be probed.
+    ensure_restore_in_reach(state, principal, headers, scope).await?;
     // GOV-7 D6: a hidden asset's restore status/action answers the same 404 as
-    // an unknown id — checked before returning `Unsupported(NOT_CONFIGURED)`.
+    // an unknown id — checked before returning `Unsupported(NO_TABLE | NOT_CONFIGURED)`.
     if !access.is_all() {
+        let key = (!table.is_empty()).then(|| format!("{BRONZE_NAMESPACE}.{table}"));
         let access_key = key.as_deref().unwrap_or("bronze.");
         ensure_key_readable_with(&access, access_key)?;
     }
@@ -349,6 +346,85 @@ fn restore_event(
         run_id: None,
         approval_id: None,
         session_id: None,
+    }
+}
+
+/// Target scope passed to [`ensure_restore_in_reach`] (`DATA-67` Opus R2 review
+/// fix: unify restore reach guard with `DATA-69`).
+enum RestoreScope<'a> {
+    /// Non-`Iceberg` (`silver.` / `serving.`) or a live Bronze dataset with no
+    /// physical table name — never upload-claimed, governed by shared-catalog
+    /// reach.
+    Unclaimable,
+    /// A live Bronze table (`bronze_meta` or `Lakekeeper`), which may be
+    /// upload-claimed or a shared unclaimed catalog table.
+    LiveBronze(&'a str),
+    /// An unexpired `upload_table_drop` fallback for a dropped Bronze table;
+    /// narrow callers must match a live `upload_table_claim` holder (fail
+    /// closed when no claim exists).
+    DroppedUpload(&'a str),
+}
+
+/// `DATA-69` (`LH-EXTRA-07`) + `DATA-67` Opus R2 review fix (unify restore
+/// reach guard with `DATA-69`): enforce cross-tenant isolation on restore
+/// status and execution while allowing full-reach (`*:*`) callers to restore
+/// any tenant's dropped table (registered or unregistered).
+///
+/// - [`TenantReach::All`] (`*:*` admin or single-tenant install): allowed.
+/// - Upload-claimed table: allowed only when the caller belongs to the
+///   claiming tenant (`principal.tenant_ids`). A tenantless claim
+///   (`tenant_id IS NULL`) belongs to nobody and is refused (fail closed).
+/// - Dropped-record fallback ([`RestoreScope::DroppedUpload`]) with no
+///   `upload_table_claim` row: refused (fail closed — an orphaned upload drop
+///   record is never treated as a shared unclaimed catalog table).
+/// - Unclaimed table ([`RestoreScope::Unclaimable`] or unclaimed
+///   [`RestoreScope::LiveBronze`]): allowed only when [`table_is_reachable`]
+///   admits unclaimed tables (`owns_catalog`).
+///
+/// Refusals answer the same `404 Asset not found` as an unknown slug, so
+/// another tenant's table cannot be probed.
+///
+/// # Errors
+///
+/// `404` when the table is outside the caller's reach or `X-Tenant` is
+/// forged; `500`/`503` when the claim or tenant count cannot be read.
+async fn ensure_restore_in_reach(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    scope: RestoreScope<'_>,
+) -> Result<(), ApiError> {
+    let reach = resolve_reach(state, principal, headers).await?;
+    if reach == TenantReach::All {
+        return Ok(());
+    }
+    let (table, require_claim) = match scope {
+        RestoreScope::Unclaimable => {
+            return if table_is_reachable(reach, TableClaim::Unclaimed) {
+                Ok(())
+            } else {
+                Err(asset_not_found())
+            };
+        }
+        RestoreScope::LiveBronze(table) => (table, false),
+        RestoreScope::DroppedUpload(table) => (table, true),
+    };
+    let Some(pool) = state.pg.as_deref() else {
+        return Err(asset_not_found());
+    };
+    if let Some(holder) = uploads::table_claim_holder(pool, table).await? {
+        if principal.tenant_ids.contains(&holder) {
+            return Ok(());
+        }
+        return Err(asset_not_found());
+    }
+    if uploads::table_claimed(pool, table).await? || require_claim {
+        return Err(asset_not_found());
+    }
+    if table_is_reachable(reach, TableClaim::Unclaimed) {
+        Ok(())
+    } else {
+        Err(asset_not_found())
     }
 }
 

@@ -2528,6 +2528,12 @@ services:
         volume:
           subpath: gold-export.jwt
         read_only: true
+      # BLD-22 / LH-EXTRA-16: persistent last-known-good runnable pipeline
+      # catalog cache so a transient API outage during code-location reload
+      # never wipes authored jobs to `[]`.
+      - type: volume
+        source: lakehouse_dagster_catalog_cache
+        target: /var/lib/dispar/catalog-cache
     environment:
       # How many steps the multiprocess executor of THIS code location may
       # run at the same time.
@@ -2863,6 +2869,10 @@ services:
       # ever became a job. Unset: no identity is seeded and the factory
       # loads zero authored jobs, saying so in its log.
       PIPELINE_RUN_TOKEN: ${PIPELINE_RUN_TOKEN:-}
+      # BLD-22 / LH-EXTRA-16: path inside `lakehouse_dagster_catalog_cache`
+      # where `authored_factory.py` atomically persists the last-known-good
+      # runnable pipeline catalog across reloads and container restarts.
+      AUTHORED_CATALOG_CACHE_PATH: ${AUTHORED_CATALOG_CACHE_PATH:-/var/lib/dispar/catalog-cache/authored_catalog.json}
       # BLD-1 / D5: the API's own `DataLakeCatalog` database, which a
       # Bronze-sourced authored pipeline reads its table through -- named
       # here because the API's policy rewriter only recognises a governed
@@ -4626,3 +4636,7 @@ volumes:
       o: "size=1m,mode=1777"
   lakehouse_oidc_data:
   lakehouse_oidc_tokens:
+  # BLD-22 / LH-EXTRA-16: persists `authored_factory.py`'s last-known-good
+  # runnable pipeline catalog so a transient API outage during reload never
+  # wipes authored jobs to `[]`.
+  lakehouse_dagster_catalog_cache:

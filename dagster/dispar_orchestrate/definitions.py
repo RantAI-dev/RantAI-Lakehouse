@@ -18,6 +18,11 @@ from dispar_orchestrate.authored_factory import (
     authored_lag_sensors,
     authored_schedules,
 )
+from dispar_orchestrate.bronze_reconcile import (
+    bronze_registry_reconcile_job,
+    bronze_registry_reconcile_schedule,
+    bronze_registry_reconcile_sensor,
+)
 from dispar_orchestrate.capacity_snapshot import (
     capacity_snapshot_job,
     capacity_snapshot_schedule,
@@ -124,6 +129,9 @@ defs = Definitions(
     jobs=[
         bronze_ingest_job,
         bronze_maintenance_job,
+        # DATA-68 (LH-GOV-6-04 / LH-EXTRA-14): self-healing reconciliation of
+        # Lakekeeper bronze tables missing from ClickHouse bronze_meta.
+        bronze_registry_reconcile_job,
         replication_slot_check_job,
         gold_export_job,
         # DATA-6 (D6): launched only by `routes::gold::export`, with one
@@ -146,6 +154,8 @@ defs = Definitions(
     ],
     schedules=[
         bronze_maintenance_schedule,
+        # DATA-68: periodic backstop for Bronze catalog self-healing (RUNNING).
+        bronze_registry_reconcile_schedule,
         replication_slot_check_schedule,
         alerts_run_schedule,
         *agent_run_schedules,
@@ -186,5 +196,9 @@ defs = Definitions(
         # tick's reason — see `run_queue_sensor.py`'s module doc for why
         # the console's System status page cannot show it instead.
         run_queue_near_limit_sensor,
+        # DATA-68: startup and 60s sensor that launches
+        # `bronze_registry_reconcile_job` when Lakekeeper holds Bronze tables
+        # missing from `lake.bronze_meta.dataset_catalog` (RUNNING).
+        bronze_registry_reconcile_sensor,
     ],
 )

@@ -445,8 +445,9 @@ export function legacyOwnerNote(
 export function AlertRulePage({ ruleId }: { ruleId?: string }) {
   const router = useRouter()
   const backHref = "/alerts?tab=rules"
-  const { user } = useAuth()
+  const { user, hasPermission } = useAuth()
   const canSeeAllTenants = seesEveryTenant(user?.permissions)
+  const canWriteAlerts = hasPermission("alert:write")
 
   // The rule being edited, read from the list the page already has to ask
   // for (there is no by-id read). A new rule asks for nothing.
@@ -551,10 +552,11 @@ export function AlertRulePage({ ruleId }: { ruleId?: string }) {
         />
       )
     }
-    // DEC-16 (QA LH-SRC-7-04, SRC-42): the API sends a rule without its target
-    // to a caller who may not manage it, and refuses every change from that
-    // caller; the form would offer a Save that cannot work.
-    if (rule.targetHidden === true) {
+    // `SEC-91` (amending `DEC-16`): a caller without `alert:write` cannot edit
+    // another user's rule whose target is hidden. A caller WITH `alert:write`
+    // may still edit it while leaving the target blank so the server preserves
+    // the stored target.
+    if (rule.targetHidden === true && !canWriteAlerts) {
       return (
         <EmptyState
           title="You cannot change this rule"
@@ -569,8 +571,14 @@ export function AlertRulePage({ ruleId }: { ruleId?: string }) {
     }
   }
 
-  const targetPlaceholder =
-    f.channel === "email" ? "boss@company.com" : "https://hooks.slack.com/services/…"
+  const keepingHiddenTarget = Boolean(
+    ruleId && stored?.targetHidden === true && f.channel === stored.channel
+  )
+  const targetPlaceholder = keepingHiddenTarget
+    ? "Hidden — leave blank to keep current target"
+    : f.channel === "email"
+      ? "boss@company.com"
+      : "https://hooks.slack.com/services/…"
   const formFields = alertRuleFormFields(f.type, canSeeAllTenants)
   const ownerNote = legacyOwnerNote(stored)
   const connectors =
@@ -606,7 +614,10 @@ export function AlertRulePage({ ruleId }: { ruleId?: string }) {
   async function save() {
     setFormErr(null)
     if (!f.name.trim()) { setFormErr("Name required."); return }
-    if (!(f.target ?? "").trim()) { setFormErr("Webhook URL / email required."); return }
+    if (!keepingHiddenTarget && !(f.target ?? "").trim()) {
+      setFormErr("Webhook URL / email required.")
+      return
+    }
     if (f.type === "alert" && isMetricRule(f) && !f.metric) { setFormErr("Pick a metric."); return }
     if (alertRuleFormFields(f.type, canSeeAllTenants).connector && !f.connector) {
       setFormErr("Choose a connector.")
@@ -808,14 +819,14 @@ export function AlertRulePage({ ruleId }: { ruleId?: string }) {
           ) : null}
 
           <div className="grid gap-1.5">
-            {/* UX-1-R9: `save()` refuses a rule with no delivery target
-                (guard at line 541). */}
-            <Label htmlFor="alert-rule-target" required>
+            {/* UX-1-R9 & SEC-91: `save()` requires a target unless the caller is
+                editing a rule whose target is hidden and keeping its channel. */}
+            <Label htmlFor="alert-rule-target" required={!keepingHiddenTarget}>
               {f.channel === "email" ? "Recipient email" : "Webhook URL"}
             </Label>
             <Input
               id="alert-rule-target"
-              aria-required
+              aria-required={!keepingHiddenTarget || undefined}
               value={f.target ?? ""}
               onChange={(e) => setF((prev) => ({ ...prev, target: e.target.value }))}
               placeholder={targetPlaceholder}

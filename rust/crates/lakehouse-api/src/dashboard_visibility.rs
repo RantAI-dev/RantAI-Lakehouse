@@ -68,6 +68,15 @@ impl TableVisibility {
             hidden_sources: Vec::new(),
         }
     }
+
+    /// Whether `board_id` is hidden by this table-visibility overlay (`SEC-88`).
+    pub(crate) fn hides_board(&self, board_id: &str) -> bool {
+        if board_id.trim().is_empty() || board_id == store::DEFAULT_BOARD_ID {
+            !self.builtin_visible
+        } else {
+            self.hidden_boards.iter().any(|id| id == board_id)
+        }
+    }
 }
 
 /// Resolve the caller's effective visibility from a FRESH read of their table
@@ -87,9 +96,9 @@ pub(crate) async fn resolve_visibility(
 }
 
 /// [`resolve_visibility`] for a read whose effective identity is a fixed set of
-/// role names rather than a signed-in principal — a public link or a signed
-/// embed reads as the Dashboard Viewer role (`embed::EMBED_VIEWER_ROLE`). No
-/// new, unrestricted principal is invented here.
+/// role names rather than a signed-in principal — a signed embed reads as the
+/// `Dashboard Viewer` role (`embed::EMBED_VIEWER_ROLE`). No new, unrestricted
+/// principal is invented here.
 ///
 /// # Errors
 ///
@@ -98,12 +107,36 @@ pub(crate) async fn resolve_visibility_for_roles(
     state: &AppState,
     roles: &[String],
 ) -> Result<TableVisibility, ApiError> {
-    let access = table_access::for_roles(state.pg.as_deref(), roles)
-        .await
-        .map_err(|err| upstream_error::internal_error(&upstream_error::STORE, &err))?;
-    // The common, unrestricted case pays no ClickHouse metadata read at all.
+    resolve_visibility_for_role_sets(state, &[roles.to_vec()]).await
+}
+
+/// [`resolve_visibility`] over the intersection of several role sets (`SEC-88`,
+/// `LH-GOV-6-02`): a board or saved SQL source is hidden whenever ANY role set
+/// in `role_sets` cannot read one of its table dependencies.
+///
+/// Used by public dashboard links, which must satisfy both the publisher's
+/// live roles AND `Dashboard Viewer` independently (flattening both into one
+/// role list would union their table grants).
+///
+/// # Errors
+///
+/// As [`resolve_visibility`].
+pub(crate) async fn resolve_visibility_for_role_sets(
+    state: &AppState,
+    role_sets: &[Vec<String>],
+) -> Result<TableVisibility, ApiError> {
+    let mut narrowed: Vec<TableAccess> = Vec::new();
+    for roles in role_sets {
+        let access = table_access::for_roles(state.pg.as_deref(), roles)
+            .await
+            .map_err(|err| upstream_error::internal_error(&upstream_error::STORE, &err))?;
+        if !access.is_all() {
+            narrowed.push(access);
+        }
+    }
+    // The common, unrestricted case pays no `ClickHouse` metadata read at all.
     // A genuine `*:*`/`All`/no-role principal keeps established access.
-    if access.is_all() {
+    if narrowed.is_empty() {
         return Ok(TableVisibility::unrestricted());
     }
 
@@ -129,18 +162,24 @@ pub(crate) async fn resolve_visibility_for_roles(
             hide_board(&mut hidden, &mut builtin_visible, &chart.board);
             continue;
         };
-        if !tables_allowed(&access, &keys) {
+        if !narrowed.iter().all(|access| tables_allowed(access, &keys)) {
             hide_board(&mut hidden, &mut builtin_visible, &chart.board);
         }
     }
 
     for kpi in lakehouse_bi::specs::kpis() {
-        if !builtin_tables_allowed(&access, &kpi.sql, &kpi.mart) {
+        if !narrowed
+            .iter()
+            .all(|access| builtin_tables_allowed(access, &kpi.sql, &kpi.mart))
+        {
             builtin_visible = false;
         }
     }
     for chart in lakehouse_bi::specs::charts() {
-        if !builtin_tables_allowed(&access, &chart.sql, &chart.mart) {
+        if !narrowed
+            .iter()
+            .all(|access| builtin_tables_allowed(access, &chart.sql, &chart.mart))
+        {
             builtin_visible = false;
         }
     }
@@ -152,7 +191,10 @@ pub(crate) async fn resolve_visibility_for_roles(
     // chart dependency check; fail closed when a statement cannot be resolved.
     let mut hidden_sources: Vec<String> = Vec::new();
     for source in sources.values() {
-        if !source_readable(&access, &source.sql) {
+        if !narrowed
+            .iter()
+            .all(|access| source_readable(access, &source.sql))
+        {
             hidden_sources.push(source.id.clone());
         }
     }

@@ -1293,3 +1293,108 @@ async fn unregistered_lakekeeper_table_can_be_dropped_inspected_and_restored_wit
     assert_eq!(post_restore_status["restorable"], json!(false));
     assert_eq!(post_restore_status["reason"], json!("the table exists"));
 }
+
+/// `DATA-67` Opus R2 review fix (unify restore reach guard with `DATA-69`):
+/// a `*:*` (`TenantReach::All`) admin can inspect (`GET`) and restore (`POST`)
+/// another tenant's dropped unregistered Bronze table via the slug fallback
+/// (`resolve_with_dropped_fallback`), preserving the owning tenant's claim;
+/// an owning-tenant user belonging to both `CATALOG_TENANT` and `OTHER_TENANT`
+/// can also inspect it; while a narrow user from a different tenant gets `404`
+/// for both another tenant's claimed drop and an orphaned unclaimed drop.
+#[tokio::test]
+async fn full_reach_admin_can_inspect_and_restore_other_tenants_dropped_unregistered_table_while_narrow_caller_gets_404()
+ {
+    let (_ch, _lk, TestApp { router, pool }) = start_drop_restore_unregistered_stack().await;
+    seed_drop_restore_tenants(&pool).await;
+
+    let tenant_b = Uuid::parse_str(OTHER_TENANT).unwrap();
+    // Seed an orphaned drop record with NO `upload_table_claim` row to verify
+    // `ensure_restore_in_reach` fails closed (`404`) for narrow callers.
+    uploads::record_table_drop(
+        &pool,
+        &uploads::NewTableDrop {
+            bronze_table: "orphan_unclaimed_raw",
+            tenant_id: tenant_b,
+            asset_id: "orphan-unclaimed-raw",
+            dropped_by: "Other User",
+            row_count: None,
+            kept_seconds: 604_800,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("orphan drop recorded");
+
+    // 1. Narrow tenant-A caller gets 404 on both GET and POST for tenant B's
+    //    dropped unregistered table (slug + qualified key) and for the
+    //    unclaimed orphan drop.
+    let narrow_a = member_in_tenant(&pool, CATALOG_TENANT, "catalog:read, governance:write").await;
+    let narrow_a_cookie = session_cookie_for_user(&pool, narrow_a).await;
+    for uri in [
+        "/api/catalog/other-tenant-raw/restore",
+        "/api/catalog/bronze.other_tenant_raw/restore",
+        "/api/catalog/orphan-unclaimed-raw/restore",
+    ] {
+        let (status, body) = get_json(&router, uri, &narrow_a_cookie, Some(CATALOG_TENANT)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "GET {uri}: {body}");
+        assert_eq!(body["error"], json!("Asset not found"));
+        let (status, body) = post_json(&router, uri, &narrow_a_cookie, Some(CATALOG_TENANT)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "POST {uri}: {body}");
+        assert_eq!(body["error"], json!("Asset not found"));
+    }
+
+    // 2. Non-`*:*` user belonging to both `CATALOG_TENANT` and `OTHER_TENANT`
+    //    can inspect tenant B's dropped unregistered table via slug fallback.
+    let owner_b = member_in_tenant(&pool, CATALOG_TENANT, "catalog:read, governance:write").await;
+    common::in_tenant(&pool, owner_b, OTHER_TENANT).await;
+    let owner_b_cookie = session_cookie_for_user(&pool, owner_b).await;
+    let (status, owner_body) = get_json(
+        &router,
+        "/api/catalog/other-tenant-raw/restore",
+        &owner_b_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{owner_body}");
+    assert_eq!(owner_body["restorable"], json!(true), "{owner_body}");
+
+    // 3. `*:*` (`TenantReach::All`) admin in `CATALOG_TENANT` can inspect and
+    //    restore tenant B's dropped unregistered table via slug fallback.
+    let admin = member_in_tenant(&pool, CATALOG_TENANT, "*:*").await;
+    let admin_cookie = session_cookie_for_user(&pool, admin).await;
+
+    let (status, status_body) = get_json(
+        &router,
+        "/api/catalog/other-tenant-raw/restore",
+        &admin_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{status_body}");
+    assert_eq!(status_body["restorable"], json!(true), "{status_body}");
+
+    let (status, restore_body) = post_json(
+        &router,
+        "/api/catalog/other-tenant-raw/restore",
+        &admin_cookie,
+        Some(CATALOG_TENANT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restore_body}");
+    assert_eq!(restore_body["ok"], json!(true), "{restore_body}");
+
+    assert!(
+        uploads::dropped_table(&pool, "other_tenant_raw")
+            .await
+            .unwrap()
+            .is_none(),
+        "drop record must be cleared after admin restore"
+    );
+    assert_eq!(
+        uploads::table_claim_holder(&pool, "other_tenant_raw")
+            .await
+            .unwrap(),
+        Some(tenant_b),
+        "table claim must remain owned by tenant B after admin restore"
+    );
+}

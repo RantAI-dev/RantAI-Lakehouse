@@ -12,17 +12,23 @@
 //!   catalog's soft delete so the existing restore can bring it back for 7
 //!   days.
 //! - `GET /api/catalog/dropped/tables` (`catalog:read`) lists the caller's
-//!   tenants' dropped tables while each can still be restored (D13).
+//!   tenants' dropped tables — or all tenants' dropped tables for full-reach
+//!   (`*:*`) callers (`DATA-69`, `LH-EXTRA-07`) — while each can still be
+//!   restored (D13).
 //!
-//! # What can be dropped (D4)
+//! # What can be dropped (D4, `DATA-69`)
 //!
 //! Only a table a file upload made, and only for someone of the tenant whose
-//! upload claimed the name. A connector's table, a pipeline's Silver or Gold
-//! table, another tenant's upload's table and a name nobody claimed are all
-//! refused with ONE sentence ([`ONLY_UPLOAD`]), so the answer never says whose
-//! upload made a table. A table that is already dropped, one a load is running
-//! into, and an install with no admin client ([`NOT_SET_UP`]) each have their
-//! own refusal.
+//! upload claimed the name or a full-reach (`*:*`) caller (`DATA-69`,
+//! `LH-EXTRA-07`). When a full-reach admin drops another tenant's upload table,
+//! `upload_table_drop.tenant_id` is recorded as the owning tenant so both the
+//! owner and the admin see it and a 7-day restore preserves ownership. A
+//! connector's table, a pipeline's Silver or Gold table, another tenant's
+//! upload's table (for a tenant-scoped caller) and a name nobody claimed are
+//! all refused with ONE sentence ([`ONLY_UPLOAD`]), so the answer never says
+//! whose upload made a table. A table that is already dropped, one a load is
+//! running into, and an install with no admin client ([`NOT_SET_UP`]) each
+//! have their own refusal.
 //!
 //! # How the drop goes out (D2, D3, D8)
 //!
@@ -81,6 +87,7 @@ use crate::audit_coverage;
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::routes::quality::count_rows;
+use crate::routes::query::{TenantReach, resolve_reach};
 use crate::state::AppState;
 
 /// The refusal a table that is not an upload's gets — whichever of D4's first
@@ -190,6 +197,7 @@ async fn assess(
     state: &AppState,
     pool: &PgPool,
     principal: &Principal,
+    headers: &HeaderMap,
     id: &str,
 ) -> Result<Readiness, ApiError> {
     if id.starts_with("silver.") || id.starts_with("serving.") {
@@ -199,13 +207,24 @@ async fn assess(
     if table.is_empty() || !is_plain_identifier(&table) {
         return Ok(Readiness::No(ONLY_UPLOAD));
     }
-    let mut owner = None;
-    for tenant_id in &principal.tenant_ids {
-        if uploads::table_claim(pool, *tenant_id, &table).await? == TableClaim::Ours {
-            owner = Some(*tenant_id);
-            break;
+    // `DATA-69` (`LH-EXTRA-07`): full-reach (`*:*`) callers can drop an
+    // uploaded Bronze table owned by any tenant, recording the drop against
+    // the claim's owning tenant rather than the admin's active tenant. Narrow
+    // tenant-scoped callers remain restricted to their own tenants' claims.
+    let reach = resolve_reach(state, principal, headers).await?;
+    let owner = match reach {
+        TenantReach::All => uploads::table_claim_holder(pool, &table).await?,
+        TenantReach::Tenant { .. } | TenantReach::NoTenant => {
+            let mut found = None;
+            for tenant_id in &principal.tenant_ids {
+                if uploads::table_claim(pool, *tenant_id, &table).await? == TableClaim::Ours {
+                    found = Some(*tenant_id);
+                    break;
+                }
+            }
+            found
         }
-    }
+    };
     let Some(tenant_id) = owner else {
         return Ok(Readiness::No(ONLY_UPLOAD));
     };
@@ -352,7 +371,7 @@ pub async fn status(
     ensure_asset_readable(&state, &principal, &id).await?;
     let pool = annotation_pool(&state)?;
     Ok(ApiJson(
-        match assess(&state, pool, &principal, &id).await? {
+        match assess(&state, pool, &principal, &headers, &id).await? {
             Readiness::No(reason) => json!({ "droppable": false, "reason": reason }),
             Readiness::Ready { table, .. } => {
                 let mut body = json!({
@@ -464,7 +483,7 @@ pub async fn drop_table(
     validate_annotation_id(&id)?;
     ensure_asset_readable(&state, &principal, &id).await?;
     let pool = annotation_pool(&state)?.clone();
-    let (table, tenant_id, admin) = match assess(&state, &pool, &principal, &id).await? {
+    let (table, tenant_id, admin) = match assess(&state, &pool, &principal, &headers, &id).await? {
         Readiness::No(NOT_SET_UP) => {
             return Err(ApiError::Unavailable(NOT_SET_UP.to_owned()).into());
         }
@@ -871,10 +890,10 @@ fn drop_answer(
 /// shows what can be restored, and restoring needs `governance:write`.
 ///
 /// Rows the caller's roles may not read are dropped from the list, not
-/// marked: the answer must not say which hidden tables exist (fail closed). An
-/// unrestricted caller that belongs to no tenant is shown nothing, because the
-/// list is read per tenant and "every tenant" is not, and never was, an answer
-/// here (`list_dropped_tables`).
+/// marked: the answer must not say which hidden tables exist (fail closed).
+/// Full-reach (`*:*`) callers see unexpired drops across all tenants
+/// (`DATA-69`, `LH-EXTRA-07`); tenant-scoped callers see only their own
+/// tenants' drops ([`uploads::list_dropped_tables`]).
 ///
 /// # Errors
 ///
@@ -894,7 +913,13 @@ pub async fn list(
     }
     let pool = annotation_pool(&state)?;
     let access = super::catalog::table_access_for(&state, &principal).await?;
-    let rows = uploads::list_dropped_tables(pool, &principal.tenant_ids, 100).await?;
+    let reach = resolve_reach(&state, &principal, &headers).await?;
+    let rows = match reach {
+        TenantReach::All => uploads::list_all_dropped_tables(pool, 100).await?,
+        TenantReach::Tenant { .. } | TenantReach::NoTenant => {
+            uploads::list_dropped_tables(pool, &principal.tenant_ids, 100).await?
+        }
+    };
     let tables: Vec<Value> = rows
         .into_iter()
         .filter(|row| access.is_all() || access.allows_key(&format!("bronze.{}", row.bronze_table)))
