@@ -399,8 +399,10 @@ def run_request_refused_when_signed_out(connector_id: str, what: str) -> None:
     authorization-code connector is answered 409 with the fixed sentence, and
     no run of the connector exists afterwards that did not exist before."""
     before = {r["runId"] for r in ops.expect_ok(api("GET", f"/api/connectors/{connector_id}/runs"), "GET runs").get("runs", [])}
-    # The same request `ops.launch_run` sends, without its "a run id came back" check.
-    resp = matrix._post_ingest_run(connector_id)
+    # PR #807 review B1, round 2: not `matrix._post_ingest_run` / `ops.launch_run`; those
+    # raise on any 4xx but 503, so the 409 under test would never reach the checks below.
+    # `api` returns the raw response and an empty body, as the console's Run now sends it.
+    resp = api("POST", f"/api/connectors/{connector_id}/ingest/run")
     try:
         message = resp.json().get("error")
     except ValueError:
