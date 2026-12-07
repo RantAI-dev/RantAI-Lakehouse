@@ -175,3 +175,25 @@ Deviations from the plan (for the reviewer):
 ## Review
 
 (planner appends here)
+
+### Review round 1 (planner, 2026-12-07)
+
+Read the diff `origin/main...HEAD` (22 files) against the plan and `AGENTS.md`.
+No `BLOCKER`, no `SHOULD-FIX`.
+
+- Decision 1: `require_signed_in` reuses `dial_info_of`, `app_of` and
+  `refresh_token_of` (rule 4); placed in `launch_ingest`, so the assistant's
+  run path is covered too (accepted deviation 3). Fixed text, 409, before any
+  run row.
+- Decision 2: `OAuthNotSignedIn` raised for a missing secondary ref and for an
+  empty refresh token in `AuthSession` (accepted deviation 2);
+  `OAuthSignInRefused` stays for a provider refusal. Migration `0165` re-adds
+  `0097`'s exact list plus `not_signed_in` (checked: the constraint exists only
+  in `0072`, `0097`, `0165`). Discovery left alone (accepted deviation 1: its
+  class list is closed in `0075` and it never raised this for a missing token).
+- Decisions 3 and 4: status passed up from `ConnectorOAuthPanel`
+  (`onSignedIn`), no second request; `null` while loading keeps today's
+  display. Per-table refresh/clear also blocked (accepted deviation 4).
+- Verification by owner decision 2026-12-07: scoped checks local (handoff),
+  workspace-wide Rust clippy/test and the full `bun run test` left to CI on
+  the PR. Not verified locally by the reviewer either.
