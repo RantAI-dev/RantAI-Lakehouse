@@ -908,7 +908,10 @@ class ServingGoldZoneTest(unittest.TestCase):
         direct call with a legacy `gold` still never issues
         `CREATE DATABASE IF NOT EXISTS gold`."""
         calls: list[str] = []
-        counts = iter([[{"n": "0"}], [{"n": "2"}], [{"n": "2"}]])
+        # BLD-26 (`LH-BLD-15-05`): `_write_clickhouse_table` now reports the
+        # rebuilt table's actual row count (`after`) rather than `after - before`,
+        # so it performs a single count query after the table swap.
+        counts = iter([[{"n": "2"}]])
         with mock.patch.object(
             authored_factory, "_ch_exec", side_effect=lambda t, s: calls.append(s)
         ), mock.patch.object(
@@ -4044,4 +4047,161 @@ class CachedCatalogAndRuntimeTargetTest(unittest.TestCase):
                 full_refresh=False,
             ),
         )
+
+
+class Bld26ErrorLoggingAndRowsTest(unittest.TestCase):
+    """BLD-26 (`LH-BLD-15-03` findings 1-2 & `LH-BLD-15-05`): uncaught
+    ClickHouse / transport errors must be logged via `context.log.error`
+    (sanitized, retryable) so `GET /api/pipelines/{id}/runs/{runId}/logs`
+    surfaces them, and full rebuilds must report actual rows written."""
+
+    def _ctx_with_logs(self):
+        from dagster import build_op_context
+
+        ctx = build_op_context(op_config={"full_refresh": False})
+        errors: list[str] = []
+        infos: list[str] = []
+        ctx.log.error = lambda msg, *a, **kw: errors.append(str(msg))
+        ctx.log.info = lambda msg, *a, **kw: infos.append(str(msg))
+        return ctx, errors, infos
+
+    def _live_run(self):
+        return authored_factory.CompiledRun(
+            sql="SELECT throwIf(1, 'QA forced failure NR-016') FROM bronze.orders",
+            reads_iceberg=False,
+            kind="batch",
+            incremental_column=None,
+            incremental_column_present=True,
+            incremental_strategy="append",
+            partition_granularity="day",
+            lookback_hours=0,
+        )
+
+    def test_uncaught_clickhouse_error_in_prepare_is_logged_sanitized_and_reraised_retryably(
+        self,
+    ) -> None:
+        import requests
+        from dagster import Failure
+
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx, errors, _ = self._ctx_with_logs()
+
+        fake_resp = mock.Mock(
+            status_code=500,
+            reason="Internal Server Error",
+            text=(
+                "Code: 395. DB::Exception: QA forced failure NR-016 "
+                "http://admin:topsecret@ch:8123/?token=tok999"
+            ),
+        )
+        ch_err = requests.HTTPError("500 Server Error for url: http://admin:topsecret@ch:8123/", response=fake_resp)
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch.object(authored_factory, "prepare_write", side_effect=ch_err),
+        ):
+            with self.assertRaises(requests.HTTPError) as raised:
+                op_fn(ctx)
+
+        self.assertIs(raised.exception, ch_err)
+        self.assertNotIsInstance(raised.exception, Failure)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("failed during prepare", errors[0])
+        self.assertIn("QA forced failure NR-016", errors[0])
+        self.assertNotIn("topsecret", errors[0])
+        self.assertNotIn("tok999", errors[0])
+
+    def test_uncaught_clickhouse_error_in_commit_is_logged_and_reraised_retryably(
+        self,
+    ) -> None:
+        import requests
+        from dagster import Failure
+
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx, errors, _ = self._ctx_with_logs()
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        ch_err = requests.HTTPError("ClickHouse HTTP 500 Internal Server Error: EXCHANGE failed")
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch.object(authored_factory, "prepare_write", return_value=fake_prepared),
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", side_effect=ch_err),
+        ):
+            with self.assertRaises(requests.HTTPError) as raised:
+                op_fn(ctx)
+
+        self.assertIs(raised.exception, ch_err)
+        self.assertNotIsInstance(raised.exception, Failure)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("failed during commit", errors[0])
+        self.assertIn("EXCHANGE failed", errors[0])
+
+    def test_uncaught_transport_errors_in_compile_and_publish_check_are_logged_retryably(
+        self,
+    ) -> None:
+        import requests
+
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+
+        # 1) Compile transport error
+        ctx1, errors1, _ = self._ctx_with_logs()
+        with mock.patch.object(
+            authored_factory,
+            "_compiled_sql",
+            side_effect=requests.ConnectionError("compile socket reset"),
+        ):
+            with self.assertRaises(requests.ConnectionError):
+                op_fn(ctx1)
+        self.assertEqual(len(errors1), 1, errors1)
+        self.assertIn("failed during compile", errors1[0])
+        self.assertIn("compile socket reset", errors1[0])
+
+        # 2) Publish-check transport error still aborts staging and logs error
+        ctx2, errors2, _ = self._ctx_with_logs()
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch.object(authored_factory, "prepare_write", return_value=fake_prepared),
+            mock.patch.object(
+                authored_factory,
+                "_publish_check",
+                side_effect=requests.Timeout("publish check timed out"),
+            ),
+            mock.patch.object(authored_factory, "abort_write") as mocked_abort,
+        ):
+            with self.assertRaises(requests.Timeout):
+                op_fn(ctx2)
+        mocked_abort.assert_called_once()
+        self.assertEqual(len(errors2), 1, errors2)
+        self.assertIn("failed during publish-check", errors2[0])
+        self.assertIn("publish check timed out", errors2[0])
+
+    def test_full_rebuild_op_reports_honest_rows_when_table_size_is_unchanged(
+        self,
+    ) -> None:
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx, errors, infos = self._ctx_with_logs()
+        events: list[object] = []
+        ctx.log_event = lambda ev: events.append(ev)
+
+        # Existing table (exists=1), before: 5 rows, staged: 5 rows, after: 5 rows.
+        counts = iter([[{"n": "1"}], [{"n": "5"}], [{"n": "5"}], [{"n": "5"}]])
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch("dispar_orchestrate.incremental_write._ch_exec"),
+            mock.patch(
+                "dispar_orchestrate.incremental_write._ch_query_json",
+                side_effect=lambda _t, _s: next(counts),
+            ),
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(out["rows"], 5)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].metadata["rows"].value, 5)
+
 

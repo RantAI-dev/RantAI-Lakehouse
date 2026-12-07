@@ -182,8 +182,8 @@ pub struct DgJob {
 /// Errors produced while talking to `Dagster`.
 #[derive(Debug, Error)]
 pub enum DgError {
-    /// A transport-level failure (connection refused, TLS error, timeout,
-    /// ...) surfaced by `reqwest`.
+    /// A transport-level failure (connection refused, TLS error, ...) surfaced
+    /// by `reqwest`.
     ///
     /// The `Display` impl deliberately does NOT include `reqwest`'s message:
     /// `reqwest::Error`'s `Display` appends `" for url (http://host:port/)"`,
@@ -199,6 +199,16 @@ pub enum DgError {
     /// logger) can still record the real cause/URL server-side.
     #[error("fetch failed")]
     Transport(#[source] reqwest::Error),
+    /// The HTTP request to `Dagster` exceeded its configured timeout (`BLD-23`).
+    ///
+    /// Kept distinct from [`DgError::Transport`] so callers can classify a
+    /// timed-out request directly without inspecting `reqwest::Error`. Like
+    /// [`DgError::Transport`], its `Display` is a fixed string that never
+    /// echoes `reqwest`'s URL (`AGENTS.md` principle 4 / `SEC-11`), while the
+    /// underlying `reqwest::Error` stays attached as `#[source]` for
+    /// server-side tracing.
+    #[error("request timed out")]
+    Timeout(#[source] reqwest::Error),
     /// `Dagster` answered with a non-2xx HTTP status, carrying that status
     /// code.
     ///
@@ -212,23 +222,35 @@ pub enum DgError {
     /// exactly as it did before.
     #[error("Dagster HTTP {0}")]
     Status(u16),
-    /// `Dagster` responded with a GraphQL error, or with a response this
+    /// `Dagster` responded with a `GraphQL` error, or with a response this
     /// client could not read (a body that is not `JSON`, a missing field).
     ///
-    /// When the failure is a GraphQL `errors` array, the message is the
+    /// When the failure is a `GraphQL` `errors` array, the message is the
     /// `JSON.stringify`-equivalent of that array, truncated to 300
     /// characters — reproducing `dagster.ts`'s
     /// `throw new Error(JSON.stringify(json.errors).slice(0, 300))`
     /// verbatim, including the truncation (a TS quirk kept intentionally:
-    /// a long GraphQL error list is silently cut off mid-JSON rather than
+    /// a long `GraphQL` error list is silently cut off mid-JSON rather than
     /// shown in full).
     #[error("{0}")]
     Server(String),
 }
 
+impl DgError {
+    /// Whether this error represents a request timeout (`BLD-23`).
+    #[must_use]
+    pub const fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+}
+
 impl From<reqwest::Error> for DgError {
     fn from(err: reqwest::Error) -> Self {
-        Self::Transport(err)
+        if err.is_timeout() {
+            Self::Timeout(err)
+        } else {
+            Self::Transport(err)
+        }
     }
 }
 
@@ -1180,7 +1202,35 @@ struct OrchestratorRepoNodeWire {
     jobs: Vec<JobName>,
 }
 
-/// HTTP client for `Dagster`'s GraphQL endpoint.
+/// Connect timeout applied to every `Dagster` HTTP connection (`BLD-23`).
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Default timeout for standard `Dagster` `GraphQL` queries and mutations (`BLD-23`).
+pub const GRAPHQL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Default timeout for `Dagster` code-location reloads (`BLD-23`), matching
+/// `Dagster`'s `DAGSTER_REPOSITORY_GRPC_TIMEOUT=180` default.
+pub const RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Build a bounded `reqwest::Client` with [`CONNECT_TIMEOUT`] and
+/// `default_timeout`, falling back cleanly to `Client::new()` without panicking
+/// if TLS initialization ever fails (per-request `.timeout(...)` still bounds
+/// every call).
+fn build_http_client(default_timeout: std::time::Duration) -> Client {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(default_timeout)
+        .build()
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                %err,
+                "failed to build bounded Dagster HTTP client; falling back to default"
+            );
+            Client::new()
+        })
+}
+
+/// HTTP client for `Dagster`'s `GraphQL` endpoint.
 pub struct DgClient {
     client: Client,
     url: String,
@@ -1190,10 +1240,14 @@ pub struct DgClient {
     /// Repository location used to target `launchRun`. Default
     /// `"dispar_orchestrate.definitions"` (`dagster.ts:8`).
     location: String,
+    /// Per-request timeout for standard `GraphQL` queries/mutations (`BLD-23`).
+    graphql_timeout: std::time::Duration,
+    /// Per-request timeout for `reload_location` mutations (`BLD-23`).
+    reload_timeout: std::time::Duration,
 }
 
 impl DgClient {
-    /// Build a client targeting `url` (the `Dagster` GraphQL endpoint),
+    /// Build a client targeting `url` (the `Dagster` `GraphQL` endpoint),
     /// with the default repository/location the TypeScript client falls
     /// back to when `DAGSTER_REPO`/`DAGSTER_LOCATION` are unset.
     #[must_use]
@@ -1207,14 +1261,33 @@ impl DgClient {
 
     /// Build a client targeting `url`, with an explicit repository name
     /// and location — used by [`DgClient::launch_run`]'s selector.
+    ///
+    /// Configures bounded [`CONNECT_TIMEOUT`] (10 s), [`GRAPHQL_TIMEOUT`]
+    /// (30 s), and [`RELOAD_TIMEOUT`] (180 s) defaults (`BLD-23`).
     #[must_use]
     pub fn with_repository(url: String, repo: String, location: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_http_client(GRAPHQL_TIMEOUT),
             url,
             repo,
             location,
+            graphql_timeout: GRAPHQL_TIMEOUT,
+            reload_timeout: RELOAD_TIMEOUT,
         }
+    }
+
+    /// Override the standard `GraphQL` request timeout and code-location reload
+    /// timeout (`BLD-23`, primarily for fast timeout tests).
+    #[must_use]
+    pub fn with_timeouts(
+        mut self,
+        graphql_timeout: std::time::Duration,
+        reload_timeout: std::time::Duration,
+    ) -> Self {
+        self.client = build_http_client(graphql_timeout);
+        self.graphql_timeout = graphql_timeout;
+        self.reload_timeout = reload_timeout;
+        self
     }
 
     /// The configured `Dagster` code-location name (e.g.
@@ -1222,6 +1295,24 @@ impl DgClient {
     #[must_use]
     pub fn location(&self) -> &str {
         &self.location
+    }
+
+    /// Configured timeout for standard `GraphQL` queries and mutations.
+    #[must_use]
+    pub const fn graphql_timeout(&self) -> std::time::Duration {
+        self.graphql_timeout
+    }
+
+    /// Configured timeout for `reload_location` mutations.
+    #[must_use]
+    pub const fn reload_timeout(&self) -> std::time::Duration {
+        self.reload_timeout
+    }
+
+    /// Build a POST request to the `Dagster` `GraphQL` endpoint with an
+    /// explicit per-request timeout so no call can hang indefinitely.
+    fn post_graphql(&self, body: &Value, timeout: std::time::Duration) -> reqwest::RequestBuilder {
+        self.client.post(&self.url).timeout(timeout).json(body)
     }
 
     /// List up to `limit` runs, most recent first, matching
@@ -1402,7 +1493,10 @@ impl DgClient {
                       __typename ... on Runs { results { runId status startTime \
                       stepStats { stepKey status startTime endTime } } } } }";
         let body = json!({ "query": query, "variables": { "job": job_name, "limit": limit } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -2336,7 +2430,11 @@ impl DgClient {
                       ... on PythonError { message } \
                       } }";
         let data: Value = self
-            .execute(query, Some(json!({ "name": self.location })))
+            .execute_with_timeout(
+                query,
+                Some(json!({ "name": self.location })),
+                Some(self.reload_timeout),
+            )
             .await?;
         Ok(reload_outcome_from(&data["reloadRepositoryLocation"]))
     }
@@ -2446,7 +2544,10 @@ impl DgClient {
         let query = "query($rid:ID!){ pipelineRunOrError(runId:$rid){ __typename \
                       ... on Run { pipelineName } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2490,7 +2591,10 @@ impl DgClient {
         let query = "query($rid:ID!){ pipelineRunOrError(runId:$rid){ __typename \
                       ... on Run { status startTime endTime stepStats { stepKey status } } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2567,7 +2671,10 @@ impl DgClient {
                       ... on IntMetadataEntry { label intValue } } } \
                       attempts { startTime endTime } } } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2606,7 +2713,10 @@ impl DgClient {
         let query = "query($rid:ID!){ runOrError(runId:$rid){ __typename \
                       ... on Run { runConfig } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2655,7 +2765,10 @@ impl DgClient {
                       ... on PythonError { message } } }";
         let variables = json!({ "rid": run_id, "after": after_cursor, "limit": limit });
         let body = json!({ "query": query, "variables": variables });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -2853,10 +2966,7 @@ impl DgClient {
             Some(v) => json!({ "query": query, "variables": v }),
             None => json!({ "query": query }),
         };
-        let mut req = self.client.post(&self.url).json(&body);
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
+        let req = self.post_graphql(&body, timeout.unwrap_or(self.graphql_timeout));
         let resp = req.send().await?;
         let status = resp.status();
         let text = resp.text().await?;
@@ -5709,8 +5819,121 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            DgError::Transport(inner) => assert!(inner.is_timeout(), "expected timeout: {inner}"),
-            other => panic!("expected transport timeout error, got {other:?}"),
+            DgError::Timeout(ref inner) => {
+                assert!(err.is_timeout());
+                assert!(inner.is_timeout(), "expected timeout: {inner}");
+                assert_eq!(err.to_string(), "request timed out");
+            }
+            other => panic!("expected classified timeout error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn graphql_query_times_out_at_configured_graphql_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(json!({ "data": { "repositoriesOrError": { "nodes": [] } } })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri())).with_timeouts(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(500),
+        );
+        let started = std::time::Instant::now();
+        let err = client.list_jobs().await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, DgError::Timeout(_)) && err.is_timeout(),
+            "expected classified DgError::Timeout, got {err:?}"
+        );
+        assert_eq!(err.to_string(), "request timed out");
+        assert!(
+            !err.to_string().contains(&server.uri()),
+            "Display must not leak internal Dagster URL"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "query should time out near 100ms, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_location_times_out_at_configured_reload_timeout() {
+        // First prove reload_location uses reload_timeout rather than the
+        // shorter graphql_timeout: a 120ms reload succeeds when graphql_timeout
+        // is 50ms and reload_timeout is 350ms.
+        let fast_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(120))
+                    .set_body_json(json!({
+                        "data": {
+                            "reloadRepositoryLocation": {
+                                "__typename": "WorkspaceLocationEntry",
+                                "locationOrLoadError": { "__typename": "RepositoryLocation" }
+                            }
+                        }
+                    })),
+            )
+            .mount(&fast_server)
+            .await;
+
+        let fast_client = DgClient::new(format!("{}/graphql", fast_server.uri())).with_timeouts(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(350),
+        );
+        let ok = fast_client.reload_location().await.unwrap();
+        assert_eq!(ok.error, None);
+
+        // Next prove a hanging reload_location times out at reload_timeout
+        // (150ms) and surfaces DgError::Timeout.
+        let slow_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(json!({ "data": {} })),
+            )
+            .mount(&slow_server)
+            .await;
+
+        let slow_client = DgClient::new(format!("{}/graphql", slow_server.uri())).with_timeouts(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(150),
+        );
+        let started = std::time::Instant::now();
+        let err = slow_client.reload_location().await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, DgError::Timeout(_)) && err.is_timeout(),
+            "expected classified DgError::Timeout, got {err:?}"
+        );
+        assert_eq!(err.to_string(), "request timed out");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(120)
+                && elapsed < std::time::Duration::from_secs(1),
+            "reload should time out near reload_timeout (150ms), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn default_client_timeouts_match_bld23_constants() {
+        let client = DgClient::new("http://127.0.0.1:3000/graphql".to_owned());
+        assert_eq!(client.graphql_timeout(), GRAPHQL_TIMEOUT);
+        assert_eq!(client.reload_timeout(), RELOAD_TIMEOUT);
+        assert_eq!(GRAPHQL_TIMEOUT, std::time::Duration::from_secs(30));
+        assert_eq!(RELOAD_TIMEOUT, std::time::Duration::from_secs(180));
+        assert_eq!(CONNECT_TIMEOUT, std::time::Duration::from_secs(10));
     }
 }

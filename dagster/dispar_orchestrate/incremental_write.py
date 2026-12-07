@@ -40,9 +40,12 @@ the configured one, or the target is empty. The last three make a definition
 edit (or a first run after a manual cleanup) self-heal instead of appending
 into a table with the wrong shape.
 
-No fabricated metrics: ``rows`` is the real delta between the before/after
-count, and ``partitions_replaced`` is the count of partition ids actually
-replaced, not a guessed number.
+No fabricated metrics: ``rows`` is the actual row count written by this run
+(the rebuilt table's row count for ``full``, the staged rows inserted for
+``append``, and the staged rows committed into the replaced partitions for
+``partition_replace`` — never a net delta that reports 0 or a negative number
+when an overwrite keeps or shrinks the table size), and ``partitions_replaced``
+is the count of partition ids actually replaced, not a guessed number.
 
 # Two phases, so a check can run before anything is published (BLD-17 P6)
 
@@ -757,23 +760,30 @@ def commit_write(
             )
         for statement in prepared.commit_statements:
             _ch_exec(target, statement)
-        after_count = _count(target, zone, table)
         watermark_after = (
             _watermark(target, zone, table, prepared.result_column)
             if prepared.result_column is not None
             else None
         )
         if prepared.mode == "full":
+            # BLD-26 (LH-BLD-15-03 finding 2, LH-BLD-15-05): a full rebuild
+            # writes the entire swapped-in table (`after_count`), not the net
+            # delta `after_count - before` (which reported 0 whenever a rebuild
+            # wrote the same number of rows, and negative when rows shrank).
+            after_count = _count(target, zone, table)
             return MaterializationResult(
-                rows=after_count - prepared.before,
+                rows=after_count,
                 materialization_mode="full",
                 full_reason=prepared.full_reason,
                 incremental_column=prepared.result_column,
                 watermark_before=prepared.watermark_before,
                 watermark_after=watermark_after,
             )
+        # BLD-26: for `partition_replace`, `prepared.rows` is the exact count
+        # of staged rows committed into the replaced partitions via
+        # `REPLACE PARTITION ID ... FROM staging`, not the table-wide net delta.
         return MaterializationResult(
-            rows=after_count - prepared.before,
+            rows=prepared.rows,
             materialization_mode="incremental_partition_replace",
             incremental_column=prepared.result_column,
             watermark_before=prepared.watermark_before,

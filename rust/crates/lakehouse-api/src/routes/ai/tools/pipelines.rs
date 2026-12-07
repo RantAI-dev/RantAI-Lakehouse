@@ -620,8 +620,8 @@ pub(super) async fn set_pipeline_target_lag(
     .await;
     match res {
         Ok(updated) => {
-            let reloaded = crate::routes::authored_pipelines::reload_orchestrator(state).await;
-            crate::routes::authored_pipelines::with_orchestrator(&updated, reloaded)
+            state.orchestrator_reloader.request_reload();
+            crate::routes::authored_pipelines::with_orchestrator(&updated, false)
         }
         Err(err) => api_result_to_value::<()>(Err(err)).await,
     }
