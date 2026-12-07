@@ -71,6 +71,25 @@ pub(crate) fn is_owner_or_admin(principal: Option<&Principal>, rule: &AlertRule)
     is_unrestricted(principal) || is_owner(Some(principal), rule)
 }
 
+/// Result of loading authored pipeline tenant ownership for pipeline-rule
+/// visibility (`SEC-91 review fix`, BLOCKER B2).
+///
+/// Distinguishes "no Postgres pool configured / no specific pipeline rules"
+/// from a database lookup error so [`AlertScope::can_see_pipeline_rule`] never
+/// fails open and treats another tenant's authored pipeline as a shared
+/// `Dagster` job when Postgres errors.
+#[derive(Debug)]
+enum AuthoredPipelinesIndex {
+    /// Authored pipelines were loaded from Postgres (`pipeline_id -> tenant_id`).
+    Loaded(HashMap<String, Option<Uuid>>),
+    /// Postgres is not configured (or no specific pipeline rules were present
+    /// in the request), so no authored pipelines exist to distinguish.
+    Absent,
+    /// Postgres was configured and queried, but the lookup failed: fail closed
+    /// for every specific (non-`*`) pipeline rule.
+    LookupFailed,
+}
+
 /// Per-request visibility and redaction scope for alert rules and incidents.
 #[derive(Debug)]
 pub(crate) struct AlertScope {
@@ -92,10 +111,10 @@ pub(crate) struct AlertScope {
     visible_charts: Option<HashSet<String>>,
     /// Connector ids belonging to the caller's tenants.
     own_connectors: HashSet<String>,
-    /// Authored pipeline ids belonging to the caller's active tenant (or all
-    /// authored pipelines in the deployment that exist, mapped to their tenant
-    /// id) so we can tell an authored pipeline from a shared `Dagster` job.
-    authored_pipelines: Option<HashMap<String, Option<Uuid>>>,
+    /// Authored pipeline ids mapped to their tenant id (or absent / failed) so
+    /// we can tell an authored pipeline from a shared `Dagster` job without
+    /// failing open on Postgres errors (`SEC-91 review fix`, BLOCKER B2).
+    authored_pipelines: AuthoredPipelinesIndex,
 }
 
 impl AlertScope {
@@ -114,7 +133,7 @@ impl AlertScope {
             visible_boards: None,
             visible_charts: None,
             own_connectors: HashSet::new(),
-            authored_pipelines: None,
+            authored_pipelines: AuthoredPipelinesIndex::LookupFailed,
         }
     }
 
@@ -134,7 +153,7 @@ impl AlertScope {
             visible_boards: None,
             visible_charts: None,
             own_connectors: HashSet::new(),
-            authored_pipelines: None,
+            authored_pipelines: AuthoredPipelinesIndex::Absent,
         }
     }
 
@@ -407,24 +426,37 @@ impl AlertScope {
         if pipeline == "*" {
             return self.catalog_reachable();
         }
-        if let Some(authored) = self.authored_pipelines.as_ref()
-            && let Some(owner_tenant) = authored.get(pipeline)
-        {
-            return match self.reach {
-                TenantReach::All => true,
-                TenantReach::NoTenant => false,
-                TenantReach::Tenant {
-                    tenant_id,
-                    owns_catalog,
-                } => match owner_tenant {
-                    Some(t) => *t == tenant_id,
-                    None => owns_catalog,
-                },
-            };
+        // `SEC-91 review fix` (BLOCKER B2): fail closed on a Postgres lookup
+        // error instead of falling through to the shared `Dagster` job branch,
+        // which would expose another tenant's authored pipeline rules and
+        // incidents to any catalog-tenant member.
+        match &self.authored_pipelines {
+            AuthoredPipelinesIndex::LookupFailed => false,
+            AuthoredPipelinesIndex::Loaded(authored) => {
+                if let Some(owner_tenant) = authored.get(pipeline) {
+                    match self.reach {
+                        TenantReach::All => true,
+                        TenantReach::NoTenant => false,
+                        TenantReach::Tenant {
+                            tenant_id,
+                            owns_catalog,
+                        } => match owner_tenant {
+                            Some(t) => *t == tenant_id,
+                            None => owns_catalog,
+                        },
+                    }
+                } else {
+                    // Not an authored pipeline -> shared `Dagster` job, gated
+                    // like the shared catalog (`routes::pipelines`).
+                    self.catalog_reachable()
+                }
+            }
+            AuthoredPipelinesIndex::Absent => {
+                // Postgres pool absent: no authored pipelines exist, so any
+                // specific pipeline name is a shared `Dagster` job.
+                self.catalog_reachable()
+            }
         }
-        // Not an authored pipeline -> shared `Dagster` job, gated like the
-        // shared catalog (`routes::pipelines`).
-        self.catalog_reachable()
     }
 
     /// `SEC-91`: whether an `alert_instance` row (`GET /api/overview/alerts`,
@@ -777,12 +809,11 @@ async fn load_own_connectors(
 
 /// Load authored pipeline ids -> tenant ids when any specific pipeline rule is
 /// present so an authored pipeline rule can be matched against the caller's
-/// tenant. Returns `None` when Postgres is absent or no specific pipeline rule
-/// exists.
-async fn load_authored_pipelines(
-    state: &AppState,
-    rules: &[AlertRule],
-) -> Option<HashMap<String, Option<Uuid>>> {
+/// tenant. Returns [`AuthoredPipelinesIndex::Absent`] when Postgres is absent
+/// or no specific pipeline rule exists, and
+/// [`AuthoredPipelinesIndex::LookupFailed`] on a Postgres error so callers fail
+/// closed (`SEC-91 review fix`, BLOCKER B2).
+async fn load_authored_pipelines(state: &AppState, rules: &[AlertRule]) -> AuthoredPipelinesIndex {
     let has_specific_pipeline = rules.iter().any(|r| {
         matches!(
             r.kind,
@@ -798,18 +829,25 @@ async fn load_authored_pipelines(
             .is_some_and(|p| !p.is_empty() && p != "*")
     });
     if !has_specific_pipeline {
-        return None;
+        return AuthoredPipelinesIndex::Absent;
     }
-    let pool = state.pg.as_deref()?;
+    let Some(pool) = state.pg.as_deref() else {
+        return AuthoredPipelinesIndex::Absent;
+    };
     let filter = PipelineFilter {
         tenant_id: None,
         all_tenants: true,
     };
     match list_pipelines(pool, &filter).await {
-        Ok(list) => Some(list.into_iter().map(|p| (p.id, p.tenant_id)).collect()),
+        Ok(list) => {
+            AuthoredPipelinesIndex::Loaded(list.into_iter().map(|p| (p.id, p.tenant_id)).collect())
+        }
         Err(err) => {
-            tracing::warn!(%err, "alert_scope: authored pipelines could not be listed");
-            None
+            tracing::warn!(
+                %err,
+                "alert_scope: authored pipelines could not be listed; hiding specific pipeline rules"
+            );
+            AuthoredPipelinesIndex::LookupFailed
         }
     }
 }
@@ -862,6 +900,39 @@ mod tests {
         }
     }
 
+    fn pipeline_rule(pipeline: &str) -> AlertRule {
+        let mut rule = mart_rule(None);
+        rule.id = format!("al_pipe_{pipeline}");
+        rule.kind = AlertKind::PipelineFailure;
+        rule.mart = None;
+        rule.measure = None;
+        rule.pipeline = Some(pipeline.to_owned());
+        rule
+    }
+
+    fn catalog_member_scope(
+        tenant_id: Uuid,
+        authored_pipelines: AuthoredPipelinesIndex,
+    ) -> AlertScope {
+        AlertScope {
+            unrestricted: false,
+            caller_id: Some(Uuid::from_u128(1).to_string()),
+            has_alert_write: true,
+            table_access: TableAccess::All,
+            reach: TenantReach::Tenant {
+                tenant_id,
+                owns_catalog: true,
+            },
+            reachable_tables: HashSet::new(),
+            metrics: None,
+            sql_sources: None,
+            visible_boards: None,
+            visible_charts: None,
+            own_connectors: HashSet::new(),
+            authored_pipelines,
+        }
+    }
+
     #[test]
     fn only_owner_or_platform_admin_sees_target() {
         let owner = make_principal("alert:read", 1);
@@ -896,5 +967,46 @@ mod tests {
         assert_eq!(incident_affected_table_key("tenant: meridian-group"), None);
         assert_eq!(incident_affected_table_key("erp_inventory_sync"), None);
         assert_eq!(incident_affected_table_key("inventory-copilot"), None);
+    }
+
+    /// `SEC-91 review fix` (BLOCKER B2): when the authored-pipeline DB lookup
+    /// fails, `can_see_pipeline_rule` fails closed and hides non-`*` pipeline
+    /// rules even for a catalog-tenant member, while still allowing wildcard
+    /// `*` rules.
+    #[test]
+    fn pipeline_lookup_failure_fails_closed_for_specific_rules() {
+        let tenant_a = Uuid::from_u128(10);
+        let tenant_b = Uuid::from_u128(20);
+        let tenant_b_pipe = pipeline_rule("tenant_b_authored");
+        let shared_dagster_job = pipeline_rule("shared_dagster_job");
+        let wildcard = pipeline_rule("*");
+
+        // LookupFailed: hide every specific pipeline rule even though the
+        // caller owns the catalog; only wildcard `*` remains visible.
+        let failed_scope = catalog_member_scope(tenant_a, AuthoredPipelinesIndex::LookupFailed);
+        assert!(!failed_scope.can_see_pipeline_rule(&tenant_b_pipe));
+        assert!(!failed_scope.can_see_rule(&tenant_b_pipe));
+        assert!(!failed_scope.can_see_pipeline_rule(&shared_dagster_job));
+        assert!(failed_scope.can_see_pipeline_rule(&wildcard));
+        assert!(failed_scope.can_see_rule(&wildcard));
+
+        // Loaded: tenant B's authored pipeline is hidden from tenant A, while a
+        // shared Dagster job not in the authored index remains visible.
+        let loaded_scope = catalog_member_scope(
+            tenant_a,
+            AuthoredPipelinesIndex::Loaded(HashMap::from([(
+                "tenant_b_authored".to_owned(),
+                Some(tenant_b),
+            )])),
+        );
+        assert!(!loaded_scope.can_see_pipeline_rule(&tenant_b_pipe));
+        assert!(loaded_scope.can_see_pipeline_rule(&shared_dagster_job));
+        assert!(loaded_scope.can_see_pipeline_rule(&wildcard));
+
+        // Absent (no Postgres pool): no authored pipelines exist, so catalog
+        // members can see shared Dagster jobs.
+        let absent_scope = catalog_member_scope(tenant_a, AuthoredPipelinesIndex::Absent);
+        assert!(absent_scope.can_see_pipeline_rule(&shared_dagster_job));
+        assert!(absent_scope.can_see_pipeline_rule(&wildcard));
     }
 }

@@ -103,8 +103,10 @@ pub struct MineQuery {
 /// alert on it. This is the door that closes the gap: it answers only rules
 /// the caller owns (`owner_id` is theirs), of the alert kind, on that chart, so
 /// it needs nothing beyond a session. The caller owns each rule listed, so
-/// [`rule_json_for`] keeps the target in (the same [`chart_alerts::may_manage`]
-/// test as the write routes). Removing one is the existing
+/// [`rule_json_for`] keeps the target in via
+/// [`crate::routes::chart_alerts::may_see_target`] (`SEC-91 review fix`,
+/// SHOULD-FIX S1: target visibility is owner-or-admin only, distinct from write
+/// access). Removing one is the existing
 /// `DELETE /api/alerts?id=`, which already lets a person remove their own chart
 /// alert.
 ///
@@ -580,15 +582,18 @@ async fn authorise_rule_update(
         input.connector.as_deref(),
     )
     .await?;
+    // `SEC-91 review fix` (SHOULD-FIX S2): read the stored rule once and pass
+    // it to `authorise_existing_rule_loaded` and `authorise_digest_board`
+    // instead of re-reading it from `ClickHouse`.
     let stored = crate::routes::chart_alerts::stored_rule(state, id).await?;
     if principal.is_some() && !crate::routes::chart_alerts::may_manage(principal, stored.as_ref()) {
         return Err(ApiError::PermissionDenied("alert:write".to_owned()));
     }
-    authorise_existing_rule(state, principal, headers, id).await?;
+    authorise_existing_rule_loaded(state, principal, headers, stored.as_ref()).await?;
     let preserved_hidden_target = restore_hidden_target(principal, stored.as_ref(), input);
     // BI-19 B1 review R6 (assistant path): the one place both the route and the
     // assistant's `update_alert_rule` pass through.
-    authorise_digest_board(state, principal, Some(id), input).await?;
+    authorise_digest_board(state, principal, stored.as_ref(), input).await?;
     // `SEC-50` slice 2 D7a (M7): the same place, for the tenant gate.
     gate_rule_statement(state, principal, headers, input).await?;
     Ok((stored, preserved_hidden_target))
@@ -696,12 +701,23 @@ pub(crate) async fn authorise_existing_rule(
     if principal.is_some_and(crate::routes::catalog::is_unrestricted) {
         return Ok(());
     }
-    let existing = lakehouse_alerts::get_rule(&state.clickhouse, id)
-        .await
-        .map_err(|err| {
-            tracing::warn!(%err, "an alert rule could not be read before a change");
-            ApiError::Unavailable("the alert rules could not be read".to_owned())
-        })?;
+    let existing = crate::routes::chart_alerts::stored_rule(state, id).await?;
+    authorise_existing_rule_loaded(state, principal, headers, existing.as_ref()).await
+}
+
+/// Same check as [`authorise_existing_rule`], taking an already-loaded stored
+/// rule so callers that already ran [`crate::routes::chart_alerts::stored_rule`]
+/// (`authorise_rule_update`, `delete`) do not re-read `ClickHouse`
+/// (`SEC-91 review fix`, SHOULD-FIX S2).
+async fn authorise_existing_rule_loaded(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    existing: Option<&AlertRule>,
+) -> Result<(), ApiError> {
+    if principal.is_some_and(crate::routes::catalog::is_unrestricted) {
+        return Ok(());
+    }
     let Some(rule) = existing else {
         return Ok(());
     };
@@ -716,11 +732,11 @@ pub(crate) async fn authorise_existing_rule(
         state,
         principal,
         headers,
-        std::slice::from_ref(&rule),
+        std::slice::from_ref(rule),
         &[],
     )
     .await?;
-    if !scope.can_see_rule(&rule) {
+    if !scope.can_see_rule(rule) {
         return Err(ApiError::NotFound(RULE_NOT_FOUND.to_owned()));
     }
     Ok(())
@@ -736,24 +752,18 @@ const RESTRICTED_DIGEST: &str =
 /// and not restricted ("only the people listed", itself or through a folder
 /// above it): the digest would go to people the rules do not name. Fails
 /// closed: a store that cannot answer refuses the save.
+///
+/// `SEC-91 review fix` (SHOULD-FIX S2): accepts the already-loaded `stored`
+/// rule (`None` on create) instead of re-reading it from `ClickHouse`.
 async fn authorise_digest_board(
     state: &AppState,
     principal: Option<&Principal>,
-    id: Option<&str>,
+    stored: Option<&AlertRule>,
     input: &AlertRuleInput,
 ) -> Result<(), ApiError> {
-    let stored = match id {
-        Some(id) => lakehouse_alerts::get_rule(&state.clickhouse, id)
-            .await
-            .map_err(|err| {
-                tracing::warn!(%err, "an alert rule could not be read before a change");
-                ApiError::Unavailable("the alert rules could not be read".to_owned())
-            })?,
-        None => None,
-    };
     let is_digest = match input.kind.as_deref() {
         Some(kind) => kind == "digest",
-        None => stored.as_ref().is_some_and(|r| r.kind == AlertKind::Digest),
+        None => stored.is_some_and(|r| r.kind == AlertKind::Digest),
     };
     if !is_digest {
         return Ok(());
@@ -763,7 +773,7 @@ async fn authorise_digest_board(
         .as_deref()
         .map(str::trim)
         .filter(|b| !b.is_empty())
-        .or_else(|| stored.as_ref().and_then(|r| r.board.as_deref()))
+        .or_else(|| stored.and_then(|r| r.board.as_deref()))
         .unwrap_or_default();
     if board.is_empty() || board == lakehouse_bi::store::DEFAULT_BOARD_ID {
         return Ok(());
@@ -1007,15 +1017,13 @@ pub async fn delete(
     // permission a person removes only their own chart alert. Checked before
     // visibility so a caller without `alert:write` receives 403 (not a 404
     // existence oracle) for rules they do not own.
-    if !crate::routes::chart_alerts::may_manage(
-        caller,
-        crate::routes::chart_alerts::stored_rule(&state, &id)
-            .await?
-            .as_ref(),
-    ) {
+    // `SEC-91 review fix` (SHOULD-FIX S2): reuse the stored rule across both
+    // checks instead of reading `ClickHouse` twice.
+    let stored = crate::routes::chart_alerts::stored_rule(&state, &id).await?;
+    if !crate::routes::chart_alerts::may_manage(caller, stored.as_ref()) {
         return Err(ApiError::PermissionDenied("alert:write".to_owned()).into());
     }
-    authorise_existing_rule(&state, caller, &headers, &id).await?;
+    authorise_existing_rule_loaded(&state, caller, &headers, stored.as_ref()).await?;
     lakehouse_alerts::delete_rule(&state.clickhouse, &id)
         .await
         .map_err(|err| {

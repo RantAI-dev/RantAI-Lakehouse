@@ -117,7 +117,8 @@ export function AlertsPage() {
   const rules = state.status === "success" ? state.data : [];
   const runResults = runAction.status === "success" ? runAction.data.results : null;
 
-  const canWrite = hasPermission("alert:write")
+  // `SEC-91 review fix` (SHOULD-FIX S4)
+  const canWrite = hasPermission("alert:write");
 
   const columns = React.useMemo(
     () =>

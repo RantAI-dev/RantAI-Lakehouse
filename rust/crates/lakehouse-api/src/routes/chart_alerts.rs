@@ -315,9 +315,11 @@ pub(crate) fn may_see_target(principal: Option<&Principal>, rule: Option<&AlertR
 ///   an existing **chart** rule that they own: any other id, an unknown one
 ///   included, is 403 (`BI-19` C review C-R1).
 /// - A chart alert needs the chart visible to the caller (404 as for an unknown
-///   one) and, on a restricted dashboard, an own-address target (Q-R12) —
-///   unless `preserved_hidden_target` is true (the caller kept the owner's
-///   unchanged hidden target).
+///   one) and, on a restricted dashboard, an own-address target (Q-R12). When
+///   `preserved_hidden_target` is `true` (`SEC-91 review fix`, BLOCKER B1),
+///   Q-R12 is checked against the stored owner's own address rather than
+///   skipped, so a non-owner cannot redirect a hidden webhook or external email
+///   onto a restricted chart.
 /// - Sets `input.owner_id` (`BI-39` D2): the caller for every `alert` rule that
 ///   is saved, a new one or a changed one — chart or not (`BI-19` C review C-R2:
 ///   a rule is read as whoever ends up owning it, and its chart, filters and
@@ -409,7 +411,20 @@ pub(crate) async fn authorise_save(
     let restricted = board_is_restricted(state.pg.as_deref(), &state.clickhouse, &found.board)
         .await
         .unwrap_or(true);
-    if restricted && !own_target && !preserved_hidden_target {
+    // `SEC-91 review fix` (BLOCKER B1): never skip Q-R12 when preserving a
+    // hidden target; verify the preserved target is the stored owner's own
+    // email address so a non-owner cannot redirect a hidden webhook or external
+    // email onto a restricted chart (or keep one after a board becomes
+    // restricted).
+    let target_allowed_on_restricted = if preserved_hidden_target {
+        match stored.and_then(|r| r.owner_id.as_deref().map(|owner| (owner, r))) {
+            Some((owner, rule)) => targets_only_the_owner(state, owner, rule).await,
+            None => false,
+        }
+    } else {
+        own_target
+    };
+    if restricted && !target_allowed_on_restricted {
         return Err(ApiError::BadRequest(RESTRICTED_SAVE.to_owned()));
     }
     // BI-19 C review C-R2 / SEC-91: the caller owns the rule from this save on
