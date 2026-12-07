@@ -1454,6 +1454,28 @@ pub async fn table_claim(
     })
 }
 
+/// The tenant that holds the claim on `table`, or `None` when nobody holds
+/// the name or the claim's tenant was deleted (`tenant_id IS NULL`).
+///
+/// Exists for full-reach (`*:*`) catalog operations (`DATA-69`, `LH-EXTRA-07`)
+/// that drop an uploaded Bronze table owned by another tenant: the drop needs
+/// the owning tenant's id so `upload_table_drop.tenant_id` names the true
+/// owner rather than the admin's active tenant, while unclaimed names and
+/// tenantless claims (`None`) stay non-droppable.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] on a database failure.
+pub async fn table_claim_holder(pool: &PgPool, table: &str) -> Result<Option<Uuid>, StoreError> {
+    // `Option<Option<Uuid>>`: no row at all, or a row whose tenant is NULL.
+    let holder: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT tenant_id FROM upload_table_claim WHERE bronze_table = $1")
+            .bind(table)
+            .fetch_optional(pool)
+            .await?;
+    Ok(holder.flatten())
+}
+
 /// Who holds each of `tables`, as `tenant_id` sees it, in ONE query.
 ///
 /// The answer for a name is the one [`table_claim`] gives. A name nobody holds
@@ -1874,6 +1896,31 @@ pub async fn list_dropped_tables(
           ORDER BY dropped_at DESC, bronze_table LIMIT $2",
     )
     .bind(tenant_ids)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Every unexpired drop across all tenants, newest first, at most `limit`
+/// (`DATA-69`, `LH-EXTRA-07`).
+///
+/// Kept separate from [`list_dropped_tables`] so a tenant-scoped caller
+/// passing an empty slice can never accidentally receive every tenant's rows
+/// (fail closed). Only full-reach (`*:*`) callers call this.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] on a database failure.
+pub async fn list_all_dropped_tables(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<TableDrop>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT bronze_table, tenant_id, asset_id, dropped_by, row_count, dropped_at, expires_at \
+           FROM upload_table_drop \
+          WHERE expires_at > now() \
+          ORDER BY dropped_at DESC, bronze_table LIMIT $1",
+    )
     .bind(limit)
     .fetch_all(pool)
     .await?)
