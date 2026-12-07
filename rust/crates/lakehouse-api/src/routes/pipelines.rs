@@ -3158,18 +3158,30 @@ async fn authored_launch_target(state: &AppState, id: &str) -> Result<String, Re
         .into_response());
     }
     if !authored_pipelines::job_is_loaded(state, id).await {
-        authored_pipelines::reload_orchestrator(state).await;
-        // BLD-11 D9 (F6) / review R3: a job the reload has not loaded yet is
-        // often there a moment later. Give it bounded looks under a 20 s
-        // wall-clock deadline before answering 409, so the first Run now
-        // after Mark ready is not refused by a race and a stalled Dagster
-        // cannot turn the 409 into the route deadline's 408.
+        let deadline = tokio::time::Instant::now() + LAUNCH_JOB_WAIT_TIMEOUT;
+        if let Err(err) = state
+            .orchestrator_reloader
+            .reload_and_wait(LAUNCH_JOB_WAIT_TIMEOUT)
+            .await
+        {
+            tracing::warn!(
+                %err,
+                pipeline_id = id,
+                "authored launch: coalesced orchestrator reload did not finish before deadline"
+            );
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // BLD-11 D9 (F6) / review R3 / BLD-23: a job the reload has not loaded
+        // yet is often there a moment later. Share the 20 s wall-clock budget
+        // across the coalesced reload and bounded looks before answering 409,
+        // so the first Run now after Mark ready is not refused by a race and a
+        // stalled Dagster cannot turn the 409 into the route deadline's 408.
         if !wait_for_job_within(
             state,
             id,
             LAUNCH_JOB_WAIT_ATTEMPTS,
             LAUNCH_JOB_WAIT_INTERVAL,
-            LAUNCH_JOB_WAIT_TIMEOUT,
+            remaining,
         )
         .await
         {
@@ -4184,14 +4196,9 @@ pub async fn set_status_route(
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
     updated.next_run_at = authored_next_run_at(&updated, OffsetDateTime::now_utc());
     // A pipeline that just became ready needs a job: the orchestrator builds
-    // it on reload. BLD-11 D8 (F6): the status write has already committed,
-    // so answer now and let the best-effort reload finish in the background.
-    // Waiting here made "Mark ready" hang for the whole reload; `Run now`
-    // waits briefly for the job instead (see `authored_launch_target`).
-    let bg = state.clone();
-    tokio::spawn(async move {
-        let _ = authored_pipelines::reload_orchestrator(&bg).await;
-    });
+    // it on reload. BLD-11 D8 (F6) / BLD-23: the status write has already
+    // committed, so answer now and schedule a single-flight debounced reload.
+    state.orchestrator_reloader.request_reload();
     Ok(ApiJson(updated))
 }
 
@@ -4299,7 +4306,10 @@ async fn authored_status(
             // would find no sensor (the Python factory omits it for a
             // `paused` row) and leave the old RUNNING state stored.
             toggle_authored_automation(state, id, false, has_lag_sensor).await;
-            authored_pipelines::reload_orchestrator(state).await;
+            let _ = state
+                .orchestrator_reloader
+                .reload_and_wait(LAUNCH_JOB_WAIT_TIMEOUT)
+                .await;
         } else {
             // Reload BEFORE starting: a paused pipeline's `_lag` sensor has
             // no definition in the current code location. Dagster preserves
@@ -4307,7 +4317,10 @@ async fn authored_status(
             // `default_status=RUNNING` applies only to freshly created
             // sensors, not to one whose state survived a reload. Starting
             // first would hit `SensorNotFoundError` and leave it stopped.
-            authored_pipelines::reload_orchestrator(state).await;
+            let _ = state
+                .orchestrator_reloader
+                .reload_and_wait(LAUNCH_JOB_WAIT_TIMEOUT)
+                .await;
             toggle_authored_automation(state, id, true, has_lag_sensor).await;
         }
     }

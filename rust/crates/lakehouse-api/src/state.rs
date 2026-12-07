@@ -102,8 +102,13 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// `ClickHouse` HTTP client.
     pub clickhouse: Arc<ChClient>,
-    /// `Dagster` GraphQL client.
+    /// `Dagster` `GraphQL` client.
     pub dagster: Arc<DgClient>,
+    /// Single-flight, debounced `Dagster` code-location reloader (`BLD-23`,
+    /// `LH-EXTRA-16`). Every pipeline write and background drift reconciler
+    /// routes reloads through here rather than calling
+    /// [`DgClient::reload_location`] directly.
+    pub orchestrator_reloader: crate::orchestrator_reloader::OrchestratorReloader,
     /// `OpenAI`-compatible chat-completions client.
     ///
     /// Swappable (`ADM-9`): the resolver in `crate::runtime_settings`
@@ -898,10 +903,14 @@ impl AppState {
             config.trusted_proxy_cidrs.clone(),
             config.trusted_proxy_names.clone(),
         );
+        let dagster = Arc::new(dagster);
+        let orchestrator_reloader =
+            crate::orchestrator_reloader::OrchestratorReloader::new(Arc::clone(&dagster));
         Self {
             config: Arc::new(config),
             clickhouse,
-            dagster: Arc::new(dagster),
+            dagster,
+            orchestrator_reloader,
             llm: Arc::new(RwLock::new(llm)),
             oidc: Arc::new(RwLock::new(initial_oidc)),
             pg,

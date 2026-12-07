@@ -46,6 +46,8 @@ pub mod kafka_connect;
 pub mod lakehouse_catalog;
 pub mod lakekeeper_token;
 pub mod next_run;
+pub mod orchestrator_reconciler;
+pub mod orchestrator_reloader;
 pub mod pdf;
 pub mod pg_probe;
 pub mod pipeline_compile;
@@ -249,6 +251,10 @@ pub async fn run() -> anyhow::Result<()> {
     // (`tmpfs` empties on a restart) and start the connectors that need it.
     let cdc_state = state.clone();
     tokio::spawn(async move { cdc_lifecycle::reconcile_at_start(&cdc_state).await });
+    // `BLD-23` / `LH-EXTRA-16`: every 60 s reconcile expected runnable authored
+    // pipelines in `Postgres` against `authored__*` jobs loaded in `Dagster`,
+    // scheduling a single-flight reload on drift or code-location load error.
+    orchestrator_reconciler::spawn(&state);
 
     let app = routes::router(state);
 
