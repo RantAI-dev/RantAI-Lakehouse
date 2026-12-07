@@ -159,6 +159,7 @@ mod pipeline_preview;
 mod pipeline_publish_check;
 mod pipeline_reupload_chain;
 mod pipeline_routing;
+mod public_link_read_as;
 mod public_links;
 mod quality_anomalies;
 mod quality_incidents;

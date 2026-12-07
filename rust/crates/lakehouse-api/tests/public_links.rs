@@ -195,7 +195,7 @@ struct Writer {
 }
 
 async fn writer(f: &F) -> Writer {
-    let id = create_principal_with_permissions(&f.app.pool, "dashboard:write").await;
+    let id = create_principal_with_permissions(&f.app.pool, "dashboard:read,dashboard:write").await;
     Writer {
         cookie: session_cookie_for_user(&f.app.pool, id).await,
         id,
@@ -205,7 +205,7 @@ async fn writer(f: &F) -> Writer {
 /// A person who may manage dashboards and belongs to `tenant` and to no
 /// other (`SEC-50` slice 2 M11).
 async fn writer_in(f: &F, tenant: &str) -> Writer {
-    let id = create_principal_with_permissions(&f.app.pool, "dashboard:write").await;
+    let id = create_principal_with_permissions(&f.app.pool, "dashboard:read,dashboard:write").await;
     sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
         .bind(id)
         .bind(tenant.parse::<uuid::Uuid>().unwrap())
@@ -390,7 +390,7 @@ async fn unknown_expired_switched_off_trashed_and_personal_links_answer_identica
         "p_trashed_board_link",
         OffsetDateTime::now_utc() + Duration::days(5),
         None,
-        None,
+        Some(w.id),
         None,
     )
     .await
@@ -401,7 +401,7 @@ async fn unknown_expired_switched_off_trashed_and_personal_links_answer_identica
         "p_personal_board_lnk",
         OffsetDateTime::now_utc() + Duration::days(5),
         None,
-        None,
+        Some(w.id),
         None,
     )
     .await
@@ -412,7 +412,7 @@ async fn unknown_expired_switched_off_trashed_and_personal_links_answer_identica
         "p_expired_board_link",
         OffsetDateTime::now_utc() + Duration::days(5),
         None,
-        None,
+        Some(w.id),
         None,
     )
     .await
@@ -878,8 +878,8 @@ async fn a_link_reads_as_the_tenant_that_made_it() {
     );
 }
 
-/// `SEC-50` slice 2 D4/M8: a creator who later leaves the tenant the link
-/// names may not act as it, so the link is refused.
+/// `SEC-50` slice 2 D4/M8 & `SEC-88`: a creator who later leaves the tenant
+/// the link names may not act as it, so the link fails closed with 404.
 #[tokio::test]
 async fn a_link_whose_creator_left_its_tenant_is_refused() {
     let f = fixture_with_charts(vec![board_row(BOARD, "")], vec![chart_row(BOARD)]).await;
@@ -896,24 +896,15 @@ async fn a_link_whose_creator_left_its_tenant_is_refused() {
         .unwrap();
 
     let (status, bytes) = open(&f, &token, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let view = json_of(&bytes);
-    assert!(
-        view["results"]["c_one"].get("error").is_some(),
-        "the creator may not act as the tenant any more: {view}"
-    );
-    assert!(
-        view["results"]["c_one"].get("rows").is_none(),
-        "the refused tile has no rows: {view}"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_of(&bytes), json!({ "error": "not_found" }));
 }
 
-/// `SEC-50` slice 2 M8: a link with no creator (the links that predate the
-/// column, and the links a service identity made) has no owner: it reads
-/// everything in a deployment with one tenant, and nothing in a deployment
-/// with several.
+/// `SEC-88` (`LH-GOV-6-02`): a link with no creator (`created_by IS NULL`,
+/// legacy or ownerless) fails closed with `404 not_found` in a multi-tenant
+/// deployment — no tile query is dispatched.
 #[tokio::test]
-async fn a_link_without_a_creator_reads_nothing_in_a_deployment_with_several_tenants() {
+async fn a_link_without_a_creator_is_refused_in_a_deployment_with_several_tenants() {
     let f =
         fixture_without_catalog_tenant(vec![board_row(BOARD, "")], vec![chart_row(BOARD)]).await;
     links::replace(
@@ -929,19 +920,14 @@ async fn a_link_without_a_creator_reads_nothing_in_a_deployment_with_several_ten
     .unwrap();
 
     let (status, bytes) = open(&f, "p_legacy_link", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let view = json_of(&bytes);
-    assert_eq!(view["results"]["c_one"]["error"], REFUSAL, "{view}");
-    assert!(
-        view["results"]["c_one"].get("rows").is_none(),
-        "the refused tile has no rows: {view}"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_of(&bytes), json!({ "error": "not_found" }));
 }
 
-/// `SEC-50` slice 2 M8: the same link in a deployment with one tenant reads
-/// everything — there is no other tenant's table to reach.
+/// `SEC-88` (`LH-GOV-6-02`): a link with `created_by IS NULL` fails closed
+/// with `404 not_found` even in a single-tenant deployment.
 #[tokio::test]
-async fn a_link_without_a_creator_reads_everything_in_a_deployment_with_one_tenant() {
+async fn a_link_without_a_creator_is_refused_in_a_deployment_with_one_tenant() {
     let f =
         fixture_without_catalog_tenant(vec![board_row(BOARD, "")], vec![chart_row(BOARD)]).await;
     common::leave_no_seeded_tenants(&f.app.pool).await;
@@ -958,17 +944,8 @@ async fn a_link_without_a_creator_reads_everything_in_a_deployment_with_one_tena
     .unwrap();
 
     let (status, bytes) = open(&f, "p_legacy_link", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let view = json_of(&bytes);
-    assert!(
-        view["results"]["c_one"].get("error").is_none(),
-        "one tenant in the deployment: nothing changes: {view}"
-    );
-    assert_eq!(
-        view["results"]["c_one"]["rows"].as_array().map(Vec::len),
-        Some(1),
-        "{view}"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_of(&bytes), json!({ "error": "not_found" }));
 }
 
 /// `SEC-50` slice 2 D4: a link with no tenant of its own (the links that
