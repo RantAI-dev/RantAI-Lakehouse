@@ -1452,9 +1452,57 @@ pub async fn get_pipeline(pool: &PgPool, id: &str) -> Result<Option<Pipeline>, S
 /// split back into zone/table pairs) — the `definition` field `GET
 /// /api/pipelines/{id}` reports for a `pl-` id.
 ///
+fn decode_definition(row: DefinitionRow) -> Result<AuthoredDefinition, StoreError> {
+    // Mirrors `create_pipeline`'s own `format!("{}.{}", zone, table)`
+    // construction — split back into the two halves it came from.
+    let (source_zone, source_table) = split_zone_table(&row.source);
+    let (target_zone, target_table) = split_zone_table(&row.target);
+    // BLD-1 part 1 review R1-B5: a column this crate wrote and cannot
+    // read is a refusal, never an empty definition — an empty `steps`
+    // would compile to a plain copy and overwrite the output.
+    let transforms: Vec<String> =
+        serde_json::from_value(row.transforms).map_err(|_| StoreError::CorruptDefinition)?;
+    // A row written before migration `0140` (or one its backfill missed)
+    // has `[]`, and D3's rule is what turns it back into one input, so
+    // `inputs` is never empty on a readable pipeline.
+    let inputs: Vec<PipelineInput> =
+        serde_json::from_value(row.inputs).map_err(|_| StoreError::CorruptDefinition)?;
+    let steps: Vec<PipelineStep> =
+        serde_json::from_value(row.steps).map_err(|_| StoreError::CorruptDefinition)?;
+    // BLD-17 D1: the published list is read the same fail-closed way — a
+    // column this crate wrote and cannot read refuses the definition
+    // rather than silently publishing nothing.
+    let published: Vec<PublishedStep> =
+        serde_json::from_value(row.published).map_err(|_| StoreError::CorruptDefinition)?;
+    let (inputs, steps) = if inputs.is_empty() {
+        legacy_definition(&source_zone, &source_table, &transforms)
+    } else {
+        (inputs, steps)
+    };
+    Ok(AuthoredDefinition {
+        inputs,
+        steps,
+        published,
+        on_column_change: row.on_column_change,
+        source_zone,
+        source_table,
+        incremental_column: row.incremental_column,
+        incremental_strategy: row.incremental_strategy,
+        partition_granularity: row.partition_granularity,
+        lookback_hours: row.lookback_hours,
+        transforms,
+        fbic_enabled: row.fbic_enabled,
+        target_zone,
+        target_table,
+        connector_id: row.connector_id,
+        max_retries: row.max_retries,
+    })
+}
+
 /// # Errors
 ///
-/// Returns [`StoreError::Database`] if the query fails.
+/// Returns [`StoreError::Database`] if the query fails, or
+/// [`StoreError::CorruptDefinition`] if stored definition JSON cannot be decoded.
 pub async fn get_definition(
     pool: &PgPool,
     id: &str,
@@ -1468,53 +1516,7 @@ pub async fn get_definition(
     .bind(id)
     .fetch_optional(pool)
     .await?;
-    row.map(|row| -> Result<AuthoredDefinition, StoreError> {
-        // Mirrors `create_pipeline`'s own `format!("{}.{}", zone, table)`
-        // construction — split back into the two halves it came from.
-        let (source_zone, source_table) = split_zone_table(&row.source);
-        let (target_zone, target_table) = split_zone_table(&row.target);
-        // BLD-1 part 1 review R1-B5: a column this crate wrote and cannot
-        // read is a refusal, never an empty definition — an empty `steps`
-        // would compile to a plain copy and overwrite the output.
-        let transforms: Vec<String> =
-            serde_json::from_value(row.transforms).map_err(|_| StoreError::CorruptDefinition)?;
-        // A row written before migration `0140` (or one its backfill missed)
-        // has `[]`, and D3's rule is what turns it back into one input, so
-        // `inputs` is never empty on a readable pipeline.
-        let inputs: Vec<PipelineInput> =
-            serde_json::from_value(row.inputs).map_err(|_| StoreError::CorruptDefinition)?;
-        let steps: Vec<PipelineStep> =
-            serde_json::from_value(row.steps).map_err(|_| StoreError::CorruptDefinition)?;
-        // BLD-17 D1: the published list is read the same fail-closed way — a
-        // column this crate wrote and cannot read refuses the definition
-        // rather than silently publishing nothing.
-        let published: Vec<PublishedStep> =
-            serde_json::from_value(row.published).map_err(|_| StoreError::CorruptDefinition)?;
-        let (inputs, steps) = if inputs.is_empty() {
-            legacy_definition(&source_zone, &source_table, &transforms)
-        } else {
-            (inputs, steps)
-        };
-        Ok(AuthoredDefinition {
-            inputs,
-            steps,
-            published,
-            on_column_change: row.on_column_change,
-            source_zone,
-            source_table,
-            incremental_column: row.incremental_column,
-            incremental_strategy: row.incremental_strategy.clone(),
-            partition_granularity: row.partition_granularity.clone(),
-            lookback_hours: row.lookback_hours,
-            transforms,
-            fbic_enabled: row.fbic_enabled,
-            target_zone,
-            target_table,
-            connector_id: row.connector_id,
-            max_retries: row.max_retries,
-        })
-    })
-    .transpose()
+    row.map(decode_definition).transpose()
 }
 
 /// Split a `"<zone>.<table>"` location on its first `.`, matching
@@ -2438,8 +2440,8 @@ pub async fn delete_pipeline(
     Ok(true)
 }
 
-/// The columns [`list_runnable_pipelines`] reads in one query, before it
-/// fetches each row's definition separately.
+/// The columns [`list_runnable_pipelines`] reads in one query (`BLD-22`),
+/// avoiding the previous N+1 `get_definition` loop.
 #[derive(Debug, FromRow)]
 struct RunnableRow {
     id: String,
@@ -2450,6 +2452,8 @@ struct RunnableRow {
     kind: String,
     status: String,
     schedule: String,
+    source: String,
+    target: String,
     /// BLD-12: mirrored on [`RunnablePipeline`] next to the definition so a
     /// consumer does not have to reach into `definition` for the materialization
     /// config.
@@ -2457,6 +2461,14 @@ struct RunnableRow {
     incremental_strategy: String,
     partition_granularity: String,
     lookback_hours: i32,
+    transforms: serde_json::Value,
+    inputs: serde_json::Value,
+    steps: serde_json::Value,
+    published: serde_json::Value,
+    on_column_change: String,
+    fbic_enabled: bool,
+    connector_id: Option<String>,
+    max_retries: i16,
     depends_on: Vec<String>,
     /// BLD-2 (migration `0084`), carried to the factory so it can apply
     /// plan D3 (a target lag replaces the schedule while it is set).
@@ -2465,6 +2477,31 @@ struct RunnableRow {
     /// BLD-2 review R3 SHOULD-FIX 8: carried so the lag sensor attaches a
     /// downstream job only from the pipeline's own tenant.
     tenant_id: Option<Uuid>,
+}
+
+/// One runnable pipeline row skipped during [`list_runnable_pipelines`] because
+/// its stored definition JSON could not be decoded (`BLD-22` / `LH-EXTRA-16`).
+///
+/// One corrupt row must never 500 the whole catalog load and wipe every healthy
+/// authored job in `Dagster`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedRunnablePipeline {
+    /// The pipeline id (`pl-...`).
+    pub id: String,
+    /// Fixed, classified reason (never raw upstream or parser error text).
+    pub reason: String,
+}
+
+/// Result of [`list_runnable_pipelines`]: every decodable runnable pipeline
+/// plus any row skipped for a corrupt stored definition (`BLD-22`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnablePipelinesPage {
+    /// Decodable `ready` and `paused` authored pipelines in `created_at` order.
+    pub pipelines: Vec<RunnablePipeline>,
+    /// Rows skipped because their stored definition JSON could not be decoded.
+    pub skipped: Vec<SkippedRunnablePipeline>,
 }
 
 /// One authored pipeline the orchestrator should build a job for.
@@ -2520,49 +2557,86 @@ pub struct RunnablePipeline {
 }
 
 /// Every authored pipeline in status `ready` or `paused`, across all
-/// tenants: the orchestrator runs every tenant's pipelines, the way
+/// tenants, fetched in ONE SQL query (`BLD-22` / `LH-EXTRA-16`): the
+/// orchestrator runs every tenant's pipelines, the way
 /// `connectors::list_ingestible_connectors` feeds every tenant's ingest.
 /// Only `GET /api/pipelines/runnable` reads this, and that route refuses
 /// anyone but a service identity.
 ///
+/// A row whose stored definition JSON cannot be decoded is skipped and
+/// recorded in [`RunnablePipelinesPage::skipped`] instead of failing the
+/// entire catalog load.
+///
 /// # Errors
 ///
-/// Returns [`StoreError::Database`] if a query fails.
-pub async fn list_runnable_pipelines(pool: &PgPool) -> Result<Vec<RunnablePipeline>, StoreError> {
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn list_runnable_pipelines(pool: &PgPool) -> Result<RunnablePipelinesPage, StoreError> {
     let rows: Vec<RunnableRow> = sqlx::query_as(
-        "SELECT id, name, kind, status, schedule, incremental_column, \
-             incremental_strategy, partition_granularity, lookback_hours, \
+        "SELECT id, name, kind, status, schedule, \
+             source, target, \
+             incremental_column, incremental_strategy, partition_granularity, lookback_hours, \
+             transforms, inputs, steps, published, on_column_change, fbic_enabled, \
+             connector_id, max_retries, \
              depends_on, target_lag_seconds, target_lag_downstream, tenant_id \
              FROM pipeline_definition \
              WHERE status IN ('ready', 'paused') ORDER BY created_at",
     )
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
+    let mut pipelines = Vec::with_capacity(rows.len());
+    let mut skipped = Vec::new();
     for row in rows {
-        // A row deleted between the two reads simply drops out.
-        if let Some(definition) = get_definition(pool, &row.id).await? {
-            out.push(RunnablePipeline {
-                id: row.id,
-                name: row.name,
-                kind: row.kind,
-                status: row.status,
-                schedule: row.schedule,
-                incremental_column: row.incremental_column,
-                incremental_strategy: row.incremental_strategy,
-                partition_granularity: row.partition_granularity,
-                lookback_hours: row.lookback_hours,
-                definition,
-                depends_on: row.depends_on,
-                target_lag: TargetLag::from_columns(
-                    row.target_lag_seconds,
-                    row.target_lag_downstream,
-                ),
-                tenant_id: row.tenant_id,
-            });
+        let def_row = DefinitionRow {
+            source: row.source,
+            target: row.target,
+            incremental_column: row.incremental_column.clone(),
+            incremental_strategy: row.incremental_strategy.clone(),
+            partition_granularity: row.partition_granularity.clone(),
+            lookback_hours: row.lookback_hours,
+            transforms: row.transforms,
+            inputs: row.inputs,
+            steps: row.steps,
+            published: row.published,
+            on_column_change: row.on_column_change,
+            fbic_enabled: row.fbic_enabled,
+            connector_id: row.connector_id,
+            max_retries: row.max_retries,
+        };
+        match decode_definition(def_row) {
+            Ok(definition) => {
+                pipelines.push(RunnablePipeline {
+                    id: row.id,
+                    name: row.name,
+                    kind: row.kind,
+                    status: row.status,
+                    schedule: row.schedule,
+                    incremental_column: row.incremental_column,
+                    incremental_strategy: row.incremental_strategy,
+                    partition_granularity: row.partition_granularity,
+                    lookback_hours: row.lookback_hours,
+                    definition,
+                    depends_on: row.depends_on,
+                    target_lag: TargetLag::from_columns(
+                        row.target_lag_seconds,
+                        row.target_lag_downstream,
+                    ),
+                    tenant_id: row.tenant_id,
+                });
+            }
+            Err(StoreError::CorruptDefinition) => {
+                tracing::warn!(
+                    pipeline_id = %row.id,
+                    "skipping runnable pipeline with corrupt stored definition"
+                );
+                skipped.push(SkippedRunnablePipeline {
+                    id: row.id,
+                    reason: "corrupt_definition".to_owned(),
+                });
+            }
+            Err(err) => return Err(err),
         }
     }
-    Ok(out)
+    Ok(RunnablePipelinesPage { pipelines, skipped })
 }
 
 /// Count of runnable (`ready` or `paused`) authored pipelines and the most

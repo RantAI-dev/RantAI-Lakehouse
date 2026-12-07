@@ -1558,3 +1558,35 @@ async fn a_published_step_that_no_longer_compiles_refuses_the_whole_compile_with
         "{body}"
     );
 }
+
+/// BLD-22 / LH-EXTRA-16: `POST /api/pipelines/runnable/{id}/compile` includes
+/// the live `target` (`zone` + `table`) alongside the compiled SQL so an
+/// orchestrator running from a cached catalog never writes into a stale table.
+#[tokio::test]
+async fn compile_pipeline_returns_live_target_zone_and_table() {
+    let (router, pool, cookie, _engine) = app().await;
+    let tenant = first_tenant_of(&pool, "fajar@meridian.example").await;
+    let id = seed_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(tenant),
+    )
+    .await;
+    let def = pipelines::get_definition(&pool, &id)
+        .await
+        .expect("get_definition")
+        .expect("seeded pipeline definition");
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["target"]["zone"].as_str(),
+        Some(def.target_zone.as_str()),
+        "{body}"
+    );
+    assert_eq!(
+        body["target"]["table"].as_str(),
+        Some(def.target_table.as_str()),
+        "{body}"
+    );
+}

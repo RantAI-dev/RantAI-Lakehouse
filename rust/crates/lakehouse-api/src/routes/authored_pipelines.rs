@@ -2122,8 +2122,19 @@ pub async fn runnable(
         .into());
     }
     let pool = crate::routes::pipelines::pool(&state)?;
-    let list = pipelines::list_runnable_pipelines(pool).await?;
-    Ok(ApiJson(json!({ "pipelines": list })))
+    let page = pipelines::list_runnable_pipelines(pool).await?;
+    if !page.skipped.is_empty() {
+        let skipped_ids: Vec<&str> = page.skipped.iter().map(|s| s.id.as_str()).collect();
+        tracing::warn!(
+            skipped_count = page.skipped.len(),
+            skipped_ids = ?skipped_ids,
+            "GET /api/pipelines/runnable skipped corrupt pipeline definitions"
+        );
+    }
+    Ok(ApiJson(json!({
+        "pipelines": page.pipelines,
+        "skipped": page.skipped,
+    })))
 }
 
 /// `POST /api/pipelines/runnable/{id}/lag-check` — one target-lag check
@@ -2629,6 +2640,13 @@ pub async fn compile_pipeline(
         "incrementalStrategy": definition.incremental_strategy,
         "partitionGranularity": definition.partition_granularity,
         "lookbackHours": definition.lookback_hours,
+        // BLD-22 / LH-EXTRA-16: live target travels with the compiled SQL so
+        // the orchestrator never writes new SQL into a stale target captured
+        // at code-location load time (e.g. from a last-known-good cached catalog).
+        "target": {
+            "zone": definition.target_zone,
+            "table": definition.target_table,
+        },
     })))
 }
 

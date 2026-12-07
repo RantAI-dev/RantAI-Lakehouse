@@ -103,7 +103,10 @@ that IS retryable and used to be.
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
+import time
 from dataclasses import dataclass
 from typing import Any, NoReturn, Sequence
 from urllib.parse import quote
@@ -154,10 +157,26 @@ def _env(name: str, default: str) -> str:
     return value if value else default
 
 
+# BLD-22 / LH-EXTRA-16: last-known-good catalog cache path and bounded fetch
+# retry budget. A transient API error during Dagster code-location load must
+# never silently wipe every authored job to `[]`.
+CATALOG_CACHE_PATH_ENV = "AUTHORED_CATALOG_CACHE_PATH"
+DEFAULT_CATALOG_CACHE_PATH = os.path.join(
+    tempfile.gettempdir(), "dispar_authored_catalog.json"
+)
+_FETCH_MAX_ATTEMPTS = 3
+_FETCH_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.5)
+
+
 @dataclass(frozen=True)
 class AuthoredPipelineConfig:
     api_url: str
     run_token: str
+    # BLD-22: path where the last-known-good runnable catalog is persisted
+    # atomically after every successful fetch. Empty string disables disk
+    # caching (used by unit tests that instantiate config directly without
+    # a temp path).
+    catalog_cache_path: str = ""
     # BLD-1 part 1 / D14: there is no catalog-database setting here any more.
     # The API owns `ICEBERG_QUERY_DB` — it compiles a Bronze input through it
     # and answers `readsIceberg`, which is all this module needs.
@@ -167,6 +186,7 @@ class AuthoredPipelineConfig:
         return cls(
             api_url=_env("LAKEHOUSE_API_URL", "http://lakehouse-api:8080"),
             run_token=_env("PIPELINE_RUN_TOKEN", ""),
+            catalog_cache_path=_env(CATALOG_CACHE_PATH_ENV, DEFAULT_CATALOG_CACHE_PATH),
         )
 
 
@@ -182,26 +202,104 @@ def _headers(cfg: AuthoredPipelineConfig) -> dict[str, str]:
 RUNNABLE_STATUSES = ("ready", "paused")
 
 
+def _filter_runnable_pipelines(pipelines: list[Any]) -> list[dict[str, Any]]:
+    """Keep only well-formed runnable pipeline rows; skip malformed rows with a
+    warning so one corrupt entry in the payload never crashes code-location
+    load (`BLD-22`)."""
+    valid: list[dict[str, Any]] = []
+    for index, p in enumerate(pipelines):
+        if not isinstance(p, dict):
+            print(
+                f"WARNING: dispar_orchestrate.authored_factory: skipping non-object "
+                f"pipeline entry at index {index}"
+            )
+            continue
+        status = p.get("status")
+        definition = p.get("definition")
+        if status not in RUNNABLE_STATUSES or not definition:
+            continue
+        pipeline_id = p.get("id")
+        if not isinstance(pipeline_id, str) or not pipeline_id.strip() or not isinstance(definition, dict):
+            print(
+                f"WARNING: dispar_orchestrate.authored_factory: skipping malformed "
+                f"runnable pipeline entry at index {index} (id={pipeline_id!r})"
+            )
+            continue
+        valid.append(p)
+    return valid
+
+
+def _write_catalog_cache(cache_path: str, pipelines: list[dict[str, Any]]) -> None:
+    """Atomically write the last-known-good runnable catalog (`BLD-22`) via a
+    temp file in the same directory + `os.replace`, so a crash mid-write can
+    never leave a half-written cache file."""
+    if not cache_path:
+        return
+    tmp_path: str | None = None
+    try:
+        parent = os.path.dirname(os.path.abspath(cache_path))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".authored_catalog_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"pipelines": pipelines}, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+        os.replace(tmp_path, cache_path)
+    except OSError as exc:
+        print(
+            f"WARNING: dispar_orchestrate.authored_factory: could not persist "
+            f"authored catalog cache to {cache_path!r} ({exc})"
+        )
+
+
+def _read_catalog_cache(cache_path: str) -> list[dict[str, Any]] | None:
+    """Read and validate the last-known-good catalog cache, or `None` when
+    missing or unreadable (`BLD-22`)."""
+    if not cache_path or not os.path.exists(cache_path):
+        return None
+    try:
+        with open(cache_path, "r", encoding="utf-8") as fh:
+            body = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print(
+            f"WARNING: dispar_orchestrate.authored_factory: cached catalog at "
+            f"{cache_path!r} is unreadable ({exc})"
+        )
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("pipelines"), list):
+        print(
+            f"WARNING: dispar_orchestrate.authored_factory: cached catalog at "
+            f"{cache_path!r} has invalid shape"
+        )
+        return None
+    return _filter_runnable_pipelines(body["pipelines"])
+
+
 def _fetch_authored_pipelines(cfg: AuthoredPipelineConfig) -> list[dict[str, Any]]:
     """Fetch every runnable (`ready` or `paused`) authored pipeline that
-    carries a `definition` payload, or an EMPTY list on any failure -- never raises
-    (mirrors `agent_runs._fetch_schedulable_employees`; this module
-    imports at Dagster code-load time, alongside every other job/schedule
-    in this code location, so an uncaught exception here would take all of
-    them down).
+    carries a `definition` payload, with bounded retries and a last-known-good
+    disk cache (`BLD-22` / `LH-EXTRA-16`) -- never raises (mirrors
+    `agent_runs._fetch_schedulable_employees`; this module imports at Dagster
+    code-load time, alongside every other job/schedule in this code location,
+    so an uncaught exception here would take all of them down).
 
-    The three distinct "empty list" causes below are NOT the same fact and
-    are logged distinctly, per WS4 item E1: (1) `PIPELINE_RUN_TOKEN` unset
-    -- authored scheduling is deliberately inert, not attempted; (2) the
-    HTTP call itself failed (unreachable host, connection refused, a
-    non-2xx status, e.g. a 403 when the token does not belong to a
-    service identity) -- `lakehouse-api` was reached (or an
-    attempt was made) and the answer was "no" or "couldn't tell", never
-    silently treated as "there are no authored pipelines"; (3) the call
-    succeeded and returned valid JSON with genuinely zero rows meeting the
-    filter -- the only case that is actually "there are no [ready,
-    defined] authored pipelines right now", and the only one that does not
-    print a WARNING.
+    On a transient fetch failure, retries up to `_FETCH_MAX_ATTEMPTS` times
+    with bounded exponential backoff. On final failure:
+    - If a valid last-known-good cache exists at `cfg.catalog_cache_path`,
+      loads it and logs `CATALOG=cached count=<N>` instead of wiping all
+      authored jobs to `[]`.
+    - Otherwise logs `CATALOG=unavailable` and returns `[]`.
+
+    When `PIPELINE_RUN_TOKEN` is unset, authored scheduling is deliberately
+    inert (no HTTP call, no cache read).
     """
     if not cfg.run_token:
         print(
@@ -210,48 +308,58 @@ def _fetch_authored_pipelines(cfg: AuthoredPipelineConfig) -> list[dict[str, Any
         )
         return []
 
-    try:
-        resp = requests.get(
-            f"{cfg.api_url}/api/pipelines/runnable",
-            headers=_headers(cfg),
-            timeout=10,
-        )
-        resp.raise_for_status()
-    except requests.RequestException as exc:
-        print(
-            f"WARNING: dispar_orchestrate.authored_factory: could not fetch "
-            f"authored pipelines from {cfg.api_url!r} ({exc}); this is a FETCH "
-            "FAILURE, not evidence that no authored pipelines exist -- loading "
-            "with zero authored-pipeline jobs"
-        )
-        return []
+    last_failure_reason = ""
+    for attempt in range(1, _FETCH_MAX_ATTEMPTS + 1):
+        try:
+            resp = requests.get(
+                f"{cfg.api_url}/api/pipelines/runnable",
+                headers=_headers(cfg),
+                timeout=10,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        except requests.RequestException as exc:
+            last_failure_reason = f"request_error: {exc}"
+        except ValueError as exc:
+            last_failure_reason = f"non_json_body: {exc}"
+        else:
+            if not isinstance(body, dict) or not isinstance(body.get("pipelines"), list):
+                got = type(body.get("pipelines")).__name__ if isinstance(body, dict) else type(body).__name__
+                last_failure_reason = f"invalid_shape: expected list for 'pipelines', got {got}"
+            else:
+                skipped = body.get("skipped")
+                if isinstance(skipped, list) and skipped:
+                    print(
+                        f"WARNING: dispar_orchestrate.authored_factory: /api/pipelines/runnable "
+                        f"skipped {len(skipped)} corrupt pipeline row(s): {skipped!r}"
+                    )
+                valid = _filter_runnable_pipelines(body["pipelines"])
+                _write_catalog_cache(cfg.catalog_cache_path, valid)
+                return valid
 
-    try:
-        body = resp.json()
-    except ValueError as exc:
-        print(
-            f"WARNING: dispar_orchestrate.authored_factory: lakehouse-api "
-            f"returned a non-JSON /api/pipelines/runnable body ({exc}); this is a FETCH "
-            "FAILURE, not evidence that no authored pipelines exist -- loading "
-            "with zero authored-pipeline jobs"
-        )
-        return []
+        if attempt < _FETCH_MAX_ATTEMPTS:
+            delay = _FETCH_BACKOFF_SECONDS[min(attempt - 1, len(_FETCH_BACKOFF_SECONDS) - 1)]
+            print(
+                f"WARNING: dispar_orchestrate.authored_factory: attempt {attempt}/{_FETCH_MAX_ATTEMPTS} "
+                f"fetching {cfg.api_url!r} failed ({last_failure_reason}); retrying in {delay}s"
+            )
+            time.sleep(delay)
 
-    pipelines = body.get("pipelines", [])
-    if not isinstance(pipelines, list):
+    cached = _read_catalog_cache(cfg.catalog_cache_path)
+    if cached is not None:
         print(
-            "WARNING: dispar_orchestrate.authored_factory: /api/pipelines/runnable "
-            f"returned {type(pipelines).__name__} for 'pipelines', expected a "
-            "list; this is a FETCH FAILURE, not evidence that no authored "
-            "pipelines exist -- loading with zero authored-pipeline jobs"
+            f"WARNING: dispar_orchestrate.authored_factory: CATALOG=cached count={len(cached)} "
+            f"path={cfg.catalog_cache_path!r} (live fetch from {cfg.api_url!r} failed after "
+            f"{_FETCH_MAX_ATTEMPTS} attempts: {last_failure_reason})"
         )
-        return []
+        return cached
 
-    return [
-        p
-        for p in pipelines
-        if isinstance(p, dict) and p.get("status") in RUNNABLE_STATUSES and p.get("definition")
-    ]
+    print(
+        f"WARNING: dispar_orchestrate.authored_factory: CATALOG=unavailable "
+        f"(live fetch from {cfg.api_url!r} failed after {_FETCH_MAX_ATTEMPTS} attempts: "
+        f"{last_failure_reason}; no valid cache at {cfg.catalog_cache_path!r})"
+    )
+    return []
 
 
 # ── item E3: build_authored_job -- read, transform, write, FBIC stub ─────
@@ -452,6 +560,11 @@ class CompiledRun:
     reads_iceberg: bool
     published: tuple[PublishedSql, ...] = ()
     on_column_change: str = "replace"
+    # BLD-22 / LH-EXTRA-16: live target (zone + table) from `compile_pipeline`
+    # so a job loaded from a cached catalog never writes new SQL into a stale
+    # table. `None` when talking to an older API that omits `target`.
+    target_zone: str | None = None
+    target_table: str | None = None
 
 
 def _published_sqls(
@@ -559,11 +672,29 @@ def _compiled_sql(cfg: AuthoredPipelineConfig, pipeline_id: str) -> CompiledRun:
     on_column_change = body.get("onColumnChange")
     if not isinstance(on_column_change, str):
         on_column_change = "replace"
+    # BLD-22 / LH-EXTRA-16: validate live `target` when present so the op
+    # uses the authoritative target from the API rather than a stale cached one.
+    target_zone: str | None = None
+    target_table: str | None = None
+    raw_target = body.get("target")
+    if raw_target is not None:
+        if not isinstance(raw_target, dict):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        t_zone = raw_target.get("zone")
+        t_table = raw_target.get("table")
+        if not isinstance(t_zone, str) or not isinstance(t_table, str):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        if t_zone == "bronze" or not _is_safe_ch_identifier(t_zone) or not _is_safe_ch_identifier(t_table):
+            raise AuthoredEnforceRefused(_ENFORCE_BAD_BODY)
+        target_zone = t_zone
+        target_table = t_table
     return CompiledRun(
         sql=body["sql"],
         reads_iceberg=body["readsIceberg"],
         published=published,
         on_column_change=on_column_change,
+        target_zone=target_zone,
+        target_table=target_table,
     )
 
 
@@ -884,6 +1015,26 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
             run = _compiled_sql(cfg, pipeline["id"])
         except AuthoredEnforceRefused as exc:
             _fail_no_retry(f"authored pipeline {pipeline['id']!r} refused: {exc}", exc)
+        # BLD-22 / LH-EXTRA-16: trust the live target returned by
+        # `compile_pipeline` over the target captured at code-location load
+        # time. When running from a last-known-good cached catalog after an
+        # edit changed the target table, redirecting safely to the live target
+        # guarantees new SQL is NEVER written into an old/wrong table.
+        if run.target_zone is not None and run.target_table is not None:
+            cached_canonical = (_canonical_clickhouse_zone(target_zone), target_table)
+            live_canonical = (_canonical_clickhouse_zone(run.target_zone), run.target_table)
+            if live_canonical != cached_canonical:
+                context.log.warning(
+                    "authored pipeline %r target changed since code-location load "
+                    "(cached=%s.%s, live=%s.%s); redirecting write to live target",
+                    pipeline["id"],
+                    target_zone,
+                    target_table,
+                    run.target_zone,
+                    run.target_table,
+                )
+            target_zone = run.target_zone
+            target_table = run.target_table
         # BLD-17 S1-T9/P6: stage every table first — the output with its own
         # materialization config, each published step as a full rebuild (P17)
         # — then ask the API once, then commit output first. Nothing staged is

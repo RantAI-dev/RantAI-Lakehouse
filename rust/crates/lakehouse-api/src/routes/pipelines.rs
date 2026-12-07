@@ -2792,7 +2792,7 @@ async fn job_name_to_pipeline_id(
     pool: &PgPool,
     job_name: &str,
 ) -> Result<Option<String>, ApiError> {
-    let list = pipelines::list_runnable_pipelines(pool)
+    let page = pipelines::list_runnable_pipelines(pool)
         .await
         // F2.7: previously `err.to_string()` was embedded in
         // `ApiError::Unavailable`, which leaks the upstream Postgres
@@ -2805,7 +2805,8 @@ async fn job_name_to_pipeline_id(
         // which would be a behavior change for a route whose
         // documented contract is a 503.
         .map_err(|_err| ApiError::Unavailable("database error".to_owned()))?;
-    Ok(list
+    Ok(page
+        .pipelines
         .into_iter()
         .find(|p| authored_pipelines::job_name(&p.id) == job_name)
         .map(|p| p.id))

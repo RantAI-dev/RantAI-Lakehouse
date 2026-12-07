@@ -199,7 +199,8 @@ async fn incremental_materialization_fields_round_trip_through_every_read(
         .expect("set_status should succeed");
     let runnable = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable should succeed");
+        .expect("list_runnable should succeed")
+        .pipelines;
     let one = runnable
         .iter()
         .find(|p| p.id == created.id)
@@ -303,7 +304,8 @@ async fn depends_on_round_trips_through_create_and_runnable(pool: PgPool) -> sql
         .expect("set_status should succeed");
     let runnable = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable should succeed");
+        .expect("list_runnable should succeed")
+        .pipelines;
     let one = runnable
         .iter()
         .find(|p| p.id == created.id)
@@ -991,7 +993,10 @@ async fn runnable_pipelines_carry_their_max_retries(pool: PgPool) -> sqlx::Resul
         .await
         .unwrap();
 
-    let runnable = pipelines::list_runnable_pipelines(&pool).await.unwrap();
+    let runnable = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .unwrap()
+        .pipelines;
     let one = runnable.iter().find(|p| p.id == ready.id).unwrap();
     assert_eq!(one.definition.max_retries, 3);
     Ok(())
@@ -1059,7 +1064,10 @@ async fn runnable_lists_ready_and_paused_pipelines_with_their_definitions(
         .await
         .unwrap();
 
-    let runnable = pipelines::list_runnable_pipelines(&pool).await.unwrap();
+    let runnable = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .unwrap()
+        .pipelines;
     let ids: Vec<&str> = runnable.iter().map(|p| p.id.as_str()).collect();
     assert!(ids.contains(&ready.id.as_str()));
     assert!(ids.contains(&paused.id.as_str()));
@@ -2250,7 +2258,8 @@ async fn runnable_pipelines_carry_their_target_lag(pool: PgPool) -> sqlx::Result
 
     let list = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable_pipelines should succeed");
+        .expect("list_runnable_pipelines should succeed")
+        .pipelines;
     let row = list
         .iter()
         .find(|p| p.id == created.id)
@@ -2281,7 +2290,8 @@ async fn runnable_pipelines_carry_their_tenant(pool: PgPool) -> sqlx::Result<()>
 
     let list = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable_pipelines should succeed");
+        .expect("list_runnable_pipelines should succeed")
+        .pipelines;
     let row = list
         .iter()
         .find(|p| p.id == created.id)
@@ -5443,6 +5453,57 @@ async fn runnable_pipeline_health_summary_counts_ready_and_paused_and_tracks_las
     assert!(
         after_update >= first_write,
         "last_write_at must advance or stay monotonic after an update"
+    );
+    Ok(())
+}
+
+/// BLD-22 / LH-EXTRA-16: `list_runnable_pipelines` loads all runnable rows in
+/// ONE SQL query and skips any row with corrupt definition JSON instead of
+/// failing the entire catalog load.
+#[sqlx::test(migrations = "../../migrations")]
+async fn runnable_skips_corrupt_row_out_of_thousand_without_failing(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO pipeline_definition \
+            (id, name, kind, status, owner, source, target, schedule, transforms, inputs, steps, published) \
+         SELECT \
+            'pl-bulk-' || lpad(g::text, 4, '0'), \
+            'bulk-pipeline-' || lpad(g::text, 4, '0'), \
+            'batch', \
+            'ready', \
+            'ops', \
+            'silver.orders', \
+            'serving.orders_' || lpad(g::text, 4, '0'), \
+            '0 * * * *', \
+            '[]'::jsonb, \
+            '[]'::jsonb, \
+            '[]'::jsonb, \
+            '[]'::jsonb \
+         FROM generate_series(1, 1000) AS g",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Corrupt one row's `steps` JSONB column (scalar string instead of array).
+    let updated =
+        sqlx::query("UPDATE pipeline_definition SET steps = '\"corrupt\"'::jsonb WHERE id = $1")
+            .bind("pl-bulk-0500")
+            .execute(&pool)
+            .await?;
+    assert_eq!(updated.rows_affected(), 1);
+
+    let page = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .expect("a single corrupt row must not fail list_runnable_pipelines");
+
+    assert_eq!(page.pipelines.len(), 999);
+    assert_eq!(page.skipped.len(), 1);
+    assert_eq!(page.skipped[0].id, "pl-bulk-0500");
+    assert_eq!(page.skipped[0].reason, "corrupt_definition");
+    assert!(
+        !page.pipelines.iter().any(|p| p.id == "pl-bulk-0500"),
+        "corrupt row must not appear in valid pipelines"
     );
     Ok(())
 }
