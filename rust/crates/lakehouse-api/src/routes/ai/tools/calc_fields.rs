@@ -130,7 +130,16 @@ pub(super) async fn update_calculated_field(
 ) -> Value {
     let who = principal.cloned().map(Extension);
     with_id(
-        api_result_to_value(calc_fields::update(State(state.clone()), who, body(args)).await).await,
+        api_result_to_value(
+            calc_fields::update(
+                State(state.clone()),
+                who,
+                axum::http::HeaderMap::new(),
+                body(args),
+            )
+            .await,
+        )
+        .await,
     )
 }
 

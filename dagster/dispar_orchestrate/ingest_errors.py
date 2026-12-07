@@ -94,6 +94,9 @@ OTHER = "other"
 # rate (retried like `source_busy`), or the account lacks a permission there.
 PERMISSION_MISSING = "permission_missing"
 RATE_LIMITED = "rate_limited"
+# SRC-50 (migration 0165): an authorization-code connector with no refresh
+# token. Not `sign_in_refused`: no token was sent, so the provider refused nothing.
+NOT_SIGNED_IN = "not_signed_in"
 
 RETRIED_CLASSES = frozenset({UNREACHABLE, TIMEOUT, SOURCE_BUSY, API_UNREACHABLE, RATE_LIMITED})
 ERROR_CLASSES = RETRIED_CLASSES | {
@@ -104,6 +107,7 @@ ERROR_CLASSES = RETRIED_CLASSES | {
     SCHEMA_DECISION_PENDING,
     OTHER,
     PERMISSION_MISSING,
+    NOT_SIGNED_IN,
 }
 
 # The fixed phrase for each class, for a Dagster `Failure` description. The
@@ -122,6 +126,7 @@ CLASS_PHRASES = {
     OTHER: "the load failed",
     PERMISSION_MISSING: "the account lacks a permission at the source",
     RATE_LIMITED: "the source limited the rate of requests",
+    NOT_SIGNED_IN: "the connector is not signed in",
 }
 
 
@@ -458,6 +463,9 @@ def _classify_one(exc: BaseException) -> str | None:
     # connector page offers Sign in.
     if isinstance(exc, rest_adapter.OAuthSignInRefused):
         return SIGN_IN_REFUSED
+    # SRC-50: no refresh token was stored, so none was sent: not the provider's refusal.
+    if isinstance(exc, rest_adapter.OAuthNotSignedIn):
+        return NOT_SIGNED_IN
     # SRC-3 (business-app vendors), slice 1 review BLOCKER 1: each failure has
     # its own word, so the run says "the vendor limited the rate" and "the
     # account lacks a permission", not "busy" and "sign-in refused" (decision

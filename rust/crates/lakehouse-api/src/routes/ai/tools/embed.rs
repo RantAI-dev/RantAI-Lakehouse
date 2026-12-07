@@ -83,6 +83,13 @@ async fn enable_embed(
     let Some(principal) = principal else {
         return json!({ "error": "enable_embed changes a dashboard as the signed-in person, and there is none." });
     };
+    // SEC-90 (LH-GOV-6-02): enforce the same publisher-coverage guard on
+    // approval replay as on submission so a narrow approver cannot publish.
+    if let Err(error) =
+        super::require_embed_publisher_coverage(state, Some(principal), &board.id).await
+    {
+        return error;
+    }
     let sites = match super::arg_string_list(args, "sites") {
         Ok(sites) => sites,
         Err(error) => return error,
@@ -104,6 +111,7 @@ async fn enable_embed(
         crate::routes::dashboard::boards_update(
             State(state.clone()),
             axum::Extension(principal.clone()),
+            axum::http::HeaderMap::new(),
             Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
         )
         .await,
@@ -192,6 +200,7 @@ async fn withdraw_embed_tokens(
         crate::routes::dashboard::boards_update(
             State(state.clone()),
             axum::Extension(principal.clone()),
+            axum::http::HeaderMap::new(),
             Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
         )
         .await,

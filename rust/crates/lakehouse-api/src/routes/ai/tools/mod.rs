@@ -189,9 +189,9 @@ pub(in crate::routes) async fn run_tool(
                 return json!({ "error": "The reporting settings could not be read." });
             };
             if name == "create_chart" {
-                dashboards::create_chart(ch, viewer, principal, args, None, &time).await
+                dashboards::create_chart(state, viewer, principal, args, None, &time).await
             } else {
-                dashboards::update_chart(ch, viewer, principal, args, &time).await
+                dashboards::update_chart(state, viewer, principal, args, &time).await
             }
         }
         "create_board" => dashboards::create_board(ch, principal, args).await,
@@ -614,6 +614,9 @@ pub(crate) async fn check_before_approval(
         "enable_embed" => {
             let board = managed_embed_board(state, principal, args, false).await?;
             embed_configured(state)?;
+            // SEC-90 (LH-GOV-6-02): refuse before any approval row is written
+            // when the requester's own live view is narrower than `Dashboard Viewer`.
+            require_embed_publisher_coverage(state, principal, &board.id).await?;
             let sites = arg_string_list(args, "sites")?;
             let sites = lakehouse_bi::embed_access::validate_origins(&sites)
                 .map_err(|err| json!({ "error": err }))?;
@@ -703,6 +706,11 @@ async fn another_approver_exists(
     let Ok(ids) = lakehouse_auth::repository::active_user_ids(pg).await else {
         return false;
     };
+    let board = arg_str(args, "board");
+    // SEC-90 Opus R1 review fix (SHOULD-FIX 2): resolve board charts, SQL
+    // sources, and `ClickHouse` view definitions at most once across all
+    // candidate approvers instead of repeating `ClickHouse` reads per candidate.
+    let mut embed_coverage_input: Option<crate::dashboard_visibility::EmbedCoverageInput> = None;
     for id in ids {
         if id == requester.id.uuid() {
             continue;
@@ -727,12 +735,43 @@ async fn another_approver_exists(
         // manage on the board cannot run the call and does not count. The
         // tool-level permission is the one `decide_approval` checks too; these
         // tools declare none, so it is granted and the board guard decides.
-        let board = arg_str(args, "board");
         if crate::routes::public_links::managed_board(state, &candidate, Some(&board))
             .await
             .is_err()
         {
             continue;
+        }
+        // SEC-90 (LH-GOV-6-02): an approver whose own view is narrower than
+        // `Dashboard Viewer` cannot replay `enable_embed`, so they do not count.
+        if name == "enable_embed" {
+            let input = if let Some(cached) = embed_coverage_input.as_ref() {
+                cached
+            } else {
+                let Ok(resolved) =
+                    crate::dashboard_visibility::resolve_board_coverage_input(state, &board).await
+                else {
+                    return false;
+                };
+                if matches!(
+                    resolved,
+                    crate::dashboard_visibility::EmbedCoverageInput::Unverified
+                ) {
+                    return false;
+                }
+                embed_coverage_input.insert(resolved)
+            };
+            if !matches!(
+                crate::dashboard_visibility::publisher_covers_input(
+                    state,
+                    &candidate,
+                    &axum::http::HeaderMap::new(),
+                    input,
+                )
+                .await,
+                Ok(crate::dashboard_visibility::EmbedPublisherCoverage::Covered)
+            ) {
+                continue;
+            }
         }
         let reach = dashboard_reach(state, Some(&candidate), name, args).await;
         if gate::permission_granted(spec, Some(&candidate.permissions), reach) {
@@ -768,6 +807,38 @@ async fn managed_embed_board(
         api_error_reply_on_replay(result)
     } else {
         api_error_reply(result)
+    }
+}
+
+/// `SEC-90` (`LH-GOV-6-02`): refuse `enable_embed` when the caller's live data
+/// view on `board_id` is narrower than `Dashboard Viewer`. Shared by
+/// [`check_before_approval`] (before an approval row is written) and
+/// [`embed::enable_embed`] (on approval replay).
+pub(super) async fn require_embed_publisher_coverage(
+    state: &AppState,
+    principal: Option<&Principal>,
+    board_id: &str,
+) -> Result<(), Value> {
+    let Some(principal) = principal else {
+        return Err(json!({
+            "supported": false,
+            "error": "enable_embed changes a dashboard as the signed-in person, and there is none."
+        }));
+    };
+    let coverage = api_error_reply(
+        crate::dashboard_visibility::publisher_covers_embed_viewer(
+            state,
+            principal,
+            &axum::http::HeaderMap::new(),
+            board_id,
+        )
+        .await,
+    )?;
+    match coverage {
+        crate::dashboard_visibility::EmbedPublisherCoverage::Covered => Ok(()),
+        crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) => {
+            Err(json!({ "supported": false, "error": reason }))
+        }
     }
 }
 
@@ -896,7 +967,7 @@ pub(crate) async fn check_draft(
     };
     let id = (name == "update_chart").then(|| arg_str(args, "id"));
     let chart =
-        dashboards::check_chart_draft(&state.clickhouse, &scope.viewer, args, id, &time).await?;
+        dashboards::check_chart_draft(state, &scope.viewer, principal, args, id, &time).await?;
     draft["definition"] = Value::String(chart.definition);
     if let Some(cap) = chart.default_cap {
         draft["defaultCap"] = json!(cap);

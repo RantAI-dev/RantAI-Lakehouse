@@ -14,7 +14,7 @@ import requests
 
 from dispar_orchestrate import ingest_errors, ingest_factory, schema_observer
 from dispar_orchestrate.adapters import rest
-from dispar_orchestrate.adapters.rest import AuthSession, OAuthSignInRefused, build_source
+from dispar_orchestrate.adapters.rest import AuthSession, OAuthNotSignedIn, OAuthSignInRefused, build_source
 from dispar_orchestrate.secret_resolver import SecretRefRejected
 from dispar_orchestrate.ssrf_guard import ResolvedAddress, SsrfBlocked
 
@@ -114,12 +114,22 @@ def test_one_token_is_reused_until_it_expires_or_the_source_refuses_it(provider)
     assert len(fake.calls) == 1
 
 
-def test_a_connector_nobody_signed_in_to_has_no_refresh_token_and_is_a_sign_in_failure(provider):
+def test_a_connector_nobody_signed_in_to_has_no_refresh_token_and_is_not_signed_in(provider):
+    # SRC-50: no token is sent, so the provider refused nothing: not `OAuthSignInRefused`.
     fake = provider()
-    with pytest.raises(OAuthSignInRefused) as raised:
+    with pytest.raises(OAuthNotSignedIn) as raised:
         _session(secrets={"clientSecret": "s"}).headers()
-    assert str(raised.value) == "sign in again"
+    assert str(raised.value) == "the connector is not signed in"
     assert fake.calls == []
+
+
+def test_a_not_signed_in_failure_is_classified_not_signed_in_and_not_retried():
+    classified = ingest_errors.classify(OAuthNotSignedIn())
+    assert classified.error_class == ingest_errors.NOT_SIGNED_IN == "not_signed_in"
+    assert classified.retried is False
+    assert ingest_errors.CLASS_PHRASES[classified.error_class] == "the connector is not signed in"
+    assert classified.error_class in ingest_errors.ERROR_CLASSES
+    assert classified.error_class not in ingest_errors.RETRIED_CLASSES
 
 
 @pytest.mark.parametrize("status", [400, 401, 403])
@@ -402,7 +412,7 @@ def test_a_static_credential_never_reports_anything(provider, monkeypatch):
 # --- the connector's own refresh token is a secret slot -----------------------------------------
 
 
-def test_a_missing_refresh_token_file_is_sign_in_again_not_a_rejected_setting(monkeypatch):
+def test_a_missing_refresh_token_file_is_not_signed_in_not_a_rejected_setting(monkeypatch):
     def resolve(ref):
         if ref == "file:/run/secrets/client":
             return "client-secret-1"
@@ -410,7 +420,8 @@ def test_a_missing_refresh_token_file_is_sign_in_again_not_a_rejected_setting(mo
 
     monkeypatch.setattr(ingest_factory.secret_resolver, "resolve_secret_ref", resolve)
     connector = {"secretRef": "file:/run/secrets/client", "secretRefSecondary": "file:/run/secrets/token"}
-    with pytest.raises(OAuthSignInRefused):
+    # SRC-50: no token to send, so the provider refused nothing.
+    with pytest.raises(OAuthNotSignedIn):
         ingest_factory._resolve_object_secrets(connector, "rest", {"auth": CODE_AUTH})
     # The same failure for another auth kind stays a rejected setting.
     with pytest.raises(SecretRefRejected):
