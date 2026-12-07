@@ -6680,7 +6680,7 @@
     "type": "function",
     "function": {
       "name": "create_public_link",
-      "description": "Make a dashboard's public link, or move its expiry: anyone with the link's address can open the dashboard until it expires or someone ends it. Waits for human approval. With a live link, it keeps its address and only the expiry moves. days (1 to 30, default 30) sets how long it stays live. Extra protections on the link are managed in Share > Link.",
+      "description": "Make a dashboard's public link or move its expiry. Anyone with the URL can view it until expiry or deletion, reading data as the live intersection of the publisher (approver) and Dashboard Viewer. Requires human approval. Updating a live link keeps its URL and rebinds the publisher. days (1-30, default 30). Extra protections live in Share > Link.",
       "parameters": {
         "type": "object",
         "properties": {

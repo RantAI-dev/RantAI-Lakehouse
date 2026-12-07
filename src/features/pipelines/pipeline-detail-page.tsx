@@ -628,13 +628,22 @@ export function PipelineDetailPage() {
 
       {authored && !isDraft && !p.orchestratorJob ? (
         <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-          {jobLoadActive ? (
+          {/* BLD-22 review fix (SHOULD-FIX S2, S3): state only what the page
+              observed when `/runs` fails, and keep the fallback honest ("has
+              not loaded … yet") while a reload may still be pending. */}
+          {runsState.status === "error" ? (
+            <>
+              Runs could not be loaded and the orchestrator has no job for this pipeline; the orchestrator may be
+              unreachable or unable to read the catalog. Check that the Dagster code location can reach the API and that{" "}
+              <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both services.
+            </>
+          ) : jobLoadActive ? (
             "The orchestrator is loading this pipeline's job."
           ) : (
             <>
               The orchestrator has not loaded this pipeline&apos;s job yet. Run now asks it to reload first; if it still
-              has no job, check that <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both the API and
-              the Dagster code location.
+              has no job, check that the Dagster code location can reach the API and that{" "}
+              <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both services.
             </>
           )}
         </p>

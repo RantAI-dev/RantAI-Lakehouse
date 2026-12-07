@@ -3735,3 +3735,313 @@ def test_a_downstream_lag_pipeline_follows_a_published_table() -> None:
         "the pipeline publishing the table the lag pipeline reads must be attached"
     )
     assert "authored__pl_unrelated" not in attached
+
+
+class CachedCatalogAndRuntimeTargetTest(unittest.TestCase):
+    """BLD-22 / LH-EXTRA-16: last-known-good catalog caching, corrupt-row
+    resilience, and live target verification on `compile_pipeline`."""
+
+    def test_fetch_failure_with_cached_file_loads_cache_and_logs_cached(self) -> None:
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = str(Path(tmpdir) / "authored_catalog.json")
+            cfg = authored_factory.AuthoredPipelineConfig(
+                api_url="http://lakehouse-api:8080",
+                run_token="a-real-token",
+                catalog_cache_path=cache_path,
+            )
+            good_pipeline = _ready_pipeline()
+            ok_resp = mock.Mock(status_code=200)
+            ok_resp.raise_for_status.return_value = None
+            ok_resp.json.return_value = {"pipelines": [good_pipeline], "skipped": []}
+
+            with (
+                mock.patch.object(authored_factory.requests, "get", return_value=ok_resp),
+                mock.patch.object(authored_factory.time, "sleep"),
+            ):
+                live = authored_factory._fetch_authored_pipelines(cfg)
+            self.assertEqual([p["id"] for p in live], [good_pipeline["id"]])
+            self.assertTrue(Path(cache_path).exists())
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    authored_factory.requests,
+                    "get",
+                    side_effect=requests.ConnectionError("api down"),
+                ) as mocked_get,
+                mock.patch.object(authored_factory.time, "sleep") as mocked_sleep,
+                redirect_stdout(buf),
+            ):
+                fallback = authored_factory._fetch_authored_pipelines(cfg)
+
+            self.assertEqual([p["id"] for p in fallback], [good_pipeline["id"]])
+            self.assertEqual(mocked_get.call_count, authored_factory._FETCH_MAX_ATTEMPTS)
+            self.assertEqual(mocked_sleep.call_count, authored_factory._FETCH_MAX_ATTEMPTS - 1)
+            self.assertIn("CATALOG=cached", buf.getvalue())
+            self.assertIn("count=1", buf.getvalue())
+
+    def test_fetch_failure_without_cached_file_logs_unavailable_and_returns_empty(self) -> None:
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = str(Path(tmpdir) / "missing_catalog.json")
+            cfg = authored_factory.AuthoredPipelineConfig(
+                api_url="http://lakehouse-api:8080",
+                run_token="a-real-token",
+                catalog_cache_path=cache_path,
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    authored_factory.requests,
+                    "get",
+                    side_effect=requests.ConnectionError("api down"),
+                ),
+                mock.patch.object(authored_factory.time, "sleep"),
+                redirect_stdout(buf),
+            ):
+                result = authored_factory._fetch_authored_pipelines(cfg)
+
+            self.assertEqual(result, [])
+            self.assertIn("CATALOG=unavailable", buf.getvalue())
+
+    def test_corrupt_row_in_runnable_payload_is_skipped_cleanly(self) -> None:
+        good_pipeline = _ready_pipeline()
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "pipelines": [
+                "not-a-dict",
+                {"id": "", "status": "ready", "definition": {"sourceZone": "silver"}},
+                {"id": "pl-bad-def", "status": "ready", "definition": "corrupt-string"},
+                good_pipeline,
+            ],
+            "skipped": [{"id": "pl-db-corrupt", "reason": "corrupt_definition"}],
+        }
+        with mock.patch.object(authored_factory.requests, "get", return_value=resp):
+            result = authored_factory._fetch_authored_pipelines(_cfg())
+        self.assertEqual([p["id"] for p in result], [good_pipeline["id"]])
+
+    def test_op_redirects_write_to_live_target_from_compile_pipeline(self) -> None:
+        from dagster import build_op_context
+
+        cached_pipeline = _ready_pipeline(targetZone="serving", targetTable="old_cached_table")
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id FROM silver.orders",
+            reads_iceberg=False,
+            target_zone="serving",
+            target_table="new_live_table",
+        )
+        fake_prepared = mock.Mock(zone="serving", table="new_live_table")
+        fake_mat = mock.Mock(rows=5)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(authored_factory, "prepare_write", return_value=fake_prepared) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync") as mocked_sync,
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 5)
+        # Must write to `new_live_table`, NOT `old_cached_table`!
+        prepare_args = mocked_prepare.call_args.args
+        self.assertEqual(prepare_args[1], "serving")
+        self.assertEqual(prepare_args[2], "new_live_table")
+        mocked_sync.assert_called_once_with("serving", "new_live_table", ctx.log)
+
+    def test_compiled_sql_parses_live_incremental_settings_and_explicit_null_column(self) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): `_compiled_sql` parses live
+        # incremental fields and distinguishes explicit `null` from omission.
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "sql": "SELECT id, updated_at FROM silver.orders",
+            "readsIceberg": False,
+            "kind": "incremental",
+            "incrementalColumn": "updated_at",
+            "incrementalStrategy": "partition_replace",
+            "partitionGranularity": "month",
+            "lookbackHours": 48,
+            "target": {"zone": "serving", "table": "orders_live"},
+        }
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            compiled = authored_factory._compiled_sql(_cfg(), "pl-s1")
+
+        self.assertEqual(compiled.kind, "incremental")
+        self.assertEqual(compiled.incremental_column, "updated_at")
+        self.assertTrue(compiled.incremental_column_present)
+        self.assertEqual(compiled.incremental_strategy, "partition_replace")
+        self.assertEqual(compiled.partition_granularity, "month")
+        self.assertEqual(compiled.lookback_hours, 48)
+
+        # Explicit JSON `null` sets `incremental_column_present = True`.
+        resp.json.return_value = {
+            "sql": "SELECT id FROM silver.orders",
+            "readsIceberg": False,
+            "kind": "batch",
+            "incrementalColumn": None,
+            "incrementalStrategy": "append",
+            "partitionGranularity": "day",
+            "lookbackHours": 0,
+        }
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            cleared = authored_factory._compiled_sql(_cfg(), "pl-s1")
+        self.assertEqual(cleared.kind, "batch")
+        self.assertIsNone(cleared.incremental_column)
+        self.assertTrue(cleared.incremental_column_present)
+
+    def test_compiled_sql_refuses_invalid_incremental_field_types_without_retry(self) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): malformed incremental field types
+        # raise `AuthoredEnforceRefused` (non-retryable).
+        for bad_field in (
+            {"kind": 123},
+            {"incrementalColumn": 42},
+            {"incrementalStrategy": ""},
+            {"partitionGranularity": ["day"]},
+            {"lookbackHours": True},
+            {"lookbackHours": "24"},
+        ):
+            resp = mock.Mock(status_code=200)
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {
+                "sql": "SELECT id FROM silver.orders",
+                "readsIceberg": False,
+                **bad_field,
+            }
+            with (
+                mock.patch.object(authored_factory.requests, "post", return_value=resp),
+                self.assertRaises(authored_factory.AuthoredEnforceRefused),
+            ):
+                authored_factory._compiled_sql(_cfg(), "pl-s1-bad")
+
+    def test_op_applies_live_incremental_settings_from_compile_pipeline_over_stale_cache(
+        self,
+    ) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): cached catalog says batch/append,
+        # live `compile_pipeline` says incremental/partition_replace/month/48h.
+        from dagster import build_op_context
+        from dispar_orchestrate.incremental_write import IncrementalConfig
+
+        cached_pipeline = _ready_pipeline(
+            incrementalColumn=None,
+            incrementalStrategy="append",
+            partitionGranularity="day",
+            lookbackHours=0,
+        )
+        cached_pipeline["kind"] = "batch"
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id, updated_at FROM silver.orders",
+            reads_iceberg=False,
+            target_zone="silver",
+            target_table="orders_clean",
+            kind="incremental",
+            incremental_column="updated_at",
+            incremental_column_present=True,
+            incremental_strategy="partition_replace",
+            partition_granularity="month",
+            lookback_hours=48,
+        )
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        fake_mat = mock.Mock(rows=7)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(
+                authored_factory, "prepare_write", return_value=fake_prepared
+            ) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 7)
+        passed_config = mocked_prepare.call_args.args[5]
+        self.assertEqual(
+            passed_config,
+            IncrementalConfig(
+                kind="incremental",
+                column="updated_at",
+                strategy="partition_replace",
+                partition_granularity="month",
+                lookback_hours=48,
+                full_refresh=False,
+            ),
+        )
+
+    def test_op_clears_cached_incremental_column_when_live_compile_switches_to_batch(
+        self,
+    ) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): cached catalog says incremental with
+        # `updated_at`, live `compile_pipeline` switched back to `batch` with
+        # `incrementalColumn: null`. The stale cached cursor column must be cleared.
+        from dagster import build_op_context
+        from dispar_orchestrate.incremental_write import IncrementalConfig
+
+        cached_pipeline = _ready_pipeline(
+            incrementalColumn="updated_at",
+            incrementalStrategy="partition_replace",
+            partitionGranularity="month",
+            lookbackHours=48,
+        )
+        cached_pipeline["kind"] = "incremental"
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id FROM silver.orders",
+            reads_iceberg=False,
+            kind="batch",
+            incremental_column=None,
+            incremental_column_present=True,
+            incremental_strategy="append",
+            partition_granularity="day",
+            lookback_hours=0,
+        )
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        fake_mat = mock.Mock(rows=3)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(
+                authored_factory, "prepare_write", return_value=fake_prepared
+            ) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 3)
+        passed_config = mocked_prepare.call_args.args[5]
+        self.assertEqual(
+            passed_config,
+            IncrementalConfig(
+                kind="batch",
+                column=None,
+                strategy="append",
+                partition_granularity="day",
+                lookback_hours=0,
+                full_refresh=False,
+            ),
+        )
+

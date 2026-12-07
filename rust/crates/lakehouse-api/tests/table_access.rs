@@ -1451,6 +1451,109 @@ async fn an_embed_follows_the_dashboard_viewer_roles_access() {
     );
 }
 
+/// `SEC-88` (`LH-GOV-6-02`): a public link intersects the publisher's live
+/// table access with `Dashboard Viewer`. Narrowing the publisher off one of
+/// the board's tables hides the public link with `404 not_found` even while
+/// `Dashboard Viewer` stays unrestricted — whereas a signed embed on the same
+/// board still follows `Dashboard Viewer` only (`GOV-7-AC9`).
+#[tokio::test]
+async fn a_public_link_intersects_the_publishers_and_dashboard_viewers_table_access() {
+    use lakehouse_embed::{EmbedClaims, EmbedResource, sign_embed, unix_now};
+
+    let fake = EmbedFake {
+        log: Arc::new(Mutex::new(Vec::new())),
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(fake.clone())
+        .mount(&server)
+        .await;
+    let mut env = HashMap::new();
+    env.insert("CH_URL".to_owned(), server.uri());
+    env.insert("CATALOG_TENANT_ID".to_owned(), CATALOG_TENANT.to_owned());
+    env.insert("EMBED_SECRET".to_owned(), EMBED_SECRET.to_owned());
+    let TestApp { router, pool } = spin_up_with_env(&env).await;
+
+    // Publisher is narrowed to ONLY `serving.mart_ok` (cannot read `mart_hidden`),
+    // while `Dashboard Viewer` stays unrestricted.
+    let publisher = narrowed(
+        &pool,
+        "dashboard:read,dashboard:write",
+        &[("serving", OK_MART)],
+    )
+    .await;
+    let token = "p_sec88_table_intersection";
+    lakehouse_store::public_links::replace(
+        &pool,
+        EMBED_BOARD,
+        token,
+        time::OffsetDateTime::now_utc() + time::Duration::days(7),
+        None,
+        Some(publisher),
+        Some(Uuid::parse_str(CATALOG_TENANT).expect("catalog tenant")),
+    )
+    .await
+    .expect("seed public link");
+
+    // Public link fails closed with 404 and dispatches no data SQL.
+    let pub_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/public/dashboard/{token}"))
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router response");
+    assert_eq!(pub_resp.status(), StatusCode::NOT_FOUND);
+    let pub_bytes = to_bytes(pub_resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pub_bytes).expect("json"),
+        json!({ "error": "not_found" })
+    );
+    assert!(
+        fake.log
+            .lock()
+            .expect("the statement log")
+            .iter()
+            .all(|sql| !sql.contains("FROM serving.")),
+        "no data SQL is dispatched for a public link whose publisher cannot read the board's tables"
+    );
+
+    // Signed embed on the exact same board still works because Dashboard Viewer
+    // is unrestricted (`GOV-7-AC9`).
+    let issued = unix_now() - 5.0;
+    let jwt = sign_embed(
+        &EmbedClaims {
+            resource: Some(EmbedResource {
+                chart: None,
+                dashboard: Some(EMBED_BOARD.to_owned()),
+            }),
+            params: None,
+            exp: Some(issued + 3600.0),
+            iat: Some(issued),
+            jti: None,
+        },
+        EMBED_SECRET,
+    );
+    let embed_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/embed/data")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "jwt": jwt }).to_string()))
+                .expect("build request"),
+        )
+        .await
+        .expect("router response");
+    assert_eq!(embed_resp.status(), StatusCode::OK);
+}
+
 // ── Alerts ──────────────────────────────────────────────────────────────
 
 /// The one alert rule these tests hold.

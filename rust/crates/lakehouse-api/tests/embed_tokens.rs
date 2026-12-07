@@ -739,14 +739,16 @@ async fn the_public_link_ignores_every_new_check() {
     }));
     let ch = fake.serve().await;
     let app = app(&ch, None).await;
-    // BI-19 part A: the link is a row in Postgres, not the board's column.
+    // BI-19 part A & SEC-88: the link is a row in Postgres with a live publisher.
+    let creator =
+        create_principal_with_permissions(&app.pool, "dashboard:read,dashboard:write").await;
     lakehouse_store::public_links::replace(
         &app.pool,
         BOARD,
         &format!("p_{BOARD}"),
         time::OffsetDateTime::now_utc() + time::Duration::days(30),
         None,
-        None,
+        Some(creator),
         None,
     )
     .await
@@ -1060,13 +1062,15 @@ async fn the_frame_answer_is_the_boards_sites_for_a_good_token_and_empty_for_eve
     ]);
     let ch = fake.serve().await;
     let app = app(&ch, Some(SECRET)).await;
+    let creator =
+        create_principal_with_permissions(&app.pool, "dashboard:read,dashboard:write").await;
     lakehouse_store::public_links::replace(
         &app.pool,
         BOARD,
         &format!("p_{BOARD}"),
         time::OffsetDateTime::now_utc() + time::Duration::days(30),
         None,
-        None,
+        Some(creator),
         None,
     )
     .await
@@ -1172,14 +1176,16 @@ async fn the_frame_answer_carries_only_the_sites_of_this_boards_cards() {
     lakehouse_store::reporting_settings::upsert(&app.pool, &stored, "test")
         .await
         .expect("the settings are saved");
-    // BI-19 part A: a public link token resolves through its stored link.
+    // BI-19 part A & SEC-88: a public link token resolves through its stored link and live publisher.
+    let creator =
+        create_principal_with_permissions(&app.pool, "dashboard:read,dashboard:write").await;
     lakehouse_store::public_links::replace(
         &app.pool,
         BOARD,
         &format!("p_{BOARD}"),
         time::OffsetDateTime::now_utc() + time::Duration::days(30),
         None,
-        None,
+        Some(creator),
         None,
     )
     .await

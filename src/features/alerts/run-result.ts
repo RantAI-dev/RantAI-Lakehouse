@@ -13,15 +13,18 @@ export function formatRunResult(r: AlertRunResult): string {
     return `skipped: ${r.skipped}`
   }
   if (r.type === "alert") {
-    const formattedVal = Math.round(r.value ?? 0).toLocaleString()
+    const valueText =
+      typeof r.value === "number" && Number.isFinite(r.value)
+        ? `value ${Math.round(r.value).toLocaleString()}`
+        : "Value hidden"
     if (r.fired) {
       if (r.delivered?.ok) {
-        return `fired (value ${formattedVal}) · sent`
+        return `fired (${valueText}) · sent`
       }
       const err = r.delivered?.error ?? "unknown error"
-      return `fired (value ${formattedVal}) · send failed: ${err}`
+      return `fired (${valueText}) · send failed: ${err}`
     }
-    return `ok (value ${formattedVal}, not breached)`
+    return `ok (${valueText}, not breached)`
   }
   if (r.delivered?.ok) {
     return "digest sent"

@@ -91,18 +91,19 @@ mod alert_test_fixture {
 
     /// The two rules this fixture's `ClickHouse` serves.
     pub struct TwoRules {
-        pub owner: Uuid,
+        pub chart_owner: Uuid,
+        pub plain_owner: Uuid,
     }
 
     impl TwoRules {
-        fn plain() -> Value {
+        fn plain(owner: Uuid) -> Value {
             json!({
                 "id": "al_plain", "name": "Visitors", "type": "alert", "mart": "mart_x",
                 "measure": "visitors", "agg": "sum", "op": ">", "threshold": "100",
                 "board": "", "channel": "email", "target": "someone@test.invalid",
                 "enabled": "1", "created_at": "2026-11-02 00:00:00", "severity": "",
                 "pipeline": "", "metric": "", "connector": "", "asset": "", "chart": "",
-                "series": "", "condition": "", "owner_id": "", "filters_json": "[]",
+                "series": "", "condition": "", "owner_id": owner.to_string(), "filters_json": "[]",
             })
         }
 
@@ -123,9 +124,9 @@ mod alert_test_fixture {
             let sql = String::from_utf8_lossy(&request.body).into_owned();
             let data = if sql.contains("FROM console.alert_rule") {
                 if sql.contains("id='al_plain'") {
-                    vec![Self::plain()]
+                    vec![Self::plain(self.plain_owner)]
                 } else if sql.contains("id='al_chart'") {
-                    vec![Self::mine(self.owner)]
+                    vec![Self::mine(self.chart_owner)]
                 } else {
                     Vec::new()
                 }
@@ -154,25 +155,51 @@ async fn alert_test_app() -> (TestApp, wiremock::MockServer) {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer};
 
+    let seed_pool = spin_up().await.pool;
     let sari = sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM app_user WHERE email = 'sari@meridian.example'",
     )
-    .fetch_one(&spin_up().await.pool)
+    .fetch_one(&seed_pool)
     .await
     .expect("seeded sari@meridian.example");
+    let bayu = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM app_user WHERE email = 'bayu@meridian.example'",
+    )
+    .fetch_one(&seed_pool)
+    .await
+    .expect("seeded bayu@meridian.example");
     let ch = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(alert_test_fixture::TwoRules { owner: sari })
+        .respond_with(alert_test_fixture::TwoRules {
+            chart_owner: sari,
+            plain_owner: bayu,
+        })
         .mount(&ch)
         .await;
-    let env: HashMap<String, String> = HashMap::from([("CH_URL".to_owned(), ch.uri())]);
-    (spin_up_with_env(&env).await, ch)
+    let env: HashMap<String, String> = HashMap::from([
+        ("CH_URL".to_owned(), ch.uri()),
+        (
+            "CATALOG_TENANT_ID".to_owned(),
+            common::CATALOG_TENANT.to_owned(),
+        ),
+    ]);
+    let app = spin_up_with_env(&env).await;
+    for email in ["sari@meridian.example", "bayu@meridian.example"] {
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM app_user WHERE email = $1")
+            .bind(email)
+            .fetch_one(&app.pool)
+            .await
+            .expect("seeded user");
+        common::in_the_catalog_tenant(&app.pool, id).await;
+    }
+    (app, ch)
 }
 
-/// `BI-40` D2, both directions with real principals: no session is 401; the
-/// seeded Analyst (no `alert:write`) is refused a mart rule with the
-/// permission's own name and is let through on their own chart rule; a Data
-/// Engineer, who holds `alert:write`, is not refused either.
+/// `BI-40` D2 & `SEC-91` (`LH-EXTRA-12`): no session is 401; the seeded
+/// Analyst (no `alert:write`) is refused a mart rule with the permission's own
+/// name and is let through on their own chart rule; a Data Engineer who OWNS
+/// `al_plain` is let through, while a DIFFERENT `alert:write` user (non-owner)
+/// is refused with 403.
 #[tokio::test]
 async fn testing_an_alert_is_signed_in_at_the_router_and_asks_for_alert_write() {
     use serde_json::json;
@@ -202,6 +229,9 @@ async fn testing_an_alert_is_signed_in_at_the_router_and_asks_for_alert_write() 
 
     let analyst = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
     let engineer = session_cookie_for_seeded_user(&pool, "bayu@meridian.example").await;
+    let other_writer_id = create_principal_with_permissions(&pool, "alert:read, alert:write").await;
+    common::in_the_catalog_tenant(&pool, other_writer_id).await;
+    let other_writer = session_cookie_for_user(&pool, other_writer_id).await;
 
     // A seeded Analyst has no `alert:write`, and a mart rule is nobody's chart
     // alert: refused with the permission's own name, never a 401.
@@ -223,7 +253,23 @@ async fn testing_an_alert_is_signed_in_at_the_router_and_asks_for_alert_write() 
         own.status()
     );
 
-    // A Data Engineer holds `alert:write` and is not refused by the guard.
+    // `SEC-91`: a non-owner holding `alert:write` is refused test-running
+    // another user's rule.
+    let non_owner = request_with_cookie(
+        &router,
+        "POST",
+        "/api/alerts/test?id=al_plain",
+        &other_writer,
+    )
+    .await;
+    assert_eq!(
+        non_owner.status(),
+        StatusCode::FORBIDDEN,
+        "a non-owner with alert:write must be refused test-run"
+    );
+
+    // The owner (`bayu`) holds `alert:write` and owns `al_plain`, so the guard
+    // lets him through.
     let allowed =
         request_with_cookie(&router, "POST", "/api/alerts/test?id=al_plain", &engineer).await;
     assert!(
@@ -231,7 +277,7 @@ async fn testing_an_alert_is_signed_in_at_the_router_and_asks_for_alert_write() 
             allowed.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ),
-        "a holder of alert:write must pass the guard, got {}",
+        "the rule owner with alert:write must pass the guard, got {}",
         allowed.status()
     );
 }

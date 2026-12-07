@@ -800,6 +800,7 @@ pub(crate) async fn value_query(
     )
     .for_board(None, Vec::new())
     .with_zone(time.zone());
+    let read_as = crate::policy_engine::ReadAs::for_roles(&principal.role_names, placeholders);
     let (_, mut answer) = crate::result_cache::scoped(
         scope,
         crate::routes::support::run_spec_sql(
@@ -812,8 +813,7 @@ pub(crate) async fn value_query(
             ),
             &chart.spec.id,
             &filtered.sql,
-            &principal.role_names,
-            &placeholders,
+            &read_as,
             &obligations,
         ),
     )

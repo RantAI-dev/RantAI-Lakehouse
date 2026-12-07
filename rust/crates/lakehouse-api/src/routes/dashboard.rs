@@ -591,11 +591,12 @@ async fn get_body(
     // only fails the questions that need it.
     let layer_sources =
         crate::routes::layers::layer_sources(ch, stored_for_board.iter().copied()).await;
+    let read_as = crate::policy_engine::ReadAs::for_roles(roles, placeholders.clone());
+    let read_as_ref = &read_as;
     let layer_runner = crate::routes::layers::RoleRunner {
         ch,
         gate,
-        roles,
-        placeholders,
+        read_as: read_as_ref,
         obligations,
     };
     let layer_ctx = crate::routes::layers::LayerContext {
@@ -631,7 +632,7 @@ async fn get_body(
                 let sql = lakehouse_bi::builder::apply_builtin_year_filter(
                     sql_text, mart, years_ref, cols_ref,
                 );
-                run_spec_sql(ch, gate, id, &sql, roles, placeholders, obligations).await
+                run_spec_sql(ch, gate, id, &sql, read_as_ref, obligations).await
             }));
         }
     }
@@ -683,8 +684,7 @@ async fn get_body(
                         gate,
                         &c.spec.id,
                         &filtered.sql,
-                        roles,
-                        placeholders,
+                        read_as_ref,
                         obligations,
                     ),
                 )
@@ -706,7 +706,7 @@ async fn get_body(
                     gate,
                     &mut val,
                     &filtered,
-                    (roles, placeholders, obligations),
+                    (read_as_ref, obligations),
                 )
                 .await;
                 crate::routes::layers::annotate_layers(
@@ -1235,6 +1235,7 @@ pub async fn specs_preview(
             headers: &headers,
         },
     );
+    let read_as = crate::policy_engine::ReadAs::for_roles(&principal.role_names, placeholders);
     // BI-5 review B1: the preview reads as many rows as the tile will.
     let (_, mut result) = crate::routes::support::with_tile_rows(
         spec.spec.kind,
@@ -1244,8 +1245,7 @@ pub async fn specs_preview(
             &gate,
             &spec.spec.id,
             &spec.spec.sql,
-            &principal.role_names,
-            &placeholders,
+            &read_as,
             &obligations,
         ),
     )
@@ -1270,8 +1270,7 @@ pub async fn specs_preview(
     let layer_runner = crate::routes::layers::RoleRunner {
         ch: &state.clickhouse,
         gate: &gate,
-        roles: &principal.role_names,
-        placeholders: &placeholders,
+        read_as: &read_as,
         obligations: &obligations,
     };
     crate::routes::layers::annotate_preview_layers(
@@ -1289,7 +1288,7 @@ pub async fn specs_preview(
         &gate,
         &mut result,
         &bin_reads,
-        (&principal.role_names, &placeholders, &obligations),
+        (&read_as, &obligations),
     )
     .await;
     // BI-6 part 2: the last result's rows for the table beside the chart.
@@ -1298,7 +1297,7 @@ pub async fn specs_preview(
         &gate,
         &spec,
         &result,
-        (&principal.role_names, &placeholders, &obligations),
+        (&read_as, &obligations),
     )
     .await;
     Ok(ApiJson(json!({
