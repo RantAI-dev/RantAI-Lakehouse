@@ -1322,16 +1322,92 @@ export function previewKey(body: PipelinePreviewInput): string {
 }
 
 /**
+ * Format a column type string consistently across Bronze (Iceberg), Silver/Gold
+ * (ClickHouse), and step preview schemas (BLD-27, LH-BLD-1-03).
+ *
+ * Unwraps ClickHouse storage wrappers (`Nullable(...)`, `LowCardinality(...)`)
+ * and normalizes Iceberg primitive names (`long`, `int`, `string`, `double`,
+ * `float`, `boolean`, `timestamp`, `timestamptz`, `date`, `binary`, `decimal`)
+ * so the same column displays identically in the input schema, join/aggregate
+ * pickers, and preview output.
+ */
+export function formatColumnType(raw: string): string {
+  let type = raw.trim()
+  if (type === "") return raw
+
+  // Unwrap nested ClickHouse storage wrappers such as LowCardinality(Nullable(String)).
+  let unwrapped = true
+  while (unwrapped) {
+    unwrapped = false
+    for (const wrapper of ["Nullable", "LowCardinality"]) {
+      const prefix = `${wrapper}(`
+      if (type.startsWith(prefix) && type.endsWith(")")) {
+        type = type.slice(prefix.length, -1).trim()
+        unwrapped = true
+      }
+    }
+  }
+
+  const lower = type.toLowerCase()
+  switch (lower) {
+    case "long":
+    case "bigint":
+    case "int64":
+      return "Int64"
+    case "int":
+    case "integer":
+    case "int32":
+      return "Int32"
+    case "short":
+    case "smallint":
+    case "int16":
+      return "Int16"
+    case "tinyint":
+    case "int8":
+      return "Int8"
+    case "string":
+    case "varchar":
+    case "text":
+      return "String"
+    case "double":
+    case "float64":
+      return "Float64"
+    case "float":
+    case "float32":
+      return "Float32"
+    case "boolean":
+    case "bool":
+      return "Bool"
+    case "date":
+      return "Date"
+    case "timestamp":
+    case "timestamptz":
+    case "datetime":
+      return "DateTime"
+    case "binary":
+    case "bytes":
+      return "Binary"
+    default:
+      if (lower.startsWith("decimal(") && type.endsWith(")")) {
+        return `Decimal${type.slice("decimal".length)}`
+      }
+      return type
+  }
+}
+
+/**
  * The preview's rows as records keyed by column, the shape the shared rows
  * table reads (`SqlRowsTable`). The API sends each row as an array in the
- * order of `columns` (plan section 3).
+ * order of `columns` (plan section 3). Column types are normalized through
+ * `formatColumnType` so preview chips match input/picker schemas (BLD-27,
+ * LH-BLD-1-03).
  */
 export function previewAsRecords(preview: PipelinePreview): {
   columns: PipelinePreview["columns"]
   rows: Record<string, unknown>[]
 } {
   return {
-    columns: preview.columns,
+    columns: preview.columns.map((column) => ({ ...column, type: formatColumnType(column.type) })),
     rows: preview.rows.map((row) => Object.fromEntries(preview.columns.map((column, i) => [column.name, row[i] ?? null]))),
   }
 }
