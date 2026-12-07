@@ -172,6 +172,20 @@ Deviations from the plan (for the reviewer):
 5. The sign-in status reaches the page through a new `onSignedIn` callback on `ConnectorOAuthPanel`, not a second request.
 
 
+### Handoff (fix round 1)
+
+`PR #807 review B1`: `ops/g6/src12_oauth_test.py` step 8 now calls the new
+`run_request_refused_when_signed_out` (POST `ingest/run` through
+`matrix._post_ingest_run`, the request `ops.launch_run` sends; expects 409 with
+exactly the SRC-50 sentence and an unchanged `GET .../runs` list, else
+`OauthGateFailure`). `run_refused` stays for step 7. Docstring item 8 updated.
+Other gates: `g6_saas_test.py` revoked cases (token refused by the mock, unit
+level), `src11_connector_operations_test.py` and `g6_oracle_test.py` (wrong
+password) are not signed-out authorization-code runs; no other change needed.
+Run: `python3 -m py_compile ops/g6/src12_oauth_test.py` ok; `check_connector_gate_coverage.py`,
+`check_gate_groups.py`, `check_intra_package_imports.py` ran (see commit). The gate itself
+(needs the compose stack): *not verified locally*.
+
 ## Review
 
 (planner appends here)
