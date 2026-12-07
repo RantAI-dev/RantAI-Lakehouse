@@ -1050,6 +1050,7 @@ fn parse_chart_input(body: &Bytes) -> Result<ChartInput, ApiError> {
 pub async fn specs_create(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
@@ -1085,6 +1086,10 @@ pub async fn specs_create(
     )
     .await
     .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): adding a chart onto an already
+    // embed-enabled board must pass embed publisher coverage before any write.
+    crate::dashboard_visibility::check_embed_chart_write(&state, &principal, &headers, &spec)
+        .await?;
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the statement is checked under the
     // caller's limit, and a limit that ends it is a 422 with the sentence
     // instead of a stored chart.
@@ -1326,6 +1331,7 @@ pub async fn specs_preview(
 pub async fn specs_update(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
@@ -1378,6 +1384,11 @@ pub async fn specs_update(
     let spec = store::spec_from_input(ch, &input, ChartSource::Ui, "ui", Some(id), &time)
         .await
         .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): editing or moving a chart onto an
+    // already embed-enabled board must pass embed publisher coverage before
+    // any write.
+    crate::dashboard_visibility::check_embed_chart_write(&state, &principal, &headers, &spec)
+        .await?;
     // QA `LH-BI-5-01` (`BI-45`, plan D5): as a create, the statement runs once
     // under the caller's limit first; a limit that ends it is a 422 with the
     // sentence and the old chart stays as it was.

@@ -439,6 +439,19 @@ async fn save_edited_chart(
     )
     .await
     .map_err(|err| upstream_error::bi(&upstream_error::DATABASE, &err).to_json())?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): saving a chart on an already
+    // embed-enabled board must pass embed publisher coverage before any write.
+    if let Some(principal) = principal {
+        super::api_error_reply(
+            crate::dashboard_visibility::check_embed_chart_write(
+                state,
+                principal,
+                &axum::http::HeaderMap::new(),
+                &spec,
+            )
+            .await,
+        )?;
+    }
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the reformat saves the chart through
     // the checked save, so a limit that ends its statement is the tile's
     // answer and nothing is stored.

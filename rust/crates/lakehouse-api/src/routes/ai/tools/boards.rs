@@ -590,6 +590,15 @@ pub(super) async fn move_chart(
             );
         }
     };
+    // SEC-90 Opus R1 review fix (BLOCKER 1): moving a chart onto an already
+    // embed-enabled board must pass embed publisher coverage before any write.
+    let no_hdrs = axum::http::HeaderMap::new();
+    if let Err(reply) = super::api_error_reply(
+        crate::dashboard_visibility::check_embed_chart_write(state, principal, &no_hdrs, &spec)
+            .await,
+    ) {
+        return reply;
+    }
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the move stores the chart through
     // the checked save. Its engine failure keeps this tool's own
     // `upstream_error_json`; a limit or a refusal is the shared reply.

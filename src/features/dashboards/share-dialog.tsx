@@ -174,7 +174,14 @@ export function ShareDialog({
                 </div>
 
                 <EmbedSettingsPanel board={board} info={info} origin={origin} canWrite={canWrite} onInfo={setInfo} />
+              </div>
+            ) : null}
 
+            {/* SEC-90 Opus R1 review fix (SHOULD-FIX 3): keep token withdrawal available
+                for any manager when embedding is already enabled, even if publisher
+                coverage withholds the sample token (still hidden when not configured). */}
+            {embedEnabled && infoState === "ready" && !notConfigured ? (
+              <div className="pt-1">
                 <WithdrawTokens board={board} revokedBefore={info.revokedBefore}
                   onRevokedAll={(at) => setInfo((cur) => ({ ...cur, revokedBefore: at }))} />
               </div>

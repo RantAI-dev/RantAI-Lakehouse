@@ -48,6 +48,8 @@ struct FakeCh {
     boards: Arc<Mutex<Vec<Value>>>,
     charts: Arc<Mutex<Vec<Value>>>,
     views: Arc<Mutex<Vec<Value>>>,
+    sources: Arc<Mutex<Vec<Value>>>,
+    versions: Arc<Mutex<Vec<Value>>>,
     events: Arc<Mutex<Vec<Value>>>,
     writes: Arc<Mutex<Vec<String>>>,
 }
@@ -58,9 +60,21 @@ impl FakeCh {
             boards: Arc::new(Mutex::new(boards)),
             charts: Arc::new(Mutex::new(charts)),
             views: Arc::new(Mutex::new(views)),
+            sources: Arc::new(Mutex::new(Vec::new())),
+            versions: Arc::new(Mutex::new(Vec::new())),
             events: Arc::new(Mutex::new(Vec::new())),
             writes: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn with_sources(self, sources: Vec<Value>) -> Self {
+        *self.sources.lock().unwrap() = sources;
+        self
+    }
+
+    fn with_versions(self, versions: Vec<Value>) -> Self {
+        *self.versions.lock().unwrap() = versions;
+        self
     }
 
     fn set_embed_enabled(&self, board_id: &str, enabled: bool) {
@@ -77,6 +91,26 @@ impl FakeCh {
             .unwrap()
             .iter()
             .filter(|s| s.starts_with("INSERT INTO console.bi_board ("))
+            .cloned()
+            .collect()
+    }
+
+    fn chart_writes(&self) -> Vec<String> {
+        self.writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("INSERT INTO console.bi_chart"))
+            .cloned()
+            .collect()
+    }
+
+    fn source_writes(&self) -> Vec<String> {
+        self.writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("INSERT INTO console.bi_source"))
             .cloned()
             .collect()
     }
@@ -122,10 +156,102 @@ fn chart_row(id: &str, board: &str, mart: &str, sql: &str) -> Value {
     json!({
         "id": id,
         "board": board,
+        "is_deleted": 0,
         "created_by": "ui",
         "created_at": "2026-10-10 00:00:00",
         "spec_json": json!({ "spec": spec, "def": def, "hasYear": false }).to_string(),
     })
+}
+
+fn source_backed_chart_row(id: &str, board: &str, source_id: &str, sql: &str) -> Value {
+    let spec = json!({
+        "id": id,
+        "title": id,
+        "kind": "bar",
+        "mart": "",
+        "sqlSource": source_id,
+        "sql": sql,
+        "x": "region",
+        "y": "revenue",
+    });
+    let def = json!({
+        "title": id,
+        "mart": "",
+        "sqlSource": source_id,
+        "kind": "bar",
+        "dimension": "region",
+        "measures": ["revenue"],
+    });
+    json!({
+        "id": id,
+        "board": board,
+        "is_deleted": 0,
+        "created_by": "ui",
+        "created_at": "2026-10-10 00:00:00",
+        "spec_json": json!({ "spec": spec, "def": def, "hasYear": false }).to_string(),
+    })
+}
+
+fn source_row(id: &str, title: &str, sql: &str) -> Value {
+    json!({
+        "id": id,
+        "title": title,
+        "sql": sql,
+        "columns_json": json!([
+            { "name": "region", "type": "String" },
+            { "name": "revenue", "type": "Float64" },
+        ]).to_string(),
+        "folder_id": "",
+        "created_by": "test",
+        "updated_at": "2026-10-10 00:00:00",
+        "is_deleted": 0,
+    })
+}
+
+impl FakeCh {
+    fn record_insert(&self, sql: &str) {
+        self.writes.lock().unwrap().push(sql.to_owned());
+        if sql.starts_with("INSERT INTO console.bi_board (")
+            && let Some(pos) = sql.find("VALUES (")
+        {
+            let rest = &sql[pos + "VALUES (".len()..];
+            let values = split_top_level(rest);
+            if values.len() >= 8 {
+                let id = unquote(&values[0]);
+                self.set_embed_enabled(&id, values[7].trim() == "1");
+            }
+        }
+    }
+
+    fn query_boards(&self, sql: &str) -> Vec<Value> {
+        let boards = self.boards.lock().unwrap();
+        if sql.contains("SELECT is_deleted, owner_id FROM console.bi_board") {
+            let wanted = extract_id(sql);
+            return boards
+                .iter()
+                .filter(|b| wanted.as_ref().is_none_or(|w| b["id"] == w.as_str()))
+                .map(|b| json!({ "is_deleted": b["is_deleted"], "owner_id": b["owner_id"] }))
+                .collect();
+        }
+        if sql.contains("SELECT id, folder_id, owner_id FROM console.bi_board") {
+            return boards
+                .iter()
+                .map(|b| {
+                    json!({
+                        "id": b["id"],
+                        "folder_id": b["folder_id"],
+                        "owner_id": b["owner_id"],
+                    })
+                })
+                .collect();
+        }
+        let wanted = extract_id(sql);
+        boards
+            .iter()
+            .filter(|b| wanted.as_ref().is_none_or(|w| b["id"] == w.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 impl Respond for FakeCh {
@@ -137,84 +263,74 @@ impl Respond for FakeCh {
         };
 
         if sql.starts_with("INSERT ") {
-            self.writes.lock().unwrap().push(sql.clone());
-            if sql.starts_with("INSERT INTO console.bi_board (")
-                && let Some(pos) = sql.find("VALUES (")
-            {
-                let rest = &sql[pos + "VALUES (".len()..];
-                let values = split_top_level(rest);
-                if values.len() >= 8 {
-                    let id = unquote(&values[0]);
-                    self.set_embed_enabled(&id, values[7].trim() == "1");
-                }
-            }
+            self.record_insert(&sql);
             return ResponseTemplate::new(200).set_body_string("Ok.\n");
         }
-
+        if sql.starts_with("DESCRIBE ") {
+            return rows(vec![
+                json!({ "name": "region", "type": "String" }),
+                json!({ "name": "revenue", "type": "Float64" }),
+            ]);
+        }
+        if sql.contains("FROM system.columns") {
+            return rows(vec![
+                json!({ "name": "region", "type": "String" }),
+                json!({ "name": "revenue", "type": "Float64" }),
+                json!({ "name": "email", "type": "String" }),
+            ]);
+        }
+        if sql.contains("SELECT toString(count()) AS n FROM system.tables") {
+            return rows(vec![json!({ "n": "1" })]);
+        }
         if sql.contains("FROM system.tables") {
-            let matching: Vec<Value> = self
+            let matching = self
                 .views
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|v| {
-                    let name = v["name"].as_str().unwrap_or_default();
-                    sql.contains(name)
-                })
+                .filter(|v| sql.contains(v["name"].as_str().unwrap_or_default()))
                 .cloned()
                 .collect();
             return rows(matching);
         }
-
-        if sql.contains("FROM console.bi_chart") {
-            return rows(self.charts.lock().unwrap().clone());
-        }
-
-        if sql.contains("FROM console.bi_board_embed_event") {
-            return rows(self.events.lock().unwrap().clone());
-        }
-
-        if sql.contains("SELECT is_deleted, owner_id FROM console.bi_board") {
+        if sql.contains("FROM console.bi_source") {
             let wanted = extract_id(&sql);
-            let found: Vec<Value> = self
-                .boards
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|b| wanted.as_ref().is_none_or(|w| b["id"] == w.as_str()))
-                .map(|b| json!({ "is_deleted": b["is_deleted"], "owner_id": b["owner_id"] }))
-                .collect();
-            return rows(found);
-        }
-
-        if sql.contains("SELECT id, folder_id, owner_id FROM console.bi_board") {
             return rows(
-                self.boards
+                self.sources
                     .lock()
                     .unwrap()
                     .iter()
-                    .map(|b| {
-                        json!({
-                            "id": b["id"],
-                            "folder_id": b["folder_id"],
-                            "owner_id": b["owner_id"],
-                        })
-                    })
+                    .filter(|s| wanted.as_ref().is_none_or(|w| s["id"] == w.as_str()))
+                    .cloned()
                     .collect(),
             );
         }
-
+        if sql.contains("FROM console.bi_board_version") {
+            return rows(self.versions.lock().unwrap().clone());
+        }
+        if sql.contains("FROM console.bi_chart") {
+            let wanted_id = extract_id(&sql);
+            let wanted_board = extract_field(&sql, "board");
+            return rows(
+                self.charts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| wanted_id.as_ref().is_none_or(|w| c["id"] == w.as_str()))
+                    .filter(|c| {
+                        wanted_board
+                            .as_ref()
+                            .is_none_or(|w| c["board"] == w.as_str())
+                    })
+                    .cloned()
+                    .collect(),
+            );
+        }
+        if sql.contains("FROM console.bi_board_embed_event") {
+            return rows(self.events.lock().unwrap().clone());
+        }
         if sql.contains("FROM console.bi_board") {
-            let wanted = extract_id(&sql);
-            let found: Vec<Value> = self
-                .boards
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|b| wanted.as_ref().is_none_or(|w| b["id"] == w.as_str()))
-                .cloned()
-                .collect();
-            return rows(found);
+            return rows(self.query_boards(&sql));
         }
 
         rows(Vec::new())
@@ -222,10 +338,18 @@ impl Respond for FakeCh {
 }
 
 fn extract_id(sql: &str) -> Option<String> {
-    sql.find("id='").map(|at| {
-        let rest = &sql[at + "id='".len()..];
-        rest[..rest.find('\'').unwrap_or(rest.len())].to_owned()
-    })
+    extract_field(sql, "id")
+}
+
+fn extract_field(sql: &str, field: &str) -> Option<String> {
+    for sep in ["='", " = '"] {
+        let needle = format!("{field}{sep}");
+        if let Some(at) = sql.find(&needle) {
+            let rest = &sql[at + needle.len()..];
+            return Some(rest[..rest.find('\'').unwrap_or(rest.len())].to_owned());
+        }
+    }
+    None
 }
 
 fn split_top_level(text: &str) -> Vec<String> {
@@ -985,4 +1109,462 @@ async fn unrestricted_manager_and_admin_can_mint_sample_token_and_enable_embed()
     assert_eq!(status, StatusCode::OK, "{decided}");
     assert_eq!(decided["result"]["enabled"], json!(true), "{decided}");
     assert_eq!(fake.board_writes().len(), 2);
+}
+
+fn edit_rule(user_id: Uuid) -> NewRule {
+    NewRule {
+        user_id: Some(user_id),
+        role_id: None,
+        level: "edit".to_owned(),
+    }
+}
+
+async fn send_json(
+    app: &TestApp,
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    payload: &Value,
+) -> (StatusCode, Value) {
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn post_spec(app: &TestApp, cookie: &str, payload: &Value) -> (StatusCode, Value) {
+    send_json(app, "POST", "/api/dashboard/specs", cookie, payload).await
+}
+
+async fn put_spec(app: &TestApp, cookie: &str, payload: &Value) -> (StatusCode, Value) {
+    send_json(app, "PUT", "/api/dashboard/specs", cookie, payload).await
+}
+
+async fn put_source(app: &TestApp, cookie: &str, payload: &Value) -> (StatusCode, Value) {
+    send_json(app, "PUT", "/api/dashboard/sources", cookie, payload).await
+}
+
+async fn post_revert(
+    app: &TestApp,
+    cookie: &str,
+    board: &str,
+    version: u32,
+) -> (StatusCode, Value) {
+    send_json(
+        app,
+        "POST",
+        "/api/dashboard/versions/revert",
+        cookie,
+        &json!({ "board": board, "version": version }),
+    )
+    .await
+}
+
+async fn call_ai_tool(app: &TestApp, cookie: &str, tool: &str, args: Value) -> (StatusCode, Value) {
+    send_json(
+        app,
+        "POST",
+        "/api/ai/tool",
+        cookie,
+        &json!({ "tool": tool, "args": args, "mode": "build" }),
+    )
+    .await
+}
+
+fn assert_no_leak(text: &str, forbidden_substrings: &[&str]) {
+    assert!(!text.is_empty(), "refusal message must be non-empty");
+    for secret in forbidden_substrings {
+        assert!(!text.contains(secret), "message leaked {secret}: {text}");
+    }
+}
+
+async fn seed_mask_policy(pool: &PgPool, policy_name: &str, role_name: &str, table: &str) {
+    governance::create_policy(
+        pool,
+        &CreatePolicyInput {
+            name: policy_name.to_owned(),
+            kind: "Masking".to_owned(),
+            subjects: role_name.to_owned(),
+            resources: table.to_owned(),
+            effect: "Permit with obligation".to_owned(),
+            conditions: Some(
+                json!({ "roles": [role_name], "table": table, "mask": ["email"] }).to_string(),
+            ),
+            activate: true,
+            owner: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_ai_create_chart_refused(
+    app: &TestApp,
+    fake: &FakeCh,
+    cookie: &str,
+    board: &str,
+    forbidden: &[&str],
+) {
+    for confirmed in [false, true] {
+        let (_status, reply) = call_ai_tool(
+            app,
+            cookie,
+            "create_chart",
+            json!({
+                "board": board,
+                "title": "AI Secret Chart",
+                "mart": "secret_mart",
+                "kind": "bar",
+                "dimension": "region",
+                "measures": ["revenue"],
+                "confirmed": confirmed,
+            }),
+        )
+        .await;
+        let result = reply.get("result").unwrap_or(&reply);
+        let msg = result["error"]
+            .as_str()
+            .or_else(|| reply["error"].as_str())
+            .unwrap_or_default();
+        assert_no_leak(msg, forbidden);
+        assert!(
+            fake.chart_writes().is_empty(),
+            "refused assistant create_chart (confirmed={confirmed}) must not write chart: {reply}"
+        );
+    }
+}
+
+fn secret_snapshot_state_json(board_name: &str) -> String {
+    json!({
+        "v": 1,
+        "name": board_name,
+        "charts": [{
+            "id": "c_rev",
+            "title": "Old Secret",
+            "createdBy": "ui",
+            "spec": {
+                "spec": {
+                    "id": "c_rev",
+                    "title": "Old Secret",
+                    "kind": "bar",
+                    "mart": "secret_mart",
+                    "sql": "SELECT region, sum(revenue) AS revenue FROM serving.secret_mart GROUP BY region",
+                    "x": "region",
+                    "y": "revenue",
+                },
+                "def": {
+                    "title": "Old Secret",
+                    "mart": "secret_mart",
+                    "kind": "bar",
+                    "dimension": "region",
+                    "measures": ["revenue"],
+                },
+                "hasYear": false,
+            },
+        }],
+    })
+    .to_string()
+}
+
+/// `SEC-90` Opus R1 review fix (BLOCKER 1 — Test A):
+/// A restricted user cannot escalate by enabling embedding on an empty board,
+/// minting a sample token, and then adding or moving a chart reading a
+/// restricted/masked table onto that embed-enabled board via:
+/// - `POST /api/dashboard/specs` (as `manage` OR `edit`-only caller),
+/// - `PUT /api/dashboard/specs` (moving an existing chart onto the board), or
+/// - assistant `create_chart` (draft and confirmed).
+#[tokio::test]
+async fn restricted_user_cannot_escalate_by_enabling_embed_on_empty_board_then_adding_or_moving_chart()
+ {
+    const BOARD_EMPTY: &str = "b_empty";
+    const BOARD_DRAFT: &str = "b_draft";
+
+    let fake = FakeCh::new(
+        vec![board_row(BOARD_EMPTY, false), board_row(BOARD_DRAFT, false)],
+        vec![chart_row(
+            "c_draft_secret",
+            BOARD_DRAFT,
+            "secret_mart",
+            "SELECT region, sum(revenue) AS revenue FROM serving.secret_mart GROUP BY region",
+        )],
+        Vec::new(),
+    );
+    let (app, _ch) = spin_up(fake.clone()).await;
+
+    let (restricted_mgr_id, _, restricted_mgr_cookie) = create_user_with_role(
+        &app.pool,
+        "Masked Embed Manager",
+        "dashboard:read, dashboard:write, assistant:use",
+        true,
+    )
+    .await;
+    let (restricted_editor_id, _, restricted_editor_cookie) = create_user_with_role(
+        &app.pool,
+        "Masked Embed Editor",
+        "dashboard:read, dashboard:write, assistant:use",
+        true,
+    )
+    .await;
+    let (admin_id, _, admin_cookie) =
+        create_user_with_role(&app.pool, "Full Admin", "*:*", true).await;
+
+    seed_mask_policy(
+        &app.pool,
+        "sec90-r1-mgr-mask",
+        "Masked Embed Manager",
+        "serving.secret_mart",
+    )
+    .await;
+    seed_mask_policy(
+        &app.pool,
+        "sec90-r1-ed-mask",
+        "Masked Embed Editor",
+        "serving.secret_mart",
+    )
+    .await;
+
+    let rules = [
+        manage_rule(restricted_mgr_id),
+        edit_rule(restricted_editor_id),
+        manage_rule(admin_id),
+    ];
+    for board in [BOARD_EMPTY, BOARD_DRAFT] {
+        replace_item(&app.pool, "board", board, &rules, false, None)
+            .await
+            .unwrap();
+    }
+
+    // Step 1–2: Restricted manager enables embed on the empty board and mints a
+    // sample token (safe because the board reads no tables yet).
+    let (status, body) = put_board_embed(&app, &restricted_mgr_cookie, BOARD_EMPTY, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, info) = get_embed_info(&app, &restricted_mgr_cookie, BOARD_EMPTY).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["supported"], json!(true), "{info}");
+    assert!(info["sampleToken"].as_str().is_some(), "{info}");
+
+    let forbidden = [
+        "secret_mart",
+        "email",
+        "sec90-r1-mgr-mask",
+        "sec90-r1-ed-mask",
+    ];
+    let add_payload = json!({
+        "board": BOARD_EMPTY,
+        "title": "Secret Revenue",
+        "mart": "secret_mart",
+        "kind": "bar",
+        "dimension": "region",
+        "measures": ["revenue"],
+    });
+
+    // Step 3: POST /api/dashboard/specs adding a masked-table chart to b_empty -> 403.
+    let (status, body) = post_spec(&app, &restricted_mgr_cookie, &add_payload).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_no_leak(body["error"].as_str().unwrap_or_default(), &forbidden);
+    assert_eq!(fake.chart_writes(), Vec::<String>::new());
+
+    // Step 4: PUT /api/dashboard/specs moving c_draft_secret onto b_empty -> 403.
+    let mut move_payload = add_payload.clone();
+    move_payload["id"] = json!("c_draft_secret");
+    let (status, body) = put_spec(&app, &restricted_mgr_cookie, &move_payload).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_no_leak(body["error"].as_str().unwrap_or_default(), &forbidden);
+    assert_eq!(fake.chart_writes(), Vec::<String>::new());
+
+    // Step 5: Assistant create_chart onto b_empty (draft and confirmed) -> refused.
+    assert_ai_create_chart_refused(&app, &fake, &restricted_mgr_cookie, BOARD_EMPTY, &forbidden)
+        .await;
+
+    // Step 6: An `edit`-only (non-`manage`) restricted user cannot add a
+    // restricted chart onto someone else's embed-enabled board either.
+    let (status, body) = post_spec(&app, &restricted_editor_cookie, &add_payload).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_no_leak(body["error"].as_str().unwrap_or_default(), &forbidden);
+    assert_eq!(fake.chart_writes(), Vec::<String>::new());
+
+    // Control: unrestricted admin CAN add the chart to b_empty.
+    let (status, body) = post_spec(&app, &admin_cookie, &add_payload).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fake.chart_writes().len(), 1);
+}
+
+/// `SEC-90` Opus R1 review fix (BLOCKER 1 — Test B):
+/// An embed-enabled board has a chart backed by a safe SQL source. A restricted
+/// user (via column mask OR `"Only these"` table restriction) cannot rewrite
+/// that source via `PUT /api/dashboard/sources` to read a restricted/masked
+/// table.
+#[tokio::test]
+async fn restricted_user_cannot_rewrite_sql_source_used_by_embed_enabled_board() {
+    const BOARD_SRC: &str = "b_src";
+    const SRC_SAFE: &str = "src_safe";
+
+    let fake = FakeCh::new(
+        vec![board_row(BOARD_SRC, true)],
+        vec![source_backed_chart_row(
+            "c_src_chart",
+            BOARD_SRC,
+            SRC_SAFE,
+            "SELECT region, sum(revenue) AS revenue FROM (SELECT region, revenue FROM serving.safe_mart) GROUP BY region",
+        )],
+        Vec::new(),
+    )
+    .with_sources(vec![source_row(
+        SRC_SAFE,
+        "Safe Sales Source",
+        "SELECT region, revenue FROM serving.safe_mart",
+    )]);
+    let (app, _ch) = spin_up(fake.clone()).await;
+
+    let (masked_id, _, masked_cookie) = create_user_with_role(
+        &app.pool,
+        "Masked SQL Author",
+        "dashboard:read, dashboard:write, dashboard:sql",
+        true,
+    )
+    .await;
+    let (narrow_id, narrow_role, narrow_cookie) = create_user_with_role(
+        &app.pool,
+        "Narrow SQL Author",
+        "dashboard:read, dashboard:write, dashboard:sql",
+        true,
+    )
+    .await;
+    let (admin_id, _, admin_cookie) =
+        create_user_with_role(&app.pool, "Full Admin", "*:*", true).await;
+
+    seed_mask_policy(
+        &app.pool,
+        "sec90-r1-src-mask",
+        "Masked SQL Author",
+        "serving.secret_mart",
+    )
+    .await;
+    set_role_table_access(
+        &app.pool,
+        &narrow_role.to_string(),
+        "listed",
+        &[TableGrant {
+            schema: "serving".to_owned(),
+            table: "safe_mart".to_owned(),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    replace_item(
+        &app.pool,
+        "board",
+        BOARD_SRC,
+        &[
+            manage_rule(masked_id),
+            manage_rule(narrow_id),
+            manage_rule(admin_id),
+        ],
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let rewrite_payload = json!({
+        "id": SRC_SAFE,
+        "title": "Safe Sales Source",
+        "sql": "SELECT region, revenue FROM serving.secret_mart",
+    });
+    let forbidden = ["secret_mart", "email", "sec90-r1-src-mask"];
+
+    for (label, cookie) in [("masked", &masked_cookie), ("narrow", &narrow_cookie)] {
+        let (status, body) = put_source(&app, cookie, &rewrite_payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label}: {body}");
+        assert_no_leak(body["error"].as_str().unwrap_or_default(), &forbidden);
+        assert!(fake.source_writes().is_empty(), "{label} must not persist");
+    }
+
+    // Control: unrestricted admin CAN rewrite the source.
+    let (status, body) = put_source(&app, &admin_cookie, &rewrite_payload).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fake.source_writes().len(), 1);
+}
+
+/// `SEC-90` Opus R1 review fix (BLOCKER 1 — Test C):
+/// An embed-enabled board cannot be reverted via
+/// `POST /api/dashboard/versions/revert` by a restricted user to a historical
+/// snapshot whose chart reads a restricted/masked table.
+#[tokio::test]
+async fn restricted_user_cannot_revert_embed_enabled_board_to_restricted_snapshot() {
+    const BOARD_REV: &str = "b_rev";
+
+    let fake = FakeCh::new(
+        vec![board_row(BOARD_REV, true)],
+        vec![chart_row(
+            "c_rev",
+            BOARD_REV,
+            "safe_mart",
+            "SELECT region, sum(revenue) AS revenue FROM serving.safe_mart GROUP BY region",
+        )],
+        Vec::new(),
+    )
+    .with_versions(vec![
+        json!({ "state_json": secret_snapshot_state_json("Board b_rev") }),
+    ]);
+    let (app, _ch) = spin_up(fake.clone()).await;
+
+    let (masked_id, _, masked_cookie) = create_user_with_role(
+        &app.pool,
+        "Masked Reverter",
+        "dashboard:read, dashboard:write",
+        true,
+    )
+    .await;
+    let (admin_id, _, admin_cookie) =
+        create_user_with_role(&app.pool, "Full Admin", "*:*", true).await;
+
+    seed_mask_policy(
+        &app.pool,
+        "sec90-r1-revert-mask",
+        "Masked Reverter",
+        "serving.secret_mart",
+    )
+    .await;
+    replace_item(
+        &app.pool,
+        "board",
+        BOARD_REV,
+        &[manage_rule(masked_id), manage_rule(admin_id)],
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let forbidden = ["secret_mart", "email", "sec90-r1-revert-mask"];
+
+    // Restricted user cannot revert the embed-enabled board to v1 -> 403, no writes.
+    let (status, body) = post_revert(&app, &masked_cookie, BOARD_REV, 1).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_no_leak(body["error"].as_str().unwrap_or_default(), &forbidden);
+    assert_eq!(fake.chart_writes(), Vec::<String>::new());
+    assert_eq!(fake.board_writes(), Vec::<String>::new());
+
+    // Control: unrestricted admin CAN revert b_rev to v1.
+    let (status, body) = post_revert(&app, &admin_cookie, BOARD_REV, 1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(fake.chart_writes(), Vec::<String>::new());
 }

@@ -843,19 +843,25 @@ impl<'a> PolicyEngineObligations<'a> {
             .any(|c| c.roles.iter().any(|r| roles.contains(r))))
     }
 
-    /// `(engine, create_table_query)` for every table in `tables`, from
-    /// `system.tables`, in one batched query — an entry absent from the
-    /// result (query failure, or the table genuinely unknown) is simply
-    /// missing from the returned map, matching
-    /// [`sql_rewrite::SystemTablesCatalog::engine_and_definition`]'s own
-    /// `None`-for-unknown contract.
-    async fn engine_and_definitions(
+    /// Fallible variant of [`Self::engine_and_definitions`] (`SEC-90 Opus R1
+    /// review fix`, SHOULD-FIX 1): returns `Err` when `ClickHouse` cannot
+    /// answer the `system.tables` query, so fail-closed callers can distinguish
+    /// a lookup outage from "the table is not a view".
+    ///
+    /// # Errors
+    ///
+    /// Returns [`lakehouse_clickhouse::ChError`] if the `ClickHouse`
+    /// `system.tables` query fails.
+    async fn try_engine_and_definitions(
         &self,
         tables: &[String],
-    ) -> std::collections::HashMap<String, (String, Option<String>)> {
+    ) -> Result<
+        std::collections::HashMap<String, (String, Option<String>)>,
+        lakehouse_clickhouse::ChError,
+    > {
         let pairs: Vec<(&str, &str)> = tables.iter().filter_map(|t| t.split_once('.')).collect();
         if pairs.is_empty() {
-            return std::collections::HashMap::new();
+            return Ok(std::collections::HashMap::new());
         }
         let list = pairs
             .iter()
@@ -883,9 +889,7 @@ impl<'a> PolicyEngineObligations<'a> {
             "SELECT database, name, engine, create_table_query FROM system.tables \
              WHERE (database, name) IN ({list}){by_name}"
         );
-        let Ok(rows) = self.ch.rows(&sql, None).await else {
-            return std::collections::HashMap::new();
-        };
+        let rows = self.ch.rows(&sql, None).await?;
         let mut out: std::collections::HashMap<String, (String, Option<String>)> =
             std::collections::HashMap::new();
         for r in &rows {
@@ -916,7 +920,77 @@ impl<'a> PolicyEngineObligations<'a> {
                 out.insert(key, (engine.to_owned(), create));
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// `(engine, create_table_query)` for every table in `tables`, from
+    /// `system.tables`, in one batched query — an entry absent from the
+    /// result (query failure, or the table genuinely unknown) is simply
+    /// missing from the returned map, matching
+    /// [`sql_rewrite::SystemTablesCatalog::engine_and_definition`]'s own
+    /// `None`-for-unknown contract.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "kept for policy_engine unit tests; production callers go through prefetch_views"
+        )
+    )]
+    async fn engine_and_definitions(
+        &self,
+        tables: &[String],
+    ) -> std::collections::HashMap<String, (String, Option<String>)> {
+        self.try_engine_and_definitions(tables)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Prefetch `ClickHouse` `system.tables` view metadata for `tables`
+    /// (`SEC-90 Opus R1 review fix`, SHOULD-FIX 1 & 2). Records
+    /// [`PrefetchedViews::lookup_failed`] when the `system.tables` query fails
+    /// so fail-closed callers never mistake an engine outage for "no views".
+    pub async fn prefetch_views(&self, tables: &[String]) -> PrefetchedViews {
+        match self.try_engine_and_definitions(tables).await {
+            Ok(entries) => PrefetchedViews {
+                entries,
+                lookup_failed: false,
+            },
+            Err(_) => PrefetchedViews {
+                entries: std::collections::HashMap::new(),
+                lookup_failed: true,
+            },
+        }
+    }
+
+    /// Prefetch only `Postgres` policy obligations for `keys` and `roles`,
+    /// without touching `ClickHouse` (`SEC-90 Opus R1 review fix`, SHOULD-FIX 2:
+    /// lets callers that already resolved board tables and view definitions once
+    /// evaluate multiple candidate approvers without repeating `ClickHouse` reads).
+    ///
+    /// # Errors
+    /// [`PolicyEngineError`] per [`Self::obligations_for_async`] and
+    /// [`Self::has_any_obligation_async`].
+    pub async fn prefetch_obligations_for_table_keys(
+        &self,
+        keys: &[sql_rewrite::TableKeys],
+        roles: &[String],
+    ) -> Result<PrefetchedObligations, PolicyEngineError> {
+        let has_any = self.has_any_obligation_async(roles).await?;
+        let mut obligations = std::collections::HashMap::new();
+        for key in keys {
+            if let Some(obl) = self.obligations_for_async(&key.short, roles).await? {
+                obligations.insert(key.short.clone(), obl);
+            }
+            if key.full != key.short
+                && let Some(obl) = self.obligations_for_async(&key.full, roles).await?
+            {
+                obligations.insert(key.full.clone(), obl);
+            }
+        }
+        Ok(PrefetchedObligations {
+            map: obligations,
+            has_any,
+        })
     }
 
     /// Resolves everything [`sql_rewrite::enforce`] needs for `tables`
@@ -966,27 +1040,12 @@ impl<'a> PolicyEngineObligations<'a> {
         keys: &[sql_rewrite::TableKeys],
         roles: &[String],
     ) -> Result<(PrefetchedObligations, PrefetchedViews), PolicyEngineError> {
-        let has_any = self.has_any_obligation_async(roles).await?;
-        let mut obligations = std::collections::HashMap::new();
-        for key in keys {
-            if let Some(obl) = self.obligations_for_async(&key.short, roles).await? {
-                obligations.insert(key.short.clone(), obl);
-            }
-            if key.full != key.short
-                && let Some(obl) = self.obligations_for_async(&key.full, roles).await?
-            {
-                obligations.insert(key.full.clone(), obl);
-            }
-        }
+        let obligations = self
+            .prefetch_obligations_for_table_keys(keys, roles)
+            .await?;
         let short_tables: Vec<String> = keys.iter().map(|key| key.short.clone()).collect();
-        let views = self.engine_and_definitions(&short_tables).await;
-        Ok((
-            PrefetchedObligations {
-                map: obligations,
-                has_any,
-            },
-            PrefetchedViews(views),
-        ))
+        let views = self.prefetch_views(&short_tables).await;
+        Ok((obligations, views))
     }
 
     /// Why a statement that already failed gave no rows, when the viewer's own
@@ -1090,12 +1149,27 @@ impl ObligationsSource for PrefetchedObligations {
 }
 
 /// The sync `sql_rewrite::SystemTablesCatalog` adapter over
-/// [`PolicyEngineObligations::engine_and_definitions`]'s prefetched result.
-pub struct PrefetchedViews(std::collections::HashMap<String, (String, Option<String>)>);
+/// [`PolicyEngineObligations::prefetch_views`]'s prefetched result.
+pub struct PrefetchedViews {
+    entries: std::collections::HashMap<String, (String, Option<String>)>,
+    /// `SEC-90 Opus R1 review fix` (SHOULD-FIX 1): `true` when the
+    /// `ClickHouse` `system.tables` query failed, so fail-closed callers
+    /// (such as embed publisher coverage) refuse restricted callers instead
+    /// of mistaking an engine outage for "no views".
+    lookup_failed: bool,
+}
+
+impl PrefetchedViews {
+    /// Whether the `ClickHouse` `system.tables` query failed during prefetch.
+    #[must_use]
+    pub const fn lookup_failed(&self) -> bool {
+        self.lookup_failed
+    }
+}
 
 impl SystemTablesCatalog for PrefetchedViews {
     fn engine_and_definition(&self, table: &str) -> Option<(String, Option<String>)> {
-        self.0.get(table).cloned()
+        self.entries.get(table).cloned()
     }
 }
 

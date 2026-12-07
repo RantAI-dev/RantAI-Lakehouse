@@ -240,6 +240,42 @@ pub(crate) enum EmbedPublisherCoverage {
     Refused(&'static str),
 }
 
+/// Pre-resolved board table dependencies and `ClickHouse` view expansion for
+/// [`publisher_covers_input`] (`SEC-90 Opus R1 review fix`, SHOULD-FIX 2).
+///
+/// Resolving charts, SQL sources, and `system.tables` view definitions is
+/// caller-independent, so callers evaluating multiple candidate principals
+/// (such as `another_approver_exists`) compute this once per board instead of
+/// repeating `ClickHouse` metadata reads per candidate.
+#[derive(Debug, Clone)]
+pub(crate) enum EmbedCoverageInput {
+    /// At least one chart or source could not be resolved to concrete tables
+    /// (unparseable SQL, missing SQL source, `dictGet`/`joinGet`, or
+    /// unparseable trashed chart spec). Always refuses (fail closed).
+    Unverified,
+    /// Concrete direct and transitively expanded view tables, plus whether
+    /// any view layer could not be verified (`system.tables` lookup error,
+    /// missing/unparseable view SQL, unqualified table name, or view depth
+    /// overflow).
+    Tables(ResolvedCoverageTables),
+}
+
+/// Caller-independent result of expanding a board's table keys through
+/// `ClickHouse` `system.tables`.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedCoverageTables {
+    /// Deduplicated direct + underlying view [`TableKeys`].
+    keys: Vec<TableKeys>,
+    /// Deduplicated `schema.table` short keys corresponding to `keys`.
+    short_tables: Vec<String>,
+    /// `SEC-90 Opus R1 review fix` (SHOULD-FIX 1): `true` if a `system.tables`
+    /// query errored, a view definition was missing or unparseable, a table
+    /// name was unqualified, or view nesting exceeded `MAX_VIEW_DEPTH`. Fails
+    /// closed with [`EMBED_COVERAGE_UNVERIFIED_SOURCES`] for any restricted
+    /// caller.
+    unverified_views: bool,
+}
+
 /// `SEC-90` (`LH-GOV-6-02`): whether a dashboard manager trying to mint a
 /// `Dashboard Viewer` sample token or turn signed embedding ON covers every
 /// table and row that `Dashboard Viewer` would read on `board_id`.
@@ -263,6 +299,10 @@ pub(crate) enum EmbedPublisherCoverage {
 /// 4. Every board table (and underlying view table) must lie within the
 ///    caller's tenant reach (`routes::query::resolve_reach` +
 ///    `reachable_names`).
+/// 5. If `ClickHouse` `system.tables` view lookup fails or any view definition
+///    is missing/unparseable while the caller is restricted, refuses with
+///    [`EMBED_COVERAGE_UNVERIFIED_SOURCES`] (`SEC-90 Opus R1 review fix`,
+///    SHOULD-FIX 1).
 ///
 /// # Errors
 ///
@@ -275,29 +315,64 @@ pub(crate) async fn publisher_covers_embed_viewer(
     headers: &HeaderMap,
     board_id: &str,
 ) -> Result<EmbedPublisherCoverage, ApiError> {
-    const MAX_VIEW_DEPTH: usize = 8;
+    let input = resolve_board_coverage_input(state, board_id).await?;
+    publisher_covers_input(state, principal, headers, &input).await
+}
+
+/// Resolve `board_id`'s tables and underlying `ClickHouse` view definitions
+/// once (`SEC-90 Opus R1 review fix`, SHOULD-FIX 2).
+///
+/// # Errors
+///
+/// Returns a classified [`ApiError`] if charts or SQL sources cannot be read
+/// from `ClickHouse`.
+pub(crate) async fn resolve_board_coverage_input(
+    state: &AppState,
+    board_id: &str,
+) -> Result<EmbedCoverageInput, ApiError> {
     let Some(keys) = board_table_keys(state, board_id).await? else {
+        return Ok(EmbedCoverageInput::Unverified);
+    };
+    Ok(EmbedCoverageInput::Tables(
+        resolve_coverage_tables(state, keys).await,
+    ))
+}
+
+/// Evaluate whether `principal` (with `headers`) covers every table in a
+/// pre-resolved [`EmbedCoverageInput`] (`SEC-90 Opus R1 review fix`,
+/// BLOCKER 1 / SHOULD-FIX 1 / SHOULD-FIX 2).
+///
+/// # Errors
+///
+/// Returns a classified [`ApiError`] if table grants, policy obligations, or
+/// tenant reach cannot be read.
+pub(crate) async fn publisher_covers_input(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    input: &EmbedCoverageInput,
+) -> Result<EmbedPublisherCoverage, ApiError> {
+    let EmbedCoverageInput::Tables(resolved) = input else {
         return Ok(EmbedPublisherCoverage::Refused(
             EMBED_COVERAGE_UNVERIFIED_SOURCES,
         ));
     };
-    if keys.is_empty() {
+    if resolved.keys.is_empty() {
         return Ok(EmbedPublisherCoverage::Covered);
     }
 
-    let short_tables = unique_short_tables(&keys);
     let access = table_access::for_principal(state.pg.as_deref(), principal)
         .await
         .map_err(|err| upstream_error::internal_error(&upstream_error::STORE, &err))?;
-    if !tables_allowed(&access, &short_tables) {
+    if !tables_allowed(&access, &resolved.short_tables) {
         return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_TABLE_ACCESS));
     }
 
     let reach = crate::routes::query::resolve_reach(state, principal, headers).await?;
     let caller_has_narrow_reach = reach != crate::routes::query::TenantReach::All;
     let engine = PolicyEngineObligations::from_state(state);
-    let (obligations, views) = engine
-        .prefetch_for_table_keys(&keys, &principal.role_names)
+    let obligations = engine
+        .prefetch_obligations_for_table_keys(&resolved.keys, &principal.role_names)
         .await
         .map_err(policy_engine_error_to_api)?;
     if !obligations.applied().is_empty() {
@@ -307,58 +382,531 @@ pub(crate) async fn publisher_covers_embed_viewer(
     let caller_is_restricted = !access.is_all()
         || obligations.has_any_obligation(&principal.role_names)
         || caller_has_narrow_reach;
-    let mut all_short = short_tables.clone();
-    let mut visited: HashSet<String> = short_tables.iter().cloned().collect();
-    let mut pending_tables = short_tables;
-    let mut current_views = views;
+    if resolved.unverified_views && caller_is_restricted {
+        return Ok(EmbedPublisherCoverage::Refused(
+            EMBED_COVERAGE_UNVERIFIED_SOURCES,
+        ));
+    }
+
+    let reachable =
+        crate::routes::query::reachable_names(state, reach, &resolved.short_tables).await?;
+    if !resolved
+        .short_tables
+        .iter()
+        .all(|table| reachable.contains(table))
+    {
+        return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_TENANT_REACH));
+    }
+    Ok(EmbedPublisherCoverage::Covered)
+}
+
+async fn enforce_coverage_input(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    input: &EmbedCoverageInput,
+) -> Result<(), ApiError> {
+    match publisher_covers_input(state, principal, headers, input).await? {
+        EmbedPublisherCoverage::Covered => Ok(()),
+        EmbedPublisherCoverage::Refused(reason) => {
+            Err(ApiError::PermissionDenied(reason.to_owned()))
+        }
+    }
+}
+
+/// `SEC-90 Opus R1 review fix` (BLOCKER 1): guard creating, editing, or moving
+/// a chart onto an already embed-enabled board. Evaluates coverage against the
+/// post-write board state (all remaining charts on `spec.board` plus `spec`)
+/// before any row is committed.
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` with the fixed `SEC-90` refusal sentence when
+/// `spec.board` has signed embedding enabled and `principal` does not cover
+/// the post-write board, or a classified store error on metadata failure.
+pub(crate) async fn check_embed_chart_write(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    spec: &StoredChartSpec,
+) -> Result<(), ApiError> {
+    if !is_board_embed_enabled(state, &spec.board).await? {
+        return Ok(());
+    }
+    let system = Viewer::system();
+    let (stored, sources) = tokio::try_join!(
+        store::list_stored_charts(&state.clickhouse, &system),
+        sources::list_sources(&state.clickhouse),
+    )
+    .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+    let sources: HashMap<String, SqlSource> = sources
+        .into_iter()
+        .map(|source| (source.id.clone(), source))
+        .collect();
+    let is_default = is_default_board(&spec.board);
+    let mut post_write: Vec<&StoredChartSpec> = stored
+        .iter()
+        .filter(|c| chart_on_board(c, &spec.board, is_default) && c.spec.id != spec.spec.id)
+        .collect();
+    post_write.push(spec);
+    let input = charts_coverage_input(state, &post_write, &sources, is_default).await;
+    enforce_coverage_input(state, principal, headers, &input).await
+}
+
+/// `SEC-90 Opus R1 review fix` (BLOCKER 1): guard replacing a board's charts
+/// (used by version revert and assistant undo) when `board_id` currently has
+/// signed embedding enabled. Evaluates coverage against `post_write_charts`
+/// before any chart or board field is written.
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` with the fixed `SEC-90` refusal sentence when
+/// `board_id` has signed embedding enabled and `principal` does not cover the
+/// post-write charts, or a classified store error on metadata failure.
+pub(crate) async fn check_embed_board_charts_write(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    board_id: &str,
+    post_write_charts: &[StoredChartSpec],
+) -> Result<(), ApiError> {
+    if !is_board_embed_enabled(state, board_id).await? {
+        return Ok(());
+    }
+    let sources = sources::list_sources(&state.clickhouse)
+        .await
+        .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+    let sources: HashMap<String, SqlSource> = sources
+        .into_iter()
+        .map(|source| (source.id.clone(), source))
+        .collect();
+    let refs: Vec<&StoredChartSpec> = post_write_charts.iter().collect();
+    let input = charts_coverage_input(state, &refs, &sources, is_default_board(board_id)).await;
+    enforce_coverage_input(state, principal, headers, &input).await
+}
+
+/// `SEC-90 Opus R1 review fix` (BLOCKER 1): guard updating a saved SQL source
+/// (`PUT /api/dashboard/sources`) when any embed-enabled board has a chart
+/// referencing `source_id`. Evaluates coverage against the post-write source
+/// SQL and every affected embed-enabled board before writing.
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` with the fixed `SEC-90` refusal sentence when an
+/// embed-enabled board uses `source_id` and `principal` does not cover the
+/// post-write source/board tables, or a classified store error on failure.
+pub(crate) async fn check_embed_source_write(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    source_id: &str,
+    new_sql: &str,
+) -> Result<(), ApiError> {
+    let embed_boards = embed_enabled_board_ids(state).await?;
+    if embed_boards.is_empty() {
+        return Ok(());
+    }
+    let system = Viewer::system();
+    let (stored, sources) = tokio::try_join!(
+        store::list_stored_charts(&state.clickhouse, &system),
+        sources::list_sources(&state.clickhouse),
+    )
+    .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+
+    let affected_boards: HashSet<&str> = stored
+        .iter()
+        .filter(|c| embed_boards.contains(c.board.as_str()) && chart_uses_source(c, source_id))
+        .map(|c| c.board.as_str())
+        .collect();
+    if affected_boards.is_empty() {
+        return Ok(());
+    }
+
+    let mut post_sources: HashMap<String, SqlSource> = sources
+        .into_iter()
+        .map(|source| (source.id.clone(), source))
+        .collect();
+    post_sources
+        .entry(source_id.to_owned())
+        .and_modify(|s| new_sql.clone_into(&mut s.sql))
+        .or_insert_with(|| SqlSource {
+            id: source_id.to_owned(),
+            title: String::new(),
+            sql: new_sql.to_owned(),
+            columns: Vec::new(),
+            folder_id: String::new(),
+            created_by: String::new(),
+            updated_at: None,
+        });
+
+    let Ok(mut keys) = sql_table_keys(new_sql) else {
+        return enforce_coverage_input(state, principal, headers, &EmbedCoverageInput::Unverified)
+            .await;
+    };
+    let affected_charts: Vec<&StoredChartSpec> = stored
+        .iter()
+        .filter(|c| affected_boards.contains(c.board.as_str()))
+        .collect();
+    let Some(board_keys) = collect_charts_table_keys(&affected_charts, &post_sources, false) else {
+        return enforce_coverage_input(state, principal, headers, &EmbedCoverageInput::Unverified)
+            .await;
+    };
+    keys.extend(board_keys);
+    let input = EmbedCoverageInput::Tables(resolve_coverage_tables(state, keys).await);
+    enforce_coverage_input(state, principal, headers, &input).await
+}
+
+/// `SEC-90 Opus R1 review fix` (BLOCKER 1): guard updating a calculated field,
+/// metric, or segment attached to `(source_kind, source_id)` when any
+/// embed-enabled board reads that mart or SQL source.
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` with the fixed `SEC-90` refusal sentence when an
+/// embed-enabled board depends on `(source_kind, source_id)` and `principal`
+/// does not cover that board, or a classified store error on failure.
+pub(crate) async fn check_embed_source_object_write(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    source_kind: lakehouse_bi::fields::SourceKind,
+    source_id: &str,
+) -> Result<(), ApiError> {
+    let embed_boards = embed_enabled_board_ids(state).await?;
+    if embed_boards.is_empty() {
+        return Ok(());
+    }
+    let system = Viewer::system();
+    let (stored, sources) = tokio::try_join!(
+        store::list_stored_charts(&state.clickhouse, &system),
+        sources::list_sources(&state.clickhouse),
+    )
+    .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+    let sources: HashMap<String, SqlSource> = sources
+        .into_iter()
+        .map(|source| (source.id.clone(), source))
+        .collect();
+
+    let target_mart = match source_kind {
+        lakehouse_bi::fields::SourceKind::Mart => mart_key(source_id),
+        lakehouse_bi::fields::SourceKind::SqlSource => None,
+    };
+    let affected_boards: HashSet<&str> = stored
+        .iter()
+        .filter(|c| {
+            if !embed_boards.contains(c.board.as_str()) {
+                return false;
+            }
+            match source_kind {
+                lakehouse_bi::fields::SourceKind::SqlSource => chart_uses_source(c, source_id),
+                lakehouse_bi::fields::SourceKind::Mart => {
+                    let Some(target) = target_mart.as_deref() else {
+                        return false;
+                    };
+                    stored_chart_table_keys(c, &sources)
+                        .map_or(true, |keys| keys.iter().any(|k| k.short == target))
+                }
+            }
+        })
+        .map(|c| c.board.as_str())
+        .collect();
+    if affected_boards.is_empty() {
+        return Ok(());
+    }
+    let affected_charts: Vec<&StoredChartSpec> = stored
+        .iter()
+        .filter(|c| affected_boards.contains(c.board.as_str()))
+        .collect();
+    let input = charts_coverage_input(state, &affected_charts, &sources, false).await;
+    enforce_coverage_input(state, principal, headers, &input).await
+}
+
+/// `SEC-90 Opus R1 review fix` (BLOCKER 1): guard `POST /api/dashboard/trash/restore`.
+/// Restoring a chart onto an embed-enabled board, or restoring a trashed board
+/// that kept `embed_enabled = 1`, must pass embed publisher coverage before the
+/// restore executes.
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` with the fixed `SEC-90` refusal sentence when the
+/// restore would expose restricted data via signed embedding, or a classified
+/// store error on metadata failure.
+pub(crate) async fn check_embed_trash_restore(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    is_board: bool,
+    id: &str,
+) -> Result<(), ApiError> {
+    let ch = &state.clickhouse;
+    if is_board {
+        let rows = ch
+            .rows(
+                &format!(
+                    "SELECT embed_enabled FROM console.bi_board FINAL WHERE is_deleted = 2 AND id = {} LIMIT 1",
+                    lakehouse_core::ident::SqlLiteral::from(id)
+                ),
+                None,
+            )
+            .await
+            .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+        let embed_enabled = rows
+            .first()
+            .and_then(|r| r.get("embed_enabled"))
+            .is_some_and(|v| {
+                v.as_u64() == Some(1)
+                    || v.as_str().is_some_and(|s| s == "1")
+                    || v.as_bool() == Some(true)
+            });
+        if !embed_enabled {
+            return Ok(());
+        }
+        let chart_rows = ch
+            .rows(
+                &format!(
+                    "SELECT board, created_by, spec_json FROM console.bi_chart FINAL WHERE is_deleted = 2 AND deleted_with = {}",
+                    lakehouse_core::ident::SqlLiteral::from(id)
+                ),
+                None,
+            )
+            .await
+            .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+        let mut trashed_charts = Vec::with_capacity(chart_rows.len());
+        for row in &chart_rows {
+            let Some(spec) = parse_trashed_chart_row(row, id) else {
+                return enforce_coverage_input(
+                    state,
+                    principal,
+                    headers,
+                    &EmbedCoverageInput::Unverified,
+                )
+                .await;
+            };
+            trashed_charts.push(spec);
+        }
+        let sources = sources::list_sources(ch)
+            .await
+            .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+        let sources: HashMap<String, SqlSource> = sources
+            .into_iter()
+            .map(|source| (source.id.clone(), source))
+            .collect();
+        let refs: Vec<&StoredChartSpec> = trashed_charts.iter().collect();
+        let input = charts_coverage_input(state, &refs, &sources, false).await;
+        return enforce_coverage_input(state, principal, headers, &input).await;
+    }
+
+    let rows = ch
+        .rows(
+            &format!(
+                "SELECT board, created_by, spec_json FROM console.bi_chart FINAL WHERE is_deleted = 2 AND id = {} LIMIT 1",
+                lakehouse_core::ident::SqlLiteral::from(id)
+            ),
+            None,
+        )
+        .await
+        .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let board = row
+        .get("board")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !is_board_embed_enabled(state, board).await? {
+        return Ok(());
+    }
+    let Some(spec) = parse_trashed_chart_row(row, board) else {
+        return enforce_coverage_input(state, principal, headers, &EmbedCoverageInput::Unverified)
+            .await;
+    };
+    check_embed_chart_write(state, principal, headers, &spec).await
+}
+
+fn parse_trashed_chart_row(
+    row: &serde_json::Map<String, serde_json::Value>,
+    fallback_board: &str,
+) -> Option<StoredChartSpec> {
+    let board = row
+        .get("board")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_board);
+    let created_by = row
+        .get("created_by")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ui");
+    let raw = row.get("spec_json").and_then(serde_json::Value::as_str)?;
+    let doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    store::stored_from_document(&doc, board, created_by)
+}
+
+fn is_default_board(board_id: &str) -> bool {
+    board_id.trim().is_empty() || board_id == store::DEFAULT_BOARD_ID
+}
+
+async fn embed_enabled_board_ids(state: &AppState) -> Result<HashSet<String>, ApiError> {
+    let boards = store::list_boards(&state.clickhouse, &Viewer::system())
+        .await
+        .map_err(|err| upstream_error::ch_error(&upstream_error::DATABASE, &err))?;
+    Ok(boards
+        .into_iter()
+        .filter(|b| b.embed_enabled == Some(true))
+        .map(|b| b.id)
+        .collect())
+}
+
+async fn is_board_embed_enabled(state: &AppState, board_id: &str) -> Result<bool, ApiError> {
+    if is_default_board(board_id) {
+        return Ok(false);
+    }
+    Ok(embed_enabled_board_ids(state).await?.contains(board_id))
+}
+
+fn chart_uses_source(chart: &StoredChartSpec, source_id: &str) -> bool {
+    let id = source_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    if chart.spec.sql_source.as_deref().map(str::trim) == Some(id) {
+        return true;
+    }
+    store::sql_sources_named(&chart.def)
+        .iter()
+        .any(|named| named.trim() == id)
+}
+
+async fn charts_coverage_input(
+    state: &AppState,
+    charts: &[&StoredChartSpec],
+    sources: &HashMap<String, SqlSource>,
+    include_builtin: bool,
+) -> EmbedCoverageInput {
+    let Some(keys) = collect_charts_table_keys(charts, sources, include_builtin) else {
+        return EmbedCoverageInput::Unverified;
+    };
+    EmbedCoverageInput::Tables(resolve_coverage_tables(state, keys).await)
+}
+
+fn collect_charts_table_keys(
+    charts: &[&StoredChartSpec],
+    sources: &HashMap<String, SqlSource>,
+    include_builtin: bool,
+) -> Option<Vec<TableKeys>> {
+    let mut seen: HashSet<TableKeys> = HashSet::new();
+    let mut out: Vec<TableKeys> = Vec::new();
+    let mut push_keys = |keys: Vec<TableKeys>| {
+        for key in keys {
+            if seen.insert(key.clone()) {
+                out.push(key);
+            }
+        }
+    };
+
+    for chart in charts {
+        let Ok(keys) = stored_chart_table_keys(chart, sources) else {
+            return None;
+        };
+        push_keys(keys);
+    }
+
+    if include_builtin {
+        for kpi in lakehouse_bi::specs::kpis() {
+            let Ok(keys) = builtin_table_keys(&kpi.sql, &kpi.mart) else {
+                return None;
+            };
+            push_keys(keys);
+        }
+        for chart in lakehouse_bi::specs::charts() {
+            let Ok(keys) = builtin_table_keys(&chart.sql, &chart.mart) else {
+                return None;
+            };
+            push_keys(keys);
+        }
+    }
+
+    Some(out)
+}
+
+/// Expand `initial_keys` through `ClickHouse` `system.tables` view definitions
+/// up to `MAX_VIEW_DEPTH` (`SEC-90 Opus R1 review fix`, SHOULD-FIX 1 & 2).
+///
+/// Tracks `unverified_views` whenever `system.tables` errors, a view has a
+/// missing or unparseable definition, a table name is unqualified, or view
+/// nesting exceeds `MAX_VIEW_DEPTH`, so restricted callers fail closed with
+/// [`EMBED_COVERAGE_UNVERIFIED_SOURCES`].
+async fn resolve_coverage_tables(
+    state: &AppState,
+    initial_keys: Vec<TableKeys>,
+) -> ResolvedCoverageTables {
+    const MAX_VIEW_DEPTH: usize = 8;
+    let mut seen_keys: HashSet<TableKeys> = HashSet::new();
+    let mut all_keys: Vec<TableKeys> = Vec::new();
+    for key in initial_keys {
+        if seen_keys.insert(key.clone()) {
+            all_keys.push(key);
+        }
+    }
+    if all_keys.is_empty() {
+        return ResolvedCoverageTables {
+            keys: Vec::new(),
+            short_tables: Vec::new(),
+            unverified_views: false,
+        };
+    }
+
+    let engine = PolicyEngineObligations::from_state(state);
+    let mut visited_short: HashSet<String> = all_keys.iter().map(|k| k.short.clone()).collect();
+    let mut pending_tables = unique_short_tables(&all_keys);
+    let mut unverified_views = false;
 
     for depth in 0..MAX_VIEW_DEPTH {
-        let Some(view_underlying) =
-            collect_view_underlying_keys(&pending_tables, &current_views, caller_is_restricted)
-        else {
-            return Ok(EmbedPublisherCoverage::Refused(
-                EMBED_COVERAGE_UNVERIFIED_SOURCES,
-            ));
-        };
-        let next_keys: Vec<TableKeys> = view_underlying
-            .into_iter()
-            .filter(|key| visited.insert(key.short.clone()))
-            .collect();
-        if next_keys.is_empty() {
+        if pending_tables.iter().any(|t| !t.contains('.')) {
+            unverified_views = true;
+        }
+        let views = engine.prefetch_views(&pending_tables).await;
+        if views.lookup_failed() {
+            unverified_views = true;
             break;
         }
-        let next_short = unique_short_tables(&next_keys);
-        if !tables_allowed(&access, &next_short) {
-            return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_TABLE_ACCESS));
+        let (view_underlying, had_unverified) =
+            collect_view_underlying_keys_tracking(&pending_tables, &views);
+        if had_unverified {
+            unverified_views = true;
         }
-        let (next_obligations, next_views) = engine
-            .prefetch_for_table_keys(&next_keys, &principal.role_names)
-            .await
-            .map_err(policy_engine_error_to_api)?;
-        if !next_obligations.applied().is_empty() {
-            return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_OBLIGATIONS));
+        let mut next_tables = Vec::new();
+        for key in view_underlying {
+            if seen_keys.insert(key.clone()) {
+                all_keys.push(key.clone());
+            }
+            if visited_short.insert(key.short.clone()) {
+                next_tables.push(key.short);
+            }
         }
-        all_short.extend(next_short.iter().cloned());
-        pending_tables = next_short;
-        current_views = next_views;
-        if depth + 1 == MAX_VIEW_DEPTH && caller_is_restricted {
-            // Bounded expansion hit its limit for a restricted caller: fail closed
-            // if another view layer remains unexpanded.
-            let more =
-                collect_view_underlying_keys(&pending_tables, &current_views, caller_is_restricted);
-            if more.is_none_or(|keys| !keys.is_empty()) {
-                return Ok(EmbedPublisherCoverage::Refused(
-                    EMBED_COVERAGE_UNVERIFIED_SOURCES,
-                ));
+        if next_tables.is_empty() {
+            break;
+        }
+        pending_tables = next_tables;
+        if depth + 1 == MAX_VIEW_DEPTH {
+            let tail_views = engine.prefetch_views(&pending_tables).await;
+            if tail_views.lookup_failed() {
+                unverified_views = true;
+            } else {
+                let (more, tail_unverified) =
+                    collect_view_underlying_keys_tracking(&pending_tables, &tail_views);
+                if tail_unverified || !more.is_empty() {
+                    unverified_views = true;
+                }
             }
         }
     }
 
-    let reachable = crate::routes::query::reachable_names(state, reach, &all_short).await?;
-    if !all_short.iter().all(|table| reachable.contains(table)) {
-        return Ok(EmbedPublisherCoverage::Refused(EMBED_COVERAGE_TENANT_REACH));
+    let short_tables = unique_short_tables(&all_keys);
+    ResolvedCoverageTables {
+        keys: all_keys,
+        short_tables,
+        unverified_views,
     }
-    Ok(EmbedPublisherCoverage::Covered)
 }
 
 /// Collect every deduplicated [`TableKeys`] referenced by `board_id`, from
@@ -379,43 +927,12 @@ async fn board_table_keys(
         .map(|source| (source.id.clone(), source))
         .collect();
 
-    let is_default = board_id.trim().is_empty() || board_id == store::DEFAULT_BOARD_ID;
-    let mut seen: HashSet<TableKeys> = HashSet::new();
-    let mut out: Vec<TableKeys> = Vec::new();
-    let mut push_keys = |keys: Vec<TableKeys>| {
-        for key in keys {
-            if seen.insert(key.clone()) {
-                out.push(key);
-            }
-        }
-    };
-
-    for chart in &stored {
-        if !chart_on_board(chart, board_id, is_default) {
-            continue;
-        }
-        let Ok(keys) = stored_chart_table_keys(chart, &sources) else {
-            return Ok(None);
-        };
-        push_keys(keys);
-    }
-
-    if is_default {
-        for kpi in lakehouse_bi::specs::kpis() {
-            let Ok(keys) = builtin_table_keys(&kpi.sql, &kpi.mart) else {
-                return Ok(None);
-            };
-            push_keys(keys);
-        }
-        for chart in lakehouse_bi::specs::charts() {
-            let Ok(keys) = builtin_table_keys(&chart.sql, &chart.mart) else {
-                return Ok(None);
-            };
-            push_keys(keys);
-        }
-    }
-
-    Ok(Some(out))
+    let is_default = is_default_board(board_id);
+    let on_board: Vec<&StoredChartSpec> = stored
+        .iter()
+        .filter(|chart| chart_on_board(chart, board_id, is_default))
+        .collect();
+    Ok(collect_charts_table_keys(&on_board, &sources, is_default))
 }
 
 fn chart_on_board(chart: &StoredChartSpec, board_id: &str, is_default: bool) -> bool {
@@ -438,16 +955,15 @@ fn unique_short_tables(keys: &[TableKeys]) -> Vec<String> {
 }
 
 /// Resolve any `ClickHouse` `View` / `MaterializedView` in `tables` to the
-/// underlying tables its defining query reads. Returns `None` (fail closed)
-/// when a view's definition is missing or unparseable while the caller has
-/// narrowed table access, any authored obligation, or narrowed tenant reach.
-fn collect_view_underlying_keys(
+/// underlying tables its defining query reads, and report whether any view had
+/// a missing or unparseable definition.
+fn collect_view_underlying_keys_tracking(
     tables: &[String],
     views: &dyn SystemTablesCatalog,
-    caller_is_restricted: bool,
-) -> Option<Vec<TableKeys>> {
+) -> (Vec<TableKeys>, bool) {
     let mut seen: HashSet<TableKeys> = HashSet::new();
     let mut out: Vec<TableKeys> = Vec::new();
+    let mut unverified = false;
     for table in tables {
         let Some((engine, definition)) = views.engine_and_definition(table) else {
             continue;
@@ -456,15 +972,11 @@ fn collect_view_underlying_keys(
             continue;
         }
         let Some(def_sql) = definition else {
-            if caller_is_restricted {
-                return None;
-            }
+            unverified = true;
             continue;
         };
         let Ok(underlying) = sql_table_keys(&def_sql) else {
-            if caller_is_restricted {
-                return None;
-            }
+            unverified = true;
             continue;
         };
         for key in underlying {
@@ -473,7 +985,23 @@ fn collect_view_underlying_keys(
             }
         }
     }
-    Some(out)
+    (out, unverified)
+}
+
+/// Test-facing helper preserving the `Option<Vec<TableKeys>>` fail-closed view
+/// expansion contract for `caller_is_restricted`.
+#[cfg(test)]
+fn collect_view_underlying_keys(
+    tables: &[String],
+    views: &dyn SystemTablesCatalog,
+    caller_is_restricted: bool,
+) -> Option<Vec<TableKeys>> {
+    let (out, unverified) = collect_view_underlying_keys_tracking(tables, views);
+    if unverified && caller_is_restricted {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn policy_engine_error_to_api(err: PolicyEngineError) -> ApiError {
@@ -977,5 +1505,81 @@ mod tests {
             keys.iter()
                 .any(|k| { k.short == "public.customers" && k.full == "erp_pg.public.customers" })
         );
+    }
+
+    /// `SEC-90 Opus R1 review fix` (SHOULD-FIX 1): when `ClickHouse`
+    /// `system.tables` view lookup errors, `resolve_coverage_tables` marks
+    /// `unverified_views = true` so restricted callers fail closed with
+    /// [`EMBED_COVERAGE_UNVERIFIED_SOURCES`] instead of mistaking the outage
+    /// for "not a view".
+    #[tokio::test]
+    async fn view_lookup_error_fails_closed_for_restricted_callers() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("simulated CH outage"))
+            .mount(&server)
+            .await;
+
+        let catalog_tenant = uuid::Uuid::from_u128(0x1111_1111_1111_1111_1111_1111_1111_1111);
+        let env = HashMap::from([
+            ("CH_URL".to_owned(), server.uri()),
+            (
+                "DATABASE_URL".to_owned(),
+                "not a connection string".to_owned(),
+            ),
+            ("CATALOG_TENANT_ID".to_owned(), catalog_tenant.to_string()),
+        ]);
+        let state = AppState::new(crate::config::Config::from_map(&env).unwrap());
+
+        let resolved = resolve_coverage_tables(
+            &state,
+            vec![TableKeys {
+                short: "serving.v_sales".to_owned(),
+                full: "serving.v_sales".to_owned(),
+            }],
+        )
+        .await;
+        assert!(
+            resolved.unverified_views,
+            "system.tables HTTP 500 must mark views unverified"
+        );
+        let input = EmbedCoverageInput::Tables(resolved);
+
+        // Restricted caller (narrow tenant reach: not in catalog tenant, not `*:*`).
+        let restricted = Principal {
+            id: lakehouse_auth::PrincipalId::User(uuid::Uuid::from_u128(1)),
+            tenant_ids: vec![uuid::Uuid::from_u128(2)],
+            display_name: "Restricted".to_owned(),
+            permissions: lakehouse_auth::PermissionSet::parse("dashboard:read, dashboard:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: vec!["analyst".to_owned()],
+        };
+        let verdict = publisher_covers_input(&state, &restricted, &HeaderMap::new(), &input)
+            .await
+            .unwrap();
+        assert_eq!(
+            verdict,
+            EmbedPublisherCoverage::Refused(EMBED_COVERAGE_UNVERIFIED_SOURCES)
+        );
+
+        // Unrestricted caller (`*:*`, full tenant reach, no obligations, all tables).
+        let unrestricted = Principal {
+            id: lakehouse_auth::PrincipalId::User(uuid::Uuid::from_u128(3)),
+            tenant_ids: vec![catalog_tenant],
+            display_name: "Admin".to_owned(),
+            permissions: lakehouse_auth::PermissionSet::parse("*:*"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: vec!["Platform Admin".to_owned()],
+        };
+        let admin_verdict =
+            publisher_covers_input(&state, &unrestricted, &HeaderMap::new(), &input)
+                .await
+                .unwrap();
+        assert_eq!(admin_verdict, EmbedPublisherCoverage::Covered);
     }
 }

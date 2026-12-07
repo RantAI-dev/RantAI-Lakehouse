@@ -611,6 +611,7 @@ async fn a_chart_in_the_trash_cannot_be_edited_back_to_life_by_an_edit() {
     let outcome = specs_update(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         json!({ "id": "c_old", "title": "t", "kind": "bar", "mart": "m", "dimension": "d", "measures": ["x"] })
             .to_string()
             .into(),
@@ -631,6 +632,7 @@ async fn a_chart_cannot_be_put_on_a_deleted_or_private_board() {
         let outcome = specs_create(
             State(state_for(&server)),
             Extension(person(ME, "dashboard:write")),
+            axum::http::HeaderMap::new(),
             json!({ "title": "t", "kind": "bar", "mart": "m", "dimension": "d",
                     "measures": ["x"], "board": "b_target" })
             .to_string()
@@ -1117,6 +1119,7 @@ async fn revert_to(server: &MockServer, version: u32) -> Result<Value, axum::res
     super::super::dashboard_organise::revert(
         State(state_for(server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         json!({ "board": "b1", "version": version })
             .to_string()
             .into(),
@@ -1358,6 +1361,7 @@ async fn the_built_in_dashboard_keeps_no_history_and_cannot_be_reverted() {
     let outcome = super::super::dashboard_organise::revert(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         body.to_string().into(),
     )
     .await;
@@ -2565,6 +2569,7 @@ async fn restoring_a_chart_whose_dashboard_is_in_the_trash_is_a_conflict() {
     let outcome = trash_restore(
         State(state_for(&server)),
         Extension(person(ME, "dashboard:write")),
+        axum::http::HeaderMap::new(),
         json!({ "kind": "chart", "id": "c1" }).to_string().into(),
     )
     .await;
