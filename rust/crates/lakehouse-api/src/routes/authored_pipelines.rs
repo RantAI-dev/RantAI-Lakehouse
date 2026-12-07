@@ -2182,8 +2182,19 @@ pub async fn runnable(
         .into());
     }
     let pool = crate::routes::pipelines::pool(&state)?;
-    let list = pipelines::list_runnable_pipelines(pool).await?;
-    Ok(ApiJson(json!({ "pipelines": list })))
+    let page = pipelines::list_runnable_pipelines(pool).await?;
+    if !page.skipped.is_empty() {
+        let skipped_ids: Vec<&str> = page.skipped.iter().map(|s| s.id.as_str()).collect();
+        tracing::warn!(
+            skipped_count = page.skipped.len(),
+            skipped_ids = ?skipped_ids,
+            "GET /api/pipelines/runnable skipped corrupt pipeline definitions"
+        );
+    }
+    Ok(ApiJson(json!({
+        "pipelines": page.pipelines,
+        "skipped": page.skipped,
+    })))
 }
 
 /// `POST /api/pipelines/runnable/{id}/lag-check` — one target-lag check
@@ -2696,13 +2707,22 @@ pub async fn compile_pipeline(
         // BLD-17 D4: one entry per published step, in the stored order.
         "published": published,
         "onColumnChange": definition.on_column_change,
-        // BLD-12: the materialization config travels with the compiled SQL
-        // so the orchestrator needs only one call to know HOW to write.
+        // BLD-12 & BLD-22 review fix (SHOULD-FIX S1): the live materialization
+        // config travels with the compiled SQL alongside `target`, so an
+        // orchestrator running from a cached catalog applies live merge and
+        // partition rules rather than stale rules captured at load time.
         "kind": pipeline.kind,
         "incrementalColumn": definition.incremental_column,
         "incrementalStrategy": definition.incremental_strategy,
         "partitionGranularity": definition.partition_granularity,
         "lookbackHours": definition.lookback_hours,
+        // BLD-22 / LH-EXTRA-16: live target travels with the compiled SQL so
+        // the orchestrator never writes new SQL into a stale target captured
+        // at code-location load time (e.g. from a last-known-good cached catalog).
+        "target": {
+            "zone": definition.target_zone,
+            "table": definition.target_table,
+        },
     })))
 }
 

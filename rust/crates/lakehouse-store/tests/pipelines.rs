@@ -199,7 +199,8 @@ async fn incremental_materialization_fields_round_trip_through_every_read(
         .expect("set_status should succeed");
     let runnable = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable should succeed");
+        .expect("list_runnable should succeed")
+        .pipelines;
     let one = runnable
         .iter()
         .find(|p| p.id == created.id)
@@ -303,7 +304,8 @@ async fn depends_on_round_trips_through_create_and_runnable(pool: PgPool) -> sql
         .expect("set_status should succeed");
     let runnable = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable should succeed");
+        .expect("list_runnable should succeed")
+        .pipelines;
     let one = runnable
         .iter()
         .find(|p| p.id == created.id)
@@ -991,7 +993,10 @@ async fn runnable_pipelines_carry_their_max_retries(pool: PgPool) -> sqlx::Resul
         .await
         .unwrap();
 
-    let runnable = pipelines::list_runnable_pipelines(&pool).await.unwrap();
+    let runnable = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .unwrap()
+        .pipelines;
     let one = runnable.iter().find(|p| p.id == ready.id).unwrap();
     assert_eq!(one.definition.max_retries, 3);
     Ok(())
@@ -1059,7 +1064,10 @@ async fn runnable_lists_ready_and_paused_pipelines_with_their_definitions(
         .await
         .unwrap();
 
-    let runnable = pipelines::list_runnable_pipelines(&pool).await.unwrap();
+    let runnable = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .unwrap()
+        .pipelines;
     let ids: Vec<&str> = runnable.iter().map(|p| p.id.as_str()).collect();
     assert!(ids.contains(&ready.id.as_str()));
     assert!(ids.contains(&paused.id.as_str()));
@@ -2250,7 +2258,8 @@ async fn runnable_pipelines_carry_their_target_lag(pool: PgPool) -> sqlx::Result
 
     let list = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable_pipelines should succeed");
+        .expect("list_runnable_pipelines should succeed")
+        .pipelines;
     let row = list
         .iter()
         .find(|p| p.id == created.id)
@@ -2281,7 +2290,8 @@ async fn runnable_pipelines_carry_their_tenant(pool: PgPool) -> sqlx::Result<()>
 
     let list = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable_pipelines should succeed");
+        .expect("list_runnable_pipelines should succeed")
+        .pipelines;
     let row = list
         .iter()
         .find(|p| p.id == created.id)
@@ -3684,6 +3694,78 @@ async fn lock_lag_states_ordered_waits_for_the_first_sorted_id_before_locking_a_
     for conn in [&mut holder, &mut walker, &mut prober] {
         let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
     }
+    Ok(())
+}
+
+/// BLD-22 review fix (SHOULD-FIX S4): `read_lag_states_ordered_conn` works
+/// inside a `READ ONLY` transaction without inserting placeholder rows or
+/// taking `FOR UPDATE` locks, and returns the exact same map shape as
+/// `lock_lag_states_ordered` so Phase 3 can compare them directly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn read_lag_states_ordered_conn_is_read_only_and_matches_lock_snapshot(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    for id in ["pl-z", "pl-a"] {
+        let mut inp = input();
+        inp.id = Some(id.to_owned());
+        inp.name = id.to_owned();
+        pipelines::create_pipeline(&pool, &inp, None)
+            .await
+            .expect("create pipeline");
+    }
+
+    let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10_000);
+    pipelines::upsert_lag_state(
+        &pool,
+        &pipelines::LagStateUpdate {
+            pipeline_id: "pl-a".to_owned(),
+            tenant_id: None,
+            consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-1"})),
+            consumed_at: Some(now),
+            pending_since: None,
+            requested_run_key: None,
+            requested_tokens: None,
+            requested_at: None,
+            request_attempt: 0,
+            last_check_at: now,
+            last_status: "met".to_owned(),
+            behind_streak: 0,
+        },
+    )
+    .await
+    .expect("seed pl-a lag state");
+
+    let ids = vec!["pl-z".to_owned(), "pl-a".to_owned(), "pl-a".to_owned()];
+
+    let mut read_tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *read_tx)
+        .await?;
+    let snapshot = pipelines::read_lag_states_ordered_conn(&mut read_tx, &ids)
+        .await
+        .expect("read-only snapshot succeeds");
+    read_tx.commit().await?;
+
+    // Plain read must NOT have inserted a placeholder row for `pl-z`.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM pipeline_lag_state WHERE pipeline_id = 'pl-z'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(count, 0, "read-only snapshot must not seed missing rows");
+
+    let keys: Vec<&str> = snapshot.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["pl-a", "pl-z"]);
+    assert!(snapshot["pl-a"].is_some());
+    assert!(snapshot["pl-z"].is_none());
+
+    // Re-locking in Phase 3 via `lock_lag_states_ordered` yields an equal map.
+    let mut write_tx = pool.begin().await?;
+    let locked = pipelines::lock_lag_states_ordered(&mut write_tx, &ids, None)
+        .await
+        .expect("lock snapshot succeeds");
+    assert_eq!(locked, snapshot);
+    write_tx.rollback().await?;
     Ok(())
 }
 
@@ -5443,6 +5525,57 @@ async fn runnable_pipeline_health_summary_counts_ready_and_paused_and_tracks_las
     assert!(
         after_update >= first_write,
         "last_write_at must advance or stay monotonic after an update"
+    );
+    Ok(())
+}
+
+/// BLD-22 / LH-EXTRA-16: `list_runnable_pipelines` loads all runnable rows in
+/// ONE SQL query and skips any row with corrupt definition JSON instead of
+/// failing the entire catalog load.
+#[sqlx::test(migrations = "../../migrations")]
+async fn runnable_skips_corrupt_row_out_of_thousand_without_failing(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO pipeline_definition \
+            (id, name, kind, status, owner, source, target, schedule, transforms, inputs, steps, published) \
+         SELECT \
+            'pl-bulk-' || lpad(g::text, 4, '0'), \
+            'bulk-pipeline-' || lpad(g::text, 4, '0'), \
+            'batch', \
+            'ready', \
+            'ops', \
+            'silver.orders', \
+            'serving.orders_' || lpad(g::text, 4, '0'), \
+            '0 * * * *', \
+            '[]'::jsonb, \
+            '[]'::jsonb, \
+            '[]'::jsonb, \
+            '[]'::jsonb \
+         FROM generate_series(1, 1000) AS g",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Corrupt one row's `steps` JSONB column (scalar string instead of array).
+    let updated =
+        sqlx::query("UPDATE pipeline_definition SET steps = '\"corrupt\"'::jsonb WHERE id = $1")
+            .bind("pl-bulk-0500")
+            .execute(&pool)
+            .await?;
+    assert_eq!(updated.rows_affected(), 1);
+
+    let page = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .expect("a single corrupt row must not fail list_runnable_pipelines");
+
+    assert_eq!(page.pipelines.len(), 999);
+    assert_eq!(page.skipped.len(), 1);
+    assert_eq!(page.skipped[0].id, "pl-bulk-0500");
+    assert_eq!(page.skipped[0].reason, "corrupt_definition");
+    assert!(
+        !page.pipelines.iter().any(|p| p.id == "pl-bulk-0500"),
+        "corrupt row must not appear in valid pipelines"
     );
     Ok(())
 }

@@ -992,45 +992,74 @@ pub async fn run_lag_check(
         });
     }
 
-    // BLD-2 review R3 BLOCKER 2 / decisions R12 & R13:
-    // Open transaction, configure timeouts, and bound network calls under 8s timeout.
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|err| store_err(&pipeline.id, "transaction begin failed", err))?;
+    // BLD-22 / LH-EXTRA-16 (and BLD-22 review fix SHOULD-FIX S4): Split the lag
+    // check into three phases so a `PostgreSQL` pool connection and row locks
+    // are NEVER held across external network calls (`Dagster`, `ClickHouse`,
+    // `Iceberg`).
+    //
+    // Phase 1 — plain read-only transaction (no row locks, no placeholder
+    // inserts, no network calls): fetch the upstream chain, current lag-state
+    // snapshots via plain `SELECT`, and each non-paused upstream's inputs, then
+    // commit and drop the connection before any network I/O. Missing-row
+    // seeding and `FOR UPDATE` locking happen in Phase 3.
+    let (chain, all_ids, phase1_snapshot, upstream_inputs) = {
+        let mut read_tx = pool
+            .begin()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "transaction begin failed", err))?;
 
-    sqlx::query("SET LOCAL lock_timeout = '5s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| store_err(&pipeline.id, "set lock_timeout failed", err))?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *read_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set read-only transaction failed", err))?;
 
-    sqlx::query("SET LOCAL statement_timeout = '8s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| store_err(&pipeline.id, "set statement_timeout failed", err))?;
+        sqlx::query("SET LOCAL statement_timeout = '8s'")
+            .execute(&mut *read_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set statement_timeout failed", err))?;
 
-    let work = async {
-        // BLD-2 review R3 BLOCKER 2 / decision R13: use tx for reads inside the transaction
-        let chain = pipelines::upstream_downstream_chain_conn(&mut tx, pipeline)
+        let chain = pipelines::upstream_downstream_chain_conn(&mut read_tx, pipeline)
             .await
             .map_err(|err| store_err(&pipeline.id, "upstream chain failed", err))?;
 
-        // BLD-2 review R3 BLOCKER 2 / decision R12: lock P and every U in ONE statement.
-        // BLD-2 review R4 SHOULD-FIX 1: the id order is decided inside
-        // `lock_lag_states_ordered`, so no caller can lock in a
-        // different order and reintroduce a interleaving deadlock.
         let all_ids: Vec<String> = [pipeline.id.clone()]
             .into_iter()
             .chain(chain.iter().map(|u| u.id.clone()))
             .collect();
 
-        let mut locked_states =
-            pipelines::lock_lag_states_ordered(&mut tx, &all_ids, pipeline.tenant_id)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "ordered lock failed", err))?;
+        let initial_states = pipelines::read_lag_states_ordered_conn(&mut read_tx, &all_ids)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "lag state snapshot read failed", err))?;
 
-        let stored = locked_states.remove(&pipeline.id).flatten();
+        let mut upstream_inputs = std::collections::BTreeMap::new();
+        for u_pipe in &chain {
+            if u_pipe.status == "paused" {
+                continue;
+            }
+            let u_inputs = inputs_of_conn(&mut read_tx, u_pipe)
+                .await
+                .map_err(|err| store_err(&u_pipe.id, "upstream inputs unreadable", err))?;
+            upstream_inputs.insert(u_pipe.id.clone(), u_inputs);
+        }
+
+        read_tx
+            .commit()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "read transaction commit failed", err))?;
+
+        (chain, all_ids, initial_states, upstream_inputs)
+    };
+    // BLD-22 review fix (BLOCKER B1): keep `phase1_snapshot` intact for the
+    // Phase 3 compare-and-swap check; Phase 2 consumes a mutable working copy.
+    let mut initial_states = phase1_snapshot.clone();
+
+    // Phase 2 — external network calls and decision logic (NO `PostgreSQL`
+    // connection or row lock held). Still bounded by the 8s timeout so a
+    // slow upstream returns a classified 503.
+    let work = async {
+        let stored = initial_states.remove(&pipeline.id).flatten();
         let mut state = CheckState::from_stored(stored.as_ref());
+        let mut pending_writes: Vec<pipelines::LagStateUpdate> = Vec::new();
 
         let outstanding = settle_request(dagster, &mut state, &job_name, now)
             .await
@@ -1043,24 +1072,22 @@ pub async fn run_lag_check(
             })?;
 
         if let Some(early) = evaluate_upstream_chain(
-            &mut tx,
             dagster,
             reader,
             pipeline,
             &chain,
             &mut state,
             stored.as_ref(),
-            &mut locked_states,
+            &mut initial_states,
+            &upstream_inputs,
+            &mut pending_writes,
             target_seconds,
             &job_name,
             now,
         )
         .await?
         {
-            tx.commit()
-                .await
-                .map_err(|err| store_err(&pipeline.id, "transaction commit failed", err))?;
-            return Ok(early);
+            return Ok::<_, ApiError>((early, pending_writes));
         }
 
         let mut extra_budget = 0;
@@ -1089,43 +1116,116 @@ pub async fn run_lag_check(
             LagStatus::Behind => stored.as_ref().map_or(1, |row| row.behind_streak + 1),
             LagStatus::Met | LagStatus::NotMeasured => 0,
         };
-        let update = make_lag_update(
+        pending_writes.push(make_lag_update(
             pipeline,
             &state,
             now,
             outcome.status.as_str(),
             behind_streak,
-        );
-        pipelines::upsert_lag_state_conn(&mut tx, &update)
-            .await
-            .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
-        tx.commit()
-            .await
-            .map_err(|err| store_err(&pipeline.id, "transaction commit failed", err))?;
+        ));
 
-        Ok(LagCheckOutcome {
-            behind_streak,
-            ..outcome
-        })
+        Ok((
+            LagCheckOutcome {
+                behind_streak,
+                ..outcome
+            },
+            pending_writes,
+        ))
     };
 
-    if let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(8), work).await {
-        res
-    } else {
-        // BLD-2 review R3 BLOCKER 2 / decision R13: roll back and answer classified 503
-        tracing::warn!(
-            pipeline = %pipeline.id,
-            "target lag: check timed out while holding locks; transaction rolled back"
-        );
-        crate::upstream_error::report(
-            &crate::upstream_error::ORCHESTRATOR_UNREACHABLE,
-            crate::upstream_error::Class::Unavailable,
-            &"check timed out while holding locks",
-        );
-        Err(ApiError::Unavailable(
-            "the orchestrator is unavailable".to_owned(),
-        ))
+    let (outcome, pending_writes) =
+        if let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(8), work).await {
+            res?
+        } else {
+            tracing::warn!(
+                pipeline = %pipeline.id,
+                "target lag: network evaluation timed out after 8s"
+            );
+            crate::upstream_error::report(
+                &crate::upstream_error::ORCHESTRATOR_UNREACHABLE,
+                crate::upstream_error::Class::Unavailable,
+                &"lag check network evaluation timed out",
+            );
+            return Err(ApiError::Unavailable(
+                "the orchestrator is unavailable".to_owned(),
+            ));
+        };
+
+    // Phase 3 — short write transaction (no network calls): seed missing rows
+    // and lock rows in canonical id order (`BLD-2` R12) to serialize concurrent
+    // writers without deadlocks, verify nothing changed since Phase 1, apply
+    // staged state updates, and commit immediately.
+    if !pending_writes.is_empty() {
+        let mut write_tx = pool
+            .begin()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "write transaction begin failed", err))?;
+
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut *write_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set lock_timeout failed", err))?;
+
+        sqlx::query("SET LOCAL statement_timeout = '8s'")
+            .execute(&mut *write_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set statement_timeout failed", err))?;
+
+        let current_states =
+            pipelines::lock_lag_states_ordered(&mut write_tx, &all_ids, pipeline.tenant_id)
+                .await
+                .map_err(|err| store_err(&pipeline.id, "ordered lock failed", err))?;
+
+        // BLD-22 review fix (BLOCKER B1): reject stale staged writes if ANY row
+        // in the chain was inserted, updated, or deleted between Phase 1 and
+        // Phase 3. Rolling back without writing `pending_writes` guarantees a
+        // newer concurrent update is never clobbered, and returning a
+        // classified `Wait` outcome lets the next tick re-evaluate cleanly.
+        if current_states != phase1_snapshot {
+            tracing::info!(
+                pipeline = %pipeline.id,
+                "target lag: lag state changed concurrently during network phase; skipping stale write"
+            );
+            write_tx
+                .rollback()
+                .await
+                .map_err(|err| store_err(&pipeline.id, "write transaction rollback failed", err))?;
+            let current_self = current_states.get(&pipeline.id).and_then(Option::as_ref);
+            let status = current_self.and_then(|s| s.last_status.as_deref()).map_or(
+                LagStatus::NotMeasured,
+                |st| match st {
+                    "met" => LagStatus::Met,
+                    "behind" => LagStatus::Behind,
+                    _ => LagStatus::NotMeasured,
+                },
+            );
+            return Ok(LagCheckOutcome {
+                decision: Decision::Wait,
+                run_key: None,
+                job_name,
+                status,
+                lag_seconds: None,
+                target_seconds,
+                behind_streak: 0,
+                reason: Some(
+                    "superseded by a concurrent lag state update; retry on next check".to_owned(),
+                ),
+            });
+        }
+
+        for update in &pending_writes {
+            pipelines::upsert_lag_state_conn(&mut write_tx, update)
+                .await
+                .map_err(|err| store_err(&update.pipeline_id, "state row unwritable", err))?;
+        }
+
+        write_tx
+            .commit()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "transaction commit failed", err))?;
     }
+
+    Ok(outcome)
 }
 
 // BLD-2 review R2 BLOCKER 2: helper for resetting attempt on token change and checking max_retries
@@ -1169,14 +1269,15 @@ fn clock_start(
     reason = "evaluates chain of upstream downstream pipelines in one coherent loop"
 )]
 async fn evaluate_upstream_chain(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     dagster: &DgClient,
     reader: &impl LagTokenReader,
     pipeline: &Pipeline,
     chain: &[Pipeline],
     state: &mut CheckState,
     stored: Option<&pipelines::PipelineLagState>,
-    locked_states: &mut std::collections::BTreeMap<String, Option<pipelines::PipelineLagState>>,
+    initial_states: &mut std::collections::BTreeMap<String, Option<pipelines::PipelineLagState>>,
+    upstream_inputs: &std::collections::BTreeMap<String, Option<Vec<InputTable>>>,
+    pending_writes: &mut Vec<pipelines::LagStateUpdate>,
     target_seconds: Option<i32>,
     job_name: &str,
     now: OffsetDateTime,
@@ -1189,8 +1290,7 @@ async fn evaluate_upstream_chain(
         if u_pipe.status == "paused" {
             continue;
         }
-        // BLD-2 review R3 BLOCKER 2 / decision R12: U row was locked in one ordered statement with P
-        let u_stored = locked_states.remove(&u_pipe.id).flatten();
+        let u_stored = initial_states.remove(&u_pipe.id).flatten();
         let mut u_state = CheckState::from_stored(u_stored.as_ref());
         let u_job_name = crate::routes::authored_pipelines::job_name(&u_pipe.id);
         let u_outstanding = settle_request(dagster, &mut u_state, &u_job_name, now)
@@ -1206,11 +1306,13 @@ async fn evaluate_upstream_chain(
         if u_outstanding {
             // BLD-2 review R3 SHOULD-FIX 3: record U's check while its run is
             // outstanding, so a run over 90 s does not read "no check recorded".
-            let u_update =
-                make_lag_update(u_pipe, &u_state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                u_pipe,
+                &u_state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
             // BLD-11 F4/D5: P's own tokens are NOT read on this path (we are
             // waiting on U's outstanding run), so there is no commit time to
             // start from; the first check that sees the wait starts the clock.
@@ -1231,10 +1333,13 @@ async fn evaluate_upstream_chain(
                 LagStatus::Met | LagStatus::NotMeasured => 0,
             };
             // BLD-2 review R1 BLOCKER 5: keep P request
-            let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                status.as_str(),
+                behind_streak,
+            ));
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Wait,
                 run_key: state.requested_run_key.clone(),
@@ -1254,16 +1359,15 @@ async fn evaluate_upstream_chain(
         // source cannot be parsed is not measurable, so this branch writes
         // P not_measured instead of returning without a write (the page
         // would otherwise keep showing the old status).
-        // BLD-2 review R3 BLOCKER 2 / decision R13: read inputs on existing connection tx
-        let u_inputs_maybe = inputs_of_conn(tx, u_pipe)
-            .await
-            .map_err(|err| store_err(&u_pipe.id, "upstream inputs unreadable", err))?;
+        let u_inputs_maybe = upstream_inputs.get(&u_pipe.id).and_then(|v| v.as_deref());
         let Some(u_inputs) = u_inputs_maybe else {
-            let p_update =
-                make_lag_update(pipeline, state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Wait,
                 run_key: state.requested_run_key.clone(),
@@ -1281,14 +1385,16 @@ async fn evaluate_upstream_chain(
 
         // BLD-11 F4/D5: read U's commit times with its tokens so P's wait
         // clock can start when U's Bronze input was loaded, not on this tick.
-        let (u_tokens, u_times) = match reader.tokens_at(&u_inputs).await {
+        let (u_tokens, u_times) = match reader.tokens_at(u_inputs).await {
             Ok(pair) => pair,
             Err(err) => {
-                let p_update =
-                    make_lag_update(pipeline, state, now, LagStatus::NotMeasured.as_str(), 0);
-                pipelines::upsert_lag_state_conn(tx, &p_update)
-                    .await
-                    .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+                pending_writes.push(make_lag_update(
+                    pipeline,
+                    state,
+                    now,
+                    LagStatus::NotMeasured.as_str(),
+                    0,
+                ));
                 return Ok(Some(LagCheckOutcome {
                     decision: Decision::Wait,
                     run_key: state.requested_run_key.clone(),
@@ -1312,11 +1418,13 @@ async fn evaluate_upstream_chain(
             u_state.request_attempt = 0;
             // BLD-2 review R2 SHOULD-FIX 1: record check for unchanged U; never copy old status forward on settle
             // BLD-2 review R3 SHOULD-FIX 3: a U has no target, so it is never `met`.
-            let u_update =
-                make_lag_update(u_pipe, &u_state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                u_pipe,
+                &u_state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
             continue;
         }
 
@@ -1324,11 +1432,13 @@ async fn evaluate_upstream_chain(
             // BLD-2 review R2 BLOCKER 2: do not request U when retries exhausted
             // BLD-2 review R3 SHOULD-FIX 3: a chain U is `downstream`, it has no target,
             // so it is `not_measured` (the `u_target.is_some()` branch was unreachable).
-            let u_update =
-                make_lag_update(u_pipe, &u_state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                u_pipe,
+                &u_state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
 
             // BLD-11 F4/D5: P is waiting on U's changed input; start its
             // clock from that input's commit time (U's tokens/times), not now.
@@ -1345,10 +1455,13 @@ async fn evaluate_upstream_chain(
             // P is behind with a reason naming U whatever the lag.
             let status = LagStatus::Behind;
             let behind_streak = stored.map_or(1, |row| row.behind_streak + 1);
-            let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                status.as_str(),
+                behind_streak,
+            ));
 
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Wait,
@@ -1411,11 +1524,7 @@ async fn evaluate_upstream_chain(
             u_state.requested_tokens = Some(u_tokens);
             u_state.requested_at = Some(now);
 
-            // BLD-2 review R2 BLOCKER 3: write U update in tx
-            let u_update = make_lag_update(u_pipe, &u_state, now, u_status, u_streak);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(u_pipe, &u_state, now, u_status, u_streak));
 
             let status = if never_consumed || lag_seconds > target {
                 LagStatus::Behind
@@ -1427,10 +1536,13 @@ async fn evaluate_upstream_chain(
                 LagStatus::Met | LagStatus::NotMeasured => 0,
             };
             // BLD-2 review R1 BLOCKER 5: keep P request
-            let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                status.as_str(),
+                behind_streak,
+            ));
 
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Run,
@@ -1444,10 +1556,7 @@ async fn evaluate_upstream_chain(
             }));
         }
 
-        let u_update = make_lag_update(u_pipe, &u_state, now, u_status, u_streak);
-        pipelines::upsert_lag_state_conn(tx, &u_update)
-            .await
-            .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+        pending_writes.push(make_lag_update(u_pipe, &u_state, now, u_status, u_streak));
 
         let status = if never_consumed || lag_seconds > target {
             LagStatus::Behind
@@ -1459,10 +1568,13 @@ async fn evaluate_upstream_chain(
             LagStatus::Met | LagStatus::NotMeasured => 0,
         };
         // BLD-2 review R1 BLOCKER 5: keep P request
-        let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-        pipelines::upsert_lag_state_conn(tx, &p_update)
-            .await
-            .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+        pending_writes.push(make_lag_update(
+            pipeline,
+            state,
+            now,
+            status.as_str(),
+            behind_streak,
+        ));
 
         return Ok(Some(LagCheckOutcome {
             decision: Decision::Wait,
