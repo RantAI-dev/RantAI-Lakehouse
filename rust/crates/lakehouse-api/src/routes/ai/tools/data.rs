@@ -645,16 +645,19 @@ async fn table_rows(
 }
 
 /// Which layers a dataset served from Gold table `table` is present in.
-/// Bronze is where every registered dataset starts (the catalog record
-/// itself). Gold is `serving.<table>`. Silver has no recorded link to a
-/// dataset, so it is reported only when a Silver table of the same name
-/// exists; otherwise `present: false` with no row count, never a made-up
-/// zero (the old `describe_dataset` counted `silver.<table>`, found
-/// nothing, and reported `rows: 0` for data that was really there).
+/// Bronze is where every registered or `Lakekeeper` dataset starts. Gold is
+/// `serving.<table>`. Silver has no recorded link to a dataset, so it is
+/// reported only when a Silver table of the same name exists; otherwise
+/// `present: false` with no row count, never a made-up zero (the old
+/// `describe_dataset` counted `silver.<table>`, found nothing, and reported
+/// `rows: 0` for data that was really there).
 fn layers_for(
     slug: &str,
     table: &str,
     counts: &std::collections::HashMap<String, Option<u64>>,
+    iceberg_db: Option<&lakehouse_core::ident::Ident>,
+    registered: bool,
+    bronze_allowed: bool,
 ) -> Value {
     let layer = |db: &str| {
         let key = format!("{db}.{table}");
@@ -663,8 +666,20 @@ fn layers_for(
             None => json!({ "present": false }),
         }
     };
+    let mut bronze = serde_json::Map::new();
+    bronze.insert("registered".to_owned(), json!(registered));
+    bronze.insert("dataset".to_owned(), json!(slug));
+    if !registered {
+        bronze.insert("present".to_owned(), json!(true));
+    }
+    if bronze_allowed && !table.is_empty() {
+        bronze.insert("table".to_owned(), json!(format!("bronze.{table}")));
+        if let Some(sql_table) = crate::bronze_inventory::query_sql_ident(iceberg_db, table) {
+            bronze.insert("sqlTable".to_owned(), json!(sql_table));
+        }
+    }
     json!({
-        "bronze": { "registered": true, "dataset": slug },
+        "bronze": Value::Object(bronze),
         "silver": layer("silver"),
         "gold": layer("serving"),
     })
@@ -825,6 +840,7 @@ pub(super) async fn list_datasets(
             crate::routes::ai::users_terms(state, Some(principal)).await,
         )
     };
+    let inventory = crate::bronze_inventory::list_bronze_tables(state).await;
     list_datasets_with(
         &state.clickhouse,
         &access,
@@ -832,14 +848,64 @@ pub(super) async fn list_datasets(
         args,
         &notes,
         &terms,
+        &inventory,
+        state.config.iceberg_query_db.as_ref(),
     )
     .await
 }
 
-/// [`list_datasets`] over an already resolved access rule and tenant reach —
-/// the body the tests drive without a `Principal`. `reach` is `None` for a
+/// Computes `(slug, table_name)` pairs for `Lakekeeper` Bronze tables not
+/// already covered by `bronze_meta` registry `rows`.
+fn unregistered_from_rows(
+    inventory: &crate::bronze_inventory::BronzeInventory,
+    rows: &[Map<String, Value>],
+) -> Vec<(String, String)> {
+    let registered_tables: HashSet<&str> = rows
+        .iter()
+        .filter_map(|r| r.get("table_name").and_then(Value::as_str))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let registered_slugs: HashSet<&str> = rows
+        .iter()
+        .filter_map(|r| r.get("slug").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .collect();
+    crate::bronze_inventory::unregistered_bronze_tables(
+        &inventory.tables,
+        &registered_tables,
+        &registered_slugs,
+    )
+}
+
+/// Evaluates [`RegistryReach::bronze_in_reach`] in a single call across both
+/// registered `bronze_meta` rows and unregistered `Lakekeeper` Bronze tables.
+async fn combined_bronze_in_reach(
+    reach: Option<RegistryReach<'_>>,
+    rows: &[Map<String, Value>],
+    unregistered: &[(String, String)],
+) -> Result<Option<HashSet<String>>, Value> {
+    let Some(reach) = reach else {
+        return Ok(None);
+    };
+    let names = rows
+        .iter()
+        .filter_map(|r| r.get("table_name").and_then(Value::as_str))
+        .filter(|t| !t.is_empty())
+        .chain(unregistered.iter().map(|(_, table)| table.as_str()));
+    reach
+        .bronze_in_reach(names)
+        .await
+        .map_err(|_| json!({ "error": "the dataset claims could not be read right now" }))
+}
+
+/// [`list_datasets`] over an already resolved access rule, tenant reach, and
+/// unified `Lakekeeper` Bronze inventory (`AI-38`). `reach` is `None` for a
 /// caller that narrows nothing. `notes` and `terms` are read only for a
 /// `query`, and a query matches nothing outside `reach`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "tool body taking pre-resolved authz, tenant reach, semantic notes, and Bronze inventory"
+)]
 pub(super) async fn list_datasets_with(
     ch: &ChClient,
     access: &crate::table_access::TableAccess,
@@ -847,19 +913,26 @@ pub(super) async fn list_datasets_with(
     args: &Map<String, Value>,
     notes: &Notes,
     terms: &[ChatTerm],
+    inventory: &crate::bronze_inventory::BronzeInventory,
+    iceberg_db: Option<&lakehouse_core::ident::Ident>,
 ) -> Value {
-    let Ok(rows) = ch
+    let rows = match ch
         .rows(
             &format!("SELECT slug, title, tier, table_name FROM {CATALOG_UNION} LIMIT 500"),
             None,
         )
         .await
-    else {
-        return json!({ "error": "the dataset catalog could not be read (the catalog registry is not available)" });
+    {
+        Ok(rows) => rows,
+        Err(_) if inventory.status.is_partial() => {
+            return json!({ "error": "the dataset catalog could not be read (the catalog registry is not available)" });
+        }
+        Err(_) => Vec::new(),
     };
-    // SEC-20, plan 97: a dataset whose Bronze table another tenant holds is
-    // not listed. One claims read for the whole registry page.
-    let in_reach = match registry_rows_in_reach(reach, &rows).await {
+    let unregistered = unregistered_from_rows(inventory, &rows);
+    // SEC-20, plan 97 + AI-38: a dataset or Lakekeeper Bronze table another
+    // tenant holds is not listed. One claims read for the entire combined page.
+    let in_reach = match combined_bronze_in_reach(reach, &rows, &unregistered).await {
         Ok(in_reach) => in_reach,
         Err(refusal) => return refusal,
     };
@@ -879,59 +952,170 @@ pub(super) async fn list_datasets_with(
     let has_query = !query_text.trim().is_empty();
     let query = query_words(&query_text);
     let active_terms = terms_the_query_uses(terms, &query);
-    let mut hits: Vec<(usize, u8, Value)> = rows
-        .iter()
+    let filter = DatasetListFilter {
+        access,
+        in_reach: in_reach.as_ref(),
+        term: &term,
+        has_query,
+        query: &query,
+        active_terms: &active_terms,
+        notes,
+        iceberg_db,
+    };
+    let mut hits = collect_registered_dataset_hits(&rows, &wanted, &filter);
+
+    // `AI-38`: merge Lakekeeper-only Bronze tables (uploaded/ingested tables
+    // without a `bronze_meta` row) respecting `table_access`, `TenantReach`,
+    // and keyword/query filters.
+    if wanted.is_empty() {
+        append_unregistered_dataset_hits(&mut hits, &unregistered, &filter);
+    }
+
+    // Best matches first: the most fields matched, then the best kind of field.
+    // The sort is stable, so without a query the registry's order holds.
+    hits.sort_by_key(|(score, rank, _)| (std::cmp::Reverse(*score), *rank));
+    let hits: Vec<Value> = hits.into_iter().take(40).map(|(_, _, row)| row).collect();
+    let mut response = json!({ "total": hits.len(), "datasets": hits });
+    if has_query {
+        let note = text_match_note(&searched_fields(notes, terms));
+        response["matching"] = json!(note);
+    }
+    if inventory.status.is_partial() {
+        response["bronzeListing"] = json!(inventory.status.as_str());
+    }
+    response
+}
+
+struct DatasetListFilter<'a> {
+    access: &'a crate::table_access::TableAccess,
+    in_reach: Option<&'a HashSet<String>>,
+    term: &'a str,
+    has_query: bool,
+    query: &'a HashSet<String>,
+    active_terms: &'a [(&'a str, HashSet<String>)],
+    notes: &'a Notes,
+    iceberg_db: Option<&'a lakehouse_core::ident::Ident>,
+}
+
+fn collect_registered_dataset_hits(
+    rows: &[Map<String, Value>],
+    wanted: &str,
+    filter: &DatasetListFilter<'_>,
+) -> Vec<(usize, u8, Value)> {
+    rows.iter()
         .filter(|r| {
             let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
-            if !dataset_visible(access, table) {
+            if !dataset_visible(filter.access, table) {
                 return false;
             }
-            if in_reach.as_ref().is_some_and(|set| !set.contains(table)) {
+            if filter.in_reach.is_some_and(|set| !set.contains(table)) {
                 return false;
             }
             let row_tier = r.get("tier").and_then(Value::as_str).unwrap_or("");
             if !wanted.is_empty() && row_tier != wanted {
                 return false;
             }
-            if term.is_empty() {
+            if filter.term.is_empty() {
                 return true;
             }
             let title = r.get("title").and_then(Value::as_str).unwrap_or("");
             let slug = r.get("slug").and_then(Value::as_str).unwrap_or("");
-            format!("{title} {slug}").to_lowercase().contains(&term)
+            format!("{title} {slug} {table}")
+                .to_lowercase()
+                .contains(filter.term)
         })
         .filter_map(|r| {
             let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
             let title = r.get("title").and_then(Value::as_str).unwrap_or("");
             let slug = r.get("slug").and_then(Value::as_str).unwrap_or("");
-            let (score, rank, matched) = if has_query {
-                let (score, rank, label) =
-                    best_match(notes, table, title, slug, &query, &active_terms)?;
+            let (score, rank, matched) = if filter.has_query {
+                let (score, rank, label) = best_match(
+                    filter.notes,
+                    table,
+                    title,
+                    slug,
+                    filter.query,
+                    filter.active_terms,
+                )?;
                 (score, rank, Some(label))
             } else {
                 (0, 0, None)
             };
+            let bronze_allowed = !table.is_empty()
+                && (filter.access.is_all() || filter.access.allows_key(&format!("bronze.{table}")));
+            let sql_table = bronze_allowed
+                .then(|| crate::bronze_inventory::query_sql_ident(filter.iceberg_db, table))
+                .flatten();
             let mut row = json!({
                 "slug": r.get("slug"),
                 "title": r.get("title"),
+                "layer": "bronze",
+                "tableName": if table.is_empty() { Value::Null } else { json!(table) },
                 "sourceKind": source_kind(r.get("tier").and_then(Value::as_str).unwrap_or("")),
                 "goldTable": if table.is_empty() { Value::Null } else { json!(format!("serving.{table}")) },
+                "sqlTable": sql_table,
             });
             if let Some(label) = matched {
                 row["matched"] = json!(label);
             }
             Some((score, rank, row))
         })
-        .collect();
-    // Best matches first: the most fields matched, then the best kind of field.
-    // The sort is stable, so without a query the registry's order holds.
-    hits.sort_by_key(|(score, rank, _)| (std::cmp::Reverse(*score), *rank));
-    let hits: Vec<Value> = hits.into_iter().take(40).map(|(_, _, row)| row).collect();
-    if !has_query {
-        return json!({ "total": hits.len(), "datasets": hits });
+        .collect()
+}
+
+fn append_unregistered_dataset_hits(
+    hits: &mut Vec<(usize, u8, Value)>,
+    unregistered: &[(String, String)],
+    filter: &DatasetListFilter<'_>,
+) {
+    for (slug, table_name) in unregistered {
+        if !filter.access.allows_key(&format!("bronze.{table_name}")) {
+            continue;
+        }
+        if filter
+            .in_reach
+            .is_some_and(|set| !set.contains(table_name.as_str()))
+        {
+            continue;
+        }
+        let title = crate::routes::support::prettify(table_name);
+        if !filter.term.is_empty()
+            && !format!("{title} {slug} {table_name}")
+                .to_lowercase()
+                .contains(filter.term)
+        {
+            continue;
+        }
+        let (score, rank, matched) = if filter.has_query {
+            let Some((score, rank, label)) = best_match(
+                filter.notes,
+                table_name,
+                &title,
+                slug,
+                filter.query,
+                filter.active_terms,
+            ) else {
+                continue;
+            };
+            (score, rank, Some(label))
+        } else {
+            (0, 0, None)
+        };
+        let sql_table = crate::bronze_inventory::query_sql_ident(filter.iceberg_db, table_name);
+        let mut row = json!({
+            "slug": slug,
+            "title": title,
+            "layer": "bronze",
+            "tableName": table_name,
+            "sourceKind": "not recorded",
+            "goldTable": Value::Null,
+            "sqlTable": sql_table,
+        });
+        if let Some(label) = matched {
+            row["matched"] = json!(label);
+        }
+        hits.push((score, rank, row));
     }
-    let note = text_match_note(&searched_fields(notes, terms));
-    json!({ "total": hits.len(), "datasets": hits, "matching": note })
 }
 
 /// Function words a `query` drops before it matches (`AI-16`). A question's
@@ -1045,9 +1229,11 @@ fn best_match(
         (0, "slug".to_owned(), search_words(slug)),
     ];
     if !table.is_empty() {
-        for (label, text) in notes.confirmed_search_fields(&format!("serving.{table}")) {
-            let rank = if label.starts_with("synonym") { 2 } else { 1 };
-            fields.push((rank, label, search_words(&text)));
+        for db in ["serving", crate::bronze_inventory::BRONZE_NAMESPACE] {
+            for (label, text) in notes.confirmed_search_fields(&format!("{db}.{table}")) {
+                let rank = if label.starts_with("synonym") { 2 } else { 1 };
+                fields.push((rank, label, search_words(&text)));
+            }
         }
     }
     let mut matches: Vec<(u8, String)> = fields
@@ -1066,6 +1252,10 @@ fn best_match(
     matches.sort();
     let (rank, label) = matches.first()?.clone();
     Some((matches.len(), rank, label))
+}
+
+fn no_dataset_error(slug_raw: &str) -> Value {
+    json!({ "error": format!("no dataset with slug '{slug_raw}'; call list_datasets for the slugs") })
 }
 
 pub(super) async fn describe_dataset(
@@ -1093,38 +1283,90 @@ pub(super) async fn describe_dataset(
         Ok(reach) => reach,
         Err(refusal) => return refusal,
     };
-    describe_dataset_with(&state.clickhouse, &access, Some(reach), args).await
+    describe_dataset_inner(Some(state), &state.clickhouse, &access, Some(reach), args).await
 }
 
 /// [`describe_dataset`] over an already resolved access rule and tenant
-/// reach — the body the tests drive without a `Principal`. `reach` is `None`
-/// for a caller that narrows nothing.
+/// reach — the body the unit tests drive without an [`AppState`] or
+/// `Principal`. `reach` is `None` for a caller that narrows nothing.
+#[cfg(test)]
 pub(super) async fn describe_dataset_with(
     ch: &ChClient,
     access: &crate::table_access::TableAccess,
     reach: Option<RegistryReach<'_>>,
     args: &Map<String, Value>,
 ) -> Value {
-    let slug_raw = arg_str(args, "slug");
-    let slug = SqlLiteral::from(slug_raw.as_str());
-    let Ok(meta_rows) = ch
-        .rows(
-            &format!(
-                "SELECT title, description, table_name, tier FROM {CATALOG_UNION} WHERE slug={slug} LIMIT 1"
-            ),
-            None,
+    describe_dataset_inner(None, ch, access, reach, args).await
+}
+
+async fn describe_dataset_inner(
+    state: Option<&AppState>,
+    ch: &ChClient,
+    access: &crate::table_access::TableAccess,
+    reach: Option<RegistryReach<'_>>,
+    args: &Map<String, Value>,
+) -> Value {
+    let slug_raw = arg_str(args, "slug").trim().to_owned();
+    let iceberg_db = state.and_then(|s| s.config.iceberg_query_db.as_ref());
+    let query_sql = if let Some(raw_table) = slug_raw.strip_prefix("bronze.") {
+        let tbl = SqlLiteral::from(raw_table);
+        format!(
+            "SELECT slug, title, description, table_name, tier FROM {CATALOG_UNION} WHERE table_name={tbl} LIMIT 1"
         )
-        .await
-    else {
+    } else {
+        let slug = SqlLiteral::from(slug_raw.as_str());
+        format!(
+            "SELECT slug, title, description, table_name, tier FROM {CATALOG_UNION} WHERE slug={slug} OR table_name={slug} ORDER BY slug={slug} DESC LIMIT 1"
+        )
+    };
+    let meta_result = ch.rows(&query_sql, None).await;
+    if let Ok(meta_rows) = &meta_result
+        && let Some(meta) = meta_rows.first()
+    {
+        return describe_registered_dataset(state, ch, access, reach, iceberg_db, &slug_raw, meta)
+            .await;
+    }
+
+    // `AI-38`: fallback to `Lakekeeper`'s `bronze` namespace so uploaded or
+    // ingested Bronze tables without a `bronze_meta` row resolve by slug,
+    // `bronze.<table>`, or raw table name.
+    if let Some(state) = state
+        && !slug_raw.is_empty()
+        && let Some(lk) =
+            crate::bronze_inventory::load_lakekeeper_table_for_id(state, &slug_raw).await
+    {
+        return describe_lakekeeper_dataset(ch, access, reach, iceberg_db, &slug_raw, &lk).await;
+    }
+
+    if meta_result.is_err() {
         return json!({ "error": "the dataset catalog could not be read" });
-    };
-    let Some(meta) = meta_rows.first() else {
-        return json!({ "error": format!("no dataset with slug '{slug_raw}'; call list_datasets for the slugs") });
-    };
+    }
+    no_dataset_error(&slug_raw)
+}
+
+/// Renders `describe_dataset` for a dataset backed by a `bronze_meta` row,
+/// enforcing tenant reach and `table_access` BEFORE loading column metadata or
+/// row counts, and falling back to `Lakekeeper` `Iceberg` columns when
+/// `bronze_meta.dataset_column` has no rows (`AI-38`).
+async fn describe_registered_dataset(
+    state: Option<&AppState>,
+    ch: &ChClient,
+    access: &crate::table_access::TableAccess,
+    reach: Option<RegistryReach<'_>>,
+    iceberg_db: Option<&lakehouse_core::ident::Ident>,
+    slug_raw: &str,
+    meta: &Map<String, Value>,
+) -> Value {
     let table = meta
         .get("table_name")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .to_owned();
+    let canonical_slug = meta
+        .get("slug")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(slug_raw)
         .to_owned();
     // SEC-20, plan 97: a dataset whose Bronze table another tenant holds is
     // refused with the sentence a table out of reach gets everywhere else
@@ -1133,40 +1375,67 @@ pub(super) async fn describe_dataset_with(
     // name, which would give away the other tenant's upload id.
     match registry_rows_in_reach(reach, std::slice::from_ref(meta)).await {
         Ok(Some(in_reach)) if !in_reach.contains(&table) => {
-            return json!({ "error": crate::policy_engine::table_not_available_message(&slug_raw) });
+            return json!({ "error": crate::policy_engine::table_not_available_message(slug_raw) });
         }
         Ok(_) => {}
         Err(refusal) => return refusal,
     }
-    // DATA-39 (the assistant part of `#315`): the same rule as the DATA
-    // MAP's description read above. `FINAL` makes a column a re-run
-    // registered one row instead of one per run, and the shared clause
-    // takes the primary registry's copy for a slug both registries hold —
-    // a slug the primary owns is not answered from the secondary one
-    // (`DATA-40` D1). `NOT_IN_PRIMARY` is the constant, spliced in, never
-    // retyped.
-    let cols = ch
-        .rows(
-            &format!(
-                "SELECT key_asli AS name, tipe AS type, deskripsi AS description FROM lake.`bronze_meta.dataset_column` FINAL WHERE slug={slug} \
-                 UNION ALL SELECT key_asli, tipe, deskripsi FROM lake.`bronze_meta_sec.dataset_column` FINAL WHERE slug={slug} AND slug {NOT_IN_PRIMARY}"
-            ),
-            None,
-        )
-        .await
-        .unwrap_or_default();
-    let counts = table_rows(ch).await.unwrap_or_default();
-    // `GOV-7` D6: a dataset every one of whose layers this caller may not
-    // read is not described at all — the same answer an unknown slug gets.
+    // `GOV-7` D6: check table_access BEFORE reading columns or row counts so
+    // an excluded role never triggers metadata reads or learns table existence.
     let visible = ["bronze", "silver", "serving"]
         .iter()
         .any(|db| access.is_all() || access.allows_key(&format!("{db}.{table}")));
     if !visible {
-        return json!({ "error": format!("no dataset with slug '{slug_raw}'; call list_datasets for the slugs") });
+        return no_dataset_error(slug_raw);
     }
-    let mut layers = layers_for(&slug_raw, &table, &counts);
-    // The layer entries name their tables; drop the ones the caller may not
-    // read (Bronze keeps its `registered` flag, which names no table).
+    let bronze_allowed = access.is_all() || access.allows_key(&format!("bronze.{table}"));
+    let columns = if bronze_allowed {
+        let slug_lit = SqlLiteral::from(canonical_slug.as_str());
+        // DATA-39 (the assistant part of `#315`): `FINAL` + `NOT_IN_PRIMARY`
+        // keeps primary registry precedence over secondary (`DATA-40` D1).
+        let cols: Vec<Value> = ch
+            .rows(
+                &format!(
+                    "SELECT key_asli AS name, tipe AS type, deskripsi AS description FROM lake.`bronze_meta.dataset_column` FINAL WHERE slug={slug_lit} \
+                     UNION ALL SELECT key_asli, tipe, deskripsi FROM lake.`bronze_meta_sec.dataset_column` FINAL WHERE slug={slug_lit} AND slug {NOT_IN_PRIMARY}"
+                ),
+                None,
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| {
+                row.get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(|name| !crate::bronze_inventory::is_dlt_internal_column(name))
+            })
+            .map(Value::Object)
+            .collect();
+        if cols.is_empty()
+            && !table.is_empty()
+            && let Some(state) = state
+            && let Some(lk) = crate::bronze_inventory::load_lakekeeper_table_for_id(
+                state,
+                &format!("bronze.{table}"),
+            )
+            .await
+        {
+            iceberg_column_values(&lk.detail)
+        } else {
+            cols
+        }
+    } else {
+        Vec::new()
+    };
+    let counts = table_rows(ch).await.unwrap_or_default();
+    let mut layers = layers_for(
+        &canonical_slug,
+        &table,
+        &counts,
+        iceberg_db,
+        true,
+        bronze_allowed,
+    );
     if !access.is_all()
         && let Some(o) = layers.as_object_mut()
     {
@@ -1178,26 +1447,88 @@ pub(super) async fn describe_dataset_with(
             }
         }
     }
-    // The columns are the Bronze table's own; hidden Bronze hides them.
-    let columns = if access.is_all() || access.allows_key(&format!("bronze.{table}")) {
-        cols
-    } else {
-        Vec::new()
-    };
+    let sql_table = bronze_allowed
+        .then(|| crate::bronze_inventory::query_sql_ident(iceberg_db, &table))
+        .flatten();
     json!({
-        "slug": slug_raw,
+        "slug": canonical_slug,
         "title": meta.get("title"),
         "description": meta.get("description"),
         "sourceKind": source_kind(meta.get("tier").and_then(Value::as_str).unwrap_or("")),
+        "tableName": if table.is_empty() { Value::Null } else { json!(table) },
+        "sqlTable": sql_table,
         "layers": layers,
         "columns": columns,
     })
 }
 
-/// One view of the whole lakehouse by layer: the registered Bronze
-/// datasets, and every Silver and Gold table with its row count. The
-/// question "what data do we have?" is answered from this, in layer terms,
-/// instead of from a dataset list that only knows source kinds.
+/// Renders `describe_dataset` for a Bronze `Iceberg` table present in
+/// `Lakekeeper` without a `bronze_meta` row (`AI-38`).
+///
+/// Enforces `table_access` and tenant reach BEFORE exposing any columns or
+/// metadata, returning the same [`no_dataset_error`] as a non-existent dataset
+/// so unauthorized callers get no existence oracle.
+async fn describe_lakekeeper_dataset(
+    ch: &ChClient,
+    access: &crate::table_access::TableAccess,
+    reach: Option<RegistryReach<'_>>,
+    iceberg_db: Option<&lakehouse_core::ident::Ident>,
+    slug_raw: &str,
+    lk: &crate::bronze_inventory::LakekeeperBronzeTable,
+) -> Value {
+    if !access.allows_key(&format!("bronze.{}", lk.table_name)) {
+        return no_dataset_error(slug_raw);
+    }
+    if let Some(reach) = reach {
+        match reach.bronze_in_reach([lk.table_name.as_str()]).await {
+            Ok(None) => {}
+            Ok(Some(in_reach)) if in_reach.contains(&lk.table_name) => {}
+            Ok(Some(_)) => return no_dataset_error(slug_raw),
+            Err(_) => {
+                return json!({ "error": "the dataset claims could not be read right now" });
+            }
+        }
+    }
+    let counts = table_rows(ch).await.unwrap_or_default();
+    let mut layers = layers_for(&lk.slug, &lk.table_name, &counts, iceberg_db, false, true);
+    if !access.is_all()
+        && let Some(o) = layers.as_object_mut()
+    {
+        for (db, key) in [("silver", "silver"), ("serving", "gold")] {
+            if !access.allows_key(&format!("{db}.{}", lk.table_name))
+                && let Some(layer) = o.get_mut(key)
+            {
+                *layer = json!({ "present": false });
+            }
+        }
+    }
+    let sql_table = crate::bronze_inventory::query_sql_ident(iceberg_db, &lk.table_name);
+    let columns = iceberg_column_values(&lk.detail);
+    json!({
+        "slug": lk.slug,
+        "title": crate::routes::support::prettify(&lk.table_name),
+        "description": "Bronze Iceberg table in Lakekeeper.",
+        "sourceKind": "not recorded",
+        "layer": "bronze",
+        "tableName": lk.table_name,
+        "sqlTable": sql_table,
+        "layers": layers,
+        "columns": columns,
+    })
+}
+
+fn iceberg_column_values(detail: &lakehouse_iceberg::rest::TableDetail) -> Vec<Value> {
+    crate::bronze_inventory::visible_iceberg_columns(detail)
+        .into_iter()
+        .map(|(name, dtype)| json!({ "name": name, "type": dtype, "description": Value::Null }))
+        .collect()
+}
+
+/// One view of the whole lakehouse by layer: every visible Bronze dataset and
+/// `Lakekeeper` Bronze `Iceberg` table (including uploads without a
+/// `bronze_meta` row, `AI-38`), and every Silver and Gold table with its row
+/// count. The question "what data do we have?" is answered from this, in layer
+/// terms, instead of from a dataset list that only knows source kinds.
 pub(super) async fn lakehouse_overview(state: &AppState, principal: Option<&Principal>) -> Value {
     // The same shared-catalog rule the catalog route and the DATA MAP
     // apply: this tool lists the shared catalog and every table in it.
@@ -1216,48 +1547,45 @@ pub(super) async fn lakehouse_overview(state: &AppState, principal: Option<&Prin
         Ok(reach) => reach,
         Err(refusal) => return refusal,
     };
-    let counts = match table_rows(ch).await {
+    let catalog_sql = format!(
+        "SELECT slug, title, tier, table_name FROM {CATALOG_UNION} ORDER BY slug LIMIT 500"
+    );
+    let (counts_res, datasets, inventory) = tokio::join!(
+        table_rows(ch),
+        ch.rows(&catalog_sql, None),
+        crate::bronze_inventory::list_bronze_tables(state),
+    );
+    let counts = match counts_res {
         Ok(c) => c,
         Err(err) => return json!({ "error": err }),
     };
-    let datasets = ch
-        .rows(
-            &format!(
-                "SELECT slug, title, tier, table_name FROM {CATALOG_UNION} ORDER BY slug LIMIT 500"
-            ),
-            None,
-        )
-        .await;
-    // SEC-20, plan 97: a dataset whose Bronze table another tenant holds is
-    // not listed. One claims read for the whole registry page.
-    let in_reach = match &datasets {
-        Ok(rows) => match registry_rows_in_reach(Some(reach), rows).await {
-            Ok(in_reach) => in_reach,
-            Err(refusal) => return refusal,
-        },
-        Err(_) => None,
+    let registered_rows = datasets.as_deref().unwrap_or(&[]);
+    let unregistered = unregistered_from_rows(&inventory, registered_rows);
+    // SEC-20, plan 97 + AI-38: one claims read across both registered rows and
+    // Lakekeeper-only Bronze tables.
+    let in_reach = match combined_bronze_in_reach(Some(reach), registered_rows, &unregistered).await
+    {
+        Ok(in_reach) => in_reach,
+        Err(refusal) => return refusal,
     };
-    let (bronze, catalog_note) = match &datasets {
-        Ok(rows) => (
-            rows.iter()
-                .filter(|r| {
-                    let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
-                    dataset_visible(&access, table)
-                        && in_reach.as_ref().is_none_or(|set| set.contains(table))
-                })
-                .map(|r| {
-                    let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
-                    json!({
-                        "slug": r.get("slug"),
-                        "title": r.get("title"),
-                        "sourceKind": source_kind(r.get("tier").and_then(Value::as_str).unwrap_or("")),
-                        "servedFrom": format!("serving.{table}"),
-                    })
-                })
-                .collect::<Vec<_>>(),
-            Value::Null,
+    let bronze = collect_overview_bronze_datasets(
+        registered_rows,
+        &unregistered,
+        &access,
+        in_reach.as_ref(),
+        state.config.iceberg_query_db.as_ref(),
+    );
+    let catalog_note = match (datasets.is_err(), inventory.status.is_partial()) {
+        (true, true) => json!(
+            "the dataset catalog and Bronze Iceberg catalog could not be read, so Bronze datasets are not listed"
         ),
-        Err(_) => (Vec::new(), json!("the dataset catalog could not be read, so Bronze datasets are not listed")),
+        (true, false) => json!(
+            "the dataset catalog registry could not be read; showing live Bronze Iceberg tables only"
+        ),
+        (false, true) => json!(
+            "the Bronze Iceberg catalog could not be reached; showing registered datasets only"
+        ),
+        (false, false) => Value::Null,
     };
     let mut tables: Vec<(&String, &Option<u64>)> = counts.iter().collect();
     tables.sort();
@@ -1268,11 +1596,68 @@ pub(super) async fn lakehouse_overview(state: &AppState, principal: Option<&Prin
             .map(|(k, rows)| json!({ "table": k, "rows": rows }))
             .collect()
     };
+    let silver = layer("silver");
+    let gold = layer("serving");
     json!({
-        "bronze": { "description": "raw data landed from source systems (Iceberg)", "datasets": bronze, "note": catalog_note },
-        "silver": { "description": "cleaned, typed detail tables", "tables": layer("silver") },
-        "gold": { "description": "aggregated serving marts", "tables": layer("serving") },
+        "bronze": {
+            "description": "raw data landed from source systems (Iceberg)",
+            "count": bronze.len(),
+            "bronzeListing": inventory.status.as_str(),
+            "datasets": bronze,
+            "note": catalog_note,
+        },
+        "silver": { "description": "cleaned, typed detail tables", "count": silver.len(), "tables": silver },
+        "gold": { "description": "aggregated serving marts", "count": gold.len(), "tables": gold },
     })
+}
+
+fn collect_overview_bronze_datasets(
+    registered_rows: &[Map<String, Value>],
+    unregistered: &[(String, String)],
+    access: &crate::table_access::TableAccess,
+    in_reach: Option<&HashSet<String>>,
+    iceberg_db: Option<&lakehouse_core::ident::Ident>,
+) -> Vec<Value> {
+    let mut bronze: Vec<Value> = registered_rows
+        .iter()
+        .filter(|r| {
+            let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
+            dataset_visible(access, table) && in_reach.is_none_or(|set| set.contains(table))
+        })
+        .map(|r| {
+            let table = r.get("table_name").and_then(Value::as_str).unwrap_or("");
+            let bronze_allowed = !table.is_empty()
+                && (access.is_all() || access.allows_key(&format!("bronze.{table}")));
+            let sql_table = bronze_allowed
+                .then(|| crate::bronze_inventory::query_sql_ident(iceberg_db, table))
+                .flatten();
+            json!({
+                "slug": r.get("slug"),
+                "title": r.get("title"),
+                "tableName": if table.is_empty() { Value::Null } else { json!(table) },
+                "sqlTable": sql_table,
+                "sourceKind": source_kind(r.get("tier").and_then(Value::as_str).unwrap_or("")),
+                "servedFrom": format!("serving.{table}"),
+            })
+        })
+        .collect();
+    for (slug, table_name) in unregistered {
+        if !access.allows_key(&format!("bronze.{table_name}")) {
+            continue;
+        }
+        if in_reach.is_some_and(|set| !set.contains(table_name.as_str())) {
+            continue;
+        }
+        bronze.push(json!({
+            "slug": slug,
+            "title": crate::routes::support::prettify(table_name),
+            "tableName": table_name,
+            "sqlTable": crate::bronze_inventory::query_sql_ident(iceberg_db, table_name),
+            "sourceKind": "not recorded",
+            "servedFrom": Value::Null,
+        }));
+    }
+    bronze
 }
 
 /// The one sentence for a call that names both subjects or neither
