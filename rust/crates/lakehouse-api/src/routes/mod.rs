@@ -8,6 +8,9 @@
 pub(crate) mod agents;
 pub(crate) mod agents_routes;
 pub(crate) mod ai;
+// `SEC-91` (`LH-EXTRA-12`): unified alert visibility, target hiding, incident
+// filtering, and test-run authorization across every alert surface.
+pub(crate) mod alert_scope;
 mod alerts;
 // `SEC-20` (plan 100): the ONE place that turns a caller's reach into the
 // audit trail's tenant rule, so every reader of the trail narrows the same

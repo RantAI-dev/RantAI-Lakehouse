@@ -607,6 +607,7 @@ async fn a_writer_who_edits_anothers_chart_rule_becomes_its_owner() {
     let f = fixture("owner@test.invalid").await;
     let writer =
         common::create_principal_with_permissions(&f.app.pool, "dashboard:read, alert:write").await;
+    common::in_the_catalog_tenant(&f.app.pool, writer).await;
     let (status, body) =
         send_alert(&f, writer, "PUT", chart_rule_body("someone@example.com")).await;
     assert_eq!(status, 200, "{body}");
