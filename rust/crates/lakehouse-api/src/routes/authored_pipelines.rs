@@ -1672,9 +1672,66 @@ fn gate_message(err: &ApiError) -> Option<String> {
     }
 }
 
-/// BLD-1 part 1 / D9: the gate and the rewrite for the whole compiled
-/// statement, as the person the pipeline will read as, answered as a 422 that
-/// names the input or step at fault (D7).
+/// `BLD-25` (QA `LH-BLD-15-06`): probe the rewritten pipeline SQL against
+/// `ClickHouse` using the shared [`crate::routes::support::describe_columns`]
+/// `DESCRIBE (SELECT * FROM (...))` helper — the exact probe
+/// `pipeline_preview` and `dashboard_sources` already use, so schema checks
+/// stay in one place (`AGENTS.md` rule 4).
+///
+/// Runs only AFTER the tenant gate and policy rewrite succeed, so un-gated SQL
+/// never reaches `ClickHouse`.
+///
+/// - `Ok(_)` — `ClickHouse` resolved every referenced table, column and type.
+/// - `ChError::Server` with a statement error (e.g. `47` `UNKNOWN_IDENTIFIER`,
+///   `16` `NO_SUCH_COLUMN_IN_TABLE`, `62` `SYNTAX_ERROR`, `43`/`53`/`386`
+///   type mismatch): refused with `422` using
+///   [`upstream_error::ch_failure_for_console`] (fixed sentence + reference,
+///   never raw engine text, `SEC-11`) and the D7 step/input path.
+/// - `60` (`UNKNOWN_TABLE`) / `81` (`UNKNOWN_DATABASE`): skipped so chained
+///   pipelines whose upstream output table has not materialized yet can still
+///   be authored and marked `ready`.
+/// - Transport / cancelled / non-statement errors (e.g. offline test harness
+///   where `ClickHouse` is unreachable or mocked without `DESCRIBE`): logged
+///   at `debug` and skipped honestly so offline suites keep working.
+async fn validate_compiled_schema(
+    state: &AppState,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    rewritten: &str,
+    path: Option<&str>,
+) -> Result<(), ApiRejection> {
+    let Err(err) = crate::routes::support::describe_columns(&state.clickhouse, rewritten).await
+    else {
+        return Ok(());
+    };
+    if let lakehouse_clickhouse::ChError::Server(ref text) = err
+        && upstream_error::is_statement_error(text)
+    {
+        if matches!(err.server_code(), Some(60 | 81)) {
+            tracing::debug!(
+                code = err.server_code(),
+                "pipeline schema check skipped: referenced table is not yet materialized in ClickHouse"
+            );
+            return Ok(());
+        }
+        let failure = upstream_error::ch_failure_for_console(&upstream_error::DATABASE, &err);
+        let target_path = path.map_or_else(
+            || refusal_path(inputs, steps, None, &failure.recorded),
+            str::to_owned,
+        );
+        return Err(ApiError::Unprocessable(format!("{target_path}: {}", failure.recorded)).into());
+    }
+    tracing::debug!(
+        error = %err,
+        "pipeline schema check skipped: ClickHouse unavailable or did not answer DESCRIBE"
+    );
+    Ok(())
+}
+
+/// BLD-1 part 1 / D9 + `BLD-25` (`LH-BLD-15-06`): the gate, the policy
+/// rewrite, and the `ClickHouse` `DESCRIBE` column/schema probe for the whole
+/// compiled statement, as the person the pipeline will read as, answered as a
+/// 422 that names the input or step at fault (D7).
 ///
 /// No author is not a refusal here: a pipeline created by a service identity
 /// has nobody to read as, and D9 stores it compiled-but-unchecked until an
@@ -1684,10 +1741,10 @@ fn gate_message(err: &ApiError) -> Option<String> {
 /// # Errors
 ///
 /// [`ApiRejection`] (422) with `<inputs[i]|steps[i]>: <fixed sentence>` when
-/// the gate or the rewrite refuses. `path` names the item instead when the
-/// caller is checking a statement that is not the output (a published step,
-/// which the pipeline does not name in `inputs`/`steps` but under
-/// `published[i]`).
+/// the gate, the rewrite, or the `ClickHouse` schema probe refuses. `path`
+/// names the item instead when the caller is checking a statement that is not
+/// the output (a published step, which the pipeline does not name in
+/// `inputs`/`steps` but under `published[i]`).
 pub(crate) async fn save_check_compiled(
     state: &AppState,
     tenant_id: Option<Uuid>,
@@ -1701,35 +1758,38 @@ pub(crate) async fn save_check_compiled(
     let PipelineActor::Author(author) = actor else {
         return Ok(());
     };
-    let Err(refusal) = check_and_rewrite(state, &author, tenant_id, compiled).await else {
-        return Ok(());
-    };
-    let (table, message) = match &refusal {
-        EnforcementRefusal::Gate(err) => {
-            let Some(message) = gate_message(err) else {
-                // Not a refusal: an outage keeps its own status (R1-S1).
-                return Err(refusal.into_api_error().into());
-            };
-            (None, message)
-        }
-        EnforcementRefusal::Rewrite(err) => {
-            let table = match err.as_ref() {
-                crate::policy_engine::EnforcementError::TableNotReadable(table) => {
-                    Some(table.as_str())
+    let rewritten = match check_and_rewrite(state, &author, tenant_id, compiled).await {
+        Ok(rewritten) => rewritten,
+        Err(refusal) => {
+            let (table, message) = match &refusal {
+                EnforcementRefusal::Gate(err) => {
+                    let Some(message) = gate_message(err) else {
+                        // Not a refusal: an outage keeps its own status (R1-S1).
+                        return Err(refusal.into_api_error().into());
+                    };
+                    (None, message)
                 }
-                _ => None,
+                EnforcementRefusal::Rewrite(err) => {
+                    let table = match err.as_ref() {
+                        crate::policy_engine::EnforcementError::TableNotReadable(table) => {
+                            Some(table.as_str())
+                        }
+                        _ => None,
+                    };
+                    (
+                        table,
+                        crate::policy_engine::enforcement_error_message(err.as_ref()),
+                    )
+                }
             };
-            (
-                table,
-                crate::policy_engine::enforcement_error_message(err.as_ref()),
-            )
+            let path = path.map_or_else(
+                || refusal_path(inputs, steps, table, &message),
+                str::to_owned,
+            );
+            return Err(ApiError::Unprocessable(format!("{path}: {message}")).into());
         }
     };
-    let path = path.map_or_else(
-        || refusal_path(inputs, steps, table, &message),
-        str::to_owned,
-    );
-    Err(ApiError::Unprocessable(format!("{path}: {message}")).into())
+    validate_compiled_schema(state, inputs, steps, &rewritten, path).await
 }
 
 /// The upstream half of a creation: refuse `depends_on` entries that are not
@@ -2289,11 +2349,25 @@ pub async fn lag_check(
     })))
 }
 
+fn deserialize_required_target_lag<'de, D>(
+    deserializer: D,
+) -> Result<Option<pipelines::TargetLag>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<pipelines::TargetLag>::deserialize(deserializer)
+}
+
 /// Body accepted by `PUT /api/pipelines/{id}/target-lag`.
+///
+/// `BLD-25` (QA `LH-BLD-1-12`): unknown keys (e.g. a misspelled
+/// `{"lagSeconds": 60}`) and an empty object `{}` are refused with `400`
+/// rather than silently clearing the stored target lag. Clearing the lag
+/// still works explicitly with `{"targetLag": null}`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetTargetLagBody {
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_required_target_lag")]
     pub target_lag: Option<pipelines::TargetLag>,
 }
 
@@ -7219,6 +7293,83 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+        }
+
+        /// `BLD-25` (QA `LH-BLD-1-12`): misspelled keys like
+        /// `{"lagSeconds": 60}`, extra keys, and `{}` are rejected with `400`
+        /// instead of silently clearing the stored target lag.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn put_target_lag_rejects_unknown_and_missing_fields(pool: sqlx::PgPool) {
+            let (state, _server) = test_state(&pool).await;
+            let pl = pipelines::create_pipeline(
+                &pool,
+                &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
+                    incremental_strategy: "append".to_owned(),
+                    partition_granularity: "day".to_owned(),
+                    lookback_hours: 0,
+                    inputs: Vec::new(),
+                    steps: Vec::new(),
+                    name: "pl-strict-lag".to_owned(),
+                    kind: "batch".to_owned(),
+                    source_zone: "bronze".to_owned(),
+                    source_table: "orders".to_owned(),
+                    incremental_column: None,
+                    transforms: Vec::new(),
+                    fbic_enabled: false,
+                    target_zone: "silver".to_owned(),
+                    target_table: "orders_clean".to_owned(),
+                    schedule: "manual".to_owned(),
+                    owner: None,
+                    description: None,
+                    max_retries: None,
+                    tenant_id: None,
+                    depends_on: Vec::new(),
+                    connector_id: None,
+                    id: Some("pl-strict-lag".to_owned()),
+                    target_lag: Some(TargetLag::Lag { minutes: 15 }),
+                    run_as: None,
+                },
+                None,
+            )
+            .await
+            .expect("create pipeline");
+
+            let principal = unrestricted_principal();
+            for bad_payload in [
+                json!({ "lagSeconds": 60 }),
+                json!({}),
+                json!({ "targetLag": { "kind": "lag", "minutes": 10 }, "extra": true }),
+                json!({ "targetLag": { "kind": "lag", "minutes": 10, "lagSeconds": 60 } }),
+                json!({ "targetLag": { "kind": "downstream", "minutes": 10 } }),
+            ] {
+                let body = serde_json::to_vec(&bad_payload).expect("serialize");
+                let err = set_target_lag(
+                    State(state.clone()),
+                    Extension(principal.clone()),
+                    HeaderMap::new(),
+                    Path(pl.id.clone()),
+                    Bytes::from(body),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.into_response().status(),
+                    StatusCode::BAD_REQUEST,
+                    "bad payload must be rejected with 400: {bad_payload}"
+                );
+            }
+
+            let stored = pipelines::get_pipeline(&pool, &pl.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.target_lag,
+                Some(TargetLag::Lag { minutes: 15 }),
+                "rejected payloads must leave the stored target lag untouched"
+            );
         }
     }
 }

@@ -342,3 +342,99 @@ async fn the_publish_check_route_authorization_is_asserted_both_ways() {
         through.status()
     );
 }
+
+/// `BLD-25` (QA `LH-BLD-1-12` & `LH-BLD-2-03`): `/api/pipelines/{id}/target-lag`
+/// only registers `PUT`, so `GET` and `DELETE` must answer `405 Method Not Allowed`
+/// (never `500`), and `PUT` must reject unknown or missing JSON fields with `400`
+/// without mutating the stored target lag.
+#[tokio::test]
+async fn target_lag_route_rejects_disallowed_methods_with_405_and_unknown_put_fields_with_400() {
+    let TestApp { router, pool } = spin_up().await;
+    let pl = lakehouse_store::pipelines::create_pipeline(
+        &pool,
+        &lakehouse_store::pipelines::CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            name: "pl-target-lag-hygiene".to_owned(),
+            kind: "batch".to_owned(),
+            source_zone: "bronze".to_owned(),
+            source_table: "orders".to_owned(),
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            target_zone: "silver".to_owned(),
+            target_table: "orders_clean".to_owned(),
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            tenant_id: Some("11111111-1111-4111-8111-000000000001".parse().unwrap()),
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: Some("pl-target-lag-hygiene".to_owned()),
+            target_lag: Some(lakehouse_store::pipelines::TargetLag::Lag { minutes: 15 }),
+            run_as: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let uri = format!("/api/pipelines/{}/target-lag", pl.id);
+    let admin = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    for method in ["GET", "DELETE"] {
+        for (label, cookie) in [("authenticated", admin.as_str()), ("unauthenticated", "")] {
+            let resp = request_with_cookie(&router, method, &uri, cookie).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} ({label}) on {uri} must answer 405, got {}",
+                resp.status()
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["error"], "This method is not allowed on this address.",
+                "{method} ({label}) 405 body must use the canonical sentence"
+            );
+        }
+    }
+
+    for (label, payload) in [
+        ("misspelled top-level key", br#"{"lagSeconds":60}"#.to_vec()),
+        ("empty object", b"{}".to_vec()),
+        (
+            "unknown key inside targetLag",
+            br#"{"targetLag":{"kind":"lag","minutes":15,"lagSeconds":60}}"#.to_vec(),
+        ),
+        (
+            "extra field on downstream targetLag",
+            br#"{"targetLag":{"kind":"downstream","minutes":15}}"#.to_vec(),
+        ),
+    ] {
+        let resp = request_with_cookie_and_body(&router, "PUT", &uri, &admin, payload).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "PUT {uri} with {label} must answer 400, got {}",
+            resp.status()
+        );
+    }
+
+    let stored = lakehouse_store::pipelines::get_pipeline(&pool, &pl.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.target_lag,
+        Some(lakehouse_store::pipelines::TargetLag::Lag { minutes: 15 }),
+        "rejected PUT payloads must leave stored target lag untouched"
+    );
+}

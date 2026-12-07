@@ -52,17 +52,20 @@ use lakehouse_core::ApiError;
 use lakehouse_iceberg::rest::{self, RestError};
 use lakehouse_store::PgPool;
 use lakehouse_store::audit::NewAuditEvent;
-use lakehouse_store::uploads;
+use lakehouse_store::uploads::{self, TableClaim};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::catalog::{annotation_pool, catalog_tenant_refusal, validate_annotation_id};
+use super::catalog::{
+    annotation_pool, asset_not_found, catalog_tenant_refusal, validate_annotation_id,
+};
 use super::catalog_drop::{audit_after, audit_first};
 use super::catalog_profile::bronze_table_name;
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::lakehouse_catalog::{self, CatalogAccessError};
+use crate::routes::query::{TenantReach, resolve_reach, table_is_reachable};
 use crate::state::AppState;
 
 /// The namespace Bronze datasets' Iceberg tables live in.
@@ -308,6 +311,53 @@ fn restore_event(
     }
 }
 
+/// `DATA-69` (`LH-EXTRA-07`): enforce cross-tenant isolation on restore status
+/// and execution while allowing full-reach (`*:*`) callers to restore any
+/// tenant's dropped table.
+///
+/// - [`TenantReach::All`] (`*:*` admin or single-tenant install): allowed.
+/// - Upload-claimed table: allowed only when the caller belongs to the
+///   claiming tenant (`principal.tenant_ids`). A tenantless claim
+///   (`tenant_id IS NULL`) belongs to nobody and is refused (fail closed).
+/// - Unclaimed table (shared catalog table): allowed only when
+///   [`table_is_reachable`] admits unclaimed tables (`owns_catalog`).
+///
+/// Refusals answer the same `404 Asset not found` as an unknown slug, so
+/// another tenant's table cannot be probed.
+///
+/// # Errors
+///
+/// `404` when the table is outside the caller's reach or `X-Tenant` is
+/// forged; `500`/`503` when the claim or tenant count cannot be read.
+async fn ensure_restore_in_reach(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    table: &str,
+) -> Result<(), ApiError> {
+    let reach = resolve_reach(state, principal, headers).await?;
+    if reach == TenantReach::All {
+        return Ok(());
+    }
+    let Some(pool) = state.pg.as_deref() else {
+        return Err(asset_not_found());
+    };
+    if let Some(holder) = uploads::table_claim_holder(pool, table).await? {
+        if principal.tenant_ids.contains(&holder) {
+            return Ok(());
+        }
+        return Err(asset_not_found());
+    }
+    if uploads::table_claimed(pool, table).await? {
+        return Err(asset_not_found());
+    }
+    if table_is_reachable(reach, TableClaim::Unclaimed) {
+        Ok(())
+    } else {
+        Err(asset_not_found())
+    }
+}
+
 /// `GET /api/catalog/{id}/restore` — see the module doc.
 ///
 /// # Errors
@@ -333,6 +383,7 @@ pub async fn status(
             return Ok(ApiJson(json!({ "supported": false, "reason": reason })));
         }
     };
+    ensure_restore_in_reach(&state, &principal, &headers, &table).await?;
     let (assessment, _) = inspect(&state, &admin, &table).await?;
     Ok(ApiJson(match assessment {
         Assessment::Exists => json!({ "restorable": false, "reason": EXISTS }),
@@ -396,6 +447,7 @@ pub async fn restore(
             .into());
         }
     };
+    ensure_restore_in_reach(&state, &principal, &headers, &table).await?;
     let (assessment, warehouse) = inspect(&state, &admin, &table).await?;
     let (tabular, expires_at) = match assessment {
         Assessment::Exists => {
