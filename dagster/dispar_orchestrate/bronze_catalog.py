@@ -47,9 +47,52 @@ demonstration of this firing on a deliberately mismatched table.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 import requests
+
+# BLD-26 (LH-BLD-15-03): cap ClickHouse / execution error detail logged into
+# Dagster MessageEvents and strip any embedded URL credentials or bearer tokens
+# before raising or logging.
+_MAX_ERROR_TEXT_CHARS = 1500
+_URL_USERINFO_RE = re.compile(r"(https?://)[^\s/@]+@", re.IGNORECASE)
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:password|passwd|pwd|token|access_token|secret|api_key|key)=)[^&\s]+",
+    re.IGNORECASE,
+)
+_AUTH_TOKEN_RE = re.compile(r"\b(Bearer|Basic)\s+[^\s,;\"']+", re.IGNORECASE)
+
+
+def _sanitize_error_text(text: str, *, max_len: int = _MAX_ERROR_TEXT_CHARS) -> str:
+    """Strip credentials/tokens and bound length so error logs stay safe and readable."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    cleaned = _URL_USERINFO_RE.sub(r"\1***@", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1***", cleaned)
+    cleaned = _AUTH_TOKEN_RE.sub(r"\1 ***", cleaned)
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip() + "... (truncated)"
+    return cleaned
+
+
+def _raise_for_clickhouse_status(resp: requests.Response) -> None:
+    """Call `resp.raise_for_status()` and include ClickHouse's HTTP error body
+    (where SQL errors like `throwIf(...)` live) without exposing URL credentials
+    or auth headers (`BLD-26` / `LH-BLD-15-03`)."""
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as exc:
+        status = getattr(resp, "status_code", None)
+        reason = getattr(resp, "reason", None)
+        prefix = f"ClickHouse HTTP {status}" if status is not None else "ClickHouse HTTP error"
+        if isinstance(reason, str) and reason.strip():
+            prefix = f"{prefix} {reason.strip()}"
+        raw_body = getattr(resp, "text", None)
+        body = _sanitize_error_text(raw_body) if isinstance(raw_body, str) else ""
+        message = f"{prefix}: {body}" if body else prefix
+        raise requests.HTTPError(message, response=resp, request=exc.request) from exc
 
 
 class SchemaDriftError(RuntimeError):
@@ -105,7 +148,7 @@ class ClickHouseTarget:
             data=(statement.rstrip().rstrip(";") + "\nFORMAT JSON").encode("utf-8"),
             timeout=30,
         )
-        resp.raise_for_status()
+        _raise_for_clickhouse_status(resp)
         return resp.json().get("data", [])
 
 
@@ -243,7 +286,7 @@ def _ch_exec(target: ClickHouseTarget, statement: str) -> None:
         data=statement.encode("utf-8"),
         timeout=30,
     )
-    resp.raise_for_status()
+    _raise_for_clickhouse_status(resp)
 
 
 def _ch_query_json(target: ClickHouseTarget, statement: str) -> list[dict]:

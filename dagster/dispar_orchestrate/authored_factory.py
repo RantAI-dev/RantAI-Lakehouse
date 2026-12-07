@@ -133,7 +133,12 @@ from dagster import (
 )
 
 from dispar_orchestrate import op_metadata
-from dispar_orchestrate.bronze_catalog import ClickHouseTarget, _ch_exec, _ch_query_json
+from dispar_orchestrate.bronze_catalog import (
+    ClickHouseTarget,
+    _ch_exec,
+    _ch_query_json,
+    _sanitize_error_text,
+)
 from dispar_orchestrate.file_ingest import JOB_NAME as FILE_INGEST_JOB
 from dispar_orchestrate.iceberg_sync import request_iceberg_sync
 from dispar_orchestrate.incremental_write import (
@@ -851,9 +856,9 @@ def _write_clickhouse_table(
     reads_iceberg: bool,
 ) -> int:
     """REPLACE `target_zone.target_table` with `select_sql`'s rows,
-    atomically, and return the REAL row-count DELTA between before and
-    after the swap -- what the caller records as rows written -- not
-    the absolute row count of the swapped-in target.
+    atomically, and return the actual number of rows written into the
+    swapped-in target (`BLD-26` / `LH-BLD-15-03` / `LH-BLD-15-05`, rather than
+    a net delta `after - before` that reported 0 on same-size rebuilds).
 
     Semantics: the function is a `REPLACE`, not an `APPEND`. The op that
     calls it (`_op_for_pipeline`) treats each run as a full snapshot of
@@ -903,7 +908,6 @@ def _write_clickhouse_table(
             f"ENGINE = MergeTree ORDER BY tuple() AS {select_sql} LIMIT 0",
         ),
     )
-    before = _ch_query_json(target, f"SELECT count() AS n FROM {target_zone}.`{target_table}`")
     _ch_exec(
         target,
         _reading(reads_iceberg, f"INSERT INTO {target_zone}.`{staging_table}` {select_sql}"),
@@ -919,7 +923,32 @@ def _write_clickhouse_table(
     )
     _ch_exec(target, f"DROP TABLE {target_zone}.`{staging_table}`")
     after = _ch_query_json(target, f"SELECT count() AS n FROM {target_zone}.`{target_table}`")
-    return int(after[0]["n"]) - int(before[0]["n"])
+    return int(after[0]["n"])
+
+
+def _format_op_error(pipeline_id: str, phase: str, exc: Exception) -> str:
+    """Format an unexpected execution error for `context.log.error(...)`
+    (`BLD-26` / `LH-BLD-15-03` finding 1).
+
+    Dagster's `ExecutionStepFailureEvent` keeps the exception inside
+    `failureMetadata` while `MessageEvent.message` only says
+    `"Execution of step '...' failed."`. Logging this sanitized, bounded line
+    before re-raising surfaces ClickHouse SQL errors (such as `throwIf(...)`)
+    in `GET /api/pipelines/{id}/runs/{runId}/logs` while keeping the exception
+    retryable and keeping `BLD-8`'s summary callout unchanged (this wording
+    deliberately does not match `config rejected:` / `refused:`).
+    """
+    detail = _sanitize_error_text(str(exc))
+    if isinstance(exc, requests.HTTPError) and phase in ("prepare", "commit"):
+        resp = getattr(exc, "response", None)
+        raw_body = getattr(resp, "text", None) if resp is not None else None
+        if isinstance(raw_body, str) and raw_body.strip():
+            body = _sanitize_error_text(raw_body)
+            if body and body not in detail:
+                detail = _sanitize_error_text(f"{detail}: {body}" if detail else body)
+    if not detail:
+        detail = type(exc).__name__
+    return f"authored pipeline {pipeline_id!r} failed during {phase} ({type(exc).__name__}): {detail}"
 
 
 def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
@@ -1067,6 +1096,12 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
             run = _compiled_sql(cfg, pipeline["id"])
         except AuthoredEnforceRefused as exc:
             _fail_no_retry(f"authored pipeline {pipeline['id']!r} refused: {exc}", exc)
+        except Exception as exc:
+            # BLD-26 (LH-BLD-15-03 finding 1): log the error into Dagster's
+            # MessageEvent stream so `/runs/{runId}/logs` shows why the attempt
+            # failed, then re-raise unchanged so Dagster retries stay active.
+            context.log.error(_format_op_error(pipeline["id"], "compile", exc))
+            raise
         # BLD-22 / LH-EXTRA-16: trust the live target returned by
         # `compile_pipeline` over the target captured at code-location load
         # time. When running from a last-known-good cached catalog after an
@@ -1154,7 +1189,12 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
             _fail_no_retry(f"authored pipeline {pipeline['id']!r} config rejected: {exc}", exc)
-        except BaseException:
+        except BaseException as exc:
+            # BLD-26 (LH-BLD-15-03 finding 1): log before aborting/re-raising
+            # so ClickHouse SQL errors (e.g. `throwIf(...)`) appear in Dagster
+            # run logs even if cleanup also fails; exception stays retryable.
+            if isinstance(exc, Exception):
+                context.log.error(_format_op_error(pipeline["id"], "prepare", exc))
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
             raise
@@ -1167,7 +1207,9 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
             _fail_no_retry(f"authored pipeline {pipeline['id']!r} not published: {exc}", exc)
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                context.log.error(_format_op_error(pipeline["id"], "publish-check", exc))
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
             raise
@@ -1183,7 +1225,9 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
         for index, prepared_write in enumerate(prepared):
             try:
                 committed.append((prepared_write, commit_write(ch, prepared_write)))
-            except BaseException:
+            except BaseException as exc:
+                if isinstance(exc, Exception):
+                    context.log.error(_format_op_error(pipeline["id"], "commit", exc))
                 for rest in prepared[index + 1 :]:
                     abort_write(ch, rest)
                 raise
@@ -2040,14 +2084,23 @@ def build_authored_lag_sensor(
     return _authored_lag_sensor
 
 
+def _canonical_table_location(location: str) -> str:
+    """Canonicalize `<zone>.<table>` so legacy `gold` and `serving` match
+    each other everywhere pipeline graphs join outputs to inputs (BLD-19)."""
+    if "." not in location:
+        return location
+    zone, table = location.split(".", 1)
+    return f"{_canonical_clickhouse_zone(zone)}.{table}"
+
+
 def _pipeline_target(p: dict[str, Any]) -> str:
     if p.get("target"):
-        return str(p["target"])
+        return _canonical_table_location(str(p["target"]))
     defn = p.get("definition") or {}
     zone = defn.get("targetZone") or p.get("targetZone") or p.get("target_zone") or ""
     table = defn.get("targetTable") or p.get("targetTable") or p.get("target_table") or ""
     if zone and table:
-        return f"{zone}.{table}"
+        return f"{_canonical_clickhouse_zone(str(zone))}.{table}"
     return ""
 
 
@@ -2089,18 +2142,18 @@ def _pipeline_sources(p: dict[str, Any]) -> list[str]:
     """
     defn = p.get("definition") or {}
     tables = [
-        f"{i.get('zone')}.{i.get('table')}"
+        f"{_canonical_clickhouse_zone(str(i.get('zone')))}.{i.get('table')}"
         for i in (defn.get("inputs") or [])
         if isinstance(i, dict) and i.get("zone") and i.get("table")
     ]
     if tables:
         return tables
     if p.get("source"):
-        return [str(p["source"])]
+        return [_canonical_table_location(str(p["source"]))]
     zone = defn.get("sourceZone") or p.get("sourceZone") or p.get("source_zone") or ""
     table = defn.get("sourceTable") or p.get("sourceTable") or p.get("source_table") or ""
     if zone and table:
-        return [f"{zone}.{table}"]
+        return [f"{_canonical_clickhouse_zone(str(zone))}.{table}"]
     return []
 
 
@@ -2185,22 +2238,54 @@ def _chain_cyclic_nodes(edges: dict[str, set[str]]) -> set[str]:
     return cyclic
 
 
+def _reupload_starter_table(pipeline: dict[str, Any]) -> str | None:
+    """Bronze table name if `pipeline` starts a re-upload chain (BLD-14 D4),
+    or `None`.
+
+    A chain starter is a `ready` pipeline with NO `targetLag` (BLD-2 D3:
+    setting a target lag on the Bronze-reading pipeline itself replaces its
+    `file_ingest_job` trigger so `BLD-2-AC1`/`AC3` still hold),
+    `file_ingest_job` in `dependsOn`, and a first input in `bronze`.
+    """
+    if pipeline.get("targetLag") is not None:
+        return None
+    if FILE_INGEST_JOB not in _pipeline_depends_on(pipeline):
+        return None
+    definition = pipeline.get("definition") or {}
+    if definition.get("sourceZone") == "bronze" and definition.get("sourceTable"):
+        return str(definition["sourceTable"])
+    inputs = definition.get("inputs")
+    if isinstance(inputs, list) and inputs:
+        first_input = inputs[0]
+        if (
+            isinstance(first_input, dict)
+            and first_input.get("zone") == "bronze"
+            and first_input.get("table")
+        ):
+            return str(first_input["table"])
+    return None
+
+
 def _reupload_chain_nodes_edges(
     pipelines: list[dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], dict[str, set[str]]]:
-    """P1 nodes and D3 edges, with P2's cycles removed. Shared by the
-    downstream graph and by the first-pipeline entry map (BLD-14 review R2)
-    so the two launchers derive the same order from one set of helpers."""
+    """Ready tenanted nodes and D3 edges, with P2's cycles removed. Shared by
+    the downstream graph and by the first-pipeline entry map (BLD-14 review R2)
+    so the two launchers derive the same order from one set of helpers.
+
+    BLD-26 (`LH-BLD-15-07`): downstream pipelines with `targetLag` stay in
+    the node set so an explicit Bronze re-upload cascades deterministically
+    Bronze -> Silver -> Gold in order, stops on Silver failure, and populates
+    `GET /api/pipelines/{id}/reupload-chain`, while `targetLag` on a first
+    (Bronze-reading) pipeline still keeps it out of chain starters (see
+    [`_reupload_starter_table`], preserving BLD-2 D3 / AC1 / AC3).
+    """
     nodes: dict[str, dict[str, Any]] = {}
     for pipeline in pipelines:
         pipeline_id = pipeline.get("id")
         if not isinstance(pipeline_id, str) or not pipeline_id:
             continue
-        if (
-            pipeline.get("status") != "ready"
-            or pipeline.get("targetLag") is not None
-            or _pipeline_tenant(pipeline) is None
-        ):
+        if pipeline.get("status") != "ready" or _pipeline_tenant(pipeline) is None:
             continue
         nodes[pipeline_id] = pipeline
 
@@ -2246,12 +2331,10 @@ def reupload_first_pipeline_entries(
     nodes, _successors, _predecessors = _reupload_chain_nodes_edges(pipelines)
     entries: dict[str, dict[str, ChainEntry]] = {}
     for pipeline_id, pipeline in nodes.items():
-        definition = pipeline.get("definition") or {}
-        if definition.get("sourceZone") != "bronze" or not definition.get("sourceTable"):
+        table = _reupload_starter_table(pipeline)
+        if not table:
             continue
-        if FILE_INGEST_JOB not in _pipeline_depends_on(pipeline):
-            continue
-        entries.setdefault(pipeline_id, {})[str(definition["sourceTable"])] = ChainEntry(
+        entries.setdefault(pipeline_id, {})[table] = ChainEntry(
             parents=(), ancestors=()
         )
     return entries
@@ -2260,26 +2343,26 @@ def reupload_first_pipeline_entries(
 def reupload_chain_graph(
     pipelines: list[dict[str, Any]],
 ) -> dict[str, dict[str, ChainEntry]]:
-    """Derive, per pipeline id and bronze table, its chain place (D3, P1-P2).
+    """Derive, per pipeline id and bronze table, its chain place (D3, P1-P2,
+    amended by BLD-26 for downstream target-lag pipelines).
 
-    A node is a `ready` pipeline with no target lag and a tenant (P1). An
-    edge A -> B is D3's rule: same tenant, A != B and A's target is one of
-    B's inputs. Nodes on a cycle are dropped (P2). A chain starts at a
-    pipeline whose first input is `bronze.<T>` with `file_ingest_job` in
-    `dependsOn` (D4) and reaches everything downstream of it; a reached
-    pipeline with no parent in that reach has no entry (the switch being
-    off on the first pipeline leaves nothing below it in the chain).
+    A node is a `ready` pipeline with a tenant. An edge A -> B is D3's rule:
+    same tenant, A != B and A's target (or published table) is one of B's
+    inputs. Nodes on a cycle are dropped (P2). A chain starts at a pipeline
+    with no target lag whose first input is `bronze.<T>` with `file_ingest_job`
+    in `dependsOn` (D4) and reaches every ready pipeline downstream of it —
+    including downstream pipelines with `targetLag` so re-uploads cascade
+    Bronze -> Silver -> Gold and record chain steps (`LH-BLD-15-07`); a
+    reached pipeline with no parent in that reach has no entry (the switch
+    being off on the first pipeline leaves nothing below it in the chain).
     """
     nodes, successors, predecessors = _reupload_chain_nodes_edges(pipelines)
 
     first_by_table: dict[str, set[str]] = {}
     for pipeline_id, pipeline in nodes.items():
-        definition = pipeline.get("definition") or {}
-        if definition.get("sourceZone") != "bronze" or not definition.get("sourceTable"):
+        table = _reupload_starter_table(pipeline)
+        if not table:
             continue
-        if FILE_INGEST_JOB not in _pipeline_depends_on(pipeline):
-            continue
-        table = str(definition["sourceTable"])
         first_by_table.setdefault(table, set()).add(pipeline_id)
 
     graph: dict[str, dict[str, ChainEntry]] = {}

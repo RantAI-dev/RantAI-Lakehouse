@@ -4473,6 +4473,16 @@ fn schedule_mutation_body(job: &DgJob, paused: bool) -> Value {
     })
 }
 
+/// Resolved identity of a run checked by [`enforce_run_id_pipeline_scope`]:
+/// the `Dagster` job name (used for job-specific refusals such as `DATA-61`'s
+/// `file_ingest_job` guard) and the caller-facing `pipelineId` (`pl-...` for
+/// authored pipelines, or the `Dagster` job name for native jobs — `BLD-26`,
+/// `LH-BLD-15-03`).
+struct RunScope {
+    job_name: String,
+    pipeline_id: String,
+}
+
 /// F2.1 (PR #59 review) helper: the runId-keyed pipeline routes
 /// (`run_steps` / `run_logs` / `retry_run` / `cancel_run`) do not carry
 /// a path `id` (the `/api/pipelines/runs/{runId}/retry` and `/cancel`
@@ -4480,9 +4490,9 @@ fn schedule_mutation_body(job: &DgJob, paused: bool) -> Value {
 /// owning pipeline name, looked up once at the top of the route via
 /// `pipeline_run_pipeline_name`. An `authored__<id>` name maps back to
 /// `pl-<id>` and goes through
-/// [`crate::routes::authored_pipelines::in_scope`]; a `Dagster`-native
-/// name is un-tenanted (every other `Dagster` job in the orchestrator is)
-/// and proceeds.
+/// [`crate::routes::authored_pipelines::in_scope_by_safe_name`]; a
+/// `Dagster`-native name is un-tenanted (every other `Dagster` job in the
+/// orchestrator is) and proceeds.
 ///
 /// The helper returns a `Response` so the caller can `return rejection;`
 /// directly. A `RunNotFoundError` (or `__typename != "Run"`) becomes the
@@ -4492,8 +4502,10 @@ fn schedule_mutation_body(job: &DgJob, paused: bool) -> Value {
 /// `{"error": "orchestrator error"}` and the detail only to `tracing`
 /// (PR #80 review BLOCKER 1, AGENTS.md principle 4).
 ///
-/// It answers the run's job name, which a route that must treat one job
-/// differently reads (`DATA-61`: a file load is not re-run from here).
+/// It answers the run's [`RunScope`] (job name plus resolved `pipelineId`),
+/// which `DATA-61` reads to refuse re-running `file_ingest_job` and which
+/// [`retry_run`] / [`cancel_run`] echo as `pipelineId` (`BLD-26`,
+/// `LH-BLD-15-03`).
 // Same reason as `authored_launch_target` above: the `Err` is the ready
 // rejection the caller returns, not a value it inspects (REL-9, D2).
 #[allow(
@@ -4505,7 +4517,7 @@ async fn enforce_run_id_pipeline_scope(
     principal: &Principal,
     headers: &HeaderMap,
     run_id: &str,
-) -> Result<String, Response> {
+) -> Result<RunScope, Response> {
     let pipeline_name = match state.dagster.pipeline_run_pipeline_name(run_id).await {
         Ok(Some(name)) => name,
         Ok(None) => {
@@ -4542,8 +4554,12 @@ async fn enforce_run_id_pipeline_scope(
     };
     let Some(suffix) = crate::routes::authored_pipelines::pipeline_id_from_job_name(&pipeline_name)
     else {
-        // Dagster-native job name — un-tenanted, proceed.
-        return Ok(pipeline_name);
+        // Dagster-native job name — un-tenanted, proceed. Its API
+        // `pipelineId` is the job name itself.
+        return Ok(RunScope {
+            pipeline_id: pipeline_name.clone(),
+            job_name: pipeline_name,
+        });
     };
     // F2.1 (PR #59 review): the factory's `_dagster_safe_name` collapses
     // every `pl-foo-bar` and `pl_foo_bar` to the same `pl_foo_bar`, so
@@ -4559,13 +4575,18 @@ async fn enforce_run_id_pipeline_scope(
         )
             .into_response());
     };
-    if let Err(rejection) =
-        crate::routes::authored_pipelines::in_scope_by_safe_name(pool, principal, headers, suffix)
-            .await
+    let pipeline_id = match crate::routes::authored_pipelines::in_scope_by_safe_name(
+        pool, principal, headers, suffix,
+    )
+    .await
     {
-        return Err(ApiRejection(rejection.0).into_response());
-    }
-    Ok(pipeline_name)
+        Ok(id) => id,
+        Err(rejection) => return Err(ApiRejection(rejection.0).into_response()),
+    };
+    Ok(RunScope {
+        job_name: pipeline_name,
+        pipeline_id,
+    })
 }
 
 /// `POST /api/pipelines/runs/{runId}/cancel` — terminate a running
@@ -4593,11 +4614,10 @@ pub async fn cancel_run(
     };
     // F2.1 (PR #59 review): scope check before any orchestrator mutation
     // or status query. See `retry_run` for the rationale.
-    if let Err(rejection) =
-        enforce_run_id_pipeline_scope(&state, &principal, &headers, &run_id).await
-    {
-        return rejection;
-    }
+    let scope = match enforce_run_id_pipeline_scope(&state, &principal, &headers, &run_id).await {
+        Ok(scope) => scope,
+        Err(rejection) => return rejection,
+    };
     // The run being cancelled is the SAME run whose real start time is
     // already knowable via `pipeline_run_status` (cheaper than
     // `run_steps`, since only the run's own `startTime` is needed here,
@@ -4619,6 +4639,7 @@ pub async fn cancel_run(
                 StatusCode::OK,
                 ApiJson(run_mutation_body(
                     &run_id,
+                    &scope.pipeline_id,
                     "cancelled",
                     started_at.as_deref(),
                 )),
@@ -4693,8 +4714,8 @@ pub async fn retry_run(
     // cannot be retried by a caller in this one — a run's existence
     // would otherwise be observable through the run-failed/run-
     // finished sensor payloads.
-    let job = match enforce_run_id_pipeline_scope(&state, &principal, &headers, &run_id).await {
-        Ok(job) => job,
+    let scope = match enforce_run_id_pipeline_scope(&state, &principal, &headers, &run_id).await {
+        Ok(scope) => scope,
         Err(rejection) => return rejection,
     };
     // DATA-61 (#501 review, round 1 (R4)): a file load is not re-run from
@@ -4703,7 +4724,7 @@ pub async fn retry_run(
     // upload's own "Load" makes them. The refusal comes after the scope check
     // (an unknown or out-of-scope run is still 404) and before the body is
     // read or anything is launched.
-    if job == crate::routes::uploads::FILE_INGEST_JOB {
+    if scope.job_name == crate::routes::uploads::FILE_INGEST_JOB {
         return file_load_not_rerun();
     }
     let request = match parse_retry_request(&body) {
@@ -4712,63 +4733,10 @@ pub async fn retry_run(
             return (StatusCode::BAD_REQUEST, ApiJson(json!({ "error": err }))).into_response();
         }
     };
-    // Plan 1c (R2, day-1): the "selected" strategy names its target
-    // steps explicitly, so the route has to verify each one actually
-    // belongs to the parent run before sending the mutation. Anything
-    // outside the run's known keys would silently become a no-op on
-    // `Dagster`'s side, hiding a typo from the caller.
-    if let RetryRequest::Selected(keys) = &request {
-        // PR #57 review (NIT) F1.10: a run that does not exist is
-        // distinct from "this run exists but has no step keys yet" —
-        // the latter is a real condition (a QUEUED run before the
-        // daemon writes its first `stepStats`), the former is a 404.
-        // `DgClient::run_steps` collapses both to `Ok(Vec::new())`
-        // (its own doc comment: "nothing to show", not "an error"),
-        // so the only honest way to distinguish is a precondition
-        // lookup. `pipeline_run_status` reports a missing run as
-        // `Ok(None)` (the same posture it already takes for
-        // `pipeline_run_status_none_when_run_not_found`), so the
-        // check costs one round trip on the Selected path only.
-        match state.dagster.pipeline_run_status(&run_id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    ApiJson(json!({ "error": format!("run {run_id} not found") })),
-                )
-                    .into_response();
-            }
-            Err(err) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    ApiJson(json!({ "error": upstream_message(err) })),
-                )
-                    .into_response();
-            }
-        }
-        let known: std::collections::HashSet<String> = match state.dagster.run_steps(&run_id).await
-        {
-            Ok(steps) => steps.iter().map(|s| s.step_key.clone()).collect(),
-            Err(err) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    ApiJson(json!({ "error": upstream_message(err) })),
-                )
-                    .into_response();
-            }
-        };
-        // The 400 names the FIRST unknown key (not all of them — that
-        // would let a typo at index 0 mask a different one at index 1),
-        // never the caller's own list back.
-        if let Some(unknown) = keys.iter().find(|k| !known.contains(k.as_str())) {
-            return (
-                StatusCode::BAD_REQUEST,
-                ApiJson(json!({
-                    "error": format!("stepKey \"{unknown}\" is not a step of run {run_id}")
-                })),
-            )
-                .into_response();
-        }
+    if let RetryRequest::Selected(keys) = &request
+        && let Some(rejection) = reject_unknown_selected_steps(&state, &run_id, keys).await
+    {
+        return rejection;
     }
     // Two different driver calls: `launch_reexecution` takes one of the
     // two strategies Dagster names, while a selected subset goes through
@@ -4814,7 +4782,12 @@ pub async fn retry_run(
             // run's start time would report the wrong run's timestamp.
             (
                 StatusCode::OK,
-                ApiJson(run_mutation_body(&new_id, "running", None)),
+                ApiJson(run_mutation_body(
+                    &new_id,
+                    &scope.pipeline_id,
+                    "running",
+                    None,
+                )),
             )
                 .into_response()
         }
@@ -4823,6 +4796,74 @@ pub async fn retry_run(
         // Dagster's own text was logged at the dagster crate boundary.
         Some(failure) => dagster_mutation_failure(failure, MutationKind::Retry),
     }
+}
+
+/// Plan 1c (R2, day-1): the `"selected"` strategy names its target steps
+/// explicitly, so [`retry_run`] verifies each key actually belongs to the
+/// parent run before sending the mutation. Anything outside the run's known
+/// keys would silently become a no-op on `Dagster`'s side, hiding a typo
+/// from the caller.
+async fn reject_unknown_selected_steps(
+    state: &AppState,
+    run_id: &str,
+    keys: &[String],
+) -> Option<Response> {
+    // PR #57 review (NIT) F1.10: a run that does not exist is distinct from
+    // "this run exists but has no step keys yet" — the latter is a real
+    // condition (a QUEUED run before the daemon writes its first `stepStats`),
+    // the former is a 404. `DgClient::run_steps` collapses both to
+    // `Ok(Vec::new())` (its own doc comment: "nothing to show", not "an
+    // error"), so the only honest way to distinguish is a precondition lookup.
+    // `pipeline_run_status` reports a missing run as `Ok(None)`, so the check
+    // costs one round trip on the Selected path only.
+    match state.dagster.pipeline_run_status(run_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Some(
+                (
+                    StatusCode::NOT_FOUND,
+                    ApiJson(json!({ "error": format!("run {run_id} not found") })),
+                )
+                    .into_response(),
+            );
+        }
+        Err(err) => {
+            return Some(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ApiJson(json!({ "error": upstream_message(err) })),
+                )
+                    .into_response(),
+            );
+        }
+    }
+    let known: std::collections::HashSet<String> = match state.dagster.run_steps(run_id).await {
+        Ok(steps) => steps.iter().map(|s| s.step_key.clone()).collect(),
+        Err(err) => {
+            return Some(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ApiJson(json!({ "error": upstream_message(err) })),
+                )
+                    .into_response(),
+            );
+        }
+    };
+    // The 400 names the FIRST unknown key (not all of them — that would let a
+    // typo at index 0 mask a different one at index 1), never the caller's own
+    // list back.
+    if let Some(unknown) = keys.iter().find(|k| !known.contains(k.as_str())) {
+        return Some(
+            (
+                StatusCode::BAD_REQUEST,
+                ApiJson(json!({
+                    "error": format!("stepKey \"{unknown}\" is not a step of run {run_id}")
+                })),
+            )
+                .into_response(),
+        );
+    }
+    None
 }
 
 /// What a retry body asks the route to re-execute. Separate from
@@ -4886,15 +4927,19 @@ fn parse_retry_request(body: &[u8]) -> Result<RetryRequest, String> {
 
 /// A minimal `PipelineRun` body for [`cancel_run`]/[`retry_run`]. `Dagster`
 /// terminate/reexecute mutations only ever return a `runId` on success, not
-/// the owning job name or run stats — enriching this further would need an
-/// extra round trip (`listRuns` + linear scan) for a value the caller
-/// already knows (it's the pipeline it just cancelled/retried a run of), so
-/// `pipelineId` is left empty here, same tradeoff the contract's `runId`
-/// signature already forces.
-fn run_mutation_body(run_id: &str, status: &str, started_at: Option<&str>) -> Value {
+/// the owning job name or run stats; `pipeline_id` comes from
+/// [`enforce_run_id_pipeline_scope`] (already run at the top of both
+/// handlers), so `pipelineId` is always the real `pl-...` or native job id
+/// without an extra round trip (`BLD-26`, `LH-BLD-15-03`).
+fn run_mutation_body(
+    run_id: &str,
+    pipeline_id: &str,
+    status: &str,
+    started_at: Option<&str>,
+) -> Value {
     json!({
         "id": run_id,
-        "pipelineId": "",
+        "pipelineId": pipeline_id,
         "status": status,
         // A timestamp the backend did not observe is a fabricated
         // measurement (WS4 item G1): `started_at` is `None` unless the
@@ -5656,8 +5701,9 @@ mod tests {
 
     #[test]
     fn run_mutation_body_emits_null_for_unmeasured_fields() {
-        let v = run_mutation_body("r1", "cancelled", None);
+        let v = run_mutation_body("r1", "pl-orders-abc", "cancelled", None);
 
+        assert_eq!(v["pipelineId"], "pl-orders-abc");
         for key in ["processed", "accepted", "rejected", "retried", "costUnits"] {
             assert!(v[key].is_null(), "{key} must be null, got {}", v[key]);
         }
@@ -5665,13 +5711,20 @@ mod tests {
 
     #[test]
     fn run_mutation_body_reports_a_real_started_at_when_known_and_null_otherwise() {
-        let v = run_mutation_body("r1", "cancelled", None);
+        let v = run_mutation_body("r1", "refresh_lakehouse", "cancelled", None);
+        assert_eq!(v["pipelineId"], "refresh_lakehouse");
         assert!(
             v["startedAt"].is_null(),
             "no real start time was supplied; must not fabricate now()"
         );
 
-        let v2 = run_mutation_body("r1", "running", Some("2026-01-01T00:00:00.000Z"));
+        let v2 = run_mutation_body(
+            "r1",
+            "refresh_lakehouse",
+            "running",
+            Some("2026-01-01T00:00:00.000Z"),
+        );
+        assert_eq!(v2["pipelineId"], "refresh_lakehouse");
         assert_eq!(v2["startedAt"], "2026-01-01T00:00:00.000Z");
     }
 
@@ -7747,6 +7800,15 @@ mod tests {
                 response.status(),
                 StatusCode::OK,
                 "a valid selected retry must reach the launch mutation"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("collect body");
+            let v: Value = serde_json::from_slice(&body).expect("valid JSON");
+            assert_eq!(v["id"], "r-new");
+            assert_eq!(
+                v["pipelineId"], "refresh_lakehouse",
+                "BLD-26 (LH-BLD-15-03): retry must echo the real pipelineId, never an empty string"
             );
         }
 

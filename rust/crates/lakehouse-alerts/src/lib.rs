@@ -289,6 +289,26 @@ impl AlertKind {
             Self::QualityIncident => "quality_incident",
         }
     }
+
+    /// Resolve a rule kind from an input wire string, matching
+    /// [`normalize_input`]: omitted or unknown values fall back to
+    /// [`AlertKind::Alert`].
+    #[must_use]
+    pub fn from_input(raw: Option<&str>) -> Self {
+        match raw {
+            Some("digest") => Self::Digest,
+            Some("freshness") => Self::Freshness,
+            Some("pipeline_failure") => Self::PipelineFailure,
+            Some("pipeline_slow") => Self::PipelineSlow,
+            Some("pipeline_late") => Self::PipelineLate,
+            Some("pipeline_volume_drop") => Self::PipelineVolumeDrop,
+            Some("pipeline_behind_target") => Self::PipelineBehindTarget,
+            Some(other) => Self::parse_connector_kind(other)
+                .or_else(|| Self::parse_asset_kind(other))
+                .unwrap_or(Self::Alert),
+            None => Self::Alert,
+        }
+    }
 }
 
 /// Delivery channel, mirroring the TypeScript `AlertRule["channel"]` union
@@ -587,19 +607,7 @@ fn normalize_input(input: &AlertRuleInput) -> Result<NormalizedRule, AlertError>
     if name.is_empty() {
         return Err(AlertError::Validation("name is required.".to_owned()));
     }
-    let kind = match input.kind.as_deref() {
-        Some("digest") => AlertKind::Digest,
-        Some("freshness") => AlertKind::Freshness,
-        Some("pipeline_failure") => AlertKind::PipelineFailure,
-        Some("pipeline_slow") => AlertKind::PipelineSlow,
-        Some("pipeline_late") => AlertKind::PipelineLate,
-        Some("pipeline_volume_drop") => AlertKind::PipelineVolumeDrop,
-        Some("pipeline_behind_target") => AlertKind::PipelineBehindTarget,
-        Some(other) => AlertKind::parse_connector_kind(other)
-            .or_else(|| AlertKind::parse_asset_kind(other))
-            .unwrap_or(AlertKind::Alert),
-        None => AlertKind::Alert,
-    };
+    let kind = AlertKind::from_input(input.kind.as_deref());
     // BI-65: a schedule means "send at these times", which only a digest does;
     // any other kind taking one would store it and never use it.
     let has_time_zone = input
@@ -1654,6 +1662,21 @@ pub const OWNER_GONE: &str = "The person who set this alert is disabled or no lo
 pub const OWNER_NO_PERMISSION: &str =
     "The person who set this alert no longer has the alert permission.";
 
+/// `SEC-89`: a rule or digest has no owner, so it stops rather than falling
+/// back to a shared viewer role. Re-saving the rule assigns the saving person
+/// as owner so evaluation can resume.
+pub const NO_OWNER: &str = "The alert has no owner, so it does not run.";
+
+/// `SEC-89`: the digest's board is unavailable, deleted, hidden from the owner
+/// or `Dashboard Viewer`, or out of tenant reach, so the digest stops and
+/// never sends the board name.
+pub const DIGEST_BOARD_UNAVAILABLE: &str =
+    "The digest's owner can no longer see this dashboard, so it does not run.";
+
+/// `BI-19` B1 review R6 / `SEC-89`: a restricted dashboard's digest is never
+/// sent outside the console.
+pub const DIGEST_BOARD_RESTRICTED: &str = "The dashboard is restricted to the people listed, so its digest is not sent outside the console.";
+
 /// A rule that cannot run: record `Stopped` with `reason` (no message is
 /// sent) and report it as skipped. For an owner who is disabled, lost the
 /// alert permission, or can no longer see what the rule watches (`BI-19` C4,
@@ -1980,7 +2003,8 @@ impl From<GateRefusal> for ReadFailure {
 
 /// Current aggregate value for an alert rule's `mart`/`measure`/`agg`.
 /// Ports `currentValue`, through [`mart_statement`]. `owner` is the person the
-/// rule reads as (`BI-39` D1): `None` for a rule saved before owners existed.
+/// rule reads as (`BI-39` D1, `SEC-89` Opus R1 review fix S2): `None` stops
+/// closed with [`NO_OWNER`].
 async fn current_value(
     ch: &ChClient,
     gate: &dyn SqlGate,
@@ -2169,17 +2193,41 @@ fn fmt_number(n: f64, locale: &str) -> String {
     format_text(n, &format, locale).unwrap_or_else(|| format!("{:.0}", n.round()))
 }
 
+/// Why building a digest's body stopped or failed (`SEC-89`).
+#[derive(Debug)]
+enum DigestFailure {
+    /// The gate says the digest cannot run (owner gone, missing, or lost
+    /// permission): record `Stopped` and never emit the board name.
+    Stop(&'static str),
+    /// A `ClickHouse` read failed while loading the board or its tiles
+    /// (`SEC-89` Opus R1 review fix S1: drop unused `ChError` payload).
+    Clickhouse,
+}
+
+impl From<ChError> for DigestFailure {
+    fn from(_: ChError) -> Self {
+        Self::Clickhouse
+    }
+}
+
 /// Digest text for a board's `KPI`/gauge tiles. Ports `digestText`.
+///
+/// `owner` is the rule's `owner_id` (`SEC-89`): every tile query goes through
+/// `gate.gate(owner, &sql)` so the digest reads as the intersection of its
+/// live owner and `Dashboard Viewer` (never anonymously).
 async fn digest_text(
     ch: &ChClient,
     gate: &dyn SqlGate,
+    owner: Option<&str>,
     board_id: &str,
     locale: &str,
-) -> Result<String, ChError> {
+) -> Result<String, DigestFailure> {
     // A digest goes to whoever the rule names (a mailbox, a webhook), not to a
-    // signed-in viewer, so it is read as nobody in particular: a dashboard in
-    // a personal space, or in the trash, is "not found" here, and its charts
-    // are not listed (BI-18 part C, part 2).
+    // signed-in viewer, so a dashboard in a personal space, or in the trash, is
+    // "not found" here, and its charts are not listed (BI-18 part C, part 2).
+    // Invariant (`SEC-89` Opus R1 review fix S3): loading the board/charts with
+    // `Viewer::anonymous()` is safe ONLY because `SqlGate::check_digest` runs
+    // first and verifies the live owner can see the board and its tables.
     let viewer = lakehouse_bi::access::Viewer::anonymous();
     let Some(board) = lakehouse_bi::store::get_board(ch, board_id, &viewer).await? else {
         return Ok("Dashboard not found.".to_owned());
@@ -2244,11 +2292,14 @@ async fn digest_text(
         // `try { ... } catch { /* skip */ }` in the TypeScript: a failing
         // tile query is silently omitted from the digest, not propagated.
         // A tile the gate refuses, or whose SQL source is gone, is omitted
-        // the same way — never run ungoverned. `BI-39` D1: a digest keeps the
-        // fixed viewer role (`None`), which is out of this plan's scope.
+        // the same way — never run ungoverned. `SEC-89`: every tile query
+        // passes the rule's live `owner`, and a `Stop` aborts the whole digest
+        // without emitting the board name.
         let Some(sql) = sql else { continue };
-        let Ok(sql) = gate.gate(None, &sql).await else {
-            continue;
+        let sql = match gate.gate(owner, &sql).await {
+            Ok(sql) => sql,
+            Err(GateRefusal::Stop(reason)) => return Err(DigestFailure::Stop(reason)),
+            Err(GateRefusal::Refused(_)) => continue,
         };
         if let Ok(rows) = ch.rows(&sql, None).await {
             let v = coerce_number(rows.first().and_then(|r| r.get("v")));
@@ -2396,11 +2447,11 @@ pub enum GateRefusal {
 pub trait SqlGate: Send + Sync {
     /// The statement to execute in place of `sql`.
     ///
-    /// `owner` is the person the rule reads as (`rule.owner_id`), or `None`
-    /// for a rule saved before owners existed and for a digest (`BI-39` D1,
-    /// D6): the implementation rewrites the statement with that person's
-    /// roles, masking and row filters, and decides from them whether the rule
-    /// may run at all.
+    /// `owner` is the person the rule reads as (`rule.owner_id`). Under
+    /// `SEC-89`, an ownerless SQL rule (`None`) fails closed with
+    /// [`GateRefusal::Stop`]; an owned rule is rewritten under the live
+    /// intersection of the owner's roles and `Dashboard Viewer` with the
+    /// owner's placeholders and tenant reach.
     ///
     /// # Errors
     ///
@@ -2410,13 +2461,23 @@ pub trait SqlGate: Send + Sync {
     /// rule rather than running anything else.
     async fn gate(&self, owner: Option<&str>, sql: &str) -> Result<String, GateRefusal>;
 
-    /// Whether dashboard `board_id` is restricted ("only the people listed",
-    /// itself or through a folder above it). A digest leaves the console to
-    /// whoever the rule names, outside the dashboard's rules, so a restricted
-    /// board's digest is skipped, not sent (`BI-19` B1 review R6, owner
-    /// decision Q-R12). No default: an implementer must answer, and answer
-    /// `true` when it cannot tell (fail closed).
-    async fn board_restricted(&self, board_id: &str) -> bool;
+    /// Verify that a scheduled digest owned by `owner` may summarize dashboard
+    /// `board_id` right now (`SEC-89`, `BI-19` B1 review R6).
+    ///
+    /// Runs BEFORE the digest reads or formats the board name so a stopped or
+    /// refused digest never leaks the board name into any webhook or email.
+    /// Implementations must fail closed: missing/disabled owner, missing
+    /// `alert:write` or `dashboard:read`, restricted dashboard, personal-space
+    /// or invisible dashboard, `GOV-17` hidden table under either the owner's
+    /// roles or `Dashboard Viewer`, or out-of-reach tenant must return
+    /// [`GateRefusal::Stop`] (or [`GateRefusal::Refused`] on a transient store
+    /// error).
+    ///
+    /// # Errors
+    ///
+    /// [`GateRefusal::Stop`] with a fixed reason when the digest must stop, or
+    /// [`GateRefusal::Refused`] when the check could not be completed.
+    async fn check_digest(&self, owner: Option<&str>, board_id: &str) -> Result<(), GateRefusal>;
 }
 
 /// Plan 1f pure helper: "is this pipeline currently late?" Lives here
@@ -3102,7 +3163,7 @@ pub async fn run_rules(
         // sent whatever its schedule says and the schedule's clock does not
         // move. Only the every-rule tick is held to the schedule.
         if only.is_some() && rule.kind == AlertKind::Digest {
-            out.push(send_digest(ch, (http, email), silence, gate, (rule, locale)).await);
+            out.push(send_digest(ch, (http, email), (silence, state), gate, (rule, locale)).await);
             continue;
         }
         out.push(
@@ -3466,10 +3527,21 @@ async fn run_digest(
         Ok(DigestTurn::Wait) => return not_due(rule),
         Err(reason) => return skipped(rule, reason),
     };
-    let result = send_digest(ch, (http, email), silence, gate, (rule, locale)).await;
-    // A digest that could not be built or delivered gives its claim back, so
-    // the next tick tries again.
-    if result.skipped.is_some() || result.delivered.as_ref().is_some_and(|d| !d.ok) {
+    let result = send_digest(
+        ch,
+        (http, email),
+        (silence, Some(state)),
+        gate,
+        (rule, locale),
+    )
+    .await;
+    // A digest that could not be built, was stopped/refused, or failed
+    // delivery gives its claim back, so the next tick tries again once the
+    // owner re-saves or the transient failure clears.
+    if result.skipped.is_some()
+        || result.failed.is_some()
+        || result.delivered.as_ref().is_some_and(|d| !d.ok)
+    {
         state.digest_give_back(&rule.id, claim).await;
     }
     result
@@ -3477,6 +3549,10 @@ async fn run_digest(
 
 /// Why a digest is skipped when the run has nowhere to keep its clock.
 const NO_DIGEST_CLOCK: &str = "the digest's schedule could not be checked, so it was not sent.";
+
+/// Fixed sentence recorded when a digest's board or tile metadata query fails
+/// (`SEC-11`: never forwards `ClickHouse` error text).
+const DIGEST_BUILD_FAILED: &str = "the digest could not be built.";
 
 /// A digest that is not due: not fired, nothing to say.
 fn not_due(rule: &AlertRule) -> RunResult {
@@ -3497,25 +3573,42 @@ fn not_due(rule: &AlertRule) -> RunResult {
 async fn send_digest(
     ch: &ChClient,
     (http, email): (&WebhookSender, &EmailSender),
-    silence: Option<&dyn SilenceSource>,
+    (silence, state): (Option<&dyn SilenceSource>, Option<&dyn StateSource>),
     gate: &dyn SqlGate,
     (rule, locale): (&AlertRule, &str),
 ) -> RunResult {
+    // SEC-89: an ownerless digest stops with a recorded reason rather than
+    // falling back to a shared viewer role.
+    let Some(owner) = rule.owner_id.as_deref() else {
+        return stop(state, rule, NO_OWNER).await;
+    };
     let board = rule.board.as_deref().unwrap_or("");
-    // BI-19 B1 review R6: a restricted dashboard's digest is not sent outside
-    // the console; the run records why instead of delivering.
-    if gate.board_restricted(board).await {
-        return skipped(
-            rule,
-            "The dashboard is restricted to the people listed, so its digest is not sent outside the console."
-                .to_owned(),
-        );
+    // SEC-89 / BI-19 B1 review R6: verify live owner, permissions, board
+    // visibility (ACL + GOV-17 for owner and Dashboard Viewer), restricted
+    // flag, and tenant reach BEFORE reading or formatting the board name.
+    if let Err(refusal) = gate.check_digest(Some(owner), board).await {
+        return match refusal {
+            GateRefusal::Stop(reason) => stop(state, rule, reason).await,
+            GateRefusal::Refused(reason) => {
+                if let Some(state) = state {
+                    state.record_failed(&rule.id, &reason).await;
+                }
+                failed(rule, reason)
+            }
+        };
     }
-    match digest_text(ch, gate, board, locale).await {
+    match digest_text(ch, gate, Some(owner), board, locale).await {
         Ok(text) => {
             let title = format!("📊 Digest: {}", rule.name);
             let delivered =
                 deliver_unless_silenced(http, email, silence, rule, &title, &text).await;
+            if let Some(state) = state {
+                if delivered.as_ref().is_some_and(|d| !d.ok) {
+                    state.record_failed(&rule.id, NOT_DELIVERED_RETRY).await;
+                } else {
+                    state.record(&rule.id, AlertState::Ok, None, None).await;
+                }
+            }
             RunResult {
                 id: rule.id.clone(),
                 name: rule.name.clone(),
@@ -3528,7 +3621,13 @@ async fn send_digest(
                 recovered: false,
             }
         }
-        Err(err) => skipped(rule, err.to_string()),
+        Err(DigestFailure::Stop(reason)) => stop(state, rule, reason).await,
+        Err(DigestFailure::Clickhouse) => {
+            if let Some(state) = state {
+                state.record_failed(&rule.id, DIGEST_BUILD_FAILED).await;
+            }
+            failed(rule, DIGEST_BUILD_FAILED.to_owned())
+        }
     }
 }
 
@@ -3736,8 +3835,12 @@ mod tests {
         async fn gate(&self, _owner: Option<&str>, sql: &str) -> Result<String, GateRefusal> {
             Ok(format!("{sql} /* GOVERNED */"))
         }
-        async fn board_restricted(&self, _board_id: &str) -> bool {
-            false
+        async fn check_digest(
+            &self,
+            _owner: Option<&str>,
+            _board_id: &str,
+        ) -> Result<(), GateRefusal> {
+            Ok(())
         }
     }
 
@@ -3747,17 +3850,24 @@ mod tests {
         async fn gate(&self, _owner: Option<&str>, _sql: &str) -> Result<String, GateRefusal> {
             Err(GateRefusal::Refused("refused by policy".to_owned()))
         }
-        async fn board_restricted(&self, _board_id: &str) -> bool {
-            false
+        async fn check_digest(
+            &self,
+            _owner: Option<&str>,
+            _board_id: &str,
+        ) -> Result<(), GateRefusal> {
+            Ok(())
         }
     }
 
-    /// `BI-39` T1: a gate that writes down the rule's owner and statement it
-    /// was handed, and answers `refusal` instead when one is set.
+    /// `BI-39` T1 / `SEC-89`: a gate that writes down the rule's owner and
+    /// statement (or digest board) it was handed, and answers `refusal` /
+    /// `digest_refusal` when set.
     #[derive(Default)]
     struct RecordingGate {
         seen: std::sync::Mutex<Vec<(Option<String>, String)>>,
+        digest_checks: std::sync::Mutex<Vec<(Option<String>, String)>>,
         refusal: Option<GateRefusal>,
+        digest_refusal: Option<GateRefusal>,
     }
 
     #[async_trait::async_trait]
@@ -3772,8 +3882,19 @@ mod tests {
                 None => Ok(sql.to_owned()),
             }
         }
-        async fn board_restricted(&self, _board_id: &str) -> bool {
-            false
+        async fn check_digest(
+            &self,
+            owner: Option<&str>,
+            board_id: &str,
+        ) -> Result<(), GateRefusal> {
+            self.digest_checks
+                .lock()
+                .unwrap()
+                .push((owner.map(str::to_owned), board_id.to_owned()));
+            match &self.digest_refusal {
+                Some(refusal) => Err(refusal.clone()),
+                None => Ok(()),
+            }
         }
     }
 
@@ -5673,8 +5794,12 @@ mod tests {
         async fn gate(&self, _owner: Option<&str>, sql: &str) -> Result<String, GateRefusal> {
             Ok(sql.to_owned())
         }
-        async fn board_restricted(&self, _board_id: &str) -> bool {
-            false
+        async fn check_digest(
+            &self,
+            _owner: Option<&str>,
+            _board_id: &str,
+        ) -> Result<(), GateRefusal> {
+            Ok(())
         }
     }
 
@@ -5685,8 +5810,12 @@ mod tests {
         async fn gate(&self, _owner: Option<&str>, sql: &str) -> Result<String, GateRefusal> {
             Ok(sql.to_owned())
         }
-        async fn board_restricted(&self, _board_id: &str) -> bool {
-            true
+        async fn check_digest(
+            &self,
+            _owner: Option<&str>,
+            _board_id: &str,
+        ) -> Result<(), GateRefusal> {
+            Err(GateRefusal::Stop(DIGEST_BOARD_RESTRICTED))
         }
     }
 
@@ -6306,6 +6435,7 @@ mod tests {
         let mut rule = freshness_rule("t");
         rule.kind = AlertKind::Digest;
         rule.board = Some("b_restricted".to_owned());
+        rule.owner_id = Some("u_1".to_owned());
         let state = FakeState {
             digest: Some(DIGEST_DUE),
             ..FakeState::default()
@@ -6329,10 +6459,131 @@ mod tests {
             "{:?}",
             result.skipped
         );
+        assert_eq!(state.states.lock().unwrap()[&rule.id], AlertState::Stopped);
         assert!(server.received_requests().await.unwrap().is_empty());
         // The send was claimed and never made, so the claim goes back and the
         // next tick tries again.
         assert_eq!(*state.given_back.lock().unwrap(), vec![DIGEST_DUE_CLAIM]);
+    }
+
+    /// `SEC-89`: an ownerless scheduled digest stops with `NO_OWNER` recorded
+    /// in state, never queries `ClickHouse`, and never delivers anything.
+    #[tokio::test]
+    async fn an_ownerless_digest_stops_with_no_owner_and_sends_nothing() {
+        let engine = engine_answering(42.0).await;
+        let hook = hook_receiving().await;
+        let ch = ChClient::new(engine.uri(), "default".to_owned(), String::new());
+        let http = test_webhook_sender();
+        let email = no_smtp_email_sender();
+        let mut rule = legacy_rule(&hook.uri());
+        rule.kind = AlertKind::Digest;
+        rule.board = Some("b_sales".to_owned());
+        rule.owner_id = None;
+        let state = FakeState {
+            digest: Some(DIGEST_DUE),
+            ..FakeState::default()
+        };
+        let gate = RecordingGate::default();
+        let result = run_one(
+            &ch,
+            &http,
+            &email,
+            None,
+            (None, Some(&state)),
+            &gate,
+            (&rule, "en-US"),
+        )
+        .await;
+        assert!(!result.fired);
+        assert_eq!(result.skipped.as_deref(), Some(NO_OWNER));
+        assert_eq!(state.states.lock().unwrap()[&rule.id], AlertState::Stopped);
+        assert!(hook.received_requests().await.unwrap().is_empty());
+        assert!(engine.received_requests().await.unwrap().is_empty());
+        assert!(gate.digest_checks.lock().unwrap().is_empty());
+        assert_eq!(*state.given_back.lock().unwrap(), vec![DIGEST_DUE_CLAIM]);
+    }
+
+    /// `SEC-89`: an owned digest forwards its owner to BOTH `gate.check_digest`
+    /// and every tile's `gate.gate` call; if `gate.gate` stops mid-digest, no
+    /// webhook is sent and the board name is never emitted.
+    #[tokio::test]
+    async fn a_digest_forwards_its_owner_to_check_digest_and_tile_gate() {
+        use wiremock::matchers::{body_string_contains, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let spec_json = serde_json::json!({
+            "spec": { "id": "c_1", "title": "Total Revenue", "kind": "kpi", "mart": "mart_sales",
+                "sql": "SELECT sum(revenue) AS v FROM serving.mart_sales", "x": "", "y": "v" },
+            "def": { "title": "Total Revenue", "kind": "kpi", "mart": "mart_sales",
+                "measures": ["revenue"], "aggregate": "sum" },
+            "hasYear": false
+        })
+        .to_string();
+        let ok_json = |data: serde_json::Value| {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "meta": [], "data": [data], "rows": 1 }))
+        };
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM console.bi_chart"))
+            .respond_with(ok_json(serde_json::json!({
+                "id": "c_1", "board": "b_rev", "spec_json": spec_json,
+                "created_by": "user", "created_at": "2026-10-14 00:00:00"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM console.bi_board FINAL"))
+            .respond_with(ok_json(serde_json::json!({
+                "id": "b_rev", "name": "Top Secret Revenue", "owner_id": "",
+                "layout_json": "{}", "filters_json": "[]", "created_at": "2026-10-14 00:00:00"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ok_json(serde_json::json!({ "v": 123 })))
+            .mount(&server)
+            .await;
+
+        let hook = hook_receiving().await;
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let http = test_webhook_sender();
+        let email = no_smtp_email_sender();
+        let mut rule = legacy_rule(&hook.uri());
+        rule.kind = AlertKind::Digest;
+        rule.board = Some("b_rev".to_owned());
+        rule.owner_id = Some("u_owner".to_owned());
+        let state = FakeState {
+            digest: Some(DIGEST_DUE),
+            ..FakeState::default()
+        };
+        let gate = RecordingGate {
+            refusal: Some(GateRefusal::Stop(OWNER_GONE)),
+            ..RecordingGate::default()
+        };
+        let result = run_one(
+            &ch,
+            &http,
+            &email,
+            None,
+            (None, Some(&state)),
+            &gate,
+            (&rule, "en-US"),
+        )
+        .await;
+        assert!(!result.fired);
+        assert_eq!(result.skipped.as_deref(), Some(OWNER_GONE));
+        assert_eq!(state.states.lock().unwrap()[&rule.id], AlertState::Stopped);
+        assert!(
+            hook.received_requests().await.unwrap().is_empty(),
+            "a digest stopped mid-tile must never send or emit the board name"
+        );
+        assert_eq!(
+            *gate.digest_checks.lock().unwrap(),
+            vec![(Some("u_owner".to_owned()), "b_rev".to_owned())]
+        );
+        let seen = gate.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0.as_deref(), Some("u_owner"));
     }
 
     /// `BI-65`: a digest that is not due reads nothing and sends nothing, and a
@@ -6514,7 +6765,7 @@ mod tests {
             .mount(&server)
             .await;
         let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
-        let text = digest_text(&ch, &PassGate, "b_draft", "id-ID")
+        let text = digest_text(&ch, &PassGate, Some("u_1"), "b_draft", "id-ID")
             .await
             .unwrap();
         assert_eq!(text, "Dashboard not found.");

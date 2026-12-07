@@ -41,7 +41,7 @@ use lakehouse_alerts::{
     AlertChannel, AlertKind, AlertRule, AlertRuleInput, Reading, RunResult, SilenceSource,
     StateSource,
 };
-use lakehouse_auth::Principal;
+use lakehouse_auth::{Principal, PrincipalId};
 use lakehouse_bi::access::Viewer;
 use lakehouse_bi::store;
 use lakehouse_core::ApiError;
@@ -51,7 +51,7 @@ use serde_json::Value;
 use crate::routes::dashboard_access::{board_is_restricted, viewer_for};
 use crate::state::AppState;
 
-const NO_OWNER: &str = "The alert has no owner, so it does not run.";
+const NO_OWNER: &str = lakehouse_alerts::NO_OWNER;
 /// `BI-39` D5: one sentence for every kind of threshold rule, kept in the
 /// alerts crate next to [`lakehouse_alerts::stop`] (rule 4).
 const OWNER_GONE: &str = lakehouse_alerts::OWNER_GONE;
@@ -66,6 +66,11 @@ const RESTRICTED_SAVE: &str = "This dashboard is restricted to the people listed
 const OWN_EMAIL_ONLY: &str =
     "Without the alert permission an alert can only be sent to your own email address.";
 const CHART_NOT_FOUND: &str = "chart not found.";
+/// `SEC-89`: a scheduled digest reads as its live human owner intersected with
+/// `Dashboard Viewer`, so a service identity cannot own one (consistent with
+/// `SEC-88`'s `PUBLIC_LINKS_FOR_PEOPLE`).
+pub(crate) const DIGESTS_FOR_PEOPLE: &str =
+    "Scheduled digests can only be created or updated by a signed-in user.";
 
 /// How a check that did not produce a [`Reading`] ends.
 enum Unreadable {
@@ -320,22 +325,25 @@ pub(crate) fn may_see_target(principal: Option<&Principal>, rule: Option<&AlertR
 ///   Q-R12 is checked against the stored owner's own address rather than
 ///   skipped, so a non-owner cannot redirect a hidden webhook or external email
 ///   onto a restricted chart.
-/// - Sets `input.owner_id` (`BI-39` D2): the caller for every `alert` rule that
-///   is saved, a new one or a changed one — chart or not (`BI-19` C review C-R2:
-///   a rule is read as whoever ends up owning it, and its chart, filters and
-///   target were judged as the caller, so it is not kept as the previous
-///   owner).
-///   `SEC-91`: when `preserved_hidden_target` is `true` (a non-owner
-///   `alert:write` caller submitted an edit with a blank target to preserve a
-///   hidden stored target), ownership stays with `stored.owner_id` so the
-///   editor cannot take ownership and read back the previous owner's secret
-///   webhook/email URL. A digest and the event kinds also keep the stored
-///   owner; nothing for a new one.
+/// - Sets `input.owner_id` (`BI-39` D2, `SEC-89`): the saving human caller for
+///   every `alert` and `digest` rule that is saved, a new one or a changed one
+///   — chart or not (`BI-19` C review C-R2: a rule is read as whoever ends up
+///   owning it, and its chart/board, filters and target were judged as the
+///   caller, so it is not kept as the previous owner). Service identities
+///   cannot create or update a `digest` rule (`SEC-89`: 400).
+///   `SEC-91` / `SEC-89 Opus R1 review fix` (B1): when
+///   `preserved_hidden_target` is `true` (a non-owner `alert:write` caller
+///   submitted an edit with a blank target to preserve a hidden stored target),
+///   ownership stays with `stored.owner_id` (for both `alert` and `digest`
+///   rules) so the editor cannot take ownership and read back the previous
+///   owner's secret webhook/email URL. Event kinds keep the stored owner;
+///   nothing for a new one.
 ///
 /// # Errors
 ///
-/// 401 for a chart alert with no principal; 403 `alert:write`; 404 for a chart
-/// the caller cannot see; 400 for a restricted dashboard.
+/// 401 for a chart alert or digest with no principal; 400 when a service
+/// identity saves a digest or for a restricted dashboard; 403 `alert:write`;
+/// 404 for a chart the caller cannot see.
 pub(crate) async fn authorise_save(
     state: &AppState,
     principal: Option<&Principal>,
@@ -350,8 +358,9 @@ pub(crate) async fn authorise_save(
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_owned);
+    let kind = AlertKind::from_input(input.kind.as_deref());
     let Some(principal) = principal else {
-        return if chart.is_some() {
+        return if chart.is_some() || kind == AlertKind::Digest {
             Err(ApiError::unauthorized())
         } else {
             Ok(())
@@ -359,7 +368,7 @@ pub(crate) async fn authorise_save(
     };
     let me = principal.id.uuid().to_string();
     let has_write = principal.has("alert:write");
-    let kind_is_alert = matches!(input.kind.as_deref(), None | Some("alert"));
+    let kind_is_alert = kind == AlertKind::Alert;
     // BI-19 C review C-R1: without the permission a change is to one's own
     // chart rule or nothing, whatever kind the stored rule is.
     if !has_write
@@ -367,6 +376,28 @@ pub(crate) async fn authorise_save(
         && !stored.is_some_and(|r| r.chart.is_some() && r.owner_id.as_deref() == Some(me.as_str()))
     {
         return Err(ApiError::PermissionDenied("alert:write".to_owned()));
+    }
+    if kind == AlertKind::Digest {
+        // SEC-89: digests read as their live human owner intersected with
+        // `Dashboard Viewer`, so only a human principal can own one.
+        let PrincipalId::User(uid) = principal.id else {
+            return Err(ApiError::BadRequest(DIGESTS_FOR_PEOPLE.to_owned()));
+        };
+        if !has_write {
+            return Err(ApiError::PermissionDenied("alert:write".to_owned()));
+        }
+        // SEC-89 Opus R1 review fix (B1: keep SEC-91 hidden-target owner
+        // preservation on digest PUT): when a non-owner preserves a hidden
+        // stored target unchanged, keep `stored.owner_id` (or `None` for legacy
+        // ownerless digests so the next run stops closed with `NO_OWNER`) so
+        // the editor cannot take ownership and read back the previous owner's
+        // secret webhook/email URL.
+        input.owner_id = if preserved_hidden_target {
+            stored.and_then(|r| r.owner_id.clone())
+        } else {
+            Some(uid.to_string())
+        };
+        return Ok(());
     }
     if chart.is_none() || !kind_is_alert {
         if !has_write {
@@ -377,8 +408,7 @@ pub(crate) async fn authorise_save(
         // changes — the number is read as somebody else now.
         // `SEC-91`: if a non-owner preserved a hidden target unchanged, keep
         // `stored.owner_id` so the editor cannot read back the secret target.
-        // A digest and the event kinds are not threshold rules and keep
-        // today's owner.
+        // Event kinds are not threshold rules and keep today's owner.
         input.owner_id = if kind_is_alert && !preserved_hidden_target {
             Some(me)
         } else {
