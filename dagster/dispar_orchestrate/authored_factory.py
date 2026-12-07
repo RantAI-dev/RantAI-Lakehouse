@@ -1932,120 +1932,156 @@ def build_authored_dependency_sensor(
     return _dependency_sensor
 
 
-def lag_sensor_name(pipeline_id: str) -> str:
-    """BLD-2 review R1 SHOULD-FIX 14: build the sensor name with the same helper as the factory."""
-    safe_id = _dagster_safe_name(pipeline_id)
-    return f"authored__{safe_id}_lag"
+AUTHORED_LAG_SENSOR_NAME = "authored_lag_sensor"
+LAG_TRIGGER_TAG = "lakehouse/trigger"
+LAG_TRIGGER_VALUE = "lag"
+LAG_BATCH_TIMEOUT_SECONDS = 25
 
 
 def build_authored_lag_sensor(
-    pipeline: dict[str, Any],
-    authored_job: Any,
-    allowed_jobs: list[Any] | None = None,
+    jobs: list[Any],
     cfg: AuthoredPipelineConfig | None = None,
-) -> Any | None:
-    """BLD-2 D6: one sensor per authored pipeline with a time-based target lag
-    (`targetLag.kind == 'lag'`). Downstream lag pipelines (`targetLag.kind == 'downstream'`)
-    do not poll: their refresh is requested when an upstream pipeline's check runs.
+) -> Any:
+    """BLD-24 D4a (`LH-BLD-1-12` & `LH-EXTRA-16`): ONE consolidated `Dagster`
+    target-lag sensor shared by every authored pipeline.
 
-    A `paused` pipeline gets no sensor at all (as with the dependency sensor, F1.2 #57):
-    the orchestrator preserves a sensor's RUNNING state across reloads, so a paused
-    pipeline must not continue checking lag in the background.
+    Replaces per-pipeline `authored__<id>_lag` sensors so sensor daemon work
+    stays `O(1)` regardless of fleet size.
 
-    `minimum_interval_seconds=30`: checks run at most every 30 seconds to balance
-    freshness responsiveness for short lag targets against the query cost of input tokens
-    and ClickHouse content fingerprints across authored pipelines.
+    - `minimum_interval_seconds=30`: matches `pipeline_lag::CHECK_INTERVAL_SECONDS`
+      so every active lag pipeline is checked within the 90 s staleness window
+      (`BLD-2-AC5`).
+    - `default_status=DefaultSensorStatus.RUNNING`: the single shared sensor
+      must run automatically at startup without manual toggling; pausing or
+      resuming individual pipelines is handled live in SQL by
+      `POST /api/pipelines/runnable/lag-checks` (`status = 'ready'`).
+    - Security invariant (`BLD-2` R1 BLOCKER 2): builds an explicit allowlist
+      `{job.name: job}` from the loaded authored jobs and verifies EVERY
+      `jobName` returned by the API against that allowlist before emitting a
+      `RunRequest` — never launches arbitrary job names.
+    - Never mixes `RunRequest` and `SkipReason` in one tick (`Dagster` raises
+      `CheckError` if both are yielded): yields ONLY `RunRequest`s when one or
+      more launches are due, or ONE `SkipReason` when zero runs are due.
     """
-    target_lag = pipeline.get("targetLag")
-    if not isinstance(target_lag, dict) or target_lag.get("kind") != "lag":
-        return None
-
-    if pipeline.get("status") == "paused":
-        return None
-
-    pipeline_id = pipeline.get("id", "")
-    sensor_name = lag_sensor_name(pipeline_id)
-
-    # BLD-2 review R1 BLOCKER 2: give the sensor every job it may name
-    jobs_to_attach = list(allowed_jobs) if allowed_jobs else [authored_job]
-    if authored_job not in jobs_to_attach:
-        jobs_to_attach.insert(0, authored_job)
-    allowed_job_names = {j.name for j in jobs_to_attach}
+    allowed_jobs: dict[str, Any] = {}
+    for job_def in jobs:
+        job_name = getattr(job_def, "name", None)
+        if isinstance(job_name, str) and job_name and job_name not in allowed_jobs:
+            allowed_jobs[job_name] = job_def
 
     @sensor(
-        name=sensor_name,
-        jobs=jobs_to_attach,
+        name=AUTHORED_LAG_SENSOR_NAME,
+        jobs=list(allowed_jobs.values()),
         minimum_interval_seconds=30,
         default_status=DefaultSensorStatus.RUNNING,
     )
-    def _lag_sensor(context: Any) -> Any:
+    def _authored_lag_sensor(context: Any) -> Any:
         cfg_ = cfg or AuthoredPipelineConfig.from_env()
         if not cfg_.run_token:
-            # BLD-2 review R2 SHOULD-FIX 12: log once why no checks happen when run token unset
+            # BLD-2 review R2 SHOULD-FIX 12: log once why no checks happen when run token unset.
             cursor = getattr(context, "cursor", None)
             if cursor != "token_unset_warned":
                 context.log.warning(
-                    f"Target lag check for pipeline {pipeline_id!r}: DISPAR_RUN_TOKEN is unset; no lag checks will run"
+                    "Target lag batch check: DISPAR_RUN_TOKEN is unset; no lag checks will run"
                 )
                 if hasattr(context, "update_cursor"):
                     context.update_cursor("token_unset_warned")
-            return None
+            yield SkipReason("DISPAR_RUN_TOKEN is unset; skipping target-lag batch check")
+            return
 
-        url = f"{cfg_.api_url}/api/pipelines/runnable/{pipeline_id}/lag-check"
+        url = f"{cfg_.api_url}/api/pipelines/runnable/lag-checks"
         try:
             resp = requests.post(
                 url,
                 headers=_headers(cfg_),
-                timeout=10,
+                timeout=LAG_BATCH_TIMEOUT_SECONDS,
             )
+            resp.raise_for_status()
         except requests.RequestException as exc:
-            # D6: transport error is skipped for this tick (next tick asks again); never raises.
+            # Transport, timeout, 4xx, or 5xx: skip this tick cleanly and retry next interval.
             context.log.warning(
-                f"Target lag check for pipeline {pipeline_id!r} transport failure ({exc}); skipping tick"
+                f"Target lag batch check failed ({exc}); skipping tick"
             )
-            return None
-
-        if 400 <= resp.status_code < 500:
-            # D6: 4xx is logged and skipped
-            context.log.warning(
-                f"Target lag check for pipeline {pipeline_id!r} returned {resp.status_code} ({resp.text}); skipping tick"
-            )
-            return None
-
-        if resp.status_code >= 500:
-            # D6: 5xx is skipped for this tick
-            context.log.warning(
-                f"Target lag check for pipeline {pipeline_id!r} returned server error {resp.status_code}; skipping tick"
-            )
-            return None
+            yield SkipReason("Target lag batch check unavailable; skipping tick")
+            return
 
         try:
             body = resp.json()
         except ValueError as exc:
             context.log.warning(
-                f"Target lag check for pipeline {pipeline_id!r} returned non-JSON response ({exc}); skipping tick"
+                f"Target lag batch check returned non-JSON response ({exc}); skipping tick"
             )
-            return None
+            yield SkipReason("Target lag batch check returned invalid JSON; skipping tick")
+            return
 
-        decision = body.get("decision")
-        if decision == "run":
-            # BLD-2 review R1 BLOCKER 2: use body['jobName'] and validate against allowed jobs
-            run_key = body.get("runKey")
-            target_job_name = body.get("jobName")
-            if not run_key:
-                context.log.warning(
-                    f"Target lag check for pipeline {pipeline_id!r} returned decision 'run' without runKey; skipping tick"
-                )
-                return None
-            if not target_job_name or target_job_name not in allowed_job_names:
-                context.log.warning(
-                    f"Target lag check for pipeline {pipeline_id!r} returned unexpected jobName {target_job_name!r} "
-                    f"(allowed: {sorted(allowed_job_names)}); skipping tick"
-                )
-                return None
-            yield RunRequest(run_key=run_key, job_name=target_job_name)
+        if not isinstance(body, dict):
+            context.log.warning(
+                "Target lag batch check returned non-object JSON payload; skipping tick"
+            )
+            yield SkipReason("Target lag batch check returned invalid payload; skipping tick")
+            return
 
-    return _lag_sensor
+        decisions = body.get("decisions")
+        if decisions is None:
+            decisions = []
+        if not isinstance(decisions, list):
+            context.log.warning(
+                "Target lag batch check returned non-list decisions; skipping tick"
+            )
+            yield SkipReason("Target lag batch check returned invalid decisions; skipping tick")
+            return
+
+        run_requests: list[RunRequest] = []
+        for item in decisions:
+            if not isinstance(item, dict) or item.get("decision") != "run":
+                continue
+            pipeline_id = item.get("pipelineId")
+            run_key = item.get("runKey")
+            target_job_name = item.get("jobName")
+            if not isinstance(run_key, str) or not run_key:
+                context.log.warning(
+                    f"Target lag batch check for pipeline {pipeline_id!r} returned decision 'run' "
+                    "without runKey; skipping item"
+                )
+                continue
+            # CRITICAL SECURITY INVARIANT (BLD-2 R1 BLOCKER 2): verify EVERY
+            # returned jobName against the loaded authored jobs allowlist
+            # BEFORE emitting a RunRequest.
+            if not isinstance(target_job_name, str) or target_job_name not in allowed_jobs:
+                context.log.warning(
+                    f"Target lag batch check for pipeline {pipeline_id!r} returned unexpected "
+                    f"jobName {target_job_name!r} (allowed: {sorted(allowed_jobs)}); skipping item"
+                )
+                continue
+
+            raw_tags = item.get("tags")
+            tags: dict[str, str] = {}
+            if isinstance(raw_tags, dict):
+                for key, value in raw_tags.items():
+                    if isinstance(key, str) and value is not None:
+                        tags[key] = str(value)
+            # Always stamp `lakehouse/trigger = "lag"` so API run trigger
+            # labelling identifies lag-triggered runs even under the single
+            # consolidated `authored_lag_sensor`.
+            tags[LAG_TRIGGER_TAG] = LAG_TRIGGER_VALUE
+            run_requests.append(
+                RunRequest(
+                    run_key=run_key,
+                    job_name=target_job_name,
+                    tags=tags,
+                )
+            )
+
+        # Never mix RunRequest and SkipReason in one tick (Dagster raises CheckError).
+        if run_requests:
+            yield from run_requests
+            return
+
+        checked = body.get("checked", 0)
+        waiting = body.get("waiting", 0)
+        yield SkipReason(f"No lag runs due (checked={checked}, waiting={waiting})")
+
+    return _authored_lag_sensor
 
 
 def _canonical_table_location(location: str) -> str:
@@ -2356,80 +2392,11 @@ def reupload_chain_graph(
     return graph
 
 
-def build_authored_lag_sensors(
-    pipeline_jobs: list[tuple[dict[str, Any], Any]],
-    cfg: AuthoredPipelineConfig | None = None,
-) -> list[Any]:
-    """One lag sensor per authored pipeline with a time-based target lag.
-    BLD-2 review R2 SHOULD-FIX 7: attach only jobs of downstream pipelines this pipeline actually reads
-    (direct source/dependsOn or recursive chain in the same tenant).
-
-    BLD-2 review R3 SHOULD-FIX 8: the tenant comes from the runnable payload's
-    `tenantId` (`RunnablePipeline.tenant_id`). BLD-2 review R4 SHOULD-FIX 2
-    sharpens it to the R3 decision: an unassigned pipeline's tenant is None
-    and NULL links nothing, so a reading pipeline with no tenant matches no
-    downstream at all — two unassigned pipelines are not a same-tenant
-    pair, they are two pipelines without a sharing rule.
-
-    Not attached: a downstream pipeline that P reads ONLY through the target
-    table of a pipeline in P's `dependsOn` (an edge the API's chain walk
-    follows, this one does not). If the API ever answers with such a U, the
-    sensor fails closed with an "unexpected jobName" skip rather than running
-    a job outside its allowed list.
-    """
-    sensors: list[Any] = []
-    for pipeline, authored_job in pipeline_jobs:
-        target_lag = pipeline.get("targetLag")
-        if not isinstance(target_lag, dict) or target_lag.get("kind") != "lag":
-            continue
-
-        # Find downstream pipelines read by this pipeline (direct or transitive in same tenant)
-        visited_ids: set[str] = set()
-        queue = [pipeline]
-        while queue:
-            curr = queue.pop(0)
-            curr_tenant = _pipeline_tenant(curr)
-            # BLD-2 review R4 SHOULD-FIX 2: a tenant-less reading pipeline
-            # links nothing — per R3, NULL tenant matches no membership, so
-            # two unassigned pipelines never share a lag sensor.
-            if curr_tenant is None:
-                continue
-            curr_sources = _pipeline_sources(curr)
-            curr_deps = set(_pipeline_depends_on(curr))
-            for other_p, other_j in pipeline_jobs:
-                other_id = other_p.get("id", "")
-                if not other_id or other_id in visited_ids or other_id == pipeline.get("id"):
-                    continue
-                other_lag = other_p.get("targetLag")
-                if not isinstance(other_lag, dict) or other_lag.get("kind") != "downstream":
-                    continue
-                if _pipeline_tenant(other_p) != curr_tenant:
-                    continue
-                # BLD-17 P8: an upstream that writes this pipeline's input
-                # as its output OR as a published step is upstream of it.
-                other_outputs = _pipeline_outputs(other_p)
-                if (
-                    any(output in curr_sources for output in other_outputs)
-                    or (other_id in curr_deps)
-                ):
-                    visited_ids.add(other_id)
-                    queue.append(other_p)
-
-        allowed = [authored_job] + [
-            j for other_p, j in pipeline_jobs
-            if other_p.get("id") in visited_ids and j.name != authored_job.name
-        ]
-        sensor_ = build_authored_lag_sensor(pipeline, authored_job, allowed_jobs=allowed, cfg=cfg)
-        if sensor_ is not None:
-            sensors.append(sensor_)
-    return sensors
-
-
 # Built at Dagster code-load time, same pattern `agent_run_schedules`
 # (`agent_runs.py`) uses -- see `_fetch_authored_pipelines`'s doc comment
 # for every way this degrades to empty lists without raising.
 #
-# Three plain assignments rather than tuple unpacking, so
+# Plain assignments rather than tuple unpacking, so
 # `ops/lint/check_intra_package_imports.py` (which reads module-level
 # names statically) sees all four names `definitions.py` imports.
 _authored_jobs_and_schedules_and_deps = build_authored_definitions()
@@ -2437,4 +2404,4 @@ authored_jobs = _authored_jobs_and_schedules_and_deps[0]
 authored_schedules = _authored_jobs_and_schedules_and_deps[1]
 _authored_pipeline_jobs = _authored_jobs_and_schedules_and_deps[2]
 authored_dependency_sensors = build_authored_dependency_sensors(_authored_pipeline_jobs)
-authored_lag_sensors = build_authored_lag_sensors(_authored_pipeline_jobs)
+authored_lag_sensor = build_authored_lag_sensor(authored_jobs)

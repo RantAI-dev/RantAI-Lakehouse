@@ -4,7 +4,7 @@
 use super::Policy;
 
 #[rustfmt::skip]
-pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 38] = [
+pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 39] = [
     // ── Pipelines: seeded Data Engineer permission `pipeline:*`. ─────────
     ("GET",  "/api/pipelines",                        Policy::RequiresPermission("pipeline:read")),
     ("POST", "/api/pipelines",                        Policy::RequiresPermission("pipeline:write")),
@@ -29,6 +29,10 @@ pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 38] = [
     // factory. `pipeline:read` is the floor; the handler also refuses
     // anyone but a service identity (routes::authored_pipelines).
     ("GET",  "/api/pipelines/runnable",                Policy::RequiresPermission("pipeline:read")),
+    // BLD-24 D4a (`LH-BLD-1-12`): the consolidated `authored_lag_sensor`
+    // batch decision-maker. Same `pipeline:read` floor and handler-side
+    // orchestrator-only refusal as `lag-check` below.
+    ("POST", "/api/pipelines/runnable/lag-checks",     Policy::RequiresPermission("pipeline:read")),
     // BLD-2: the target-lag sensor's one decision-maker (plan D5). Same
     // floor as `runnable`, and the same handler-side refusal: only the
     // orchestrator's service identity (or a Platform Admin) may ask

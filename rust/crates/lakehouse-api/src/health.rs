@@ -370,10 +370,52 @@ fn check_authored_pipeline_drift(
         .then(|| format!("authored pipelines not loaded ({loaded_authored} of {runnable_count})"))
 }
 
-/// Pure health verdict for `Dagster` (`OPS-42`), combining `/server_info`
-/// reachability, [`OrchestratorStatus`] (code-location load status, required
-/// daemon heartbeats, loaded jobs), runnable authored pipeline summary
-/// `(runnable_count, last_write_at)`, and the current timestamp `now`.
+/// Return a classified degraded reason when active target-lag pipelines exist
+/// and the consolidated lag-check batch cycle (`BLD-24` D4a) is falling
+/// behind:
+///
+/// - Latest recorded cycle reported `waiting_count > 0` (the per-call wall
+///   clock budget expired before checking the entire fleet) →
+///   `"lag checks behind: {waiting} waiting"`.
+/// - Latest recorded cycle is missing or older than [`DAGSTER_STALE_SECS`]
+///   (120 s) while active lag pipelines exist and the 120 s grace window after
+///   `last_lag_write_at` has elapsed →
+///   `"lag checks behind: {active_lag_count} waiting"`.
+///
+/// Every returned reason is a fixed classified string (never raw upstream
+/// error text, `SEC-11`).
+fn check_lag_check_behind(
+    lag_health: Option<&lakehouse_store::pipelines::LagHealthSummary>,
+    now: OffsetDateTime,
+) -> Option<String> {
+    let summary = lag_health?;
+    if summary.active_lag_count == 0 {
+        return None;
+    }
+    let stale_window = time::Duration::seconds(i64::from(DAGSTER_STALE_SECS));
+    let past_grace = match summary.last_lag_write_at {
+        Some(ts) => (now - ts) > stale_window,
+        None => true,
+    };
+    if let Some(cycle) = summary.latest_cycle.as_ref() {
+        if cycle.waiting_count > 0 {
+            return Some(format!(
+                "lag checks behind: {} waiting",
+                cycle.waiting_count
+            ));
+        }
+        if (now - cycle.finished_at) <= stale_window {
+            return None;
+        }
+    }
+    past_grace.then(|| format!("lag checks behind: {} waiting", summary.active_lag_count))
+}
+
+/// Pure health verdict for `Dagster` (`OPS-42`, extended by `BLD-24` D4a),
+/// combining `/server_info` reachability, [`OrchestratorStatus`] (code-location
+/// load status, required daemon heartbeats, loaded jobs), runnable authored
+/// pipeline summary `(runnable_count, last_write_at)`, consolidated lag-check
+/// cycle health, and the current timestamp `now`.
 ///
 /// Rules:
 /// - **Unhealthy** when `/server_info` fails or times out; GraphQL fails or
@@ -384,7 +426,9 @@ fn check_authored_pipeline_drift(
 /// - **Degraded** when the code location has been `LOADING` for > 120 s; or
 ///   when `N > 0` authored pipelines are runnable in `PostgreSQL` but fewer
 ///   than `N` `authored__*` jobs are loaded in `Dagster` and
-///   `now - last_write_at > 120 s` (grace window after a recent write).
+///   `now - last_write_at > 120 s` (grace window after a recent write); or
+///   when active target-lag pipelines exist and the latest batch lag-check
+///   cycle reports `waiting > 0` or is stale past the 120 s grace window.
 /// - **Healthy** otherwise.
 ///
 /// Every returned `reason` is a fixed, classified string — never raw
@@ -394,6 +438,7 @@ fn evaluate_dagster_health(
     orchestrator: &OrchestratorQueryProbe,
     expected_location: &str,
     runnable_pipelines: Option<(usize, Option<OffsetDateTime>)>,
+    lag_health: Option<&lakehouse_store::pipelines::LagHealthSummary>,
     now: OffsetDateTime,
 ) -> DagsterVerdict {
     let version = match server_info {
@@ -485,6 +530,10 @@ fn evaluate_dagster_health(
     if let Some(reason) =
         check_authored_pipeline_drift(&status.loaded_jobs, runnable_pipelines, now)
     {
+        return DagsterVerdict::Degraded { version, reason };
+    }
+
+    if let Some(reason) = check_lag_check_behind(lag_health, now) {
         return DagsterVerdict::Degraded { version, reason };
     }
 
@@ -587,10 +636,24 @@ async fn fetch_runnable_pipelines(
     .and_then(Result::ok)
 }
 
-/// Probe `Dagster` with an explicit timeout (`OPS-42`). Runs `/server_info`,
-/// `DgClient::orchestrator_status_with_timeout`, and (when configured) the
-/// runnable-pipeline summary concurrently so the whole probe stays bounded by
-/// `timeout`.
+async fn fetch_lag_health(
+    pg: Option<&PgPool>,
+    timeout: Duration,
+) -> Option<lakehouse_store::pipelines::LagHealthSummary> {
+    let pool = pg?;
+    tokio::time::timeout(
+        timeout,
+        lakehouse_store::pipelines::lag_check_health_summary(pool),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+}
+
+/// Probe `Dagster` with an explicit timeout (`OPS-42`, extended by `BLD-24`
+/// D4a). Runs `/server_info`, `DgClient::orchestrator_status_with_timeout`,
+/// and (when configured) the runnable-pipeline and lag-check health summaries
+/// concurrently so the whole probe stays bounded by `timeout`.
 async fn probe_dagster_with_timeout(
     http: &reqwest::Client,
     server_info_url: &str,
@@ -600,10 +663,11 @@ async fn probe_dagster_with_timeout(
 ) -> ServiceHealth {
     let now = OffsetDateTime::now_utc();
     let started = Instant::now();
-    let (server_info, orchestrator, runnable_pipelines) = tokio::join!(
+    let (server_info, orchestrator, runnable_pipelines, lag_health) = tokio::join!(
         fetch_server_info(http, server_info_url, timeout),
         fetch_orchestrator_status(dagster, timeout),
         fetch_runnable_pipelines(pg, timeout),
+        fetch_lag_health(pg, timeout),
     );
     let elapsed = elapsed_millis(started.elapsed());
     match evaluate_dagster_health(
@@ -611,6 +675,7 @@ async fn probe_dagster_with_timeout(
         &orchestrator,
         dagster.location(),
         runnable_pipelines,
+        lag_health.as_ref(),
         now,
     ) {
         DagsterVerdict::Healthy { version } => healthy(
@@ -1346,6 +1411,7 @@ mod tests {
             &OrchestratorQueryProbe::Ok(status),
             "dispar_orchestrate.definitions",
             None,
+            None,
             now,
         );
         assert_eq!(
@@ -1370,6 +1436,7 @@ mod tests {
             &OrchestratorQueryProbe::Ok(status),
             "dispar_orchestrate.definitions",
             None,
+            None,
             now,
         );
         assert_eq!(
@@ -1393,6 +1460,7 @@ mod tests {
             },
             &OrchestratorQueryProbe::Ok(status),
             "dispar_orchestrate.definitions",
+            None,
             None,
             now,
         );
@@ -1421,6 +1489,7 @@ mod tests {
                 &OrchestratorQueryProbe::Ok(loading_fresh),
                 "dispar_orchestrate.definitions",
                 None,
+                None,
                 now,
             ),
             DagsterVerdict::Healthy {
@@ -1439,6 +1508,7 @@ mod tests {
                 },
                 &OrchestratorQueryProbe::Ok(loading_stuck),
                 "dispar_orchestrate.definitions",
+                None,
                 None,
                 now,
             ),
@@ -1463,6 +1533,7 @@ mod tests {
             &OrchestratorQueryProbe::Ok(status),
             "dispar_orchestrate.definitions",
             Some((5, Some(old_write))),
+            None,
             now,
         );
         assert_eq!(
@@ -1488,6 +1559,7 @@ mod tests {
             &OrchestratorQueryProbe::Ok(status),
             "dispar_orchestrate.definitions",
             Some((5, Some(recent_write))),
+            None,
             now,
         );
         assert_eq!(
@@ -1495,6 +1567,228 @@ mod tests {
             DagsterVerdict::Healthy {
                 version: Some("1.13.20".to_owned()),
             }
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_reports_degraded_when_lag_checks_are_behind() {
+        use lakehouse_store::pipelines::{LagCheckCycle, LagHealthSummary};
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let status = healthy_orchestrator_status(now_unix);
+
+        // 1. waiting_count > 0 -> Degraded immediately.
+        let behind = LagHealthSummary {
+            active_lag_count: 10,
+            last_lag_write_at: Some(now - time::Duration::seconds(300)),
+            latest_cycle: Some(LagCheckCycle {
+                id: 1,
+                started_at: now - time::Duration::seconds(25),
+                finished_at: now - time::Duration::seconds(5),
+                checked_count: 6,
+                waiting_count: 4,
+                budget_exhausted: true,
+            }),
+        };
+        assert_eq!(
+            evaluate_dagster_health(
+                &ServerInfoProbe::Reachable {
+                    version: Some("1.13.20".to_owned()),
+                },
+                &OrchestratorQueryProbe::Ok(status.clone()),
+                "dispar_orchestrate.definitions",
+                None,
+                Some(&behind),
+                now,
+            ),
+            DagsterVerdict::Degraded {
+                version: Some("1.13.20".to_owned()),
+                reason: "lag checks behind: 4 waiting".to_owned(),
+            }
+        );
+
+        // 2. Fresh cycle with waiting_count == 0 -> Healthy.
+        let fresh = LagHealthSummary {
+            active_lag_count: 10,
+            last_lag_write_at: Some(now - time::Duration::seconds(300)),
+            latest_cycle: Some(LagCheckCycle {
+                id: 2,
+                started_at: now - time::Duration::seconds(20),
+                finished_at: now - time::Duration::seconds(10),
+                checked_count: 10,
+                waiting_count: 0,
+                budget_exhausted: false,
+            }),
+        };
+        assert_eq!(
+            evaluate_dagster_health(
+                &ServerInfoProbe::Reachable {
+                    version: Some("1.13.20".to_owned()),
+                },
+                &OrchestratorQueryProbe::Ok(status),
+                "dispar_orchestrate.definitions",
+                None,
+                Some(&fresh),
+                now,
+            ),
+            DagsterVerdict::Healthy {
+                version: Some("1.13.20".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_reports_degraded_on_stale_lag_cycle_after_grace_window() {
+        use lakehouse_store::pipelines::{LagCheckCycle, LagHealthSummary};
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let status = healthy_orchestrator_status(now_unix);
+
+        // 3. Stale cycle (> 120 s) past write grace window -> Degraded.
+        let stale = LagHealthSummary {
+            active_lag_count: 3,
+            last_lag_write_at: Some(now - time::Duration::seconds(300)),
+            latest_cycle: Some(LagCheckCycle {
+                id: 3,
+                started_at: now - time::Duration::seconds(200),
+                finished_at: now - time::Duration::seconds(180),
+                checked_count: 3,
+                waiting_count: 0,
+                budget_exhausted: false,
+            }),
+        };
+        assert_eq!(
+            evaluate_dagster_health(
+                &ServerInfoProbe::Reachable {
+                    version: Some("1.13.20".to_owned()),
+                },
+                &OrchestratorQueryProbe::Ok(status.clone()),
+                "dispar_orchestrate.definitions",
+                None,
+                Some(&stale),
+                now,
+            ),
+            DagsterVerdict::Degraded {
+                version: Some("1.13.20".to_owned()),
+                reason: "lag checks behind: 3 waiting".to_owned(),
+            }
+        );
+
+        // 4. Newly created lag pipeline within 120 s grace window -> Healthy.
+        let within_grace = LagHealthSummary {
+            active_lag_count: 1,
+            last_lag_write_at: Some(now - time::Duration::seconds(30)),
+            latest_cycle: None,
+        };
+        assert_eq!(
+            evaluate_dagster_health(
+                &ServerInfoProbe::Reachable {
+                    version: Some("1.13.20".to_owned()),
+                },
+                &OrchestratorQueryProbe::Ok(status),
+                "dispar_orchestrate.definitions",
+                None,
+                Some(&within_grace),
+                now,
+            ),
+            DagsterVerdict::Healthy {
+                version: Some("1.13.20".to_owned()),
+            }
+        );
+    }
+
+    /// BLD-24 D4a: a real `pipeline_lag_check_cycle` row with `waiting_count > 0`
+    /// while an active lag pipeline exists surfaces `degraded` with
+    /// `"lag checks behind: N waiting"` from `probe_dagster`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn dagster_probe_surfaces_degraded_when_lag_cycle_has_waiting(pool: PgPool) {
+        use lakehouse_store::pipelines::{self, CreatePipelineInput, TargetLag};
+
+        pipelines::create_pipeline(
+            &pool,
+            &CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
+                inputs: Vec::new(),
+                steps: Vec::new(),
+                name: "lag_health_test".to_owned(),
+                kind: "batch".to_owned(),
+                source_zone: "bronze".to_owned(),
+                source_table: "orders".to_owned(),
+                incremental_column: None,
+                transforms: Vec::new(),
+                fbic_enabled: false,
+                target_zone: "silver".to_owned(),
+                target_table: "orders_clean".to_owned(),
+                schedule: "manual".to_owned(),
+                owner: None,
+                description: None,
+                max_retries: None,
+                tenant_id: None,
+                depends_on: Vec::new(),
+                connector_id: None,
+                id: Some("pl-lag-health".to_owned()),
+                target_lag: Some(TargetLag::Lag { minutes: 5 }),
+                run_as: None,
+            },
+            None,
+        )
+        .await
+        .expect("create active lag pipeline");
+        pipelines::set_status(&pool, "pl-lag-health", "ready")
+            .await
+            .expect("activate lag pipeline");
+
+        let now = OffsetDateTime::now_utc();
+        pipelines::record_lag_check_cycle(
+            &pool,
+            now - time::Duration::seconds(20),
+            now,
+            2,
+            7,
+            true,
+        )
+        .await
+        .expect("record lag cycle with waiting > 0");
+
+        let server = MockServer::start().await;
+        let now_unix = unix_secs_f64(now);
+        Mock::given(method("GET"))
+            .and(path("/server_info"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "dagster_version": "1.13.20" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(healthy_orchestrator_graphql_body(now_unix)),
+            )
+            .mount(&server)
+            .await;
+
+        let dg = DgClient::new(format!("{}/graphql", server.uri()));
+        let health = probe_dagster(
+            &reqwest::Client::new(),
+            &format!("{}/server_info", server.uri()),
+            &dg,
+            Some(&pool),
+        )
+        .await;
+
+        assert!(!health.ok);
+        assert!(health.degraded);
+        assert_eq!(health.health_label(), "degraded");
+        assert_eq!(
+            health.reason.as_deref(),
+            Some("lag checks behind: 7 waiting")
         );
     }
 

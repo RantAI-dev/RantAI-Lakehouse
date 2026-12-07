@@ -194,6 +194,108 @@ async fn lag_check_route_authorization_asserted_both_ways() {
     );
 }
 
+/// BLD-24 D4a (`LH-BLD-1-12`): batch `lag-checks` route authorization asserted
+/// both ways — `POLICY_TABLE` carries `pipeline:read`, unauthenticated gets
+/// 401, wrong permission / non-orchestrator human gets 403, and both a
+/// Platform Admin and a valid orchestrator service token pass the gate.
+#[tokio::test]
+async fn lag_checks_batch_route_authorization_asserted_both_ways() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use lakehouse_auth::Secret;
+    use tower::ServiceExt;
+
+    let TestApp { router, pool } = spin_up().await;
+    let uri = "/api/pipelines/runnable/lag-checks";
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && *p == "/api/pipelines/runnable/lag-checks")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:read")),
+    );
+
+    let allowed = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let wrong_perm_user = common::create_principal_with_permissions(&pool, "query:read").await;
+    let wrong_perm = common::session_cookie_for_user(&pool, wrong_perm_user).await;
+    let human_reader = common::create_principal_with_permissions(&pool, "pipeline:read").await;
+    let human_reader_cookie = common::session_cookie_for_user(&pool, human_reader).await;
+
+    // 1. No credentials -> 401.
+    let resp = request_with_cookie(&router, "POST", uri, "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Wrong bearer token -> 401.
+    let bad_bearer = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", "Bearer not-a-real-orchestrator-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_bearer.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Wrong permission -> 403.
+    let resp = request_with_cookie(&router, "POST", uri, &wrong_perm).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Human with pipeline:read (not orchestrator, not Platform Admin) -> 403.
+    let resp = request_with_cookie(&router, "POST", uri, &human_reader_cookie).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Platform Admin gets past auth gate (not 401/403).
+    let resp = request_with_cookie(&router, "POST", uri, &allowed).await;
+    assert!(
+        resp.status() != StatusCode::UNAUTHORIZED && resp.status() != StatusCode::FORBIDDEN,
+        "Platform Admin must get past auth gate, got {}",
+        resp.status()
+    );
+
+    // 6. Valid orchestrator service token gets past auth gate (not 401/403).
+    let token = format!("orc-batch-{}", uuid::Uuid::new_v4().simple());
+    let identity = lakehouse_store::identity::create_service_identity(
+        &pool,
+        &lakehouse_store::identity::CreateServiceIdentityInput {
+            name: format!("lag-checks-auth-{}", uuid::Uuid::new_v4().simple()),
+            scopes: vec!["pipeline:read".to_owned()],
+            environment: "test".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    lakehouse_auth::service_token::ensure_service_credential(
+        &pool,
+        identity.id.parse().unwrap(),
+        &Secret::new(token.clone()),
+    )
+    .await
+    .unwrap();
+    let ok_bearer = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ok_bearer.status() != StatusCode::UNAUTHORIZED
+            && ok_bearer.status() != StatusCode::FORBIDDEN,
+        "valid orchestrator service token must get past auth gate, got {}",
+        ok_bearer.status()
+    );
+}
+
 /// BLD-1 part 1 / D8: the run route that replaced `.../enforce` is in
 /// `POLICY_TABLE` as `pipeline:read`, the old path is gone from the table, and
 /// the gate answers both ways: no session is 401, `query:read` alone is 403,

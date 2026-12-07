@@ -719,3 +719,65 @@ async fn phase3_skips_stale_write_when_row_is_inserted_between_phase1_and_phase3
     assert_eq!(stored.last_status.as_deref(), Some("met"));
     assert_eq!(stored.last_check_at, Some(t_concurrent));
 }
+
+/// BLD-24 D4a (`LH-BLD-1-12`): `POST /api/pipelines/runnable/lag-checks`
+/// rejects humans holding `pipeline:read` with 403, rejects invalid tokens
+/// with 401, and accepts the orchestrator bearer token returning a structured
+/// batch summary and recording a `pipeline_lag_check_cycle` row.
+#[tokio::test]
+async fn batch_lag_checks_route_requires_orchestrator_and_records_cycle() {
+    let app = spin_up().await;
+    let user = create_principal_with_permissions(&app.pool, "pipeline:read").await;
+    let cookie = session_cookie_for_user(&app.pool, user).await;
+
+    let post_batch = |headers: Vec<(&'static str, String)>| {
+        let router = app.router.clone();
+        async move {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/api/pipelines/runnable/lag-checks");
+            for (name, value) in headers {
+                builder = builder.header(name, value);
+            }
+            let response = router
+                .oneshot(builder.body(Body::empty()).expect("build request"))
+                .await
+                .expect("router answers");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let body = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+            };
+            (status, body)
+        }
+    };
+
+    // Human holding pipeline:read -> 403.
+    let (status, _) = post_batch(vec![("cookie", cookie)]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Unauthenticated -> 401.
+    let (status, _) = post_batch(Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Valid orchestrator token -> 200 with structured batch summary and cycle row.
+    let token = format!("batch-orc-{}", uuid::Uuid::new_v4().simple());
+    seed_orchestrator(&app.pool, &token).await;
+    let (status, body) = post_batch(vec![("authorization", format!("Bearer {token}"))]).await;
+    assert_eq!(status, StatusCode::OK, "unexpected response: {body}");
+    assert_eq!(body["waiting"], 0);
+    assert_eq!(body["budgetExhausted"], false);
+    assert!(body["decisions"].is_array());
+    assert!(body["checked"].is_u64());
+
+    let latest = pipelines::latest_lag_check_cycle(&app.pool)
+        .await
+        .expect("read latest lag check cycle")
+        .expect("POST /api/pipelines/runnable/lag-checks must record a cycle row");
+    assert_eq!(latest.waiting_count, 0);
+    assert!(!latest.budget_exhausted);
+}

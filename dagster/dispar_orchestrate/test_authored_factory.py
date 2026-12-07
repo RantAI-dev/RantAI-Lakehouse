@@ -46,6 +46,7 @@ from dagster import (
     RunsFilter,
     SkipReason,
     build_op_context,
+    build_sensor_context,
     job,
     op,
 )
@@ -2604,438 +2605,308 @@ class TestFileIngestRunConfigReader:
 
 
 class TestLagSensor:
-    """BLD-2 D3 + D6: target-lag sensor tests."""
+    """BLD-24 D4a (`LH-BLD-1-12` & `LH-EXTRA-16`): consolidated `authored_lag_sensor` tests."""
 
     @job(name="authored__pl_lag_order")
     def _order_job() -> None:
         return None
 
-    def test_returns_none_when_target_lag_is_absent_or_not_lag_kind(self) -> None:
-        """Pipelines without targetLag or with kind='downstream' build no lag sensor."""
-        assert authored_factory.build_authored_lag_sensor({"id": "pl-none", "targetLag": None}, self._order_job) is None
-        assert authored_factory.build_authored_lag_sensor({"id": "pl-down", "targetLag": {"kind": "downstream"}}, self._order_job) is None
-
-    def test_returns_none_when_pipeline_is_paused(self) -> None:
-        """A paused pipeline gets no lag sensor."""
-        pipeline = {
-            "id": "pl-paused",
-            "status": "paused",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
-        assert authored_factory.build_authored_lag_sensor(pipeline, self._order_job) is None
-
-    def test_builds_running_sensor_with_30s_interval_when_ready(self) -> None:
-        """A ready pipeline with kind='lag' gets a sensor named authored__<safe_id>_lag with 30s interval."""
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job)
-        assert sensor is not None
-        assert sensor.name == "authored__pl_lag_order_lag"
-        assert sensor.minimum_interval_seconds == 30
-        assert sensor.default_status == authored_factory.DefaultSensorStatus.RUNNING
-        assert sensor.job.name == "authored__pl_lag_order"
-
-    def test_a_paused_lag_pipeline_regains_its_running_sensor_when_resumed(self) -> None:
-        """BLD-18: pausing omits the freshness sensor, resuming restores it.
-
-        Dagster keeps a stored sensor's RUNNING/STOPPED state across a
-        code-location reload, so the factory's `paused` skip is only half of
-        the pause: the Rust route stops the stored sensor explicitly before
-        the reload (and starts it after the reload on resume). This test
-        pins the factory half of that contract across the round trip.
-        """
-        paused = {
-            "id": "pl-lag-roundtrip",
-            "status": "paused",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
-        assert authored_factory.build_authored_lag_sensor(paused, self._order_job) is None
-
-        resumed = {**paused, "status": "ready"}
-        sensor = authored_factory.build_authored_lag_sensor(resumed, self._order_job)
-        assert sensor is not None
-        assert sensor.name == authored_factory.lag_sensor_name("pl-lag-roundtrip")
-        assert sensor.default_status == authored_factory.DefaultSensorStatus.RUNNING
-
-        built = authored_factory.build_authored_lag_sensors([(paused, self._order_job)])
-        assert built == [], "a paused target-lag pipeline contributes no sensor to the code location"
-        built = authored_factory.build_authored_lag_sensors([(resumed, self._order_job)])
-        assert [s.name for s in built] == [authored_factory.lag_sensor_name("pl-lag-roundtrip")]
-
-    def _eval_sensor(self, response_mock: Any) -> list[Any]:
-        from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
-        cfg = authored_factory.AuthoredPipelineConfig(
-            api_url="http://fake-api:8080",
-            run_token="test-token",
-        )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
-        with mock.patch.object(authored_factory.requests, "post", response_mock):
-            return list(sensor(build_sensor_context()))
-
-    def test_sensor_yields_one_run_request_on_run_decision(self) -> None:
-        """Decision 'run' yields one RunRequest with the given run key and job."""
-        resp = mock.Mock(status_code=200)
-        resp.json.return_value = {
-            "decision": "run",
-            "runKey": "lag-run-key-abc",
-            "jobName": "authored__pl_lag_order",
-        }
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 1
-        req = requests_[0]
-        assert req.run_key == "lag-run-key-abc"
-        assert req.job_name == "authored__pl_lag_order"
-
-    def test_sensor_yields_nothing_on_wait_decision(self) -> None:
-        """Decision 'wait' yields nothing."""
-        resp = mock.Mock(status_code=200)
-        resp.json.return_value = {
-            "decision": "wait",
-            "reason": "inputs unchanged",
-        }
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 0
-
-    def test_sensor_skips_on_4xx_without_raising(self) -> None:
-        """4xx is logged and skipped, yields nothing, never raises."""
-        resp = mock.Mock(status_code=404, text="Pipeline not found")
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 0
-
-    def test_sensor_skips_on_5xx_without_raising(self) -> None:
-        """5xx is skipped for this tick, yields nothing, never raises."""
-        resp = mock.Mock(status_code=503, text="Service Unavailable")
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 0
-
-    def test_sensor_skips_on_transport_error_without_raising(self) -> None:
-        """Transport error is skipped for this tick, yields nothing, never raises."""
-        requests_ = self._eval_sensor(mock.Mock(side_effect=requests.ConnectionError("unreachable")))
-        assert len(requests_) == 0
-
-
     @job(name="authored__pl_u")
     def _upstream_job() -> None:
         return None
 
-    def test_sensor_yields_run_request_with_different_allowed_job_name(self) -> None:
-        """BLD-2 review R1 BLOCKER 2: sensor can launch upstream job when API directs."""
+    def _eval_sensor(
+        self,
+        response_mock: Any,
+        jobs: list[Any] | None = None,
+        run_token: str = "test-token",
+    ) -> tuple[list[Any], Any]:
         from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
+
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
-            run_token="test-token",
+            run_token=run_token,
         )
-        sensor = authored_factory.build_authored_lag_sensor(
-            pipeline,
-            self._order_job,
-            allowed_jobs=[self._order_job, self._upstream_job],
+        sensor_def = authored_factory.build_authored_lag_sensor(
+            jobs if jobs is not None else [self._order_job, self._upstream_job],
             cfg=cfg,
         )
-        assert sensor is not None
-        resp = mock.Mock(status_code=200)
-        resp.json.return_value = {
-            "decision": "run",
-            "runKey": "lag-run-key-upstream",
-            "jobName": "authored__pl_u",
-        }
-        with mock.patch.object(authored_factory.requests, "post", mock.Mock(return_value=resp)):
-            requests_ = list(sensor(build_sensor_context()))
-        assert len(requests_) == 1
-        req = requests_[0]
-        assert req.run_key == "lag-run-key-upstream"
-        assert req.job_name == "authored__pl_u"
+        ctx = build_sensor_context()
+        with mock.patch.object(authored_factory.requests, "post", response_mock):
+            return list(sensor_def(ctx)), ctx
 
-    def test_sensor_skips_when_job_name_not_allowed(self) -> None:
-        """BLD-2 review R1 BLOCKER 2 / R2 SHOULD-FIX 7: unexpected jobName is logged and skipped."""
-        from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
+    def test_builds_single_running_consolidated_sensor_with_30s_interval(self) -> None:
+        """One consolidated sensor named `authored_lag_sensor` with 30 s interval and RUNNING default."""
+        sensor_empty = authored_factory.build_authored_lag_sensor([])
+        assert sensor_empty.name == "authored_lag_sensor"
+        assert sensor_empty.minimum_interval_seconds == 30
+        assert sensor_empty.default_status == authored_factory.DefaultSensorStatus.RUNNING
+
+        sensor_two = authored_factory.build_authored_lag_sensor(
+            [self._order_job, self._upstream_job]
+        )
+        assert sensor_two.name == authored_factory.AUTHORED_LAG_SENSOR_NAME
+        assert {j.name for j in sensor_two.jobs} == {
+            "authored__pl_lag_order",
+            "authored__pl_u",
         }
+
+    def test_1000_lag_pipelines_yield_constant_one_lag_sensor_and_zero_per_pipeline_lag_sensors(
+        self,
+    ) -> None:
+        """BLD-24 D4a (`LH-BLD-1-12`): 1,000 lag pipelines build 1,000 jobs and ONE lag sensor, ZERO per-pipeline `_lag` sensors."""
+        from dispar_orchestrate.definitions import defs
+
+        pipelines = [
+            {
+                "id": f"pl-scale-{i:04d}",
+                "status": "ready",
+                "targetLag": {"kind": "lag", "minutes": 5},
+                "definition": {
+                    "sourceZone": "bronze",
+                    "sourceTable": f"orders_{i:04d}",
+                    "targetZone": "silver",
+                    "targetTable": f"clean_{i:04d}",
+                    "schedule": "manual",
+                },
+            }
+            for i in range(1000)
+        ]
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
             run_token="test-token",
         )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
+        with mock.patch.object(
+            authored_factory, "_fetch_authored_pipelines", return_value=pipelines
+        ):
+            jobs, _schedules, _pipeline_jobs = authored_factory.build_authored_definitions(
+                cfg=cfg
+            )
+        assert len(jobs) == 1000
+
+        consolidated = authored_factory.build_authored_lag_sensor(jobs, cfg=cfg)
+        assert consolidated.name == "authored_lag_sensor"
+        assert len(consolidated.jobs) == 1000
+
+        # Code location `Definitions` registers the one consolidated sensor and ZERO per-pipeline `_lag` sensors.
+        sensor_names = [s.name for s in (defs.sensors or [])]
+        assert sensor_names.count("authored_lag_sensor") == 1
+        assert [n for n in sensor_names if n.startswith("authored__") and n.endswith("_lag")] == []
+
+    def test_sensor_posts_batch_endpoint_and_emits_tagged_run_requests(self) -> None:
+        """POST /api/pipelines/runnable/lag-checks emits ONLY RunRequests (no SkipReason) tagged lakehouse/trigger=lag."""
         resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
         resp.json.return_value = {
-            "decision": "run",
-            "runKey": "lag-run-key-abc",
-            "jobName": "authored__unknown_job",
+            "checked": 2,
+            "waiting": 0,
+            "budgetExhausted": False,
+            "decisions": [
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "runKey": "lag:pl-lag-order:abc:0",
+                    "jobName": "authored__pl_lag_order",
+                    "tags": {"lakehouse/pipeline_id": "pl-lag-order"},
+                },
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "runKey": "lag:pl-u:def:0",
+                    "jobName": "authored__pl_u",
+                },
+            ],
+        }
+        post_mock = mock.Mock(return_value=resp)
+        items, _ctx = self._eval_sensor(post_mock)
+
+        post_mock.assert_called_once()
+        assert post_mock.call_args.args[0] == "http://fake-api:8080/api/pipelines/runnable/lag-checks"
+        assert post_mock.call_args.kwargs["timeout"] == authored_factory.LAG_BATCH_TIMEOUT_SECONDS
+        resp.raise_for_status.assert_called_once()
+
+        assert len(items) == 2
+        assert all(isinstance(item, RunRequest) for item in items)
+        assert items[0].run_key == "lag:pl-lag-order:abc:0"
+        assert items[0].job_name == "authored__pl_lag_order"
+        assert items[0].tags["lakehouse/trigger"] == "lag"
+        assert items[0].tags["lakehouse/pipeline_id"] == "pl-lag-order"
+        assert items[1].run_key == "lag:pl-u:def:0"
+        assert items[1].job_name == "authored__pl_u"
+        assert items[1].tags["lakehouse/trigger"] == "lag"
+
+    def test_sensor_never_emits_run_request_for_disallowed_job_name(self) -> None:
+        """BLD-2 R1 BLOCKER 2: arbitrary or unlisted jobName from API is rejected and logged."""
+        from dagster import build_sensor_context
+
+        cfg = authored_factory.AuthoredPipelineConfig(
+            api_url="http://fake-api:8080",
+            run_token="test-token",
+        )
+        sensor_def = authored_factory.build_authored_lag_sensor([self._order_job], cfg=cfg)
+
+        # Case 1: mixed valid + disallowed -> emits ONLY valid RunRequest (never mixes SkipReason).
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
+        resp.json.return_value = {
+            "checked": 2,
+            "waiting": 0,
+            "decisions": [
+                {
+                    "pipelineId": "pl-evil",
+                    "decision": "run",
+                    "runKey": "lag:evil:1:0",
+                    "jobName": "bronze_maintenance_job",
+                },
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "runKey": "lag:pl-lag-order:1:0",
+                    "jobName": "authored__pl_lag_order",
+                },
+            ],
         }
         ctx = build_sensor_context()
         with mock.patch.object(authored_factory.requests, "post", mock.Mock(return_value=resp)):
             with mock.patch.object(ctx.log, "warning") as mock_warn:
-                requests_ = list(sensor(ctx))
-        assert len(requests_) == 0
+                items = list(sensor_def(ctx))
+        assert len(items) == 1
+        assert isinstance(items[0], RunRequest)
+        assert items[0].job_name == "authored__pl_lag_order"
         mock_warn.assert_called_once()
-        assert "unexpected jobName 'authored__unknown_job'" in mock_warn.call_args[0][0]
+        assert "unexpected jobName 'bronze_maintenance_job'" in mock_warn.call_args[0][0]
+
+        # Case 2: ONLY disallowed jobName -> emits one SkipReason, zero RunRequests.
+        resp_only_bad = mock.Mock(status_code=200)
+        resp_only_bad.raise_for_status = mock.Mock()
+        resp_only_bad.json.return_value = {
+            "checked": 1,
+            "waiting": 0,
+            "decisions": [
+                {
+                    "pipelineId": "pl-evil",
+                    "decision": "run",
+                    "runKey": "lag:evil:2:0",
+                    "jobName": "authored__unknown_job",
+                }
+            ],
+        }
+        ctx2 = build_sensor_context()
+        with mock.patch.object(
+            authored_factory.requests, "post", mock.Mock(return_value=resp_only_bad)
+        ):
+            with mock.patch.object(ctx2.log, "warning") as mock_warn2:
+                items2 = list(sensor_def(ctx2))
+        assert len(items2) == 1
+        assert isinstance(items2[0], SkipReason)
+        mock_warn2.assert_called_once()
+        assert "unexpected jobName 'authored__unknown_job'" in mock_warn2.call_args[0][0]
 
     def test_sensor_skips_when_run_key_missing(self) -> None:
-        """BLD-2 review R1 BLOCKER 2 / R2 SHOULD-FIX 7: missing runKey is logged and skipped."""
+        """Missing runKey is logged and skipped cleanly."""
         from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
+
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
             run_token="test-token",
         )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
+        sensor_def = authored_factory.build_authored_lag_sensor([self._order_job], cfg=cfg)
         resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
         resp.json.return_value = {
-            "decision": "run",
-            "jobName": "authored__pl_lag_order",
+            "checked": 1,
+            "waiting": 0,
+            "decisions": [
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "jobName": "authored__pl_lag_order",
+                }
+            ],
         }
         ctx = build_sensor_context()
         with mock.patch.object(authored_factory.requests, "post", mock.Mock(return_value=resp)):
             with mock.patch.object(ctx.log, "warning") as mock_warn:
-                requests_ = list(sensor(ctx))
-        assert len(requests_) == 0
+                items = list(sensor_def(ctx))
+        assert len(items) == 1
+        assert isinstance(items[0], SkipReason)
         mock_warn.assert_called_once()
         assert "without runKey" in mock_warn.call_args[0][0]
 
-    def test_sensor_logs_warning_when_run_token_unset(self) -> None:
-        """BLD-2 review R1 SHOULD-FIX 17 / R2 SHOULD-FIX 12: sensor logs warning once when run_token is unset."""
-        from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
+    def test_sensor_yields_one_skip_reason_when_no_decisions_due(self) -> None:
+        """Zero launch decisions yield exactly one SkipReason."""
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
+        resp.json.return_value = {
+            "checked": 5,
+            "waiting": 0,
+            "budgetExhausted": False,
+            "decisions": [],
         }
+        items, _ctx = self._eval_sensor(mock.Mock(return_value=resp))
+        assert len(items) == 1
+        assert isinstance(items[0], SkipReason)
+        assert "checked=5" in items[0].skip_message
+
+    def test_sensor_skips_on_http_and_transport_errors_without_raising(self) -> None:
+        """4xx, 5xx (via raise_for_status), and transport errors yield one SkipReason and never raise."""
+        for status in (403, 503):
+            resp = mock.Mock(status_code=status)
+            resp.raise_for_status.side_effect = requests.HTTPError(f"{status} error")
+            items, _ctx = self._eval_sensor(mock.Mock(return_value=resp))
+            assert len(items) == 1
+            assert isinstance(items[0], SkipReason)
+
+        items_net, _ctx = self._eval_sensor(
+            mock.Mock(side_effect=requests.ConnectionError("unreachable"))
+        )
+        assert len(items_net) == 1
+        assert isinstance(items_net[0], SkipReason)
+
+    def test_sensor_logs_warning_once_when_run_token_unset(self) -> None:
+        """BLD-2 R2 SHOULD-FIX 12: unset DISPAR_RUN_TOKEN logs once via cursor and yields SkipReason."""
+        from dagster import build_sensor_context
+
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
             run_token="",
         )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
+        sensor_def = authored_factory.build_authored_lag_sensor([self._order_job], cfg=cfg)
         ctx = build_sensor_context()
         with mock.patch.object(ctx.log, "warning") as mock_warn:
-            reqs = list(sensor(ctx))
-        assert len(reqs) == 0
+            items = list(sensor_def(ctx))
+        assert len(items) == 1
+        assert isinstance(items[0], SkipReason)
         mock_warn.assert_called_once()
         assert "DISPAR_RUN_TOKEN is unset" in mock_warn.call_args[0][0]
 
-        # Second evaluation with the same cursor must NOT log again
         ctx2 = build_sensor_context(cursor=ctx.cursor)
         with mock.patch.object(ctx2.log, "warning") as mock_warn2:
-            reqs2 = list(sensor(ctx2))
-        assert len(reqs2) == 0
+            items2 = list(sensor_def(ctx2))
+        assert len(items2) == 1
+        assert isinstance(items2[0], SkipReason)
         mock_warn2.assert_not_called()
 
-    def test_build_authored_lag_sensors_attaches_only_read_downstream_jobs(self) -> None:
-        """BLD-2 review R2 SHOULD-FIX 7: lag sensor attaches only jobs of downstream pipelines it actually reads."""
-        # P: reads silver.u1, tenant t1
-        p_pipe = {
-            "id": "pl-p",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "silver.u1",
-            "target": "gold.p",
-            "targetLag": {"kind": "lag", "minutes": 10},
-        }
-        # U1: reads bronze.u2, produces silver.u1, downstream, tenant t1
-        u1_pipe = {
-            "id": "pl-u1",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.u2",
-            "target": "silver.u1",
-            "targetLag": {"kind": "downstream"},
-        }
-        # U2: reads bronze.orders, produces bronze.u2, downstream, tenant t1 (transitive upstream of P)
-        u2_pipe = {
-            "id": "pl-u2",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.orders",
-            "target": "bronze.u2",
-            "targetLag": {"kind": "downstream"},
-        }
-        # U3: downstream, tenant t1, but produces silver.unrelated (nobody reads it)
-        u3_pipe = {
-            "id": "pl-u3",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.other",
-            "target": "silver.unrelated",
-            "targetLag": {"kind": "downstream"},
-        }
-        # U4: downstream, produces silver.u1, but tenant t2 (different tenant!)
-        u4_pipe = {
-            "id": "pl-u4",
-            "status": "ready",
-            "tenantId": "t2",
-            "source": "bronze.orders",
-            "target": "silver.u1",
-            "targetLag": {"kind": "downstream"},
-        }
+    def test_dagster_yaml_enables_threaded_sensors(self) -> None:
+        """BLD-24 D4a: `dagster/dagster.yaml` sets `sensors.use_threads: true` and parses in Dagster."""
+        from pathlib import Path
+        import tempfile
+        import yaml
+        from dagster import DagsterInstance
+        from dagster._core.instance.ref import InstanceRef
 
-        @job(name="authored__pl_p")
-        def j_p() -> None:
-            pass
+        dagster_yaml_path = Path(__file__).resolve().parents[1] / "dagster.yaml"
+        raw = yaml.safe_load(dagster_yaml_path.read_text(encoding="utf-8"))
+        assert raw["sensors"]["use_threads"] is True
 
-        @job(name="authored__pl_u1")
-        def j_u1() -> None:
-            pass
-
-        @job(name="authored__pl_u2")
-        def j_u2() -> None:
-            pass
-
-        @job(name="authored__pl_u3")
-        def j_u3() -> None:
-            pass
-
-        @job(name="authored__pl_u4")
-        def j_u4() -> None:
-            pass
-
-        pipeline_jobs = [
-            (p_pipe, j_p),
-            (u1_pipe, j_u1),
-            (u2_pipe, j_u2),
-            (u3_pipe, j_u3),
-            (u4_pipe, j_u4),
-        ]
-        sensors = authored_factory.build_authored_lag_sensors(pipeline_jobs)
-        # Exactly one sensor built (for P; downstream pipelines get no lag sensor)
-        assert len(sensors) == 1
-        p_sensor = sensors[0]
-        # Inspect jobs attached to P sensor
-        attached_job_names = {j.name for j in p_sensor.jobs}
-        assert "authored__pl_p" in attached_job_names
-        assert "authored__pl_u1" in attached_job_names, "Direct downstream upstream must be attached"
-        assert "authored__pl_u2" in attached_job_names, "Transitive downstream upstream must be attached"
-        assert "authored__pl_u3" not in attached_job_names, "Unrelated downstream must NOT be attached"
-        assert "authored__pl_u4" not in attached_job_names, "Different tenant downstream must NOT be attached"
-
-    def test_a_lag_pipeline_is_watched_at_every_input(self) -> None:
-        """BLD-1 part 1 / D11, review R1-B7: a pipeline with a time lag that
-        reads TWO tables must attach the downstream pipeline producing the
-        SECOND one too — it used to see only `sourceZone`/`sourceTable`, so
-        that producer never ran for it."""
-        p_pipe = {
-            "id": "pl-multi",
-            "status": "ready",
-            "tenantId": "t1",
-            "definition": {
-                "inputs": [
-                    {"name": "left_t", "zone": "silver", "table": "first"},
-                    {"name": "right_t", "zone": "silver", "table": "second"},
-                ],
-                "steps": [],
-                "sourceZone": "silver",
-                "sourceTable": "first",
-            },
-            "target": "gold.multi",
-            "targetLag": {"kind": "lag", "minutes": 10},
-        }
-        second_producer = {
-            "id": "pl-second",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.raw",
-            "target": "silver.second",
-            "targetLag": {"kind": "downstream"},
-        }
-        unrelated = {
-            "id": "pl-unrelated",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.other",
-            "target": "silver.elsewhere",
-            "targetLag": {"kind": "downstream"},
-        }
-
-        @job(name="authored__pl_multi")
-        def j_multi() -> None:
-            pass
-
-        @job(name="authored__pl_second")
-        def j_second() -> None:
-            pass
-
-        @job(name="authored__pl_unrelated")
-        def j_unrelated() -> None:
-            pass
-
-        sensors = authored_factory.build_authored_lag_sensors(
-            [
-                (p_pipe, j_multi),
-                (second_producer, j_second),
-                (unrelated, j_unrelated),
-            ]
-        )
-        assert len(sensors) == 1
-        attached = {j.name for j in sensors[0].jobs}
-        assert "authored__pl_second" in attached, (
-            "the producer of the pipeline's SECOND input must be attached"
-        )
-        assert "authored__pl_unrelated" not in attached
-
-    def test_an_unassigned_lag_pipeline_links_no_downstream_even_to_another_unassigned_pipeline(
-        self,
-    ) -> None:
-        """BLD-2 review R4 SHOULD-FIX 2: an unassigned pipeline's runtime
-        `tenantId` is None, and per R3 a NULL tenant matches no membership —
-        so an unassigned lag pipeline has no reader edge at all, not even to
-        another unassigned pipeline, and it must attach nothing beyond its
-        own job. The R3 text claimed two unassigned pipelines match each
-        other; this test pins that they cannot."""
-        # Reading pipeline with no tenant at all.
-        p_pipe = {
-            "id": "pl-p-unassigned",
-            "status": "ready",
-            # No "tenantId" key: unassigned.
-            "source": "silver.u1",
-            "target": "gold.p",
-            "targetLag": {"kind": "lag", "minutes": 10},
-        }
-        # Unassigned downstream pipeline producing silver.u1 — the tenant
-        # filter would pair them under the old None == None rule.
-        u_pipe = {
-            "id": "pl-u-unassigned",
-            "status": "ready",
-            # No "tenantId" key: unassigned.
-            "source": "bronze.x",
-            "target": "silver.u1",
-            "targetLag": {"kind": "downstream"},
-        }
-
-        @job(name="authored__pl_p_unassigned")
-        def j_p() -> None:
-            pass
-
-        @job(name="authored__pl_u_unassigned")
-        def j_u() -> None:
-            pass
-
-        sensors = authored_factory.build_authored_lag_sensors([(p_pipe, j_p), (u_pipe, j_u)])
-        assert len(sensors) == 1
-        attached_job_names = {j.name for j in sensors[0].jobs}
-        assert attached_job_names == {"authored__pl_p_unassigned"}, (
-            "an unassigned lag pipeline links nothing: only its own job is attached"
-        )
+        # Also prove Dagster's own instance loader accepts the sensors section.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            minimal = {"sensors": raw["sensors"]}
+            (Path(tmpdir) / "dagster.yaml").write_text(
+                yaml.safe_dump(minimal), encoding="utf-8"
+            )
+            with DagsterInstance.from_ref(InstanceRef.from_dir(tmpdir)) as instance:
+                assert instance.get_settings("sensors") == {"use_threads": True}
 
 
 class PerPipelineRetryPolicyTest(unittest.TestCase):
@@ -3725,19 +3596,50 @@ def test_a_downstream_lag_pipeline_follows_a_published_table() -> None:
     def j_unrelated() -> None:
         pass
 
-    sensors = authored_factory.build_authored_lag_sensors(
-        [
-            (consumer, j_consumer),
-            (publisher, j_publisher),
-            (unrelated, j_unrelated),
-        ]
+    assert "silver.orders_paid" in authored_factory._pipeline_outputs(publisher), (
+        "the publisher's declared published table must be exposed as an output"
     )
-    assert len(sensors) == 1
-    attached = {j.name for j in sensors[0].jobs}
+    assert "silver.orders_paid" not in authored_factory._pipeline_outputs(unrelated)
+
+    cfg = authored_factory.AuthoredPipelineConfig(
+        api_url="http://lakehouse-api:8080",
+        run_token="test-token",
+    )
+    sensor = authored_factory.build_authored_lag_sensor(
+        [j_consumer, j_publisher, j_unrelated],
+        cfg=cfg,
+    )
+    attached = {j.name for j in sensor.jobs}
     assert "authored__pl_publisher" in attached, (
-        "the pipeline publishing the table the lag pipeline reads must be attached"
+        "the consolidated lag sensor must attach every authored job so upstream publishers can launch"
     )
-    assert "authored__pl_unrelated" not in attached
+
+    resp = mock.Mock(status_code=200)
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {
+        "decisions": [
+            {
+                "pipelineId": "pl-consumer",
+                "decision": "run",
+                "jobName": "authored__pl_publisher",
+                "runKey": "lag:pl-consumer:up:pl-publisher:t1",
+                "tags": {
+                    "lakehouse/trigger": "lag",
+                    "lakehouse/pipeline_id": "pl-publisher",
+                    "lakehouse/for_downstream": "pl-consumer",
+                },
+            }
+        ],
+        "checked": 1,
+        "waiting": 0,
+    }
+    with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+        ctx = build_sensor_context()
+        results = list(sensor(ctx))
+    assert len(results) == 1
+    assert isinstance(results[0], RunRequest)
+    assert results[0].job_name == "authored__pl_publisher"
+    assert results[0].tags.get("lakehouse/trigger") == "lag"
 
 
 class CachedCatalogAndRuntimeTargetTest(unittest.TestCase):

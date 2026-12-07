@@ -207,19 +207,10 @@ SOURCE_PROVENANCE_MODES = ("required", "unavailable")
 SOURCE_UNAVAILABLE_BODY = {"error": "source provenance is unavailable for this build"}
 
 
-def lag_sensor_name(pipeline_id: str) -> str:
-    """The Dagster sensor name the code location gives pipeline `pipeline_id`.
-
-    BLD-2 review R1 SHOULD-FIX 14 / R2 SHOULD-FIX 8: the SAME character-by-character
-    derivation as `authored_factory._dagster_safe_name` followed by
-    `authored_factory.lag_sensor_name`. It is duplicated rather than
-    imported because this runner image carries no code location (the gate
-    scripts share no module -- see this file's module doc), so a change to
-    either side has to change both; the comment is what keeps them
-    honestly in step.
-    """
-    safe = "".join(c if c.isalnum() or c == '_' else '_' for c in pipeline_id)
-    return f"authored__{safe}_lag"
+# BLD-24 D4a (`LH-BLD-1-12`): single consolidated target-lag sensor shared by
+# all authored lag pipelines, matching `authored_factory.AUTHORED_LAG_SENSOR_NAME`
+# and `lakehouse_api::routes::authored_pipelines::AUTHORED_LAG_SENSOR_NAME`.
+AUTHORED_LAG_SENSOR_NAME = "authored_lag_sensor"
 
 # ClickHouse, for the row assertion: the Silver output and the Bronze
 # source are counted through the same client `ops/g3a/g3a_test.py` uses
@@ -1506,9 +1497,10 @@ def step_verify_target_lag_bronze_to_silver(pipeline_id: str) -> None:
     if pipe_detail.get("targetLag") != {"kind": "lag", "minutes": TARGET_LAG_MINUTES}:
         raise G7Failure(f"pipeline targetLag not set as expected: {pipe_detail.get('targetLag')}")
 
-    # BLD-2 review R1 SHOULD-FIX 14: the same derivation as the factory's
-    # `_dagster_safe_name`, through `lag_sensor_name()` below.
-    sensor_name = lag_sensor_name(pipeline_id)
+    # BLD-24 D4a (`LH-BLD-1-12`): one consolidated `authored_lag_sensor`
+    # evaluates every active lag pipeline in batch; verify it is RUNNING
+    # rather than looking for a removed per-pipeline `authored__<id>_lag`.
+    sensor_name = AUTHORED_LAG_SENSOR_NAME
     sel = {
         "repositoryName": "__repository__",
         "repositoryLocationName": "dispar_orchestrate.definitions",
