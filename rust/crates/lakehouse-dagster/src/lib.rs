@@ -1038,6 +1038,148 @@ const JOB_NOT_LOADED_TYPENAME: &str = "PipelineNotFoundError";
 /// code location's gRPC process) cannot be reached, as during a reload.
 const CODE_LOCATION_UNREACHABLE_CLASS: &str = "DagsterUserCodeUnreachableError";
 
+/// Default timeout for [`DgClient::orchestrator_status`], matching
+/// `lakehouse-api`'s `PROBE_TIMEOUT` (3 s) and [`DgClient::is_alive`].
+pub const ORCHESTRATOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Typed outcome of `locationOrLoadError.__typename` in `Dagster`'s
+/// `workspaceOrError` query (`OPS-42`).
+///
+/// Only the GraphQL union's `__typename` is read — never `message` or stack
+/// traces — so raw upstream error prose cannot cross into health responses
+/// (`AGENTS.md` principle 4 / `SEC-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationLoadResult {
+    /// `locationOrLoadError` resolved to `RepositoryLocation`.
+    Loaded,
+    /// `locationOrLoadError` resolved to `PythonError` or any other
+    /// non-`RepositoryLocation` union member.
+    Error,
+}
+
+/// One code-location entry from `workspaceOrError.locationEntries` (`OPS-42`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeLocationStatus {
+    /// Code-location name (e.g. `"dispar_orchestrate.definitions"`).
+    pub name: String,
+    /// `Dagster` `RepositoryLocationLoadStatus` (e.g. `"LOADED"`, `"LOADING"`).
+    pub load_status: String,
+    /// Unix seconds when `Dagster` last updated this location entry.
+    pub updated_timestamp: f64,
+    /// Outcome of `locationOrLoadError.__typename`, or `None` when the field
+    /// is null (for example while the location is still `LOADING`).
+    pub load_result: Option<LocationLoadResult>,
+}
+
+/// One daemon's status from `instance.daemonHealth.allDaemonStatuses`
+/// (`OPS-42`).
+///
+/// Deliberately carries only the count of `lastHeartbeatErrors`, never their
+/// upstream message text (`AGENTS.md` principle 4 / `SEC-11`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonStatus {
+    /// `Dagster` daemon type (e.g. `"SCHEDULER"`, `"SENSOR"`,
+    /// `"QUEUED_RUN_COORDINATOR"`).
+    pub daemon_type: String,
+    /// Whether `Dagster` reports this daemon as required for the instance.
+    pub required: bool,
+    /// Unix seconds of the last heartbeat, or `None` when none has been
+    /// recorded.
+    pub last_heartbeat_time: Option<f64>,
+    /// Number of error entries reported on the last heartbeat (no raw text).
+    pub last_heartbeat_error_count: usize,
+}
+
+/// Combined orchestrator health snapshot returned by
+/// [`DgClient::orchestrator_status`] from a single GraphQL request (`OPS-42`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrchestratorStatus {
+    /// `true` when `workspaceOrError` resolved to `Workspace`; `false` when it
+    /// returned `PythonError` or another error union member.
+    pub workspace_ok: bool,
+    /// All code-location entries reported by the workspace.
+    pub locations: Vec<CodeLocationStatus>,
+    /// All daemon statuses reported by the instance.
+    pub daemons: Vec<DaemonStatus>,
+    /// Names of all non-internal jobs loaded across all repositories.
+    pub loaded_jobs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchestratorStatusData {
+    #[serde(rename = "workspaceOrError")]
+    workspace_or_error: WorkspaceOrErrorWire,
+    instance: InstanceDaemonHealthWire,
+    #[serde(rename = "repositoriesOrError")]
+    repositories_or_error: OrchestratorReposOrErrorWire,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceOrErrorWire {
+    #[serde(rename = "__typename")]
+    typename: String,
+    #[serde(default, rename = "locationEntries")]
+    location_entries: Option<Vec<LocationEntryWire>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocationEntryWire {
+    name: String,
+    #[serde(rename = "loadStatus")]
+    load_status: String,
+    #[serde(rename = "updatedTimestamp")]
+    updated_timestamp: f64,
+    #[serde(default, rename = "locationOrLoadError")]
+    location_or_load_error: Option<TypenameOnlyWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TypenameOnlyWire {
+    #[serde(rename = "__typename")]
+    typename: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstanceDaemonHealthWire {
+    #[serde(rename = "daemonHealth")]
+    daemon_health: DaemonHealthWire,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonHealthWire {
+    #[serde(default, rename = "allDaemonStatuses")]
+    all_daemon_statuses: Vec<DaemonStatusWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonStatusWire {
+    #[serde(rename = "daemonType")]
+    daemon_type: String,
+    required: bool,
+    #[serde(default, rename = "lastHeartbeatTime")]
+    last_heartbeat_time: Option<f64>,
+    #[serde(default, rename = "lastHeartbeatErrors")]
+    last_heartbeat_errors: Option<Vec<TypenameOnlyWire>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchestratorReposOrErrorWire {
+    #[serde(default)]
+    nodes: Option<Vec<OrchestratorRepoNodeWire>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchestratorRepoNodeWire {
+    #[serde(default)]
+    #[allow(
+        dead_code,
+        reason = "selected in GraphQL for Dagster schema parity; jobs across all repos are collected"
+    )]
+    name: Option<String>,
+    #[serde(default)]
+    jobs: Vec<JobName>,
+}
+
 /// HTTP client for `Dagster`'s GraphQL endpoint.
 pub struct DgClient {
     client: Client,
@@ -1073,6 +1215,13 @@ impl DgClient {
             repo,
             location,
         }
+    }
+
+    /// The configured `Dagster` code-location name (e.g.
+    /// `"dispar_orchestrate.definitions"`).
+    #[must_use]
+    pub fn location(&self) -> &str {
+        &self.location
     }
 
     /// List up to `limit` runs, most recent first, matching
@@ -2567,16 +2716,148 @@ impl DgClient {
         resp.status().is_success()
     }
 
+    /// Query `Dagster`'s workspace code locations, daemon heartbeats, and
+    /// loaded repository jobs in a single GraphQL request bounded by
+    /// [`ORCHESTRATOR_PROBE_TIMEOUT`] (`OPS-42`, `LH-EXTRA-16`).
+    ///
+    /// Only `__typename` is selected on `locationOrLoadError` and
+    /// `lastHeartbeatErrors` so raw upstream error text is never read or
+    /// forwarded into health responses (`AGENTS.md` principle 4 / `SEC-11`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DgError::Transport`] on a network failure or timeout,
+    /// [`DgError::Status`] on a non-2xx HTTP status, or [`DgError::Server`]
+    /// on a GraphQL `errors` array or malformed JSON body.
+    pub async fn orchestrator_status(&self) -> Result<OrchestratorStatus, DgError> {
+        self.orchestrator_status_with_timeout(ORCHESTRATOR_PROBE_TIMEOUT)
+            .await
+    }
+
+    /// Same as [`DgClient::orchestrator_status`] with an explicit per-request
+    /// timeout (used by `lakehouse-api`'s health probe with `PROBE_TIMEOUT`
+    /// and by timeout tests).
+    ///
+    /// # Errors
+    ///
+    /// See [`DgClient::orchestrator_status`].
+    pub async fn orchestrator_status_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<OrchestratorStatus, DgError> {
+        // Matches `Dagster` 1.13.20 schema and `list_jobs`'s
+        // `repositoriesOrError` shape. Deliberately omits `message` / `stack`
+        // on error unions so raw upstream prose never enters the struct.
+        let query = "{ \
+            workspaceOrError { \
+                __typename \
+                ... on Workspace { \
+                    locationEntries { \
+                        name \
+                        loadStatus \
+                        updatedTimestamp \
+                        locationOrLoadError { __typename } \
+                    } \
+                } \
+            } \
+            instance { \
+                daemonHealth { \
+                    allDaemonStatuses { \
+                        daemonType \
+                        required \
+                        lastHeartbeatTime \
+                        lastHeartbeatErrors { __typename } \
+                    } \
+                } \
+            } \
+            repositoriesOrError { \
+                __typename \
+                ... on RepositoryConnection { \
+                    nodes { \
+                        name \
+                        jobs { name } \
+                    } \
+                } \
+            } \
+        }";
+        let data: OrchestratorStatusData = self
+            .execute_with_timeout(query, None, Some(timeout))
+            .await?;
+
+        let workspace_ok = data.workspace_or_error.typename == "Workspace";
+        let locations = data
+            .workspace_or_error
+            .location_entries
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| CodeLocationStatus {
+                name: entry.name,
+                load_status: entry.load_status,
+                updated_timestamp: entry.updated_timestamp,
+                load_result: entry.location_or_load_error.map(|t| {
+                    if t.typename == "RepositoryLocation" {
+                        LocationLoadResult::Loaded
+                    } else {
+                        LocationLoadResult::Error
+                    }
+                }),
+            })
+            .collect();
+
+        let daemons = data
+            .instance
+            .daemon_health
+            .all_daemon_statuses
+            .into_iter()
+            .map(|d| DaemonStatus {
+                daemon_type: d.daemon_type,
+                required: d.required,
+                last_heartbeat_time: d.last_heartbeat_time,
+                last_heartbeat_error_count: d.last_heartbeat_errors.as_ref().map_or(0, Vec::len),
+            })
+            .collect();
+
+        let loaded_jobs = data
+            .repositories_or_error
+            .nodes
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|repo| repo.jobs)
+            .map(|j| j.name)
+            .filter(|n| !n.starts_with("__"))
+            .collect();
+
+        Ok(OrchestratorStatus {
+            workspace_ok,
+            locations,
+            daemons,
+            loaded_jobs,
+        })
+    }
+
     async fn execute<T: for<'de> Deserialize<'de>>(
         &self,
         query: &str,
         variables: Option<Value>,
     ) -> Result<T, DgError> {
+        self.execute_with_timeout(query, variables, None).await
+    }
+
+    async fn execute_with_timeout<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: Option<Value>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<T, DgError> {
         let body = match variables {
             Some(v) => json!({ "query": query, "variables": v }),
             None => json!({ "query": query }),
         };
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let mut req = self.client.post(&self.url).json(&body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = req.send().await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -5284,5 +5565,152 @@ mod tests {
             .unwrap();
         assert!(!outcome.ok);
         assert_eq!(outcome.error.as_deref(), Some("no such sensor"));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_status_parses_locations_daemons_and_jobs_in_one_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "workspaceOrError": {
+                        "__typename": "Workspace",
+                        "locationEntries": [
+                            {
+                                "name": "dispar_orchestrate.definitions",
+                                "loadStatus": "LOADED",
+                                "updatedTimestamp": 1_800_000_000.0,
+                                "locationOrLoadError": { "__typename": "RepositoryLocation" }
+                            }
+                        ]
+                    },
+                    "instance": {
+                        "daemonHealth": {
+                            "allDaemonStatuses": [
+                                {
+                                    "daemonType": "SCHEDULER",
+                                    "required": true,
+                                    "lastHeartbeatTime": 1_800_000_010.0,
+                                    "lastHeartbeatErrors": []
+                                },
+                                {
+                                    "daemonType": "SENSOR",
+                                    "required": true,
+                                    "lastHeartbeatTime": 1_800_000_012.0,
+                                    "lastHeartbeatErrors": [{ "__typename": "PythonError" }]
+                                },
+                                {
+                                    "daemonType": "QUEUED_RUN_COORDINATOR",
+                                    "required": true,
+                                    "lastHeartbeatTime": null,
+                                    "lastHeartbeatErrors": null
+                                }
+                            ]
+                        }
+                    },
+                    "repositoriesOrError": {
+                        "__typename": "RepositoryConnection",
+                        "nodes": [
+                            {
+                                "name": "__repository__",
+                                "jobs": [
+                                    { "name": "__ASSET_JOB" },
+                                    { "name": "ingest_job" },
+                                    { "name": "authored__pl_1" }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri()));
+        let status = client.orchestrator_status().await.unwrap();
+        assert!(status.workspace_ok);
+        assert_eq!(status.locations.len(), 1);
+        assert_eq!(status.locations[0].name, "dispar_orchestrate.definitions");
+        assert_eq!(status.locations[0].load_status, "LOADED");
+        assert_eq!(
+            status.locations[0].load_result,
+            Some(LocationLoadResult::Loaded)
+        );
+        assert_eq!(status.daemons.len(), 3);
+        assert_eq!(status.daemons[1].last_heartbeat_error_count, 1);
+        assert_eq!(status.daemons[2].last_heartbeat_time, None);
+        assert_eq!(status.loaded_jobs, vec!["ingest_job", "authored__pl_1"]);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_status_maps_python_error_location_without_capturing_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "workspaceOrError": {
+                        "__typename": "Workspace",
+                        "locationEntries": [
+                            {
+                                "name": "dispar_orchestrate.definitions",
+                                "loadStatus": "LOADED",
+                                "updatedTimestamp": 1_800_000_000.0,
+                                "locationOrLoadError": {
+                                    "__typename": "PythonError",
+                                    "message": "SECRET_TRACEBACK_DO_NOT_LEAK"
+                                }
+                            }
+                        ]
+                    },
+                    "instance": {
+                        "daemonHealth": { "allDaemonStatuses": [] }
+                    },
+                    "repositoriesOrError": {
+                        "__typename": "RepositoryConnection",
+                        "nodes": []
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri()));
+        let status = client.orchestrator_status().await.unwrap();
+        assert_eq!(
+            status.locations[0].load_result,
+            Some(LocationLoadResult::Error)
+        );
+        let debug_repr = format!("{status:?}");
+        assert!(
+            !debug_repr.contains("SECRET_TRACEBACK_DO_NOT_LEAK"),
+            "raw Dagster error prose must never be stored in OrchestratorStatus"
+        );
+    }
+
+    #[tokio::test]
+    async fn orchestrator_status_respects_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(json!({ "data": {} })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri()));
+        let err = client
+            .orchestrator_status_with_timeout(std::time::Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        match err {
+            DgError::Transport(inner) => assert!(inner.is_timeout(), "expected timeout: {inner}"),
+            other => panic!("expected transport timeout error, got {other:?}"),
+        }
     }
 }

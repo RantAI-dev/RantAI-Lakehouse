@@ -188,7 +188,7 @@ async fn workloads(ch: &ChClient) -> Result<Value, OpsError> {
 /// for the two optional services, honestly reported `"unknown"` when
 /// unconfigured — see [`health::ServiceHealth::health_label`]).
 fn platform_service_row(h: &health::ServiceHealth, deps: &[&str]) -> Value {
-    json!({
+    let mut row = json!({
         "id": h.id,
         "name": h.name,
         "health": h.health_label(),
@@ -200,7 +200,11 @@ fn platform_service_row(h: &health::ServiceHealth, deps: &[&str]) -> Value {
         "latencyMs": h.latency_ms,
         "checkedAt": h.checked_at,
         "dependencies": deps,
-    })
+    });
+    if let (Some(obj), Some(reason)) = (row.as_object_mut(), h.reason.as_deref()) {
+        obj.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    }
+    row
 }
 
 /// Declared dependency edges for the console's services graph. A fixed,
@@ -628,15 +632,18 @@ mod tests {
             id: "trino",
             name: "Trino",
             ok: false,
+            degraded: false,
             checked: false,
             latency_ms: None,
             version: None,
             checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
             error: None,
+            reason: None,
         };
         let row = platform_service_row(&trino, &["rustfs"]);
         assert_eq!(row["health"], "unknown");
         assert_eq!(row["checked"], false);
+        assert!(row.get("reason").is_none());
         for field in ["version", "replicas", "errorRate", "latencyMs"] {
             assert!(row[field].is_null(), "{field} should be null");
         }
@@ -648,15 +655,18 @@ mod tests {
             id: "clickhouse",
             name: "ClickHouse",
             ok: false,
+            degraded: false,
             checked: true,
             latency_ms: Some(12),
             version: None,
             checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
             error: Some("unreachable".to_owned()),
+            reason: Some("unreachable".to_owned()),
         };
         let row = platform_service_row(&down, &[]);
         assert_eq!(row["health"], "unhealthy");
         assert_eq!(row["checked"], true);
+        assert_eq!(row["reason"], "unreachable");
         // Even a probed service reports null for the metrics nothing
         // measures — probing only tells us up/down, not version.
         assert!(row["version"].is_null());
@@ -667,16 +677,40 @@ mod tests {
             id: "dagster",
             name: "Dagster",
             ok: true,
+            degraded: false,
             checked: true,
             latency_ms: Some(5),
             version: Some("1.13.17".to_owned()),
             checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
             error: None,
+            reason: None,
         };
         let row = platform_service_row(&up, &["clickhouse"]);
         assert_eq!(row["health"], "healthy");
         assert_eq!(row["checked"], true);
         assert_eq!(row["version"], "1.13.17");
+        assert!(row.get("reason").is_none());
+    }
+
+    #[test]
+    fn degraded_service_row_surfaces_degraded_health_and_classified_reason() {
+        let degraded = health::ServiceHealth {
+            id: "dagster",
+            name: "Dagster (Orchestration)",
+            ok: false,
+            degraded: true,
+            checked: true,
+            latency_ms: Some(18),
+            version: Some("1.13.20".to_owned()),
+            checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
+            error: None,
+            reason: Some("authored pipelines not loaded (0 of 5)".to_owned()),
+        };
+        let row = platform_service_row(&degraded, &["clickhouse"]);
+        assert_eq!(row["health"], "degraded");
+        assert_eq!(row["checked"], true);
+        assert_eq!(row["version"], "1.13.20");
+        assert_eq!(row["reason"], "authored pipelines not loaded (0 of 5)");
     }
 
     /// WS5 item A3 — `services(&state)` returns all six probes, including
