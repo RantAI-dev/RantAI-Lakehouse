@@ -29,19 +29,41 @@ function service(name: string, health: PlatformService["health"], checked = true
 test("overallServiceState says every probed service is up, and names none as down", () => {
   const state = overallServiceState([service("ClickHouse", "healthy"), service("Dagster", "healthy")])
   assert.equal(state.tone, "success")
+  assert.equal(state.label, "Up")
   assert.equal(state.headline, "All 2 probed services are up.")
   assert.deepEqual(state.down, [])
+  assert.deepEqual(state.degraded, [])
 })
 
 test("overallServiceState names the probed service that is not healthy", () => {
   const state = overallServiceState([service("ClickHouse", "unhealthy"), service("Dagster", "healthy")])
   assert.equal(state.tone, "destructive")
+  assert.equal(state.label, "Not healthy")
   assert.equal(state.headline, "ClickHouse is not healthy.")
+})
+
+test("overallServiceState reports Degraded with warning tone when a probed service is degraded", () => {
+  const state = overallServiceState([service("ClickHouse", "healthy"), service("Dagster", "degraded")])
+  assert.equal(state.tone, "warning")
+  assert.equal(state.label, "Degraded")
+  assert.equal(state.headline, "Dagster is degraded.")
+  assert.deepEqual(state.down, [])
+  assert.deepEqual(state.degraded, ["Dagster"])
+})
+
+test("overallServiceState prioritizes unhealthy over degraded", () => {
+  const state = overallServiceState([service("ClickHouse", "unhealthy"), service("Dagster", "degraded")])
+  assert.equal(state.tone, "destructive")
+  assert.equal(state.label, "Not healthy")
+  assert.equal(state.headline, "ClickHouse is not healthy.")
+  assert.deepEqual(state.down, ["ClickHouse"])
+  assert.deepEqual(state.degraded, ["Dagster"])
 })
 
 test("overallServiceState never counts an unprobed service as up", () => {
   const state = overallServiceState([service("ClickHouse", "healthy"), service("Trino", "unknown", false)])
   assert.equal(state.tone, "warning")
+  assert.equal(state.label, "Partly probed")
   assert.equal(state.headline, "The one probed service is up.")
   assert.deepEqual(state.notProbed, ["Trino"])
 })
@@ -49,6 +71,7 @@ test("overallServiceState never counts an unprobed service as up", () => {
 test("overallServiceState says it does not know when nothing was probed", () => {
   const state = overallServiceState([service("Trino", "unknown", false)])
   assert.equal(state.tone, "neutral")
+  assert.equal(state.label, "Unknown")
   assert.match(state.headline, /not known/)
 })
 

@@ -705,8 +705,10 @@ jobs:
       # ClickHouse has no equivalent - without this step every analytics
       # page (and the builtin BI dashboards) query tables that don't
       # exist yet, e.g. `serving.mart_wisman` -> UNKNOWN_TABLE.
-      # Idempotent: all objects are IF NOT EXISTS + TRUNCATE (demo data
-      # is refreshed on each deploy by design).
+      # Idempotent (OPS-41): all objects use IF NOT EXISTS; demo `serving.*`
+      # and `silver.*` tables are refreshed, while `bronze_meta` /
+      # `bronze_meta_sec` product registry tables are preserved and only
+      # missing demo rows are inserted.
       - name: Seed ClickHouse demo data
         working-directory: ${{ github.workspace }}
         run: scripts/seed-clickhouse.sh

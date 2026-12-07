@@ -269,8 +269,12 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   // `InputColumnsReader` below (BLD-1 part 1 S3 review R1-S6: one read keyed
   // on every input re-read all of them on each keystroke in one table name).
   const [inputColumns, setInputColumns] = React.useState<Record<string, Column[] | null>>({})
-  const reportColumns = React.useCallback((id: string, columns: Column[] | null) => {
+  // BLD-27 (LH-BLD-1-08): track table-level access refusals per input so the
+  // input pane surfaces an honest refusal instead of "once the table exists".
+  const [inputInaccessible, setInputInaccessible] = React.useState<Record<string, string | null>>({})
+  const reportColumns = React.useCallback((id: string, columns: Column[] | null, inaccessible: string | null) => {
     setInputColumns((prev) => (prev[id] === columns ? prev : { ...prev, [id]: columns }))
+    setInputInaccessible((prev) => (prev[id] === inaccessible ? prev : { ...prev, [id]: inaccessible }))
   }, [])
   // Cursor suggestions: the columns already known for the inputs. Free text
   // stays allowed — a column the editor has not read yet is still valid.
@@ -741,6 +745,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           zones={INPUT_ZONE_VALUES}
           zoneLabels={ZONE_LABELS}
           columns={inputColumns[input.id] ?? null}
+          inaccessible={inputInaccessible[input.id] ?? null}
           problem={problemFor(input.id)}
           invalid={invalidFor(input.id)}
           onRename={(next) => setEditor((prev) => renameItem(prev, input.id, next))}
@@ -1013,7 +1018,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
             aria-required={existing ? undefined : true}
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="orders_hourly_rollup"
+            placeholder="orders_curated"
             disabled={Boolean(existing)}
             title={existing ? "The name is fixed: the pipeline's id and job derive from it" : undefined}
           />
@@ -1490,38 +1495,50 @@ function InputColumnsReader({
   id: string
   zone: string
   table: string
-  onColumns: (id: string, columns: Column[] | null) => void
+  onColumns: (id: string, columns: Column[] | null, inaccessible: string | null) => void
 }) {
   const catalogNamespace = catalogNamespaceForZone(zone)
-  const columns = useService<Column[] | null>(
+  const columns = useService<{ columns: Column[] | null; inaccessible: string | null }>(
     (signal) => {
-      if (table === "") return Promise.resolve(null)
+      if (table === "") return Promise.resolve({ columns: null, inaccessible: null })
       if (catalogNamespace !== null) {
         return assetService.getAsset(catalogAssetId(catalogNamespace, table), signal).then((detail) => {
           // The tenant gate answers `200` with `{ supported: false }` and no
           // `schema`; read the refusal first so nothing throws in this handler.
-          if (catalogRefusal(detail)) return null
+          const refusal = catalogRefusal(detail)
+          if (refusal) {
+            return {
+              columns: null,
+              inaccessible: refusal.reason || "You don't have access to this table.",
+            }
+          }
           const schema: unknown = detail.schema
-          if (!Array.isArray(schema)) return null
+          if (!Array.isArray(schema)) return { columns: null, inaccessible: null }
           const read = schema.map(catalogColumn).filter((column): column is Column => column !== null)
-          return read.length > 0 ? read : null
+          return { columns: read.length > 0 ? read : null, inaccessible: null }
         })
       }
       if (zone === BRONZE_ZONE) {
         return lakehouseService.getTableDetail(zone, table, signal).then((detail) => {
-          if (!Array.isArray(detail.schema)) return null
+          if (!Array.isArray(detail.schema)) return { columns: null, inaccessible: null }
           const read = detail.schema.map((field) => ({ name: field.name, type: field.type }))
-          return read.length > 0 ? read : null
+          return { columns: read.length > 0 ? read : null, inaccessible: null }
         })
       }
-      return Promise.resolve(null)
+      return Promise.resolve({ columns: null, inaccessible: null })
     },
     [catalogNamespace, zone, table]
   )
-  const ready = columns.status === "success" ? columns.data : null
+  const ready = columns.status === "success" ? columns.data.columns : null
+  const inaccessible =
+    columns.status === "success"
+      ? columns.data.inaccessible
+      : columns.status === "error" && columns.error.code === "permission_denied"
+        ? columns.error.message
+        : null
   React.useEffect(() => {
-    onColumns(id, ready)
-  }, [id, ready, onColumns])
+    onColumns(id, ready, inaccessible)
+  }, [id, ready, inaccessible, onColumns])
   return null
 }
 

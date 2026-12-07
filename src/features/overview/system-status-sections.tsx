@@ -59,13 +59,6 @@ function measured(value: Measured, format: (n: number) => string = String) {
   return value === null ? <NotMeasured /> : <span className="font-mono text-xs">{format(value)}</span>
 }
 
-const OVERALL_LABEL = {
-  success: "Up",
-  destructive: "Not healthy",
-  warning: "Partly probed",
-  neutral: "Unknown",
-} as const
-
 /**
  * Section 1: one line that answers "is it up?", and the open alerts.
  *
@@ -121,7 +114,7 @@ function OverallLine({ services }: { services: PlatformService[] }) {
       <div className="flex flex-wrap items-center gap-2">
         <Pill tone={state.tone}>
           <span className="size-1.5 rounded-full bg-current" aria-hidden />
-          {OVERALL_LABEL[state.tone]}
+          {state.label}
         </Pill>
         <p className="text-sm font-medium text-foreground">{state.headline}</p>
       </div>
@@ -211,9 +204,12 @@ const serviceColumns: ColumnDef<PlatformService>[] = [
     key: "health",
     header: "Health",
     render: (s) => (
-      <div className="flex flex-wrap items-center gap-1">
-        <HealthBadge health={s.health} />
-        {!s.checked ? <span className="text-xs text-muted-foreground">Not probed</span> : null}
+      <div className="flex flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-1">
+          <HealthBadge health={s.health} title={s.reason} />
+          {!s.checked ? <span className="text-xs text-muted-foreground">Not probed</span> : null}
+        </div>
+        {s.reason ? <p className="text-xs text-muted-foreground">{s.reason}</p> : null}
       </div>
     ),
     sortValue: (s) => s.health,

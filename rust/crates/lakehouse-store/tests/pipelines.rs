@@ -5345,3 +5345,104 @@ async fn a_cycle_through_a_published_table_is_found(pool: PgPool) -> sqlx::Resul
     );
     Ok(())
 }
+
+/// `OPS-42`: `runnable_pipeline_health_summary` counts only `ready` and
+/// `paused` authored pipelines and tracks the newest `created_at` /
+/// `pipeline_definition_version.changed_at` among them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn runnable_pipeline_health_summary_counts_ready_and_paused_and_tracks_last_write(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    // Clear any seeded rows so the test starts from a known empty table.
+    sqlx::query("DELETE FROM pipeline_definition_version")
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM pipeline_definition")
+        .execute(&pool)
+        .await?;
+
+    let (count, last_write) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("empty summary query");
+    assert_eq!(count, 0);
+    assert!(last_write.is_none());
+
+    // A draft pipeline is not runnable, so it does not affect count or timestamp.
+    let mut draft_in = input();
+    draft_in.name = "health_summary_draft".to_owned();
+    let draft = pipelines::create_pipeline(&pool, &draft_in, None)
+        .await
+        .expect("create draft");
+    assert_eq!(draft.status, "draft");
+
+    let (count, last_write) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("draft-only summary query");
+    assert_eq!(count, 0);
+    assert!(last_write.is_none());
+
+    // Promote one to ready and another to paused: both are runnable.
+    let mut ready_in = input();
+    ready_in.name = "health_summary_ready".to_owned();
+    let ready = pipelines::create_pipeline(&pool, &ready_in, None)
+        .await
+        .expect("create ready");
+    pipelines::set_status(&pool, &ready.id, "ready")
+        .await
+        .expect("set ready");
+
+    let mut paused_in = input();
+    paused_in.name = "health_summary_paused".to_owned();
+    let paused = pipelines::create_pipeline(&pool, &paused_in, None)
+        .await
+        .expect("create paused");
+    pipelines::set_status(&pool, &paused.id, "paused")
+        .await
+        .expect("set paused");
+
+    let (count, first_write) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("two runnable summary query");
+    assert_eq!(count, 2);
+    let first_write = first_write.expect("runnable pipelines must report a last_write_at");
+
+    // A later versioned edit on a runnable pipeline advances `last_write_at`.
+    let update = UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+        incremental_strategy: ready_in.incremental_strategy.clone(),
+        partition_granularity: ready_in.partition_granularity.clone(),
+        lookback_hours: ready_in.lookback_hours,
+        inputs: Vec::new(),
+        steps: Vec::new(),
+        run_as: pipelines::RunAsChange::Keep,
+        kind: ready_in.kind.clone(),
+        source_zone: ready_in.source_zone.clone(),
+        source_table: ready_in.source_table.clone(),
+        incremental_column: ready_in.incremental_column.clone(),
+        transforms: ready_in.transforms.clone(),
+        fbic_enabled: ready_in.fbic_enabled,
+        target_zone: ready_in.target_zone.clone(),
+        target_table: ready_in.target_table.clone(),
+        schedule: "0 * * * *".to_owned(),
+        owner: None,
+        description: None,
+        max_retries: None,
+        depends_on: None,
+        connector_id: pipelines::ConnectorChange::Keep,
+    };
+    pipelines::update_pipeline(&pool, &ready.id, &update, None)
+        .await
+        .expect("update ready pipeline");
+
+    let (count, after_update) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("post-update summary query");
+    assert_eq!(count, 2);
+    let after_update = after_update.expect("last_write_at after update");
+    assert!(
+        after_update >= first_write,
+        "last_write_at must advance or stay monotonic after an update"
+    );
+    Ok(())
+}

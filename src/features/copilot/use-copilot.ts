@@ -6,7 +6,9 @@ import type { ToolStep } from "./tool-step";
 import { ALL_CAP_KEYS, toolsFromCaps } from "./capabilities";
 import { derivePageContext, type PageContext } from "./page-context";
 import { notifyDashboardsChanged } from "@/features/dashboards/dashboard-events";
+import { notifyPipelinesChanged } from "@/features/pipelines/pipeline-events";
 import { changedABoard, takeNewBoardChanges } from "./board-change";
+import { takeNewPipelineChanges } from "./pipeline-change";
 import { readNdjson } from "@/lib/ndjson";
 import { notifyError, notifySuccess } from "@/lib/notify";
 import { agentService, chatSessionService, chatTermService } from "@/services";
@@ -616,6 +618,11 @@ function useCopilotState(canBuild: boolean) {
       if (takeNewBoardChanges(assistantId, tools, notifiedRef.current) || chartCreated) {
         notifyDashboardsChanged();
       }
+      // BLD-27 (LH-BLD-2-07): refresh open pipeline pages (e.g. Freshness card)
+      // when Copilot mutates a pipeline in this turn.
+      if (takeNewPipelineChanges(assistantId, tools, notifiedRef.current)) {
+        notifyPipelinesChanged();
+      }
       void persist(full, mode, sessionId);
     } catch (e) {
       if (discardedRef.current === controller) return;
@@ -710,6 +717,9 @@ function useCopilotState(canBuild: boolean) {
       }
       if (created || (toolOk && !json.result?.error && !json.error && takeNewBoardChanges(key, [{ tool: toolName, ok: true, result: json.result ?? json }], notifiedRef.current))) {
         notifyDashboardsChanged();
+      }
+      if (toolOk && !json.result?.error && !json.error && takeNewPipelineChanges(key, [{ tool: toolName, ok: true, result: json.result ?? json }], notifiedRef.current)) {
+        notifyPipelinesChanged();
       }
       // The request had steps left: the model wrote them down, and the
       // console sends them back once the draft is confirmed (`AI-15`).
