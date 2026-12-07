@@ -276,14 +276,18 @@ class TestWriteIncrementally(unittest.TestCase):
     def test_partition_replace_uses_a_partition_aligned_window_and_replaces_only_touched_partitions(
         self,
     ) -> None:
-        counts = iter([100, 120, "2026-01-02 05:00:00"])
+        # BLD-26 (`LH-BLD-15-05`): `commit_write` reports the 20 staged rows
+        # written into the replaced partitions (`prepared.rows`), not the
+        # live-table net delta `after - before` (which was 0 on same-size
+        # partition rewrites). Pass `count=20` so the staging count reflects
+        # the 20 staged rows written into the two partitions.
         partitions = [{"partition_id": "20260102"}, {"partition_id": "20260103"}]
-        router = self._incremental_router(partitions=partitions, partition_key="toYYYYMMDD(event_time)")
+        router = self._incremental_router(
+            count=20, partitions=partitions, partition_key="toYYYYMMDD(event_time)"
+        )
         def answer(s: str) -> list[dict]:
             if "SELECT count() AS n, max(" in s:
                 return [{"n": 100, "wm": "2026-01-02 05:00:00"}]
-            if "SELECT count() AS n FROM" in s and s.count("SELECT") == 1 and "__staging_" not in s and "system." not in s:
-                return [{"n": next(counts)}]
             if "SELECT max(" in s and "count()" not in s:
                 return [{"wm": "2026-01-02 05:00:00"}]
             return router(s)
@@ -493,6 +497,48 @@ class TestWriteIncrementally(unittest.TestCase):
         self.assertFalse(
             any("PARTITION BY" in s for s in self.ch.statements if s.startswith("CREATE TABLE"))
         )
+
+    # ── BLD-26 (`LH-BLD-15-03` finding 2 & `LH-BLD-15-05`): honest rows ───
+
+    def test_full_rebuild_reports_actual_rows_written_when_table_size_is_unchanged(self) -> None:
+        # Existing table (exists=1), before: 5 rows, staged: 5 rows, after: 5 rows.
+        # Previously `after - before` reported 0 even though a new 5-row part
+        # was written and swapped in.
+        counts = iter([1, 5, 5, 5])
+        result = self._run(_BATCH, lambda _s: [{"n": next(counts)}])
+        self.assertEqual(result.materialization_mode, "full")
+        self.assertEqual(result.rows, 5)
+        self.assertEqual(result.metadata()["rows"], 5)
+
+    def test_full_rebuild_reports_actual_rows_written_when_table_shrinks(self) -> None:
+        # Existing table (exists=1), before: 10 rows, staged: 4 rows, after: 4 rows.
+        # Must report 4 (rows written), never -6 (net delta).
+        counts = iter([1, 10, 4, 4])
+        result = self._run(_BATCH, lambda _s: [{"n": next(counts)}])
+        self.assertEqual(result.materialization_mode, "full")
+        self.assertEqual(result.rows, 4)
+
+    def test_partition_replace_reports_staged_rows_written_when_live_count_is_unchanged(
+        self,
+    ) -> None:
+        # Live table had 100 rows before and still has 100 rows after replacing
+        # one partition with 15 re-computed rows: rows written is 15, not 0.
+        partitions = [{"partition_id": "20260102"}]
+        router = self._incremental_router(
+            count=15, partitions=partitions, partition_key="toYYYYMMDD(event_time)"
+        )
+
+        def answer(s: str) -> list[dict]:
+            if "SELECT count() AS n, max(" in s:
+                return [{"n": 100, "wm": "2026-01-02 05:00:00"}]
+            if "SELECT max(" in s and "count()" not in s:
+                return [{"wm": "2026-01-02 05:00:00"}]
+            return router(s)
+
+        result = self._run(_REPLACE_DAY, answer)
+        self.assertEqual(result.materialization_mode, "incremental_partition_replace")
+        self.assertEqual(result.rows, 15)
+        self.assertEqual(result.partitions_replaced, 1)
 
 
 if __name__ == "__main__":

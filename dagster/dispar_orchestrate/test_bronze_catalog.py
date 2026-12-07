@@ -353,3 +353,64 @@ def test_a_stored_bytes_column_of_another_type_is_drift_and_is_not_rewritten(mon
 
     assert not [s for s in executed if "ALTER TABLE" in s], executed
     assert not [s for s in executed if "INSERT INTO" in s], executed
+
+
+# ── BLD-26 (`LH-BLD-15-03` finding 1): ClickHouse HTTP error bodies ──────
+
+
+def test_ch_exec_includes_clickhouse_error_body_and_redacts_secrets(monkeypatch):
+    import requests
+
+    class _FakeResponse:
+        status_code = 500
+        reason = "Internal Server Error"
+        text = (
+            "Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero: "
+            "while executing 'FUNCTION throwIf(..., QA forced failure NR-016)' "
+            "(url=http://admin:supersecret@ch:8123/?password=pw123&token=tok456 "
+            "Authorization: Bearer top-secret-jwt)"
+        )
+
+        def raise_for_status(self):
+            raise requests.HTTPError(
+                "500 Server Error: Internal Server Error for url: http://admin:supersecret@ch:8123/",
+                response=self,
+            )
+
+    monkeypatch.setattr(bronze_catalog.requests, "post", lambda *a, **kw: _FakeResponse())
+    target = ClickHouseTarget(url="http://ch:8123", user="admin", password="supersecret")
+
+    with pytest.raises(requests.HTTPError) as err:
+        bronze_catalog._ch_exec(target, "SELECT throwIf(1, 'QA forced failure NR-016')")
+
+    msg = str(err.value)
+    assert "ClickHouse HTTP 500 Internal Server Error" in msg
+    assert "QA forced failure NR-016" in msg
+    assert "supersecret" not in msg
+    assert "pw123" not in msg
+    assert "tok456" not in msg
+    assert "top-secret-jwt" not in msg
+
+
+def test_query_json_includes_clickhouse_error_body_and_truncates_huge_messages(monkeypatch):
+    import requests
+
+    class _FakeResponse:
+        status_code = 500
+        reason = "Internal Server Error"
+        text = "Code: 47. DB::Exception: " + ("x" * 3000)
+
+        def raise_for_status(self):
+            raise requests.HTTPError("500 Server Error", response=self)
+
+    monkeypatch.setattr(bronze_catalog.requests, "post", lambda *a, **kw: _FakeResponse())
+    target = ClickHouseTarget(url="http://ch:8123", user="default", password="secret")
+
+    with pytest.raises(requests.HTTPError) as err:
+        target.query_json("SELECT missing_col FROM bronze.orders")
+
+    msg = str(err.value)
+    assert "Code: 47. DB::Exception:" in msg
+    assert msg.endswith("... (truncated)")
+    assert len(msg) < 1700
+
