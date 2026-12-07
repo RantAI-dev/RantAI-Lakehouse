@@ -35,7 +35,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat};
 use iceberg::{NamespaceIdent, TableIdent};
 use lakehouse_core::ApiError;
-use lakehouse_core::ident::SqlLiteral;
+use lakehouse_core::ident::{Ident, SqlLiteral};
 use lakehouse_iceberg::IcebergClient;
 use lakehouse_iceberg::rest::{self, RestError};
 use tokio::time::Instant;
@@ -49,6 +49,10 @@ use crate::upstream_error;
 
 /// The `Iceberg` namespace every Bronze table lives in.
 pub const BRONZE_NAMESPACE: &str = "bronze";
+
+/// Default `ClickHouse` `DataLakeCatalog` database name for querying `Iceberg`
+/// Bronze tables when `ICEBERG_QUERY_DB` is unset (`AI-38`).
+pub const DEFAULT_ICEBERG_QUERY_DB: &str = "icecat_api";
 
 /// Bounded wall-clock budget for listing `Lakekeeper`'s `bronze` namespace on
 /// catalog reads. Long enough for a cold catalog call; short enough that an
@@ -64,6 +68,22 @@ const RESOLVE_BUDGET: Duration = Duration::from_secs(3);
 /// columns for unregistered Bronze tables during search-snapshot builds.
 const COLUMN_LOAD_BUDGET: Duration = Duration::from_secs(2);
 const COLUMN_LOAD_MAX_CONCURRENT: usize = 8;
+
+/// `ClickHouse` SQL identifier for querying a Bronze `Iceberg` table through
+/// the configured `DataLakeCatalog` database (defaulting to
+/// [`DEFAULT_ICEBERG_QUERY_DB`]), e.g. ``icecat_api.`bronze.orders` ``
+/// (`AI-38`).
+///
+/// Returns `None` when `table_name` is empty or contains backticks or control
+/// characters that cannot be safely quoted in a `ClickHouse` identifier.
+#[must_use]
+pub fn query_sql_ident(iceberg_db: Option<&Ident>, table_name: &str) -> Option<String> {
+    if table_name.is_empty() || table_name.chars().any(|c| c == '`' || c.is_control()) {
+        return None;
+    }
+    let db = iceberg_db.map_or(DEFAULT_ICEBERG_QUERY_DB, Ident::as_str);
+    Some(format!("{db}.`{BRONZE_NAMESPACE}.{table_name}`"))
+}
 
 /// Canonical catalog slug for a Bronze `Iceberg` table name (`DATA-67`).
 ///
@@ -591,6 +611,76 @@ pub async fn load_unregistered_columns<S: std::hash::BuildHasher>(
     out
 }
 
+/// Loads `Iceberg` `(name, data_type)` columns (excluding `_dlt_*`) for the
+/// named Bronze tables in `Lakekeeper`, keyed by physical table name (`AI-38`).
+///
+/// Uses the same wall-clock budget and concurrency cap as
+/// [`load_unregistered_columns`]. Tables that time out or fail to load are
+/// simply omitted from the returned map so callers degrade gracefully.
+pub async fn load_iceberg_column_types(
+    state: &AppState,
+    tables: &[String],
+) -> HashMap<String, Vec<(String, String)>> {
+    let unique: Vec<String> = tables
+        .iter()
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(bronze_ns) = NamespaceIdent::from_strs([BRONZE_NAMESPACE]) else {
+        return HashMap::new();
+    };
+    let start = Instant::now();
+    let client = match tokio::time::timeout(COLUMN_LOAD_BUDGET, lakehouse_catalog::client(state))
+        .await
+    {
+        Ok(Ok(client)) => client,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                ?err,
+                "bronze column types: could not connect to Lakekeeper; omitting Iceberg columns"
+            );
+            return HashMap::new();
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                "bronze column types: connecting to Lakekeeper timed out; omitting Iceberg columns"
+            );
+            return HashMap::new();
+        }
+    };
+
+    let remaining =
+        COLUMN_LOAD_BUDGET.saturating_sub(Instant::now().saturating_duration_since(start));
+    let loaded = bounded::run_with_budget(
+        unique,
+        remaining,
+        COLUMN_LOAD_MAX_CONCURRENT,
+        move |table_name: String| {
+            let client = Arc::clone(&client);
+            let ident = TableIdent::new(bronze_ns.clone(), table_name.clone());
+            async move {
+                let detail = rest::load_table_detail(&client, &ident).await.ok()?;
+                let cols = visible_iceberg_columns(&detail);
+                Some((table_name, cols))
+            }
+        },
+    )
+    .await;
+
+    let mut out = HashMap::with_capacity(loaded.len());
+    for (_input, (table_name, cols)) in loaded {
+        if !cols.is_empty() {
+            out.insert(table_name, cols);
+        }
+    }
+    out
+}
+
 async fn lookup_registry_by_slug(
     state: &AppState,
     slug: &str,
@@ -850,5 +940,21 @@ mod tests {
             format_epoch_ms_rfc3339(1_700_000_000_000),
             Some("2023-11-14T22:13:20Z".to_owned())
         );
+    }
+
+    #[test]
+    fn query_sql_ident_uses_configured_db_or_default_and_rejects_unsafe_names() {
+        assert_eq!(
+            query_sql_ident(None, "orders_2026"),
+            Some("icecat_api.`bronze.orders_2026`".to_owned())
+        );
+        let custom = Ident::new("custom_icecat").unwrap();
+        assert_eq!(
+            query_sql_ident(Some(&custom), "sales-2026_q1"),
+            Some("custom_icecat.`bronze.sales-2026_q1`".to_owned())
+        );
+        assert_eq!(query_sql_ident(None, ""), None);
+        assert_eq!(query_sql_ident(None, "bad`table"), None);
+        assert_eq!(query_sql_ident(None, "bad\ntable"), None);
     }
 }

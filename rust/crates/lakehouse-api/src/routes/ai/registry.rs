@@ -353,7 +353,7 @@ fn with_shape_properties(mut schema: Value) -> Value {
 
 fn run_sql_schema() -> Value {
     json!({ "type": "function", "function": { "name": "run_sql",
-        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold marts (serving.mart_*) for totals and trends, Silver (silver.<table>) for detail rows. Compute totals, percentages, growth and rankings in the SQL itself. Tables and columns are in the DATA MAP.",
+        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact table and column names are in the DATA MAP.",
         "parameters": { "type": "object",
             "properties": { "sql": { "type": "string", "description": "A ClickHouse SELECT statement" },
                 "parameters": { "type": "object", "description": "Number or text for each {{name}} in sql; {start,end} dates for {{name.start}} and {{name.end}}." } },
@@ -392,7 +392,7 @@ fn propose_sql_schema() -> Value {
 
 fn list_datasets_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_datasets",
-        "description": "List the datasets registered in the lakehouse catalog: slug, title, whether it comes from a primary or secondary source, and the Gold table it is served from. Optional keyword or source filter. With query, the datasets that match its words, best matches first, each with the field that matched (a text match, not a semantic search).",
+        "description": "List lakehouse datasets (registered and Bronze Iceberg tables): slug, title, layer, source kind, Gold table, and queryable Bronze SQL table. Optional keyword or source filter. With query, best matches first, each with the field that matched (a text match, not a semantic search).",
         "parameters": { "type": "object", "properties": {
             "search": { "type": "string", "description": "keyword to match in the title or slug" },
             "query": { "type": "string", "description": "words to find in a title, a confirmed meaning or synonym of a table or column, or one of the person's own terms; case and accents are ignored" },
@@ -401,13 +401,13 @@ fn list_datasets_schema() -> Value {
 
 fn lakehouse_overview_schema() -> Value {
     json!({ "type": "function", "function": { "name": "lakehouse_overview",
-        "description": "Everything in the lakehouse by layer: the registered Bronze datasets, and every Silver and Gold table with its row count. Use it for \"what data do we have?\" and other overview questions.",
+        "description": "Everything in the lakehouse by layer: all visible Bronze tables/datasets (including uploads), plus Silver and Gold tables with row counts. Use for \"what data do we have?\" overview questions.",
         "parameters": { "type": "object", "properties": {} } } })
 }
 
 fn describe_dataset_schema() -> Value {
     json!({ "type": "function", "function": { "name": "describe_dataset",
-        "description": "Describe one dataset by slug: title, description, source kind, which layers (Bronze/Silver/Gold) it is present in with row counts, and its documented columns.",
+        "description": "Describe one dataset by slug or bronze.<table>: title, description, source kind, Bronze/Silver/Gold presence, queryable Bronze SQL name, and columns.",
         "parameters": { "type": "object", "properties": { "slug": { "type": "string" } },
             "required": ["slug"] } } })
 }

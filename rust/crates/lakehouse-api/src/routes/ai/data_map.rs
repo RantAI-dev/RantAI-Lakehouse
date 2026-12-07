@@ -98,6 +98,8 @@ const SEE_COLUMNS: &str = "Use describe_mart or `SELECT name, type FROM system.c
 const GOLD_HEADING: &str =
     "GOLD (database `serving`, aggregated marts; use these first for numbers):";
 const SILVER_HEADING: &str = "SILVER (database `silver`, cleaned detail rows):";
+const BRONZE_HEADING: &str = "BRONZE (Iceberg raw tables; query in ClickHouse using the exact identifier shown, e.g. icecat_api.`bronze.<table>`):";
+const BRONZE_PARTIAL_NOTE: &str = "\nNote: Bronze Iceberg catalog could not be reached; only registered Bronze datasets are listed.\n";
 
 /// One table as the cache holds it. Nothing here depends on the question or
 /// on who asks: the cache is shared by every chat, so which tables a
@@ -138,6 +140,10 @@ pub(crate) struct Pieces {
     /// entries whose Bronze table another tenant holds and writes the line
     /// again from the rest (`SEC-20`, plan 97); the cache keeps them all.
     unserved_rows: Vec<(String, String)>,
+    /// `true` when `Lakekeeper`'s `bronze` namespace could not be listed during
+    /// this build (`BronzeListingStatus::Partial`, `AI-38`). Never cached so
+    /// recovery from a transient `Lakekeeper` outage is immediate.
+    bronze_partial: bool,
 }
 
 impl Pieces {
@@ -292,6 +298,61 @@ fn reusable<'a>(
 /// chat mention read from these pieces (`AI-26`): the cache is built once
 /// and the role and tenant filtering happens once, so a mention can never
 /// see a table the map itself would hide.
+pub(crate) async fn pieces_for_state(
+    state: &crate::state::AppState,
+    withheld: Option<&Withheld>,
+    notes: &Notes,
+    relevant_enabled: bool,
+    access: &crate::table_access::TableAccess,
+    reach: Option<&super::tools::data::RegistryReach<'_>>,
+) -> Arc<Pieces> {
+    pieces_for_with(&state.data_map_cache, withheld, access, reach, || {
+        collect_with_bronze(state, withheld, notes, relevant_enabled)
+    })
+    .await
+}
+
+/// Shared cache/filter flow for [`pieces_for_state`] (full lakehouse including
+/// Bronze `Iceberg` inventory) and [`pieces_for`] (unit tests without an
+/// [`crate::state::AppState`]).
+async fn pieces_for_with<BuildFut>(
+    cache: &DataMapCache,
+    withheld: Option<&Withheld>,
+    access: &crate::table_access::TableAccess,
+    reach: Option<&super::tools::data::RegistryReach<'_>>,
+    build: impl FnOnce() -> BuildFut,
+) -> Arc<Pieces>
+where
+    BuildFut: std::future::Future<Output = Pieces>,
+{
+    let cacheable = withheld.is_some_and(|w| w.masked.is_empty());
+    let mut guard = cache.entry.lock().await;
+    let pieces = if cacheable
+        && let Some(w) = withheld
+        && let Some(pieces) = reusable(guard.as_ref(), &w.row_filtered)
+    {
+        Arc::clone(pieces)
+    } else {
+        let fresh = Arc::new(build().await);
+        if cacheable
+            && !fresh.tables.is_empty()
+            && !fresh.bronze_partial
+            && let Some(w) = withheld
+        {
+            *guard = Some((Instant::now(), w.row_filtered.clone(), Arc::clone(&fresh)));
+        }
+        fresh
+    };
+    drop(guard);
+    // `GOV-7` D6: the cache stays whole and shared; what one caller's roles
+    // hide is dropped here, before any of it reaches the model.
+    let pieces = visible_pieces(&pieces, access);
+    entries_in_reach(pieces, reach).await
+}
+
+/// Test-only [`pieces_for_state`] wrapper that builds from `ClickHouse` alone
+/// (Gold/Silver) without an [`crate::state::AppState`].
+#[cfg(test)]
 pub(crate) async fn pieces_for(
     cache: &DataMapCache,
     ch: &ChClient,
@@ -301,28 +362,10 @@ pub(crate) async fn pieces_for(
     access: &crate::table_access::TableAccess,
     reach: Option<&super::tools::data::RegistryReach<'_>>,
 ) -> Arc<Pieces> {
-    let cacheable = withheld.is_some_and(|w| w.masked.is_empty());
-    let mut guard = cache.entry.lock().await;
-    let pieces = if cacheable
-        && let Some(w) = withheld
-        && let Some(pieces) = reusable(guard.as_ref(), &w.row_filtered)
-    {
-        Arc::clone(pieces)
-    } else {
-        let built = Arc::new(collect(ch, withheld, notes, relevant_enabled).await);
-        if cacheable
-            && !built.tables.is_empty()
-            && let Some(w) = withheld
-        {
-            *guard = Some((Instant::now(), w.row_filtered.clone(), Arc::clone(&built)));
-        }
-        built
-    };
-    drop(guard);
-    // `GOV-7` D6: the cache stays whole and shared; what one caller's roles
-    // hide is dropped here, before any of it reaches the model.
-    let pieces = visible_pieces(&pieces, access);
-    entries_in_reach(pieces, reach).await
+    pieces_for_with(cache, withheld, access, reach, || {
+        collect(ch, withheld, notes, relevant_enabled)
+    })
+    .await
 }
 
 /// The map's text from already-built pieces and this request's question.
@@ -335,7 +378,7 @@ pub(crate) fn assemble_for(
 }
 
 /// Assemble the map from fresh pieces, for the tests that pin its text. A
-/// chat builds the pieces once through [`pieces_for`] and assembles them
+/// chat builds the pieces once through [`pieces_for_state`] and assembles them
 /// with [`assemble_for`], so this wrapper is test-only (`AI-26`).
 #[cfg(test)]
 pub(crate) async fn data_map(
@@ -375,20 +418,21 @@ pub(crate) fn visible_pieces(
             .collect(),
         unserved: String::new(),
         unserved_rows: Vec::new(),
+        bronze_partial: pieces.bronze_partial,
     })
 }
 
-/// `SEC-20`, plan 97: `pieces` without the closing-line entries whose Bronze
-/// table another tenant holds, for a caller whose `reach` is narrower than
-/// everything.
+/// `SEC-20`, plan 97 + `AI-38`: `pieces` without the Bronze tables or
+/// closing-line entries whose Bronze table another tenant holds, for a caller
+/// whose `reach` is narrower than everything.
 ///
-/// The registry is shared and its rows name the upload another tenant made
-/// (slug, title, table). The rule is
-/// [`super::tools::data::RegistryReach::bronze_in_reach`], one claims read
-/// for the whole line; nothing is read when the line is empty or the reach
-/// is everything, and `pieces` is returned untouched (byte for byte) when
-/// every entry is in reach. A claim that cannot be read drops every entry
-/// (fail closed).
+/// The registry and `Lakekeeper` `bronze` namespace are shared, and an upload
+/// another tenant made is claimed under `bronze.<table>`. The rule is
+/// [`super::tools::data::RegistryReach::bronze_in_reach`], one claims read for
+/// both Bronze tables and `unserved_rows`; nothing is read when there are none
+/// or the reach is everything, and `pieces` is returned untouched (byte for
+/// byte) when every entry is in reach. A claim that cannot be read drops every
+/// Bronze table and closing-line entry (fail closed).
 async fn entries_in_reach(
     pieces: Arc<Pieces>,
     reach: Option<&super::tools::data::RegistryReach<'_>>,
@@ -396,30 +440,48 @@ async fn entries_in_reach(
     let Some(reach) = reach else {
         return pieces;
     };
-    if pieces.unserved_rows.is_empty() {
+    let has_bronze_tables = pieces
+        .tables
+        .iter()
+        .any(|t| t.qualified.starts_with("bronze."));
+    if !has_bronze_tables && pieces.unserved_rows.is_empty() {
         return pieces;
     }
-    let in_reach = match reach
-        .bronze_in_reach(pieces.unserved_rows.iter().map(|(table, _)| table.as_str()))
-        .await
-    {
+    let bronze_names = pieces
+        .tables
+        .iter()
+        .filter_map(|t| t.qualified.strip_prefix("bronze."))
+        .chain(pieces.unserved_rows.iter().map(|(table, _)| table.as_str()));
+    let in_reach = match reach.bronze_in_reach(bronze_names).await {
         Ok(None) => return pieces,
         Ok(Some(in_reach)) => in_reach,
         Err(_) => HashSet::new(),
     };
-    let kept: Vec<(String, String)> = pieces
+    let kept_tables: Vec<TablePiece> = pieces
+        .tables
+        .iter()
+        .filter(|t| {
+            t.qualified
+                .strip_prefix("bronze.")
+                .is_none_or(|table| in_reach.contains(table))
+        })
+        .cloned()
+        .collect();
+    let kept_unserved: Vec<(String, String)> = pieces
         .unserved_rows
         .iter()
         .filter(|(table, _)| in_reach.contains(table))
         .cloned()
         .collect();
-    if kept.len() == pieces.unserved_rows.len() {
+    if kept_tables.len() == pieces.tables.len() && kept_unserved.len() == pieces.unserved_rows.len()
+    {
         return pieces;
     }
     Arc::new(Pieces {
-        tables: pieces.tables.clone(),
-        unserved: render_unserved(kept.iter().map(|(_, entry)| entry.as_str())),
-        unserved_rows: kept,
+        tables: kept_tables,
+        unserved: render_unserved(kept_unserved.iter().map(|(_, entry)| entry.as_str())),
+        unserved_rows: kept_unserved,
+        bronze_partial: pieces.bronze_partial,
     })
 }
 
@@ -782,12 +844,17 @@ async fn load_tables(ch: &ChClient) -> Vec<Table> {
         .collect()
 }
 
-/// Catalog datasets keyed by the Gold table they are served from, plus
-/// column descriptions keyed by `(slug, column)`. Both are optional: a
-/// deployment without the catalog registry still gets a full table map.
-async fn load_catalog(
-    ch: &ChClient,
-) -> (HashMap<String, Dataset>, HashMap<(String, String), String>) {
+struct CatalogMeta {
+    datasets: HashMap<String, Dataset>,
+    descriptions: HashMap<(String, String), String>,
+    bronze_columns: HashMap<String, Vec<Column>>,
+}
+
+/// Catalog datasets keyed by table name, column descriptions keyed by
+/// `(slug, column)`, and registered Bronze column lists keyed by `slug`.
+/// All three are optional: a deployment without the catalog registry still
+/// gets a full table map.
+async fn load_catalog(ch: &ChClient) -> CatalogMeta {
     let catalog = super::tools::data::CATALOG_UNION;
     let sync = "(SELECT slug, author, frekuensi, satuan FROM lake.`bronze_meta.dataset_sync` \
                 UNION ALL SELECT slug, author, frekuensi, satuan FROM lake.`bronze_meta_sec.dataset_sync`)";
@@ -808,8 +875,12 @@ async fn load_catalog(
     };
     let mut datasets = HashMap::new();
     for row in &rows {
+        let table_name = text(row, "table_name");
+        if table_name.is_empty() {
+            continue;
+        }
         datasets.insert(
-            text(row, "table_name"),
+            table_name,
             Dataset {
                 slug: text(row, "slug"),
                 title: text(row, "title"),
@@ -836,24 +907,35 @@ async fn load_catalog(
     let described = ch
         .rows(
             &format!(
-                "SELECT slug, key_asli AS col, deskripsi AS description FROM lake.`bronze_meta.dataset_column` FINAL \
-                 UNION ALL SELECT slug, key_asli AS col, deskripsi AS description FROM lake.`bronze_meta_sec.dataset_column` FINAL \
+                "SELECT slug, key_asli AS col, tipe AS ty, deskripsi AS description FROM lake.`bronze_meta.dataset_column` FINAL \
+                 UNION ALL SELECT slug, key_asli AS col, tipe AS ty, deskripsi AS description FROM lake.`bronze_meta_sec.dataset_column` FINAL \
                  WHERE slug {NOT_IN_PRIMARY}"
             ),
             None,
         )
         .await
         .unwrap_or_default();
-    let descriptions = described
-        .iter()
-        .map(|row| {
-            (
-                (text(row, "slug"), text(row, "col")),
-                text(row, "description"),
-            )
-        })
-        .collect();
-    (datasets, descriptions)
+    let mut descriptions = HashMap::new();
+    let mut bronze_columns: HashMap<String, Vec<Column>> = HashMap::new();
+    for row in &described {
+        let slug = text(row, "slug");
+        let col = text(row, "col");
+        if col.is_empty() || crate::bronze_inventory::is_dlt_internal_column(&col) {
+            continue;
+        }
+        let desc = text(row, "description");
+        descriptions.insert((slug.clone(), col.clone()), desc);
+        let ty = text(row, "ty");
+        let cols = bronze_columns.entry(slug).or_default();
+        if !cols.iter().any(|existing| existing.name == col) {
+            cols.push(Column { name: col, ty });
+        }
+    }
+    CatalogMeta {
+        datasets,
+        descriptions,
+        bronze_columns,
+    }
 }
 
 /// Whether `ty` is a type [`column_stats`] summarises as a text column.
@@ -867,14 +949,18 @@ fn is_range_type(ty: &str) -> bool {
 }
 
 /// The stats query for one table and which of its columns it summarises
-/// (`true` for a text column). `None` when the table gets no stats: it is
-/// too big, a row-filter policy covers it, the policies are unreadable
-/// (`withheld` is `None`, so which tables are row-filtered is unknown), or
-/// it has no summarisable column.
+/// (`true` for a text column). `None` when the table gets no stats: it is a
+/// Bronze `Iceberg` table (queried through `ICEBERG_QUERY_DB`, not scanned
+/// here), it is too big, a row-filter policy covers it, the policies are
+/// unreadable (`withheld` is `None`, so which tables are row-filtered is
+/// unknown), or it has no summarisable column.
 ///
 /// A row-filtered table gets no query at all, range or sample: both read
 /// every row, including the ones the filter hides from a query.
 fn stats_plan(table: &Table, withheld: Option<&Withheld>) -> Option<(String, Vec<(usize, bool)>)> {
+    if table.db == crate::bronze_inventory::BRONZE_NAMESPACE {
+        return None;
+    }
     let withheld = withheld?;
     if table.rows.is_some_and(|n| n > STATS_ROW_CEILING) {
         return None;
@@ -1037,6 +1123,9 @@ enum Grain {
 /// of measures, no "SUM them", no "not additive". The gate above is the
 /// same, so a table with no number to add up has no line in either style.
 fn grain_line(table: &Table, notes: &Notes, style: Grain) -> Option<String> {
+    if table.db == crate::bronze_inventory::BRONZE_NAMESPACE {
+        return None;
+    }
     let asset = format!("{}.{}", table.db, table.name);
     let role = |c: &Column| notes.role(&asset, &c.name);
     let would_be_measure = |c: &Column| is_numeric_type(&c.ty) && !is_key_like(&c.name);
@@ -1096,9 +1185,22 @@ fn rows_text(table: &Table) -> String {
         .map_or_else(|| "row count unknown".to_owned(), |n| format!("{n} rows"))
 }
 
+/// Display name for a table in the DATA MAP: `db.name` for Gold/Silver, and
+/// ``<ICEBERG_QUERY_DB>.`bronze.<table>` [bronze.<table>]`` for Bronze `Iceberg`
+/// tables (`AI-38`) so the model writes valid `ClickHouse` SQL on the first try.
+fn display_table_name(table: &Table, iceberg_db: Option<&Ident>) -> String {
+    if table.db == crate::bronze_inventory::BRONZE_NAMESPACE
+        && let Some(sql_ident) = crate::bronze_inventory::query_sql_ident(iceberg_db, &table.name)
+    {
+        return format!("{sql_ident} [{}.{}]", table.db, table.name);
+    }
+    format!("{}.{}", table.db, table.name)
+}
+
 /// One table's entry: its line (row count, and the catalog dataset it
 /// serves, if any) and one line per column with its description and
 /// stats.
+#[cfg(test)]
 fn render_table(
     out: &mut String,
     table: &Table,
@@ -1108,8 +1210,26 @@ fn render_table(
     notes: &Notes,
     grain: Grain,
 ) {
+    render_table_with_db(out, table, dataset, descriptions, stats, notes, grain, None);
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single pure table renderer shared by draft facts, Gold/Silver pieces, and Bronze pieces"
+)]
+fn render_table_with_db(
+    out: &mut String,
+    table: &Table,
+    dataset: Option<&Dataset>,
+    descriptions: &HashMap<(String, String), String>,
+    stats: &HashMap<String, String>,
+    notes: &Notes,
+    grain: Grain,
+    iceberg_db: Option<&Ident>,
+) {
     let rows = rows_text(table);
-    let _ = write!(out, "- {}.{} ({rows})", table.db, table.name);
+    let display = display_table_name(table, iceberg_db);
+    let _ = write!(out, "- {display} ({rows})");
     if let Some(d) = dataset {
         let _ = write!(
             out,
@@ -1129,6 +1249,9 @@ fn render_table(
         if !d.description.is_empty() {
             let _ = write!(out, ": {}", d.description);
         }
+    } else if table.db == crate::bronze_inventory::BRONZE_NAMESPACE {
+        let slug = crate::bronze_inventory::bronze_slug(&table.name);
+        let _ = write!(out, " — Bronze Iceberg table (slug {slug})");
     }
     let asset = format!("{}.{}", table.db, table.name);
     let dataset_described = dataset.is_some_and(|d| !d.description.is_empty());
@@ -1166,15 +1289,21 @@ fn render_table(
 }
 
 /// The live tables and the catalog facts the DATA MAP renders from, read
-/// from `ClickHouse` once. [`build`] renders all of them; the semantic
-/// layer's drafting pass asks for one table's facts through [`Live::facts`],
-/// which runs the same stats query and the same [`render_table`], so what
-/// the model reads about a table is what the chat reads about it, masked
-/// columns included.
+/// from `ClickHouse` (and `Lakekeeper` for Bronze `Iceberg` tables) once.
+/// [`pieces_for_state`] renders all of them; the semantic layer's drafting pass
+/// asks for one table's facts through [`Live::facts`], which runs the same
+/// stats query and the same [`render_table_with_db`], so what the model reads
+/// about a table is what the chat reads about it, masked columns included.
 pub(crate) struct Live {
     tables: Vec<Table>,
     datasets: HashMap<String, Dataset>,
     descriptions: HashMap<(String, String), String>,
+    /// Configured `ICEBERG_QUERY_DB`, used to format Bronze `Iceberg` table
+    /// identifiers in `ClickHouse` SQL (`AI-38`).
+    iceberg_query_db: Option<Ident>,
+    /// `true` when `Lakekeeper`'s `bronze` namespace could not be listed
+    /// (`BronzeListingStatus::Partial`).
+    bronze_partial: bool,
 }
 
 /// One live table, as the drafting pass needs to know it.
@@ -1188,25 +1317,105 @@ pub(crate) struct LiveTable {
 }
 
 impl Live {
-    /// Read the tables and, when there are any, the catalog. Empty when
-    /// `ClickHouse` did not answer.
+    /// Read the Silver/Gold tables and, when there are any, the catalog. Empty
+    /// when `ClickHouse` did not answer.
     pub(crate) async fn load(ch: &ChClient) -> Self {
         let tables = load_tables(ch).await;
-        let (datasets, descriptions) = if tables.is_empty() {
-            (HashMap::new(), HashMap::new())
+        let meta = if tables.is_empty() {
+            CatalogMeta {
+                datasets: HashMap::new(),
+                descriptions: HashMap::new(),
+                bronze_columns: HashMap::new(),
+            }
         } else {
             load_catalog(ch).await
         };
         Self {
             tables,
-            datasets,
-            descriptions,
+            datasets: meta.datasets,
+            descriptions: meta.descriptions,
+            iceberg_query_db: None,
+            bronze_partial: false,
         }
     }
 
-    /// The catalog dataset a Gold table is served from, if any.
+    /// Read Silver/Gold tables, `bronze_meta` registry metadata, and the
+    /// unified `Lakekeeper` Bronze inventory (`AI-38`) so uploaded and
+    /// connector-ingested Bronze tables (including those without a
+    /// `bronze_meta` row) appear in the assistant DATA MAP with their exact
+    /// queryable `ClickHouse` SQL identifier.
+    async fn load_with_bronze(state: &crate::state::AppState) -> Self {
+        let (mut tables, meta, inventory) = tokio::join!(
+            load_tables(&state.clickhouse),
+            load_catalog(&state.clickhouse),
+            crate::bronze_inventory::list_bronze_tables(state),
+        );
+        let bronze_partial = inventory.status.is_partial();
+        let iceberg_columns = if inventory.tables.is_empty() {
+            HashMap::new()
+        } else {
+            crate::bronze_inventory::load_iceberg_column_types(state, &inventory.tables).await
+        };
+
+        let mut bronze_names: Vec<String> = meta
+            .datasets
+            .keys()
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .chain(
+                inventory
+                    .tables
+                    .iter()
+                    .filter(|name| !name.is_empty())
+                    .cloned(),
+            )
+            .collect();
+        bronze_names.sort();
+        bronze_names.dedup();
+
+        for name in bronze_names {
+            let columns = if let Some(cols) = iceberg_columns.get(&name) {
+                cols.iter()
+                    .map(|(col_name, ty)| Column {
+                        name: col_name.clone(),
+                        ty: ty.clone(),
+                    })
+                    .collect()
+            } else if let Some(dataset) = meta.datasets.get(&name) {
+                meta.bronze_columns
+                    .get(&dataset.slug)
+                    .map(|cols| {
+                        cols.iter()
+                            .map(|c| Column {
+                                name: c.name.clone(),
+                                ty: c.ty.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            tables.push(Table {
+                db: crate::bronze_inventory::BRONZE_NAMESPACE.to_owned(),
+                name,
+                rows: None,
+                columns,
+            });
+        }
+
+        Self {
+            tables,
+            datasets: meta.datasets,
+            descriptions: meta.descriptions,
+            iceberg_query_db: state.config.iceberg_query_db.clone(),
+            bronze_partial,
+        }
+    }
+
+    /// The catalog dataset a Gold or Bronze table corresponds to, if any.
     fn dataset(&self, table: &Table) -> Option<&Dataset> {
-        if table.db == "serving" {
+        if table.db == "serving" || table.db == crate::bronze_inventory::BRONZE_NAMESPACE {
             self.datasets.get(&table.name)
         } else {
             None
@@ -1227,10 +1436,10 @@ impl Live {
 
     /// The text the map prints for one table, without any entry or
     /// annotation: name, row count, source description, every column with
-    /// its type and stats. `withheld` is read as [`data_map`] reads it, so a
-    /// masked column and a row-filtered table, or any table while `withheld`
-    /// is `None`, carry no stats at all. `None` when `asset` is not a live
-    /// table.
+    /// its type and stats. `withheld` is read as [`pieces_for_state`] reads it,
+    /// so a masked column and a row-filtered table, or any table while
+    /// `withheld` is `None`, carry no stats at all. `None` when `asset` is not
+    /// a live table.
     pub(crate) async fn facts(
         &self,
         ch: &ChClient,
@@ -1260,7 +1469,7 @@ fn draft_facts(
     stats: &HashMap<String, String>,
 ) -> String {
     let mut out = String::new();
-    render_table(
+    render_table_with_db(
         &mut out,
         table,
         dataset,
@@ -1268,24 +1477,34 @@ fn draft_facts(
         stats,
         &Notes::default(),
         Grain::Only,
+        None,
     );
     out
 }
 
-/// Read every table's facts from `ClickHouse`: the expensive part of the
-/// map, and the part the cache keeps.
-///
-/// With `relevant_enabled` every table gets its stats, as every table may be
-/// the one a question names and a named table past the budget is written in
-/// full; [`assemble`] decides how much of each is written. With it off the
-/// map is the one that was before tables were matched to a question
-/// ([`in_order`]), which never writes a table past the budget, so only the
-/// tables inside the budget are queried: the cost this build had then.
-///
-/// PR review fix (SHOULD-FIX): the stats of every table were read whatever
-/// the switch said. The switch is static config, so it does not change
-/// during the life of the cache and the pieces built under one value are
-/// never read under the other.
+/// Read every table's facts from `ClickHouse` and `Lakekeeper`: the expensive
+/// part of the map, and the part the cache keeps (`AI-38`).
+async fn collect_with_bronze(
+    state: &crate::state::AppState,
+    withheld: Option<&Withheld>,
+    notes: &Notes,
+    relevant_enabled: bool,
+) -> Pieces {
+    let live = Live::load_with_bronze(state).await;
+    collect_with(
+        &live,
+        withheld,
+        notes,
+        relevant_enabled,
+        MAX_CHARS,
+        |table| Box::pin(column_stats(&state.clickhouse, table, withheld)),
+    )
+    .await
+}
+
+/// Read Silver/Gold facts from `ClickHouse` alone (used by unit tests without
+/// an [`crate::state::AppState`]).
+#[cfg(test)]
 async fn collect(
     ch: &ChClient,
     withheld: Option<&Withheld>,
@@ -1311,8 +1530,9 @@ async fn collect(
 /// borrows (the `ClickHouse` client, the policies) must outlive.
 type StatsFuture<'a> = std::pin::Pin<Box<dyn Future<Output = Stats> + Send + 'a>>;
 
-/// [`collect`] over tables already loaded, with `stats_of` as the one call
-/// that reads a table's stats. `budget` is the length [`in_order`] stops at.
+/// [`collect_with_bronze`] over tables already loaded, with `stats_of` as the
+/// one call that reads a table's stats. `budget` is the length [`in_order`]
+/// stops at.
 async fn collect_with<'a>(
     live: &'a Live,
     withheld: Option<&Withheld>,
@@ -1342,10 +1562,10 @@ async fn collect_with<'a>(
 
 /// The group heading of a table.
 fn heading_of(table: &Table) -> &'static str {
-    if table.db == "serving" {
-        GOLD_HEADING
-    } else {
-        SILVER_HEADING
+    match table.db.as_str() {
+        "serving" => GOLD_HEADING,
+        crate::bronze_inventory::BRONZE_NAMESPACE => BRONZE_HEADING,
+        _ => SILVER_HEADING,
     }
 }
 
@@ -1373,6 +1593,16 @@ fn table_words(
     let asset = format!("{}.{}", table.db, table.name);
     let mut words = HashSet::new();
     add_words(&mut words, &table.name);
+    if table.db == crate::bronze_inventory::BRONZE_NAMESPACE {
+        add_words(
+            &mut words,
+            &crate::bronze_inventory::bronze_slug(&table.name),
+        );
+        if let Some(d) = dataset {
+            add_words(&mut words, &d.title);
+            add_words(&mut words, &d.slug);
+        }
+    }
     let dataset_described = dataset.is_some_and(|d| !d.description.is_empty());
     if let Some(d) = dataset {
         add_words(&mut words, &d.description);
@@ -1410,10 +1640,17 @@ fn table_words(
     words
 }
 
-/// A table's short form: `- db.table (N rows)` and, when the table has a
-/// description, `: <description>` cut to [`LINE_TEXT_CHARS`].
-fn table_line(table: &Table, dataset: Option<&Dataset>, notes: &Notes) -> String {
-    let mut line = format!("- {}.{} ({})", table.db, table.name, rows_text(table));
+/// A table's short form: `- db.table (N rows)` (or its Bronze `ClickHouse`
+/// identifier) and, when the table has a description, `: <description>` cut to
+/// [`LINE_TEXT_CHARS`].
+fn table_line(
+    table: &Table,
+    dataset: Option<&Dataset>,
+    notes: &Notes,
+    iceberg_db: Option<&Ident>,
+) -> String {
+    let display = display_table_name(table, iceberg_db);
+    let mut line = format!("- {display} ({})", rows_text(table));
     let asset = format!("{}.{}", table.db, table.name);
     let dataset_description = dataset
         .map(|d| one_line(&d.description, LINE_TEXT_CHARS))
@@ -1437,7 +1674,7 @@ fn pieces_from(live: &Live, stats: &[Stats], notes: &Notes, withheld: Option<&Wi
     for (table, stats) in live.tables.iter().zip(stats) {
         let dataset = live.dataset(table);
         let mut full = String::new();
-        render_table(
+        render_table_with_db(
             &mut full,
             table,
             dataset,
@@ -1445,12 +1682,13 @@ fn pieces_from(live: &Live, stats: &[Stats], notes: &Notes, withheld: Option<&Wi
             &stats.facts,
             notes,
             Grain::Advice,
+            live.iceberg_query_db.as_ref(),
         );
         tables.push(TablePiece {
             qualified: format!("{}.{}", table.db, table.name),
             heading: heading_of(table),
             full,
-            line: table_line(table, dataset, notes),
+            line: table_line(table, dataset, notes, live.iceberg_query_db.as_ref()),
             words: table_words(table, dataset, &live.descriptions, stats, notes, withheld),
         });
     }
@@ -1477,6 +1715,7 @@ fn pieces_from(live: &Live, stats: &[Stats], notes: &Notes, withheld: Option<&Wi
         tables,
         unserved: render_unserved(unserved_rows.iter().map(|(_, entry)| entry.as_str())),
         unserved_rows,
+        bronze_partial: live.bronze_partial,
     }
 }
 
@@ -1608,6 +1847,9 @@ fn assemble(
         );
     }
     out.push_str(&pieces.unserved);
+    if pieces.bronze_partial {
+        out.push_str(BRONZE_PARTIAL_NOTE);
+    }
     out
 }
 
@@ -2670,6 +2912,8 @@ mod tests {
                 ("ghost".to_owned(), ghost),
             ]),
             descriptions: served_descriptions(),
+            iceberg_query_db: None,
+            bronze_partial: false,
         }
     }
 
@@ -2804,6 +3048,8 @@ mod tests {
             ],
             datasets: HashMap::new(),
             descriptions: HashMap::new(),
+            iceberg_query_db: None,
+            bronze_partial: false,
         }
     }
 
@@ -3281,7 +3527,7 @@ mod tests {
             )
             .await;
 
-            let (_, descriptions) = load_catalog(&ch).await;
+            let descriptions = load_catalog(&ch).await.descriptions;
             assert_eq!(
                 descriptions.len(),
                 1,
@@ -3351,7 +3597,7 @@ mod tests {
             )
             .await;
 
-            let (_, descriptions) = load_catalog(&ch).await;
+            let descriptions = load_catalog(&ch).await.descriptions;
             assert_eq!(
                 description(&descriptions, "clash_map", "id"),
                 Some("the primary id"),
@@ -3390,7 +3636,7 @@ mod tests {
             )
             .await;
 
-            let (_, descriptions) = load_catalog(&ch).await;
+            let descriptions = load_catalog(&ch).await.descriptions;
             assert_eq!(
                 description(&descriptions, "sec_only_map", "id"),
                 Some("the secondary id"),
@@ -3445,5 +3691,78 @@ mod tests {
         // The cache itself still holds every table, so the next caller reads
         // its own view of the same pieces.
         assert_eq!(pieces.tables.len(), 2);
+    }
+
+    #[test]
+    fn bronze_table_renders_queryable_sql_ident_and_skips_stats_and_grain() {
+        let bronze = table_of(
+            "bronze",
+            "upload_sales_2026",
+            None,
+            vec![col("order_id", "bigint"), col("amount", "double")],
+        );
+        assert!(
+            stats_plan(&bronze, Some(&Withheld::default())).is_none(),
+            "Bronze Iceberg tables must not run ClickHouse stats scans"
+        );
+        assert!(
+            grain_line(&bronze, &Notes::default(), Grain::Advice).is_none(),
+            "Bronze raw tables must not synthesize mart grain advice"
+        );
+
+        let custom_db = Ident::new("custom_icecat").unwrap();
+        let live = Live {
+            tables: vec![orders_table(), bronze],
+            datasets: HashMap::new(),
+            descriptions: HashMap::new(),
+            iceberg_query_db: Some(custom_db),
+            bronze_partial: false,
+        };
+        let pieces = pieces_from(
+            &live,
+            &[facts_only(orders_stats()), Stats::default()],
+            &Notes::default(),
+            Some(&Withheld::default()),
+        );
+        let map = assemble(&pieces, &HashSet::new(), true, MAX_CHARS);
+        assert!(map.contains(BRONZE_HEADING), "{map}");
+        assert!(
+            map.contains("- custom_icecat.`bronze.upload_sales_2026` [bronze.upload_sales_2026]"),
+            "{map}"
+        );
+        assert!(map.contains("slug upload-sales-2026"), "{map}");
+        assert!(map.contains("    order_id bigint\n"), "{map}");
+        assert!(map.contains("    amount double\n"), "{map}");
+
+        // Narrowed TableAccess::Listed drops Bronze tables not explicitly listed.
+        let allowed_only_gold = crate::table_access::TableAccess::Listed(
+            HashSet::from([("serving".to_owned(), "orders".to_owned())]),
+            HashSet::new(),
+        );
+        let hidden = visible_pieces(&Arc::new(pieces), &allowed_only_gold);
+        let filtered_map = assemble(&hidden, &HashSet::new(), true, MAX_CHARS);
+        assert!(filtered_map.contains("serving.orders"), "{filtered_map}");
+        assert!(
+            !filtered_map.contains("upload_sales_2026"),
+            "hidden Bronze table must not appear: {filtered_map}"
+        );
+    }
+
+    #[test]
+    fn bronze_partial_appends_note_only_when_map_is_non_empty() {
+        let empty_partial = Pieces {
+            bronze_partial: true,
+            ..Pieces::default()
+        };
+        assert_eq!(
+            assemble(&empty_partial, &HashSet::new(), true, MAX_CHARS),
+            ""
+        );
+
+        let mut partial = golden_pieces();
+        partial.bronze_partial = true;
+        let map = assemble(&partial, &HashSet::new(), true, MAX_CHARS);
+        assert!(map.contains("serving.visits"), "{map}");
+        assert!(map.contains(BRONZE_PARTIAL_NOTE), "{map}");
     }
 }

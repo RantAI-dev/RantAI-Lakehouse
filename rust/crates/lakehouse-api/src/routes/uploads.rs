@@ -1659,10 +1659,12 @@ impl<'a> Settler<'a> {
             }
         };
         if matches!(outcome, Outcome::Ingested { .. }) && result.status == "ingested" {
-            // DATA-67: newly ingested Bronze tables must appear in catalog
-            // search immediately rather than waiting for the 30 s snapshot TTL.
+            // DATA-67 / AI-38: newly ingested Bronze tables must appear in
+            // catalog search and the assistant DATA MAP immediately rather than
+            // waiting for cache TTLs.
             self.state.bronze_stats_cache.invalidate_table_names();
             self.state.catalog_search_cache.invalidate().await;
+            self.state.data_map_cache.clear().await;
         }
         result
     }

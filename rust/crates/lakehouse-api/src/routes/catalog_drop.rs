@@ -711,6 +711,7 @@ impl DropJob {
     async fn invalidate_catalog_caches(&self) {
         self.state.bronze_stats_cache.invalidate_table_names();
         self.state.catalog_search_cache.invalidate().await;
+        self.state.data_map_cache.clear().await;
     }
 
     /// The audit record of one drop, with this drop's own fields.

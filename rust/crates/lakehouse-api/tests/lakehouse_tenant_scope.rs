@@ -851,11 +851,19 @@ async fn the_owning_tenant_still_lists_and_describes_its_datasets() {
     let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
 
     let listed = call_tool(&router, &owner, "list_datasets", json!({})).await;
-    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    // `AI-38`: unified Bronze inventory also surfaces reachable Lakekeeper-only
+    // tables (`group-orders` owned by the tenant and unclaimed `shared-events`)
+    // alongside the registered `group-sales-ledger`, while still hiding
+    // `OTHER_TENANT`'s `retail_orders`.
+    assert_eq!(listed["result"]["total"], json!(3), "{listed}");
     assert_eq!(
         listed["result"]["datasets"][0]["slug"],
         json!(DATASET_SLUG),
         "{listed}"
+    );
+    assert!(
+        !listed.to_string().contains(RETAIL_TABLE),
+        "other tenant's upload must stay hidden: {listed}"
     );
 
     let described = call_tool(
@@ -941,7 +949,9 @@ async fn listing_datasets_leaves_out_another_tenants_upload_for_the_owning_tenan
     let operator = operator_cookie(&pool).await;
 
     let listed = call_tool(&router, &owner, "list_datasets", json!({})).await;
-    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    // `AI-38`: owner sees `group-sales-ledger` plus reachable Lakekeeper-only
+    // Bronze tables (`group-orders`, `shared-events`) = 3; foreign upload stays out.
+    assert_eq!(listed["result"]["total"], json!(3), "{listed}");
     assert_eq!(
         listed["result"]["datasets"][0]["slug"],
         json!(DATASET_SLUG),
@@ -949,9 +959,9 @@ async fn listing_datasets_leaves_out_another_tenants_upload_for_the_owning_tenan
     );
     assert_none_of_the_foreign_dataset(&listed);
 
-    // An operator's reach is everything: nothing is left out.
+    // An operator's reach is everything: nothing is left out (3 + foreign upload).
     let listed = call_tool(&router, &operator, "list_datasets", json!({})).await;
-    assert_eq!(listed["result"]["total"], json!(2), "{listed}");
+    assert_eq!(listed["result"]["total"], json!(4), "{listed}");
 }
 
 #[tokio::test]
@@ -1017,7 +1027,14 @@ async fn the_lakehouse_overview_leaves_out_another_tenants_upload_for_the_owning
         .iter()
         .filter_map(|d| d["slug"].as_str())
         .collect();
-    assert_eq!(slugs, vec![DATASET_SLUG], "{overview}");
+    // `AI-38`: unified Bronze inventory includes the owner's claimed upload
+    // (`group-orders`) and unclaimed shared table (`shared-events`) alongside
+    // `group-sales-ledger`, while still hiding the foreign tenant's upload.
+    assert_eq!(
+        slugs,
+        vec![DATASET_SLUG, "group-orders", "shared-events"],
+        "{overview}"
+    );
     assert_none_of_the_foreign_dataset(&overview);
 
     let overview = call_tool(&router, &operator, "lakehouse_overview", json!({})).await;
@@ -1025,7 +1042,7 @@ async fn the_lakehouse_overview_leaves_out_another_tenants_upload_for_the_owning
         overview["result"]["bronze"]["datasets"]
             .as_array()
             .map(Vec::len),
-        Some(2),
+        Some(4),
         "{overview}"
     );
 }
@@ -4084,18 +4101,19 @@ async fn listing_datasets_without_a_query_answers_with_no_match_fields() {
     .await;
 
     // A confirmed meaning that would match "tamu" is not looked at without a query.
+    // `AI-38`: unified Bronze inventory surfaces the 2 reachable Lakekeeper-only
+    // tables alongside `group-sales-ledger` (3 total), none carrying match fields.
     for args in [json!({}), json!({ "query": "   " })] {
         let listed = call_tool(&router, &owner, "list_datasets", args).await;
-        assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+        assert_eq!(listed["result"]["total"], json!(3), "{listed}");
         assert_eq!(
             listed["result"]["datasets"][0]["slug"],
             json!(DATASET_SLUG),
             "{listed}"
         );
-        assert!(
-            listed["result"]["datasets"][0].get("matched").is_none(),
-            "{listed}"
-        );
+        for ds in listed["result"]["datasets"].as_array().unwrap() {
+            assert!(ds.get("matched").is_none(), "{listed}");
+        }
         assert!(listed["result"].get("matching").is_none(), "{listed}");
     }
 }

@@ -717,11 +717,12 @@ impl RestoreJob {
                 "restore: no record of the drop was read, so this restore clears none; the next read heals a leftover"
             );
         }
-        // DATA-67 review fix (SHOULD-FIX S3): drop the cached `bronze`
-        // namespace listing and catalog search copy so the restored table
-        // reappears in Catalog immediately without waiting for TTL.
+        // DATA-67 review fix (SHOULD-FIX S3) / AI-38: drop the cached `bronze`
+        // namespace listing, catalog search copy, and assistant DATA MAP so the
+        // restored table reappears immediately without waiting for TTL.
         self.state.bronze_stats_cache.invalidate_table_names();
         self.state.catalog_search_cache.invalidate().await;
+        self.state.data_map_cache.clear().await;
         audit_after(&self.state, self.event("executed", None)).await;
     }
 

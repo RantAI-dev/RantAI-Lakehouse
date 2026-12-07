@@ -819,9 +819,8 @@ async fn map_pieces_for(
         None => tools::data::RegistryReach::nothing(state),
     };
     Some((
-        data_map::pieces_for(
-            &state.data_map_cache,
-            &state.clickhouse,
+        data_map::pieces_for_state(
+            state,
             withheld,
             &notes,
             state.config.ai_relevant_tables,

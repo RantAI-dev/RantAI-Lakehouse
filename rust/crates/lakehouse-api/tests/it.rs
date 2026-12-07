@@ -57,6 +57,7 @@ mod agents_run;
 mod agents_tenant;
 mod ai_alert_tools;
 mod ai_ask_back_turn;
+mod ai_bronze_visibility;
 mod ai_build_tool_list;
 mod ai_cache_rule;
 mod ai_chart_draft;
