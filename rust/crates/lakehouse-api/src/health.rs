@@ -1626,7 +1626,7 @@ mod tests {
                 &ServerInfoProbe::Reachable {
                     version: Some("1.13.20".to_owned()),
                 },
-                &OrchestratorQueryProbe::Ok(status.clone()),
+                &OrchestratorQueryProbe::Ok(status),
                 "dispar_orchestrate.definitions",
                 None,
                 Some(&fresh),
@@ -1636,6 +1636,15 @@ mod tests {
                 version: Some("1.13.20".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn evaluate_dagster_health_reports_degraded_on_stale_lag_cycle_after_grace_window() {
+        use lakehouse_store::pipelines::{LagCheckCycle, LagHealthSummary};
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now_unix = unix_secs_f64(now);
+        let status = healthy_orchestrator_status(now_unix);
 
         // 3. Stale cycle (> 120 s) past write grace window -> Degraded.
         let stale = LagHealthSummary {

@@ -5836,7 +5836,7 @@ mod tests {
         );
         let observed_max = max_seen.load(Ordering::SeqCst);
         assert!(
-            observed_max >= 2 && observed_max <= 4,
+            (2..=4).contains(&observed_max),
             "expected bounded concurrency in 2..=4, saw {observed_max}"
         );
 
