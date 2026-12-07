@@ -260,14 +260,12 @@ fn summary_json(
         // be dishonest without one.
         "agents": { "activeRuns": counts.active_agent_runs, "budgetUsedRate": Value::Null },
         "services": {
-            "healthy": probes.iter().filter(|h| h.checked && h.ok).count(),
-            // Always 0 -- none of `health::probe_all`'s six probes ever
-            // reports a "degraded" state, only ok/not-ok (WS5 item A4,
-            // matching `health::ServiceHealth::health_label`'s own
-            // three-way map). Documented here rather than fabricating a
-            // third state no probe produces.
-            "degraded": 0,
-            "unhealthy": probes.iter().filter(|h| h.checked && !h.ok).count(),
+            "healthy": probes.iter().filter(|h| h.health_label() == "healthy").count(),
+            // OPS-42: `degraded` is now a first-class state produced by the
+            // `Dagster` orchestrator probe (e.g. code location stuck loading
+            // or authored pipeline drift past the grace window).
+            "degraded": probes.iter().filter(|h| h.health_label() == "degraded").count(),
+            "unhealthy": probes.iter().filter(|h| h.health_label() == "unhealthy").count(),
         },
     })
 }
@@ -1089,22 +1087,29 @@ mod tests {
     /// unhealthy.
     #[test]
     fn overview_services_counts_exclude_unconfigured_probes() {
-        fn fixture(id: &'static str, checked: bool, ok: bool) -> crate::health::ServiceHealth {
+        fn fixture(
+            id: &'static str,
+            checked: bool,
+            ok: bool,
+            degraded: bool,
+        ) -> crate::health::ServiceHealth {
             crate::health::ServiceHealth {
                 id,
                 name: id,
                 ok,
+                degraded,
                 checked,
                 latency_ms: None,
                 version: None,
                 checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
                 error: None,
+                reason: None,
             }
         }
         let probes = vec![
-            fixture("clickhouse", true, true),
-            fixture("dagster", true, false),
-            fixture("trino", false, false),
+            fixture("clickhouse", true, true, false),
+            fixture("dagster", true, false, false),
+            fixture("trino", false, false, false),
         ];
         let counts = SummaryCounts {
             active: 0,
@@ -1116,10 +1121,49 @@ mod tests {
         let v = summary_json(None, None, None, None, &counts, &probes);
         assert_eq!(v["services"]["healthy"], 1);
         assert_eq!(v["services"]["unhealthy"], 1);
-        assert_eq!(
-            v["services"]["degraded"], 0,
-            "no probe in this set ever reports degraded"
-        );
+        assert_eq!(v["services"]["degraded"], 0);
+    }
+
+    /// OPS-42 -- `services.degraded` reports the real count of degraded
+    /// probes without double-counting them under `healthy` or `unhealthy`.
+    #[test]
+    fn overview_services_counts_degraded_probes_accurately() {
+        fn fixture(
+            id: &'static str,
+            checked: bool,
+            ok: bool,
+            degraded: bool,
+        ) -> crate::health::ServiceHealth {
+            crate::health::ServiceHealth {
+                id,
+                name: id,
+                ok,
+                degraded,
+                checked,
+                latency_ms: None,
+                version: None,
+                checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
+                error: None,
+                reason: degraded.then(|| "authored pipelines not loaded (0 of 5)".to_owned()),
+            }
+        }
+        let probes = vec![
+            fixture("clickhouse", true, true, false),
+            fixture("dagster", true, false, true),
+            fixture("lakekeeper", true, false, false),
+            fixture("trino", false, false, false),
+        ];
+        let counts = SummaryCounts {
+            active: 0,
+            failed: 0,
+            delayed: Some(0),
+            pending_approvals: None,
+            active_agent_runs: None,
+        };
+        let v = summary_json(None, None, None, None, &counts, &probes);
+        assert_eq!(v["services"]["healthy"], 1);
+        assert_eq!(v["services"]["degraded"], 1);
+        assert_eq!(v["services"]["unhealthy"], 1);
     }
 
     /// WS5 item B2 -- when a Postgres pool is configured and its counts

@@ -285,6 +285,14 @@ jobs:
       - name: Check every compose image is pinned by digest (REL-2)
         run: python3 ops/lint/check_image_digests.py
 
+      # OPS-41 (LH-GOV-6-04 / LH-EXTRA-14): staging deploys run
+      # `scripts/seed-clickhouse.sh` on every release. Any TRUNCATE or DROP
+      # targeting `bronze_meta*`, `bronze_meta_sec*`, or `ingest_run` in
+      # `scripts/seed-*.sql` would wipe user-uploaded Bronze catalog rows.
+      # See ops/lint/check_seed_preserves_product_state.py.
+      - name: Check ClickHouse seed preserves product registry state (OPS-41)
+        run: python3 ops/lint/check_seed_preserves_product_state.py
+
       # The unit tests of that check, of the REL-17 pin-resolution checker
       # (its live registry calls belong to the scheduled image-pins workflow,
       # not to this required PR check), and of the gates' registry and result

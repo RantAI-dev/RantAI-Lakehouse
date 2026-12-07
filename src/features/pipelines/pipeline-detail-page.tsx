@@ -55,10 +55,11 @@ import { RunInspector } from "./run-inspector"
 import { ReuploadChainNote } from "./reupload-chain-note"
 import { ScheduleHistory } from "./schedule-history"
 import { PipelineFreshnessPanel } from "./pipeline-freshness-panel"
+import { usePipelinesChanged } from "./pipeline-events"
+import { lineageFocusKey } from "./pipeline-zones"
 
-/** Poll cadence: fast while a run is live or one was just launched, slow otherwise. */
+/** Poll cadence while a run is non-terminal or one was just launched (BLD-27, LH-BLD-1-01/07). */
 const LIVE_POLL_MS = 4000
-const IDLE_POLL_MS = 30_000
 /** How long after a launch to keep polling fast: the new run may take a few seconds to be listed. */
 const LAUNCH_WINDOW_MS = 20_000
 /** BLD-11 D10: bounded detail poll while a just-marked-ready job is loading. */
@@ -253,6 +254,7 @@ export function PipelineDetailPage() {
   // for a caller who can use it, rather than 403-ing on every pipeline
   // page an ordinary operator opens.
   const { hasPermission } = useAuth()
+  const canWrite = hasPermission("pipeline:write")
   const canAssignReadsAs = hasPermission("identity:write")
   const usersState = useService(
     (s) => (canAssignReadsAs ? identityService.listUsers(s) : Promise.resolve([])),
@@ -271,28 +273,57 @@ export function PipelineDetailPage() {
   }, [pipelineId])
 
   const [now, setNow] = React.useState(() => Date.now())
-  const fastUntil = React.useRef(0)
+  const [launchWindowActive, setLaunchWindowActive] = React.useState(false)
+  const reloadDetail = state.reload
   const reloadRuns = runsState.reload
-  // BLD-8: this effect re-arms the poll timer, so its dependencies decide
-  // whether a live run's list ever refreshes again. `runsStatus` (not
-  // `runsState`) is deliberate: `useService` returns a fresh object on
-  // every render, and while a run is live the `now` interval below renders
-  // the page once a second -- with the whole object here, each tick cleared
-  // and re-armed the timeout, it never fired, and a run that had ended
-  // stayed "Running" until a manual reload. `runsStatus` changes only when
-  // a reload actually starts or finishes, so the timer survives a tick.
-  const runsStatus = runsState.status
+
+  // BLD-27 (LH-BLD-2-07): refresh pipeline detail (including Freshness card)
+  // and run history whenever Copilot mutates a pipeline.
+  const onPipelineChanged = React.useCallback(() => {
+    reloadDetail()
+    reloadRuns()
+  }, [reloadDetail, reloadRuns])
+  usePipelinesChanged(onPipelineChanged)
+
+  // BLD-27 (LH-BLD-1-01, LH-BLD-1-07): poll run history every 4 s while any
+  // run is in a non-terminal state (or briefly after a launch until the new
+  // run appears), then stop polling as soon as all runs reach terminal states
+  // or on unmount. Previously `setTimeout` depended on `runsStatus`, which
+  // never changed under `keepDataOnReload: true`, so polling stopped after the
+  // very first tick.
+  const shouldPollRuns = anyLive || launchWindowActive
   React.useEffect(() => {
-    const fast = anyLive || Date.now() < fastUntil.current
-    const t = setTimeout(
-      () => {
-        setNow(Date.now())
-        reloadRuns()
-      },
-      fast ? LIVE_POLL_MS : IDLE_POLL_MS
-    )
+    if (!shouldPollRuns) return
+    const t = setInterval(() => {
+      setNow(Date.now())
+      reloadRuns()
+    }, LIVE_POLL_MS)
+    return () => clearInterval(t)
+  }, [shouldPollRuns, reloadRuns])
+
+  // Clear the post-launch polling window once a live run shows up or the
+  // bounded window elapses, so polling stops cleanly if the launch finished
+  // before the first poll or never appeared.
+  React.useEffect(() => {
+    if (!launchWindowActive) return
+    if (anyLive) {
+      setLaunchWindowActive(false)
+      return
+    }
+    const t = setTimeout(() => setLaunchWindowActive(false), LAUNCH_WINDOW_MS)
     return () => clearTimeout(t)
-  }, [anyLive, reloadRuns, runsStatus])
+  }, [launchWindowActive, anyLive])
+
+  // When all live runs finish, refresh the pipeline detail too so status,
+  // lastRunAt and freshness lag reflect the completed run without a reload.
+  const wasLiveRef = React.useRef(false)
+  React.useEffect(() => {
+    if (wasLiveRef.current && !anyLive) {
+      reloadDetail()
+    }
+    wasLiveRef.current = anyLive
+  }, [anyLive, reloadDetail])
+
   // A live run's clock ticks every second; the rest of the page does not need it.
   React.useEffect(() => {
     if (!anyLive) return
@@ -367,13 +398,13 @@ export function PipelineDetailPage() {
 
   const afterLaunch = React.useCallback(
     (focusNewest: boolean) => {
-      fastUntil.current = Date.now() + LAUNCH_WINDOW_MS
+      setLaunchWindowActive(true)
       // Follow the new run: dropping `?run=` selects the newest one.
       if (focusNewest) setParam("run", null)
       reloadRuns()
-      state.reload()
+      reloadDetail()
     },
-    [reloadRuns, setParam, state]
+    [reloadRuns, reloadDetail, setParam]
   )
 
   // Step statuses for the Definition tab's graph come from the selected run.
@@ -428,7 +459,9 @@ export function PipelineDetailPage() {
 
   // Edit and delete exist only for an authored pipeline: a Dagster job is
   // defined in its code location.
-  const authoredMenu = authored ? (
+  // BLD-27 (LH-BLD-1-11): write actions require `pipeline:write`; read-only
+  // callers (`pipeline:read`) still inspect runs, logs, lineage and settings.
+  const authoredMenu = authored && canWrite ? (
     <DropdownMenu>
       <DropdownMenuTrigger
         render={
@@ -451,7 +484,7 @@ export function PipelineDetailPage() {
     </DropdownMenu>
   ) : null
 
-  const actions = isDraft ? (
+  const actions = !canWrite ? null : isDraft ? (
     <>
       {authoredMenu}
       <Button
@@ -611,6 +644,8 @@ export function PipelineDetailPage() {
         <PipelineVitals
           summary={summary}
           latest={runs[0] ?? null}
+          lastRunAt={p.lastRunAt}
+          runsUnavailable={runsState.status === "error"}
           nextRunAt={p.nextRunAt}
           schedule={schedule}
           schedulePaused={schedulePaused}
@@ -696,6 +731,8 @@ export function PipelineDetailPage() {
                       key={selectedRun.id}
                       run={selectedRun}
                       now={now}
+                      lineageFocus={lineageFocusKey(p)}
+                      canWrite={canWrite}
                       onSelectRun={selectRun}
                       onChanged={afterLaunch}
                     />
@@ -736,7 +773,7 @@ export function PipelineDetailPage() {
                 open its target table&apos;s Lineage tab
               </Link>
             ) : (
-              <Link href={`/lineage?focus=${encodeURIComponent(p.id)}`} className="text-primary hover:underline">
+              <Link href={`/lineage?focus=${encodeURIComponent(lineageFocusKey(p))}`} className="text-primary hover:underline">
                 open in Lineage
               </Link>
             )}

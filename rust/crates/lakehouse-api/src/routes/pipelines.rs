@@ -221,31 +221,16 @@ async fn list_body(
             crate::pipeline_lag::upstream_stops_for_list(pg, &authored, &lag_states).await?;
         let now = time::OffsetDateTime::now_utc();
         for p in &authored {
-            if let Ok(mut val) = serde_json::to_value(p) {
-                if let Value::Object(obj) = &mut val {
-                    // BLD-2 review R4 BLOCKER 1 (a) / decision R16 + R5
-                    // decision R18: the answer comes from the SAME chain the
-                    // check walks, and the walk stops where the check's own
-                    // upstream evaluation stops — first open request, deepest
-                    // first — not from `dependsOn` alone. A pipeline with no
-                    // target lag is never shown a `lag` object, and its chain
-                    // was not walked either, so it has no entry in
-                    // `upstream_stops` at all.
-                    let upstream_stop = upstream_stops
-                        .get(&p.id)
-                        .and_then(std::option::Option::as_ref);
-                    obj.insert(
-                        "lag".to_owned(),
-                        crate::pipeline_lag::lag_json(
-                            p.target_lag,
-                            lag_states.get(&p.id),
-                            now,
-                            no_readers.contains(&p.id),
-                            i32::from(p.max_retries),
-                            upstream_stop,
-                        ),
-                    );
-                }
+            let upstream_stop = upstream_stops
+                .get(&p.id)
+                .and_then(std::option::Option::as_ref);
+            if let Some(val) = authored_pipeline_row(
+                p,
+                lag_states.get(&p.id),
+                now,
+                no_readers.contains(&p.id),
+                upstream_stop,
+            ) {
                 pipelines.push(val);
             }
         }
@@ -316,25 +301,89 @@ fn dagster_pipeline_row(
     })
 }
 
-/// `nextRunAt` for a `Dagster` job (WS4 item G2): the next fire time of its
-/// FIRST schedule (same "only the first schedule" rule [`schedule_label`]
-/// already follows), computed server-side via
-/// `crate::next_run::next_run_at`. `null` for a job with no schedule, or
-/// whose cron expression `next_run_at` cannot compute a next occurrence
-/// from — never a fabricated guess.
+/// Build one authored-pipeline row for `GET /api/pipelines`.
+///
+/// `BLD-25` (QA `LH-BLD-15-02`): computes `nextRunAt` using the same cron
+/// helper [`dagster_pipeline_row`] uses whenever the pipeline is `ready`, not
+/// paused, not target-lag driven, and has a valid 5-field cron schedule;
+/// reports `null` otherwise.
+///
+/// `BLD-2` review R4 BLOCKER 1 (a) / decision R16 + R5 decision R18: the
+/// `lag` object comes from the same chain the lag check walks, and the walk
+/// stops where the check's own upstream evaluation stops — first open request,
+/// deepest first — not from `dependsOn` alone. A pipeline with no target lag
+/// is never shown a `lag` object, and its chain was not walked either, so it
+/// has no entry in `upstream_stops` at all.
+fn authored_pipeline_row(
+    p: &pipelines::Pipeline,
+    lag_state: Option<&pipelines::PipelineLagState>,
+    now: OffsetDateTime,
+    no_readers: bool,
+    upstream_stop: Option<&crate::pipeline_lag::UpstreamStop>,
+) -> Option<Value> {
+    let mut val = serde_json::to_value(p).ok()?;
+    if let Value::Object(obj) = &mut val {
+        obj.insert(
+            "nextRunAt".to_owned(),
+            authored_next_run_at(p, now).map_or(Value::Null, Value::String),
+        );
+        obj.insert(
+            "lag".to_owned(),
+            crate::pipeline_lag::lag_json(
+                p.target_lag,
+                lag_state,
+                now,
+                no_readers,
+                i32::from(p.max_retries),
+                upstream_stop,
+            ),
+        );
+    }
+    Some(val)
+}
+
+/// Format the next UTC fire time strictly after `now` for `cron_expr` via
+/// [`crate::next_run::next_run_at`], or `None` when the expression is not a
+/// computable cron schedule. Shared by `Dagster` job rows
+/// ([`next_run_at_json`]) and authored pipelines ([`authored_next_run_at`]).
 #[allow(
     clippy::cast_precision_loss,
     reason = "a cron next-occurrence Unix timestamp (seconds since epoch) fits exactly in f64 \
               until year 285 million; iso_from_unix_seconds takes f64 for parity with Dagster's \
               own run timestamps"
 )]
+fn next_run_iso_from_cron(cron_expr: &str, now: OffsetDateTime) -> Option<String> {
+    crate::next_run::next_run_at(cron_expr, now)
+        .map(|t| iso_from_unix_seconds(t.unix_timestamp() as f64))
+}
+
+/// `nextRunAt` for an authored pipeline (`BLD-25`, QA `LH-BLD-15-02`):
+/// computed from its 5-field cron `schedule` via [`next_run_iso_from_cron`]
+/// only when the pipeline is `ready` (neither `draft` nor `paused`) and has
+/// no `target_lag` (a target lag replaces the cron schedule while set,
+/// matching `dagster/dispar_orchestrate/authored_factory.py::build_authored_schedule`).
+/// Returns `None` otherwise — never a guess for a paused, draft, manual or
+/// lag-driven pipeline.
+fn authored_next_run_at(pipeline: &pipelines::Pipeline, now: OffsetDateTime) -> Option<String> {
+    if pipeline.status != "ready" || pipeline.target_lag.is_some() {
+        return None;
+    }
+    if pipeline.schedule.split_whitespace().count() != 5 {
+        return None;
+    }
+    next_run_iso_from_cron(&pipeline.schedule, now)
+}
+
+/// `nextRunAt` for a `Dagster` job (WS4 item G2): the next fire time of its
+/// FIRST schedule (same "only the first schedule" rule [`schedule_label`]
+/// already follows), computed server-side via [`next_run_iso_from_cron`].
+/// `null` for a job with no schedule, or whose cron expression `next_run_at`
+/// cannot compute a next occurrence from — never a fabricated guess.
 fn next_run_at_json(job: &DgJob) -> Value {
     job.schedules
         .first()
-        .and_then(|s| crate::next_run::next_run_at(&s.cron_schedule, OffsetDateTime::now_utc()))
-        .map_or(Value::Null, |t| {
-            Value::String(iso_from_unix_seconds(t.unix_timestamp() as f64))
-        })
+        .and_then(|s| next_run_iso_from_cron(&s.cron_schedule, OffsetDateTime::now_utc()))
+        .map_or(Value::Null, Value::String)
 }
 
 /// The run with the largest `startTime` for `job_name`, matching the
@@ -1015,6 +1064,11 @@ async fn authored_detail(
     let mut body = serde_json::to_value(&pipeline).unwrap_or_else(|_| json!({}));
     if let Value::Object(obj) = &mut body {
         obj.insert("engine".to_owned(), json!("authored"));
+        obj.insert(
+            "nextRunAt".to_owned(),
+            authored_next_run_at(&pipeline, OffsetDateTime::now_utc())
+                .map_or(Value::Null, Value::String),
+        );
         // `description` is the author's own text, already in `body`; it
         // used to be overwritten with null here.
         obj.entry("description").or_insert(Value::Null);
@@ -1061,23 +1115,26 @@ async fn authored_detail(
         // recorded, which is the state in which the pipeline does not run.
         obj.insert(
             "runAsName".to_owned(),
-            match pipeline.run_as {
-                Some(run_as) => match lakehouse_store::identity::display_name(pool, run_as).await {
-                    Ok(name) => name.map_or(Value::Null, Value::String),
-                    Err(err) => {
-                        // The name is decoration on a response that is
-                        // otherwise complete: a failure here must not turn
-                        // a readable pipeline into a 500. The id is still
-                        // there, and the page degrades to it.
-                        tracing::warn!(%err, %run_as, "authored_detail: author name lookup failed");
-                        Value::Null
-                    }
-                },
-                None => Value::Null,
-            },
+            detail_run_as_name(pool, pipeline.run_as).await,
         );
     }
     (StatusCode::OK, ApiJson(body)).into_response()
+}
+
+/// Resolve the display name for `pipeline.run_as`, degrading to `Value::Null`
+/// on lookup errors so optional author decoration never turns a readable
+/// pipeline into a `500`.
+async fn detail_run_as_name(pool: &PgPool, run_as: Option<uuid::Uuid>) -> Value {
+    let Some(run_as) = run_as else {
+        return Value::Null;
+    };
+    match lakehouse_store::identity::display_name(pool, run_as).await {
+        Ok(name) => name.map_or(Value::Null, Value::String),
+        Err(err) => {
+            tracing::warn!(%err, %run_as, "authored_detail: author name lookup failed");
+            Value::Null
+        }
+    }
 }
 
 /// BLD-2 plan D8: the `lag` object for one pipeline's detail payload —
@@ -3547,6 +3604,68 @@ fn derive_pipeline_name(text: &str) -> String {
     }
 }
 
+/// Sanitize an LLM-proposed `targetTable` into a deterministic, strictly valid
+/// identifier (`BLD-25`).
+///
+/// Models frequently return schema-qualified names (`"silver.daily_sales"`),
+/// hyphenated/spaced/uppercase labels (`"Daily-Sales Summary"`), or reserved
+/// shapes (`"__tmp"`, `"2026_sales"`, `""`). Rather than failing
+/// `POST /api/pipelines/generate` with `400`, strip any leading schema
+/// qualifier, normalize to lowercase ASCII `[a-z0-9_]` (collapsing runs of
+/// separators into a single `_`), strip leading/trailing `_`, prefix a leading
+/// digit with `'p'`, cap at [`crate::pipeline_compile::MAX_NAME_CHARS`], and
+/// fall back to `<fallback_name>_out` (or `"agentic_pipeline_out"`) whenever
+/// the cleaned candidate still fails [`crate::pipeline_compile::valid_name`].
+/// Callers still pass the result through
+/// [`crate::routes::authored_pipelines::validate_target_table`] so validation
+/// is never weakened.
+fn sanitize_generated_target_table(proposed: Option<&str>, fallback_name: &str) -> String {
+    let fallback = {
+        let candidate = format!("{fallback_name}_out");
+        if crate::pipeline_compile::valid_name(&candidate) {
+            candidate
+        } else {
+            "agentic_pipeline_out".to_owned()
+        }
+    };
+    let Some(raw) = proposed else {
+        return fallback;
+    };
+    // Strip any schema/catalog qualifier by taking the last `.`-separated
+    // segment, then drop surrounding quotes/backticks and normalize separators.
+    let segment = raw.rsplit('.').next().unwrap_or(raw).trim();
+    let mut cleaned = String::with_capacity(segment.len());
+    let mut prev_underscore = false;
+    for ch in segment.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cleaned.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if matches!(ch, '"' | '\'' | '`') {
+            // Strip identifier quotes without introducing underscores.
+        } else if !prev_underscore && !cleaned.is_empty() {
+            cleaned.push('_');
+            prev_underscore = true;
+        }
+    }
+    let mut cleaned = cleaned.trim_matches('_').to_owned();
+    if cleaned.is_empty() {
+        return fallback;
+    }
+    if cleaned.starts_with(|c: char| c.is_ascii_digit()) {
+        cleaned.insert(0, 'p');
+    }
+    let cleaned: String = cleaned
+        .chars()
+        .take(crate::pipeline_compile::MAX_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim_end_matches('_').to_owned();
+    if crate::pipeline_compile::valid_name(&cleaned) {
+        cleaned
+    } else {
+        fallback
+    }
+}
+
 /// `POST /api/pipelines/generate` — ask the LLM to name/scaffold a pipeline
 /// from a natural-language instruction, then author it the same way
 /// [`create`] does. Returns 201.
@@ -3607,14 +3726,14 @@ pub async fn generate(
         .as_ref()
         .and_then(|d| d.source_table.clone())
         .unwrap_or_else(|| fallback_name.clone());
-    let target_table = draft
-        .as_ref()
-        .and_then(|d| d.target_table.clone())
-        .unwrap_or_else(|| format!("{fallback_name}_out"));
-    // BLD-21: a model may propose any string for `targetTable`, so the same
-    // guard a person's save goes through runs here too. The derived
-    // fallback is already a valid name (see `derive_pipeline_name`), so a
-    // valid prompt is never refused for a name this route made up.
+    // BLD-25: sanitize whatever `targetTable` the LLM proposed (schema prefix,
+    // hyphens, spaces, uppercase, reserved `__`, empty) into a clean identifier
+    // with deterministic fallback, then run the exact same `validate_target_table`
+    // guard `create` enforces so validation is never weakened.
+    let target_table = sanitize_generated_target_table(
+        draft.as_ref().and_then(|d| d.target_table.as_deref()),
+        &fallback_name,
+    );
     crate::routes::authored_pipelines::validate_target_table(&target_table)?;
     let schedule = draft
         .as_ref()
@@ -4059,9 +4178,10 @@ pub async fn set_status_route(
     // (StoreError::Database -> ApiError::Internal with the fixed "database
     // error" message, never a 400 — an outage must not read as a bad
     // request, judge review V9).
-    let updated = pipelines::set_status(pool(&state)?, &id, &body.status)
+    let mut updated = pipelines::set_status(pool(&state)?, &id, &body.status)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    updated.next_run_at = authored_next_run_at(&updated, OffsetDateTime::now_utc());
     // A pipeline that just became ready needs a job: the orchestrator builds
     // it on reload. BLD-11 D8 (F6): the status write has already committed,
     // so answer now and let the best-effort reload finish in the background.
@@ -4164,8 +4284,9 @@ async fn authored_status(
     paused: bool,
 ) -> Result<Option<pipelines::Pipeline>, ApiError> {
     let status = if paused { "paused" } else { "ready" };
-    let updated = pipelines::set_status(pool(state)?, id, status).await?;
-    if let Some(pipeline) = updated.as_ref() {
+    let mut updated = pipelines::set_status(pool(state)?, id, status).await?;
+    if let Some(pipeline) = updated.as_mut() {
+        pipeline.next_run_at = authored_next_run_at(pipeline, OffsetDateTime::now_utc());
         // Only `kind: "lag"` builds a polling freshness sensor; a
         // `downstream` target is refreshed by its readers' checks and is
         // guarded at the lag-check choke point instead (BLD-18).
@@ -5652,6 +5773,130 @@ mod tests {
             next_run_at_json(&malformed).is_null(),
             "an unparseable cron must report nextRunAt: null, never a guess"
         );
+    }
+
+    /// `BLD-25` (QA `LH-BLD-15-02`): `authored_pipeline_row` computes
+    /// `nextRunAt` from the cron expression whenever the authored pipeline is
+    /// `ready`, not paused, not target-lag driven, and has a valid 5-field cron
+    /// schedule; it reports `null` for `draft`, `paused`, manual, malformed, or
+    /// target-lag pipelines.
+    #[test]
+    fn authored_pipeline_row_computes_next_run_at_for_ready_cron_and_null_otherwise() {
+        let base = |status: &str, schedule: &str, target_lag: Option<pipelines::TargetLag>| {
+            pipelines::Pipeline {
+                id: "pl-12345678".to_owned(),
+                name: "daily_sales".to_owned(),
+                kind: "batch".to_owned(),
+                status: status.to_owned(),
+                incremental_column: None,
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
+                owner: "Data Engineering".to_owned(),
+                source: "silver.orders".to_owned(),
+                input_tables: vec!["silver.orders".to_owned()],
+                published_tables: Vec::new(),
+                target: "silver.daily_sales".to_owned(),
+                connector_id: None,
+                source_asset_id: None,
+                target_asset_id: None,
+                schedule: schedule.to_owned(),
+                last_run_at: None,
+                next_run_at: None,
+                sla_ok: None,
+                freshness_lag_seconds: None,
+                max_retries: 2,
+                description: None,
+                depends_on: Vec::new(),
+                tenant_id: None,
+                target_lag,
+                run_as: None,
+            }
+        };
+        let now = time::macros::datetime!(2026-04-01 01:00:00 UTC);
+
+        let ready_cron = base("ready", "0 3 * * *", None);
+        let row = authored_pipeline_row(&ready_cron, None, now, false, None)
+            .expect("authored_pipeline_row serializes");
+        assert_eq!(row["nextRunAt"], "2026-04-01T03:00:00.000Z");
+
+        for (label, pipeline) in [
+            ("draft cron", base("draft", "0 3 * * *", None)),
+            ("paused cron", base("paused", "0 3 * * *", None)),
+            ("ready manual", base("ready", "manual", None)),
+            ("ready malformed", base("ready", "not a cron", None)),
+            ("ready 6-field cron", base("ready", "0 0 3 * * *", None)),
+            (
+                "ready lag-driven",
+                base(
+                    "ready",
+                    "0 3 * * *",
+                    Some(pipelines::TargetLag::Lag { minutes: 15 }),
+                ),
+            ),
+            (
+                "ready downstream-lag",
+                base("ready", "0 3 * * *", Some(pipelines::TargetLag::Downstream)),
+            ),
+        ] {
+            let row = authored_pipeline_row(&pipeline, None, now, false, None)
+                .expect("authored_pipeline_row serializes");
+            assert!(
+                row["nextRunAt"].is_null(),
+                "{label}: expected nextRunAt: null, got {}",
+                row["nextRunAt"]
+            );
+        }
+    }
+
+    /// `BLD-25`: dirty LLM `targetTable` outputs are deterministically cleaned
+    /// or replaced with the safe fallback, and every output satisfies
+    /// `validate_target_table`.
+    #[test]
+    fn sanitize_generated_target_table_cleans_dirty_llm_outputs() {
+        let cases = [
+            (Some("sales_out"), "fallback", "sales_out"),
+            (Some("silver.daily_sales"), "fallback", "daily_sales"),
+            (Some("cat.silver.Daily-Sales"), "fallback", "daily_sales"),
+            (
+                Some("Daily Sales Summary!"),
+                "fallback",
+                "daily_sales_summary",
+            ),
+            (Some("`silver`.`daily_sales`"), "fallback", "daily_sales"),
+            (
+                Some("\"silver\".\"Daily-Sales\""),
+                "fallback",
+                "daily_sales",
+            ),
+            (Some("__internal_sales"), "fallback", "internal_sales"),
+            (Some("2026_sales"), "fallback", "p2026_sales"),
+            (Some(""), "fallback", "fallback_out"),
+            (Some("   "), "fallback", "fallback_out"),
+            (Some("---"), "fallback", "fallback_out"),
+            (Some("__"), "fallback", "fallback_out"),
+            (Some("silver."), "fallback", "fallback_out"),
+            (None, "fallback", "fallback_out"),
+            (Some(""), "123-bad", "agentic_pipeline_out"),
+        ];
+        for (proposed, fallback, expected) in cases {
+            let got = sanitize_generated_target_table(proposed, fallback);
+            assert_eq!(
+                got, expected,
+                "proposed={proposed:?}, fallback={fallback:?}"
+            );
+            assert!(
+                crate::routes::authored_pipelines::validate_target_table(&got).is_ok(),
+                "sanitized {got:?} must pass validate_target_table"
+            );
+        }
+        let overlong = format!("{}_tail", "a".repeat(60));
+        let cleaned = sanitize_generated_target_table(Some(&overlong), "fallback");
+        assert_eq!(
+            cleaned.chars().count(),
+            crate::pipeline_compile::MAX_NAME_CHARS
+        );
+        assert!(crate::routes::authored_pipelines::validate_target_table(&cleaned).is_ok());
     }
 
     #[test]
@@ -8696,6 +8941,7 @@ mod tests {
             let mut env = HashMap::new();
             env.insert("DATABASE_URL".to_owned(), database_url_for(pool));
             env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
             if let Some(catalog_tenant) = catalog_tenant {
                 env.insert("CATALOG_TENANT_ID".to_owned(), catalog_tenant.to_owned());
             }
@@ -8703,12 +8949,13 @@ mod tests {
         }
 
         /// Same state, with the model pointed at a mock that answers every
-        /// chat completion with `draft` as its content.
+        /// chat completion with `draft` as its content. Returns the `MockServer`
+        /// guard so its mounted routes remain alive for the duration of the test.
         async fn state_with_draft(
             pool: &sqlx::PgPool,
             catalog_tenant: Option<&str>,
             draft: serde_json::Value,
-        ) -> AppState {
+        ) -> (AppState, MockServer) {
             let llm = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
@@ -8723,11 +8970,15 @@ mod tests {
             let mut env = HashMap::new();
             env.insert("DATABASE_URL".to_owned(), database_url_for(pool));
             env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
             env.insert("LLM_URL".to_owned(), llm.uri());
             if let Some(catalog_tenant) = catalog_tenant {
                 env.insert("CATALOG_TENANT_ID".to_owned(), catalog_tenant.to_owned());
             }
-            AppState::new(Config::from_map(&env).expect("a valid test Config"))
+            (
+                AppState::new(Config::from_map(&env).expect("a valid test Config")),
+                llm,
+            )
         }
 
         fn generate_body(instruction: &str, database: &str) -> Bytes {
@@ -8781,7 +9032,7 @@ mod tests {
         async fn generate_refuses_an_unparseable_transform_and_stores_nothing(pool: sqlx::PgPool) {
             // The model invented a transform outside the grammar — the
             // dangerous shape is one that carries SQL inside an argument.
-            let state = state_with_draft(
+            let (state, _llm) = state_with_draft(
                 &pool,
                 Some(SEED_TENANT),
                 json!({
@@ -8856,7 +9107,7 @@ mod tests {
 
         #[sqlx::test(migrations = "../../migrations")]
         async fn generate_stores_a_compiled_definition_for_a_valid_draft(pool: sqlx::PgPool) {
-            let state = state_with_draft(
+            let (state, _llm) = state_with_draft(
                 &pool,
                 Some(SEED_TENANT),
                 json!({
@@ -8890,6 +9141,61 @@ mod tests {
             assert_eq!(definition.inputs[0].table, "sales");
             assert_eq!(definition.target_zone, "silver");
             assert_eq!(definition.transforms, vec!["filter(status = 'active')"]);
+        }
+
+        /// `BLD-25`: when the LLM proposes a dirty `targetTable` (schema-prefixed,
+        /// hyphenated/uppercase, reserved `__`, or empty), `generate` sanitizes or
+        /// falls back to a strictly valid identifier and returns `201` instead of `400`.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn generate_sanitizes_dirty_llm_target_table_instead_of_returning_400(
+            pool: sqlx::PgPool,
+        ) {
+            let cases = [
+                (
+                    "dirty_schema_hyphen",
+                    "silver.Daily-Sales Summary",
+                    "silver.daily_sales_summary",
+                ),
+                (
+                    "dirty_reserved_empty",
+                    "__",
+                    "silver.load_the_daily_sales_out",
+                ),
+                ("dirty_leading_digit", "2026-orders", "silver.p2026_orders"),
+            ];
+            for (name, dirty_target, expected_target) in cases {
+                let (state, _llm) = state_with_draft(
+                    &pool,
+                    Some(SEED_TENANT),
+                    json!({
+                        "name": name,
+                        "kind": "batch",
+                        "sourceTable": "sales",
+                        "targetTable": dirty_target,
+                        "schedule": "On demand",
+                        "incrementalColumn": null,
+                        "transforms": [],
+                    }),
+                )
+                .await;
+
+                let (status, ApiJson(created)) = generate(
+                    State(state),
+                    Extension(fixture_member_principal()),
+                    HeaderMap::new(),
+                    generate_body("load the daily sales files", "silver"),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("dirty targetTable {dirty_target:?} should sanitize cleanly: {err:?}")
+                });
+
+                assert_eq!(status, StatusCode::CREATED);
+                assert_eq!(
+                    created.target, expected_target,
+                    "dirty targetTable {dirty_target:?}"
+                );
+            }
         }
     }
 
@@ -8937,6 +9243,7 @@ mod tests {
             // database, so a state that builds bronze pipelines names it the way
             // compose does (`ICEBERG_QUERY_DB`).
             env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
             let config = Config::from_map(&env).expect("a valid test Config");
             AppState::new(config)
         }
@@ -8947,6 +9254,7 @@ mod tests {
             let mut env = HashMap::new();
             env.insert("DATABASE_URL".to_owned(), database_url_for(pool));
             env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
             env.insert("DAGSTER_URL".to_owned(), format!("{dagster_uri}/graphql"));
             AppState::new(Config::from_map(&env).expect("a valid test Config"))
         }
@@ -9533,6 +9841,235 @@ mod tests {
                 .expect("get_pipeline")
                 .expect("the row exists");
             assert_eq!(current.status, "paused");
+        }
+
+        /// `BLD-25` (QA `LH-BLD-15-02`): promoting a cron-scheduled authored
+        /// draft to `ready` populates `nextRunAt` on the status response and
+        /// detail response; pausing clears it again.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn ready_computes_next_run_at_for_cron_authored_pipeline_and_clears_when_paused(
+            pool: sqlx::PgPool,
+        ) {
+            let mut env = HashMap::new();
+            env.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
+            env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env.insert("CATALOG_TENANT_ID".to_owned(), SEED_TENANT.to_owned());
+            env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
+            let state = AppState::new(Config::from_map(&env).expect("a valid test Config"));
+            let (_, ApiJson(created)) = create(
+                State(state.clone()),
+                Extension(fixture_member_principal()),
+                HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "name": format!("bld25-cron-{}", uuid::Uuid::new_v4()),
+                        "kind": "batch",
+                        "sourceZone": "silver",
+                        "sourceTable": "orders",
+                        "transforms": [],
+                        "targetZone": "silver",
+                        "targetTable": "orders_daily",
+                        "schedule": "0 3 * * *",
+                    }))
+                    .expect("serialize"),
+                ),
+            )
+            .await
+            .expect("create draft");
+            assert_eq!(created.status, "draft");
+            assert_eq!(created.next_run_at, None, "a draft has no nextRunAt");
+
+            let ApiJson(ready) = set_status_route(
+                State(state.clone()),
+                Some(Extension(fixture_unrestricted_principal())),
+                HeaderMap::new(),
+                Path(created.id.clone()),
+                status_body("ready"),
+            )
+            .await
+            .expect("promote draft to ready");
+            assert_eq!(ready.status, "ready");
+            assert!(
+                ready
+                    .next_run_at
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with('Z')),
+                "ready cron authored pipeline must report an ISO UTC nextRunAt: {:?}",
+                ready.next_run_at
+            );
+
+            let detail_resp = detail(
+                State(state.clone()),
+                Some(Extension(fixture_unrestricted_principal())),
+                HeaderMap::new(),
+                Path(created.id.clone()),
+            )
+            .await;
+            assert_eq!(detail_resp.status(), StatusCode::OK);
+            let detail_bytes = axum::body::to_bytes(detail_resp.into_body(), usize::MAX)
+                .await
+                .expect("read detail body");
+            let detail_json: Value = serde_json::from_slice(&detail_bytes).expect("parse detail");
+            assert!(
+                detail_json["nextRunAt"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with('Z')),
+                "authored detail must report nextRunAt while ready: {detail_json}"
+            );
+
+            let pause_resp = pause(
+                State(state.clone()),
+                Some(Extension(fixture_unrestricted_principal())),
+                HeaderMap::new(),
+                Path(created.id.clone()),
+            )
+            .await;
+            assert_eq!(pause_resp.status(), StatusCode::OK);
+            let pause_bytes = axum::body::to_bytes(pause_resp.into_body(), usize::MAX)
+                .await
+                .expect("read pause body");
+            let pause_json: Value = serde_json::from_slice(&pause_bytes).expect("parse pause");
+            assert!(
+                pause_json.get("nextRunAt").is_none_or(Value::is_null),
+                "paused authored pipeline must not report nextRunAt: {pause_json}"
+            );
+
+            let detail_paused = detail(
+                State(state),
+                Some(Extension(fixture_unrestricted_principal())),
+                HeaderMap::new(),
+                Path(created.id.clone()),
+            )
+            .await;
+            let detail_paused_bytes = axum::body::to_bytes(detail_paused.into_body(), usize::MAX)
+                .await
+                .expect("read paused detail body");
+            let detail_paused_json: Value =
+                serde_json::from_slice(&detail_paused_bytes).expect("parse paused detail");
+            assert!(
+                detail_paused_json["nextRunAt"].is_null(),
+                "paused authored detail must report nextRunAt: null: {detail_paused_json}"
+            );
+        }
+
+        /// `BLD-25` (QA `LH-BLD-15-06`): `draft -> ready` probes the compiled
+        /// SQL via `ClickHouse` `DESCRIBE` and refuses nonexistent columns with
+        /// `422` (without leaking raw engine text) while leaving the row `draft`.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn ready_rejects_nonexistent_column_via_clickhouse_describe_check(
+            pool: sqlx::PgPool,
+        ) {
+            use wiremock::matchers::{body_string_contains, method};
+            use wiremock::{Mock, MockServer, ResponseTemplate};
+
+            // Create the draft with ClickHouse offline (simulating an existing
+            // draft or schema drift after save), then test `draft -> ready`
+            // against a live mocked ClickHouse that rejects a missing column.
+            let mut env_offline = HashMap::new();
+            env_offline.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
+            env_offline.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env_offline.insert("CATALOG_TENANT_ID".to_owned(), SEED_TENANT.to_owned());
+            env_offline.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
+            let offline =
+                AppState::new(Config::from_map(&env_offline).expect("a valid test Config"));
+            let (_, ApiJson(draft)) = create(
+                State(offline),
+                Extension(fixture_member_principal()),
+                HeaderMap::new(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "name": format!("bld25-badcol-{}", uuid::Uuid::new_v4()),
+                        "kind": "batch",
+                        "inputs": [{"name": "orders", "zone": "silver", "table": "orders"}],
+                        "steps": [{"name": "s1", "kind": "sql", "sql": "SELECT nonexistent_col FROM orders"}],
+                        "targetZone": "silver",
+                        "targetTable": "orders_badcol_out",
+                        "schedule": "manual",
+                    }))
+                    .expect("serialize"),
+                ),
+            )
+            .await
+            .expect("create offline draft");
+
+            let ch = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("DESCRIBE"))
+                .respond_with(ResponseTemplate::new(404).set_body_string(
+                    "Code: 47. DB::Exception: Unknown expression or function identifier \
+                     `nonexistent_col` in scope SELECT nonexistent_col FROM orders. \
+                     (UNKNOWN_IDENTIFIER) (version 24.8)",
+                ))
+                .mount(&ch)
+                .await;
+
+            let mut env = HashMap::new();
+            env.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
+            env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env.insert("CATALOG_TENANT_ID".to_owned(), SEED_TENANT.to_owned());
+            env.insert("CH_URL".to_owned(), ch.uri());
+            let state = AppState::new(Config::from_map(&env).expect("a valid test Config"));
+
+            let err = set_status_route(
+                State(state),
+                Some(Extension(fixture_unrestricted_principal())),
+                HeaderMap::new(),
+                Path(draft.id.clone()),
+                status_body("ready"),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(err.0.status(), 422, "bad column must return 422: {err:?}");
+            let message = err.0.to_string();
+            assert!(
+                message.contains("column that does not exist"),
+                "message must classify the missing column: {message:?}"
+            );
+            assert!(
+                !message.contains("DB::Exception") && !message.contains("UNKNOWN_IDENTIFIER"),
+                "SEC-11: raw ClickHouse error text must never leak: {message:?}"
+            );
+            let current = pipelines::get_pipeline(&pool, &draft.id)
+                .await
+                .expect("get_pipeline")
+                .expect("row exists");
+            assert_eq!(
+                current.status, "draft",
+                "failed schema check must leave pipeline in draft"
+            );
+
+            // When ClickHouse reports a valid schema, `draft -> ready` succeeds.
+            let ch_ok = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("DESCRIBE"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "meta": [
+                        {"name": "name", "type": "String"},
+                        {"name": "type", "type": "String"}
+                    ],
+                    "data": [{"name": "id", "type": "UInt64"}],
+                    "rows": 1
+                })))
+                .mount(&ch_ok)
+                .await;
+            let mut env_ok = HashMap::new();
+            env_ok.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
+            env_ok.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env_ok.insert("CATALOG_TENANT_ID".to_owned(), SEED_TENANT.to_owned());
+            env_ok.insert("CH_URL".to_owned(), ch_ok.uri());
+            let state_ok = AppState::new(Config::from_map(&env_ok).expect("a valid test Config"));
+
+            let ApiJson(promoted) = set_status_route(
+                State(state_ok),
+                Some(Extension(fixture_unrestricted_principal())),
+                HeaderMap::new(),
+                Path(draft.id.clone()),
+                status_body("ready"),
+            )
+            .await
+            .expect("valid schema promotes draft to ready");
+            assert_eq!(promoted.status, "ready");
         }
 
         // ── BLD-18: Pause must stop a target-lag pipeline ───────────────

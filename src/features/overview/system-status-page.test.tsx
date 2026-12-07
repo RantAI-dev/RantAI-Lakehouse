@@ -363,4 +363,63 @@ describe("the System status page", () => {
     ).toBeTruthy()
     expect(screen.getByText("The one probed service is up.")).toBeTruthy()
   })
+
+  // OPS-42: degraded Dagster status shows a Degraded badge, overall headline,
+  // and the classified reason string on the service row.
+  it("renders a degraded badge and classified reason when a service is degraded", async () => {
+    answers["/api/ops/services"] = () =>
+      json({
+        services: [
+          ...SERVICES,
+          {
+            id: "dagster",
+            name: "Dagster (Orchestration)",
+            health: "degraded",
+            checked: true,
+            reason: "authored pipelines not loaded (0 of 5)",
+            version: "1.13.20",
+            site: "local",
+            replicas: null,
+            errorRate: null,
+            latencyMs: 14,
+            dependencies: ["clickhouse"],
+          },
+        ],
+        auditWriteFailures: 0,
+      })
+    render(<SystemStatusPage />)
+
+    expect(await screen.findByText("Dagster (Orchestration) is degraded.")).toBeTruthy()
+    const services = within(sectionById("services"))
+    expect(services.getByText("Degraded")).toBeTruthy()
+    expect(services.getByText("authored pipelines not loaded (0 of 5)")).toBeTruthy()
+  })
+
+  it("renders the classified reason on an unhealthy service row", async () => {
+    answers["/api/ops/services"] = () =>
+      json({
+        services: [
+          {
+            id: "dagster",
+            name: "Dagster (Orchestration)",
+            health: "unhealthy",
+            checked: true,
+            reason: "orchestrator daemon heartbeat stale (SENSOR)",
+            version: null,
+            site: "local",
+            replicas: null,
+            errorRate: null,
+            latencyMs: 22,
+            dependencies: ["clickhouse"],
+          },
+        ],
+        auditWriteFailures: 0,
+      })
+    render(<SystemStatusPage />)
+
+    expect(await screen.findByText("Dagster (Orchestration) is not healthy.")).toBeTruthy()
+    const services = within(sectionById("services"))
+    expect(services.getByText("Unhealthy")).toBeTruthy()
+    expect(services.getByText("orchestrator daemon heartbeat stale (SENSOR)")).toBeTruthy()
+  })
 })

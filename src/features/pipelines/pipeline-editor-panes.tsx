@@ -18,6 +18,7 @@ import {
   COLUMN_CHANGE_CHOICES,
   MAX_SQL_CHARS,
   formColumns,
+  formatColumnType,
   joinOutputColumns,
   measureName,
   readColumns,
@@ -113,13 +114,20 @@ function NameField({
 }
 
 /** The input's columns with their types, as the lakehouse lists them. */
-function ColumnList({ columns }: { columns: Column[] | null }) {
+function ColumnList({ columns, inaccessible }: { columns: Column[] | null; inaccessible?: string | null }) {
+  if (inaccessible) {
+    return (
+      <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        {inaccessible}
+      </p>
+    )
+  }
   if (columns === null) return <p className="text-xs text-muted-foreground">{COLUMNS_APPEAR_LATER}</p>
   return (
     <ul aria-label="Columns of this table" className="flex flex-wrap gap-1.5">
       {columns.map((column) => (
         <li key={column.name} className="rounded border border-border px-1.5 py-0.5 font-mono text-[11px]">
-          {column.name} <span className="text-muted-foreground">{column.type}</span>
+          {column.name} <span className="text-muted-foreground">{formatColumnType(column.type)}</span>
         </li>
       ))}
     </ul>
@@ -152,6 +160,7 @@ export function InputPane({
   zones,
   zoneLabels,
   columns,
+  inaccessible,
   problem,
   invalid,
   onRename,
@@ -170,6 +179,8 @@ export function InputPane({
   /** Human labels for the zone values (`serving` reads "Gold"). */
   zoneLabels?: Readonly<Record<string, string>>
   columns: Column[] | null
+  /** BLD-27 (LH-BLD-1-08): honest refusal when the selected input table is inaccessible. */
+  inaccessible?: string | null
   problem: React.ReactNode
   /** Which control the pane's problem is about (R1-S10). */
   invalid?: Invalid
@@ -312,7 +323,7 @@ export function InputPane({
       </div>
       <div className="space-y-1.5">
         <p className="text-sm font-medium">Columns</p>
-        <ColumnList columns={columns} />
+        <ColumnList columns={columns} inaccessible={inaccessible} />
       </div>
       {problem}
     </div>
@@ -534,19 +545,26 @@ export function SqlStepPane({
             Format
           </Button>
         </div>
+        {/* BLD-27 (LH-BLD-1-05): show the exact alias syntax (`FROM <alias>`)
+            so users reference inputs by their alias rather than `zone.table`. */}
         <p className="text-xs text-muted-foreground">
-          One <span className="font-mono">SELECT</span>. You can read:{" "}
+          One <span className="font-mono">SELECT</span>.{" "}
           {readable.length === 0 ? (
-            "no input has a name yet"
+            "No input has a name yet."
           ) : (
-            <span aria-label="Names this step can read">
-              {readable.map((name, i) => (
-                <React.Fragment key={name}>
-                  {i > 0 ? ", " : null}
-                  <span className="font-mono text-foreground">{name}</span>
-                </React.Fragment>
-              ))}
-            </span>
+            <>
+              Query inputs by alias (e.g.{" "}
+              <code className="font-mono text-foreground">FROM {readable[0]}</code>, not{" "}
+              <code className="font-mono">zone.table</code>). Available:{" "}
+              <span aria-label="Names this step can read">
+                {readable.map((name, i) => (
+                  <React.Fragment key={name}>
+                    {i > 0 ? ", " : null}
+                    <span className="font-mono text-foreground">{name}</span>
+                  </React.Fragment>
+                ))}
+              </span>
+            </>
           )}
         </p>
         <div
@@ -997,7 +1015,7 @@ export function JoinStepPane({
                       onChange={() => toggleColumn(side, column.name)}
                     />
                     <span className="font-mono">{column.name}</span>
-                    <span className="text-xs text-muted-foreground">{column.type}</span>
+                    <span className="text-xs text-muted-foreground">{formatColumnType(column.type)}</span>
                   </label>
                 ))}
               </div>
@@ -1175,7 +1193,7 @@ export function AggregateStepPane({
                   }
                 />
                 <span className="font-mono">{column.name}</span>
-                <span className="text-xs text-muted-foreground">{column.type}</span>
+                <span className="text-xs text-muted-foreground">{formatColumnType(column.type)}</span>
               </label>
             ))}
           </div>
@@ -1707,7 +1725,7 @@ export function OutputPane({
             aria-required
             value={targetTable}
             onChange={(e) => onTable(e.target.value)}
-            placeholder="orders_hourly"
+            placeholder="orders_out"
             {...tie(invalid, "output-table")}
           />
         </div>

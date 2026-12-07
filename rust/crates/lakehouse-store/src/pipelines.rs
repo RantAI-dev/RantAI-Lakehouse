@@ -206,7 +206,10 @@ pub struct Pipeline {
 /// console and the assistant speak minutes; the column stores seconds
 /// (`minutes * 60`) because that is what a comparison against a duration
 /// wants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// `BLD-25` (QA `LH-BLD-1-12`): `deny_unknown_fields` rejects misspelled keys
+/// inside `targetLag` (e.g. `{"kind":"lag","minutes":15,"lagSeconds":60}` or
+/// `{"kind":"downstream","minutes":15}`) instead of silently ignoring them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TargetLag {
     /// A maximum age, in whole minutes.
@@ -219,6 +222,27 @@ pub enum TargetLag {
     /// pipeline that has no target lag only refreshes when a pipeline that
     /// reads it needs the refresh.
     Downstream,
+}
+
+impl<'de> Deserialize<'de> for TargetLag {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Serde ignores unknown fields on unit variants of internally tagged
+        // enums even with `deny_unknown_fields`, so deserialize through a
+        // struct variant `Downstream {}` to reject extra keys on both arms.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+        enum TargetLagWire {
+            Lag { minutes: i32 },
+            Downstream {},
+        }
+        match TargetLagWire::deserialize(deserializer)? {
+            TargetLagWire::Lag { minutes } => Ok(Self::Lag { minutes }),
+            TargetLagWire::Downstream {} => Ok(Self::Downstream),
+        }
+    }
 }
 
 impl TargetLag {
@@ -2565,6 +2589,40 @@ pub async fn list_runnable_pipelines(pool: &PgPool) -> Result<Vec<RunnablePipeli
     Ok(out)
 }
 
+/// Count of runnable (`ready` or `paused`) authored pipelines and the most
+/// recent creation or version-change timestamp among them, in one lightweight
+/// query (`OPS-42`, `LH-EXTRA-16`).
+///
+/// Used by `lakehouse-api`'s `Dagster` health probe to detect drift between
+/// runnable authored pipelines in `PostgreSQL` and loaded `authored__*` jobs
+/// in the code location, while honouring a grace window after a recent write.
+/// `pipeline_definition` records `created_at` (not `updated_at`), while edits
+/// stamp `pipeline_definition_version.changed_at`; `GREATEST` across both
+/// covers creates and updates without adding a schema migration.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn runnable_pipeline_health_summary(
+    pool: &PgPool,
+) -> Result<(usize, Option<OffsetDateTime>), StoreError> {
+    let (count, last_write_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
+        "SELECT \
+             COUNT(*) FILTER (WHERE status IN ('ready', 'paused'))::bigint, \
+             GREATEST( \
+                 MAX(created_at) FILTER (WHERE status IN ('ready', 'paused')), \
+                 (SELECT MAX(v.changed_at) \
+                    FROM pipeline_definition_version v \
+                    JOIN pipeline_definition p ON p.id = v.pipeline_id \
+                   WHERE p.status IN ('ready', 'paused')) \
+             ) \
+         FROM pipeline_definition",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok((usize::try_from(count).unwrap_or(0), last_write_at))
+}
+
 /// Recorded dedup of a single orchestrator-emitted pipeline-run event
 /// (the `run_failure_sensor` in `dagster/dispar_orchestrate/pipeline_events.py`
 /// posts each one to `POST /api/pipelines/events/run-failed`, which calls
@@ -3977,5 +4035,26 @@ mod tests {
         assert_eq!(value["lateAfterSeconds"], 3_600);
         assert_eq!(value["updatedBy"], Uuid::from_u128(1).to_string());
         assert_eq!(value["updatedAt"], "2026-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn target_lag_deserialization_rejects_unknown_fields() {
+        assert_eq!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"lag","minutes":15}"#).unwrap(),
+            TargetLag::Lag { minutes: 15 }
+        );
+        assert_eq!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"downstream"}"#).unwrap(),
+            TargetLag::Downstream
+        );
+        assert!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"lag","minutes":15,"lagSeconds":60}"#)
+                .is_err(),
+            "extra keys on lag must be refused"
+        );
+        assert!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"downstream","minutes":15}"#).is_err(),
+            "extra keys on downstream must be refused"
+        );
     }
 }

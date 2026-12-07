@@ -1771,3 +1771,166 @@ async fn an_unknown_on_column_change_is_a_400() {
         "onColumnChange must be fail, add or replace"
     );
 }
+
+async fn mount_describe_mocks(ch: &MockServer) {
+    Mock::given(method("POST"))
+        .and(body_string_contains("DESCRIBE"))
+        .and(body_string_contains("nonexistent_col"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            "Code: 47. DB::Exception: Unknown expression or function identifier \
+             `nonexistent_col` in scope. (UNKNOWN_IDENTIFIER)",
+        ))
+        .mount(ch)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("DESCRIBE"))
+        .and(body_string_contains("o.id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [
+                {"name": "name", "type": "String"},
+                {"name": "type", "type": "String"}
+            ],
+            "data": [{"name": "id", "type": "UInt64"}],
+            "rows": 1
+        })))
+        .mount(ch)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("DESCRIBE"))
+        .and(body_string_contains("future_upstream"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            "Code: 60. DB::Exception: Table silver.future_upstream does not exist. (UNKNOWN_TABLE)",
+        ))
+        .mount(ch)
+        .await;
+}
+
+/// `BLD-25` (QA `LH-BLD-15-06`): saving (`POST` / `PUT`) a pipeline whose SQL
+/// references a nonexistent column is rejected with `422` by the `ClickHouse`
+/// `DESCRIBE` schema probe before persisting, without leaking raw engine error
+/// text.
+#[tokio::test]
+async fn save_and_update_reject_nonexistent_column_via_clickhouse_describe() {
+    let (router, pool, ch) = app().await;
+    mount_describe_mocks(&ch).await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let bad_create = json!({
+        "name": "bld25-bad-col-create",
+        "kind": "batch",
+        "inputs": [{"name": "orders", "zone": "silver", "table": "orders"}],
+        "steps": [
+            {"name": "broken", "kind": "sql", "sql": "SELECT nonexistent_col FROM orders"}
+        ],
+        "targetZone": "silver",
+        "targetTable": "bld25_bad_col_out",
+        "schedule": "manual",
+    });
+    let (status, refused) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(bad_create),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let msg = refused["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("column that does not exist"),
+        "expected missing-column message, got: {msg:?}"
+    );
+    assert!(
+        !msg.contains("DB::Exception") && !msg.contains("UNKNOWN_IDENTIFIER"),
+        "SEC-11: must not leak raw ClickHouse error: {msg:?}"
+    );
+    let stored: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM pipeline_definition WHERE name = $1")
+            .bind("bld25-bad-col-create")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(stored.is_none(), "refused pipeline must not be persisted");
+
+    // Valid create succeeds, then PUT introducing a bad column returns 422.
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(new_body("bld25-valid-then-bad")),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let bad_update = json!({
+        "name": "bld25-valid-then-bad",
+        "kind": "batch",
+        "inputs": [{"name": "orders", "zone": "silver", "table": "orders"}],
+        "steps": [
+            {"name": "broken", "kind": "sql", "sql": "SELECT nonexistent_col FROM orders"}
+        ],
+        "targetZone": "silver",
+        "targetTable": "bld25_valid_then_bad_out",
+        "schedule": "manual",
+    });
+    let (status, refused_update) = send(
+        &router,
+        request(
+            "PUT",
+            &format!("/api/pipelines/{id}"),
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(bad_update),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused_update}");
+    assert!(
+        refused_update["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("column that does not exist")
+    );
+}
+
+/// `BLD-25` (QA `LH-BLD-15-06`): an unmaterialized upstream table (`Code: 60` /
+/// `UNKNOWN_TABLE`) on `DESCRIBE` still allows authoring a chained pipeline
+/// before its upstream has run.
+#[tokio::test]
+async fn save_allows_unmaterialized_upstream_table_on_clickhouse_describe() {
+    let (router, pool, ch) = app().await;
+    mount_describe_mocks(&ch).await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let chained = json!({
+        "name": "bld25-chained-upstream",
+        "kind": "batch",
+        "inputs": [{"name": "future_upstream", "zone": "silver", "table": "future_upstream"}],
+        "steps": [
+            {"name": "pass", "kind": "sql", "sql": "SELECT * FROM future_upstream"}
+        ],
+        "targetZone": "silver",
+        "targetTable": "bld25_chained_out",
+        "schedule": "manual",
+    });
+    let (status, created_chained) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(chained),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_chained}");
+}

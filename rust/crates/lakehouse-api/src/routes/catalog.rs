@@ -3349,7 +3349,7 @@ fn not_found() -> ApiRejection {
 
 /// `GOV-7` D2/D6: an asset a role's table access hides answers the SAME 404
 /// an unknown id answers, so the refusal is not an oracle.
-fn asset_not_found() -> ApiError {
+pub(super) fn asset_not_found() -> ApiError {
     ApiError::NotFound("Asset not found".to_owned())
 }
 
