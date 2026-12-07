@@ -29,6 +29,8 @@ use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
 
 const BOARD: &str = "b_pub";
+const RESTRICTED_BOARD: &str = "b_restricted";
+const RESTRICTED_CHART: &str = "c_restricted";
 const RULE: &str = "al_c1";
 const TOKEN: &str = "run-token-not-real";
 /// `SEC-50` slice 2 M11: another tenant of the same deployment, whose
@@ -38,6 +40,7 @@ const OTHER_TENANT: &str = "11111111-1111-4111-8111-000000000002";
 #[derive(Clone)]
 struct FakeCh {
     owner: String,
+    channel: Arc<Mutex<String>>,
     target: Arc<Mutex<String>>,
     value: Arc<Mutex<f64>>,
     chart_exists: Arc<Mutex<bool>>,
@@ -48,13 +51,16 @@ struct FakeCh {
     charts: Arc<Mutex<usize>>,
     /// The stored rule exists at all (false: an unknown id).
     rule_exists: Arc<Mutex<bool>>,
+    /// Whether `RESTRICTED_BOARD` + `RESTRICTED_CHART` also exist in the fake
+    /// (`SEC-91 review fix`, BLOCKER B1).
+    restricted_board: Arc<Mutex<bool>>,
     log: Arc<Mutex<Vec<String>>>,
 }
 
-fn rule_row(owner: &str, target: &str) -> Value {
+fn rule_row(owner: &str, channel: &str, target: &str) -> Value {
     json!({
         "id": RULE, "name": "Visitors in Bali", "type": "alert", "mart": "", "measure": "",
-        "agg": "sum", "op": ">", "threshold": "100", "board": "", "channel": "email",
+        "agg": "sum", "op": ">", "threshold": "100", "board": "", "channel": channel,
         "target": target, "enabled": "1", "created_at": "2026-10-26 00:00:00",
         "severity": "", "pipeline": "", "metric": "", "connector": "", "asset": "",
         "chart": "c_kpi", "series": "", "condition": "above", "owner_id": owner,
@@ -62,10 +68,10 @@ fn rule_row(owner: &str, target: &str) -> Value {
     })
 }
 
-/// One chart of `BOARD` reading `measure` of the mart: `BI-39` D7 counts the
+/// One chart on `board` reading `measure` of the mart: `BI-39` D7 counts the
 /// tile statements, so a board of several charts must cost one statement each
 /// (the cache computes one statement per key, so the charts differ).
-fn chart_row_for(id: &str, title: &str, measure: &str) -> Value {
+fn chart_row_on(board: &str, id: &str, title: &str, measure: &str) -> Value {
     let spec = json!({
         "id": id, "title": title, "kind": "kpi", "mart": "mart_x",
         "sql": format!("SELECT sum({measure}) AS {measure} FROM serving.mart_x"),
@@ -76,14 +82,14 @@ fn chart_row_for(id: &str, title: &str, measure: &str) -> Value {
         "aggregate": "sum"
     });
     json!({
-        "id": id, "board": BOARD, "created_by": "ui", "created_at": "2026-01-01 00:00:00",
+        "id": id, "board": board, "created_by": "ui", "created_at": "2026-01-01 00:00:00",
         "spec_json": json!({ "spec": spec, "def": def, "hasYear": false }).to_string(),
     })
 }
 
-fn board_row() -> Value {
+fn board_row_for(id: &str, name: &str) -> Value {
     json!({
-        "id": BOARD, "name": "Public board", "description": "", "created_by": "t",
+        "id": id, "name": name, "description": "", "created_by": "t",
         "layout_json": "", "filters_json": "", "public_token": "", "embed_enabled": "0",
         "folder_id": "", "created_at": "2026-10-10 00:00:00", "owner_id": "",
         "tabs_json": "", "embed_revoked_before": "0", "embed_revoked_jti_json": "[]",
@@ -92,15 +98,15 @@ fn board_row() -> Value {
 }
 
 /// Whether the viewer clause the product put on a `bi_chart` / `bi_board`
-/// read leaves `BOARD` out. `ClickHouse` applies that clause; this stand-in has
+/// read leaves `board` out. `ClickHouse` applies that clause; this stand-in has
 /// to apply it too, or a test that removes the owner's access would read the
 /// board as if nothing had changed (BI-19 C, PR #250 CI: the test was wrong,
 /// the product filters in SQL).
-fn clause_hides_board(sql: &str) -> bool {
+fn clause_hides(sql: &str, board: &str) -> bool {
     if sql.contains("AND 1 = 0") {
         return true;
     }
-    let quoted = format!("'{BOARD}'");
+    let quoted = format!("'{board}'");
     let mut rest = sql;
     let mut consumed = 0;
     while let Some(at) = rest.find(" IN (") {
@@ -152,6 +158,62 @@ fn inserted_owner(sql: &str) -> Option<String> {
     fields.get(at).cloned()
 }
 
+impl FakeCh {
+    fn charts_for(&self, sql: &str) -> Vec<Value> {
+        let mut charts = Vec::new();
+        if *self.chart_exists.lock().unwrap() && !clause_hides(sql, BOARD) {
+            let count = *self.charts.lock().unwrap();
+            charts.extend(
+                [
+                    ("c_kpi", "Visitors", "visitors"),
+                    ("c_two", "Tile c_two", "visitors_two"),
+                    ("c_three", "Tile c_three", "visitors_three"),
+                ]
+                .iter()
+                .take(count)
+                .map(|(id, title, measure)| chart_row_on(BOARD, id, title, measure)),
+            );
+        }
+        if *self.restricted_board.lock().unwrap() && !clause_hides(sql, RESTRICTED_BOARD) {
+            charts.push(chart_row_on(
+                RESTRICTED_BOARD,
+                RESTRICTED_CHART,
+                "Restricted KPI",
+                "visitors",
+            ));
+        }
+        charts
+    }
+
+    fn boards_for(&self, sql: &str) -> Vec<Value> {
+        let by_id =
+            |id: &str| sql.contains(&format!("id = '{id}'")) || sql.contains(&format!("id='{id}'"));
+        if by_id(RESTRICTED_BOARD) {
+            return if *self.restricted_board.lock().unwrap() && !clause_hides(sql, RESTRICTED_BOARD)
+            {
+                vec![board_row_for(RESTRICTED_BOARD, "Restricted board")]
+            } else {
+                vec![]
+            };
+        }
+        if by_id(BOARD) {
+            return if clause_hides(sql, BOARD) {
+                vec![]
+            } else {
+                vec![board_row_for(BOARD, "Public board")]
+            };
+        }
+        let mut boards = Vec::new();
+        if !clause_hides(sql, BOARD) {
+            boards.push(board_row_for(BOARD, "Public board"));
+        }
+        if *self.restricted_board.lock().unwrap() && !clause_hides(sql, RESTRICTED_BOARD) {
+            boards.push(board_row_for(RESTRICTED_BOARD, "Restricted board"));
+        }
+        boards
+    }
+}
+
 impl Respond for FakeCh {
     fn respond(&self, request: &MockRequest) -> ResponseTemplate {
         let sql = String::from_utf8_lossy(&request.body).into_owned();
@@ -171,7 +233,11 @@ impl Respond for FakeCh {
             // fixture's (`BI-39` D2: a save sets the owner, so the read after it
             // must show that).
             let owner = self.owner.clone();
-            let mut row = rule_row(&owner, &self.target.lock().unwrap());
+            let mut row = rule_row(
+                &owner,
+                &self.channel.lock().unwrap(),
+                &self.target.lock().unwrap(),
+            );
             if let Some(saved) = self
                 .log
                 .lock()
@@ -191,22 +257,10 @@ impl Respond for FakeCh {
             return rows(json!([]), vec![row]);
         }
         if sql.contains("FROM console.bi_chart") {
-            let present = *self.chart_exists.lock().unwrap() && !clause_hides_board(&sql);
-            let count = *self.charts.lock().unwrap();
-            let charts: Vec<Value> = [
-                ("c_kpi", "Visitors", "visitors"),
-                ("c_two", "Tile c_two", "visitors_two"),
-                ("c_three", "Tile c_three", "visitors_three"),
-            ]
-            .iter()
-            .take(count)
-            .map(|(id, title, measure)| chart_row_for(id, title, measure))
-            .collect();
-            return rows(json!([]), if present { charts } else { vec![] });
+            return rows(json!([]), self.charts_for(&sql));
         }
         if sql.contains("FROM console.bi_board") {
-            let hidden = clause_hides_board(&sql);
-            return rows(json!([]), if hidden { vec![] } else { vec![board_row()] });
+            return rows(json!([]), self.boards_for(&sql));
         }
         if sql.contains("system.columns") {
             return rows(
@@ -254,12 +308,14 @@ async fn fixture_in(target: &str, tenant: &str) -> Fixture {
     let owner = Uuid::new_v4();
     let fake = FakeCh {
         owner: owner.to_string(),
+        channel: Arc::new(Mutex::new("email".to_owned())),
         target: Arc::new(Mutex::new(target.to_owned())),
         value: Arc::new(Mutex::new(150.0)),
         chart_exists: Arc::new(Mutex::new(true)),
         plain: Arc::new(Mutex::new(false)),
         charts: Arc::new(Mutex::new(1)),
         rule_exists: Arc::new(Mutex::new(true)),
+        restricted_board: Arc::new(Mutex::new(false)),
         log: Arc::new(Mutex::new(Vec::new())),
     };
     let ch = MockServer::start().await;
@@ -607,6 +663,7 @@ async fn a_writer_who_edits_anothers_chart_rule_becomes_its_owner() {
     let f = fixture("owner@test.invalid").await;
     let writer =
         common::create_principal_with_permissions(&f.app.pool, "dashboard:read, alert:write").await;
+    common::in_the_catalog_tenant(&f.app.pool, writer).await;
     let (status, body) =
         send_alert(&f, writer, "PUT", chart_rule_body("someone@example.com")).await;
     assert_eq!(status, 200, "{body}");
@@ -1054,4 +1111,103 @@ async fn a_person_removes_their_own_chart_alert_and_not_anothers() {
 
     assert_eq!(delete_alert(&f, other, RULE).await, 403);
     assert_eq!(delete_alert(&f, f.owner, RULE).await, 200);
+}
+
+/// `SEC-91 review fix` (BLOCKER B1): a non-owner `alert:write` user keeping a
+/// hidden webhook target (`target: ""`) must NOT bypass Q-R12 by moving the
+/// rule onto a restricted chart — refused with `400` (`RESTRICTED_SAVE`) and
+/// nothing written. Preserving the stored owner's own email target on a
+/// restricted chart remains allowed and preserves ownership + target hiding.
+#[tokio::test]
+async fn non_owner_keeping_hidden_webhook_cannot_move_rule_onto_restricted_chart() {
+    let f = fixture("https://93.184.216.34/owner-secret-hook").await;
+    *f.fake.channel.lock().unwrap() = "webhook".to_owned();
+    *f.fake.restricted_board.lock().unwrap() = true;
+
+    let other_writer = writer(&f.app.pool, "Alert Writer", "dashboard:read, alert:write").await;
+    // Both owner and non-owner writer can view the restricted board, so the
+    // chart is visible to `other_writer` and Q-R12 is what must refuse the save.
+    replace_item(
+        &f.app.pool,
+        "board",
+        RESTRICTED_BOARD,
+        &[
+            NewRule {
+                user_id: Some(f.owner),
+                role_id: None,
+                level: "view".to_owned(),
+            },
+            NewRule {
+                user_id: Some(other_writer),
+                role_id: None,
+                level: "view".to_owned(),
+            },
+        ],
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Attempt to preserve User A's hidden webhook (`target: ""`) while moving
+    // the rule onto the restricted chart -> must be refused with 400.
+    let (status, body) = send_alert(
+        &f,
+        other_writer,
+        "PUT",
+        json!({
+            "id": RULE,
+            "name": "Exfil Restricted Chart",
+            "type": "alert",
+            "chart": RESTRICTED_CHART,
+            "condition": "above",
+            "threshold": 100.0,
+            "channel": "webhook",
+            "target": "",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "Q-R12 must refuse hidden webhook on restricted chart: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("restricted to the people listed")),
+        "expected RESTRICTED_SAVE message, got: {body}"
+    );
+    assert!(saved(&f).is_empty(), "refused save must write nothing");
+
+    // Contrast: when the stored hidden target IS the stored owner's own email,
+    // Q-R12 holds for the stored owner, so preserving it succeeds without
+    // leaking the target or changing ownership.
+    *f.fake.channel.lock().unwrap() = "email".to_owned();
+    *f.fake.target.lock().unwrap() = "owner@test.invalid".to_owned();
+    let (status, body) = send_alert(
+        &f,
+        other_writer,
+        "PUT",
+        json!({
+            "id": RULE,
+            "name": "Owner Email On Restricted Chart",
+            "type": "alert",
+            "chart": RESTRICTED_CHART,
+            "condition": "above",
+            "threshold": 100.0,
+            "channel": "email",
+            "target": "",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["rule"]["targetHidden"], json!(true), "{body}");
+    assert!(body["rule"].get("target").is_none(), "{body}");
+    let inserts = saved(&f);
+    assert_eq!(inserts.len(), 1, "{inserts:?}");
+    assert!(
+        inserts[0].contains(&f.owner.to_string()),
+        "stored owner must be preserved: {}",
+        inserts[0]
+    );
 }

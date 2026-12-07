@@ -206,7 +206,10 @@ pub struct Pipeline {
 /// console and the assistant speak minutes; the column stores seconds
 /// (`minutes * 60`) because that is what a comparison against a duration
 /// wants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// `BLD-25` (QA `LH-BLD-1-12`): `deny_unknown_fields` rejects misspelled keys
+/// inside `targetLag` (e.g. `{"kind":"lag","minutes":15,"lagSeconds":60}` or
+/// `{"kind":"downstream","minutes":15}`) instead of silently ignoring them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TargetLag {
     /// A maximum age, in whole minutes.
@@ -219,6 +222,27 @@ pub enum TargetLag {
     /// pipeline that has no target lag only refreshes when a pipeline that
     /// reads it needs the refresh.
     Downstream,
+}
+
+impl<'de> Deserialize<'de> for TargetLag {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Serde ignores unknown fields on unit variants of internally tagged
+        // enums even with `deny_unknown_fields`, so deserialize through a
+        // struct variant `Downstream {}` to reject extra keys on both arms.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+        enum TargetLagWire {
+            Lag { minutes: i32 },
+            Downstream {},
+        }
+        match TargetLagWire::deserialize(deserializer)? {
+            TargetLagWire::Lag { minutes } => Ok(Self::Lag { minutes }),
+            TargetLagWire::Downstream {} => Ok(Self::Downstream),
+        }
+    }
 }
 
 impl TargetLag {
@@ -1452,9 +1476,57 @@ pub async fn get_pipeline(pool: &PgPool, id: &str) -> Result<Option<Pipeline>, S
 /// split back into zone/table pairs) — the `definition` field `GET
 /// /api/pipelines/{id}` reports for a `pl-` id.
 ///
+fn decode_definition(row: DefinitionRow) -> Result<AuthoredDefinition, StoreError> {
+    // Mirrors `create_pipeline`'s own `format!("{}.{}", zone, table)`
+    // construction — split back into the two halves it came from.
+    let (source_zone, source_table) = split_zone_table(&row.source);
+    let (target_zone, target_table) = split_zone_table(&row.target);
+    // BLD-1 part 1 review R1-B5: a column this crate wrote and cannot
+    // read is a refusal, never an empty definition — an empty `steps`
+    // would compile to a plain copy and overwrite the output.
+    let transforms: Vec<String> =
+        serde_json::from_value(row.transforms).map_err(|_| StoreError::CorruptDefinition)?;
+    // A row written before migration `0140` (or one its backfill missed)
+    // has `[]`, and D3's rule is what turns it back into one input, so
+    // `inputs` is never empty on a readable pipeline.
+    let inputs: Vec<PipelineInput> =
+        serde_json::from_value(row.inputs).map_err(|_| StoreError::CorruptDefinition)?;
+    let steps: Vec<PipelineStep> =
+        serde_json::from_value(row.steps).map_err(|_| StoreError::CorruptDefinition)?;
+    // BLD-17 D1: the published list is read the same fail-closed way — a
+    // column this crate wrote and cannot read refuses the definition
+    // rather than silently publishing nothing.
+    let published: Vec<PublishedStep> =
+        serde_json::from_value(row.published).map_err(|_| StoreError::CorruptDefinition)?;
+    let (inputs, steps) = if inputs.is_empty() {
+        legacy_definition(&source_zone, &source_table, &transforms)
+    } else {
+        (inputs, steps)
+    };
+    Ok(AuthoredDefinition {
+        inputs,
+        steps,
+        published,
+        on_column_change: row.on_column_change,
+        source_zone,
+        source_table,
+        incremental_column: row.incremental_column,
+        incremental_strategy: row.incremental_strategy,
+        partition_granularity: row.partition_granularity,
+        lookback_hours: row.lookback_hours,
+        transforms,
+        fbic_enabled: row.fbic_enabled,
+        target_zone,
+        target_table,
+        connector_id: row.connector_id,
+        max_retries: row.max_retries,
+    })
+}
+
 /// # Errors
 ///
-/// Returns [`StoreError::Database`] if the query fails.
+/// Returns [`StoreError::Database`] if the query fails, or
+/// [`StoreError::CorruptDefinition`] if stored definition JSON cannot be decoded.
 pub async fn get_definition(
     pool: &PgPool,
     id: &str,
@@ -1468,53 +1540,7 @@ pub async fn get_definition(
     .bind(id)
     .fetch_optional(pool)
     .await?;
-    row.map(|row| -> Result<AuthoredDefinition, StoreError> {
-        // Mirrors `create_pipeline`'s own `format!("{}.{}", zone, table)`
-        // construction — split back into the two halves it came from.
-        let (source_zone, source_table) = split_zone_table(&row.source);
-        let (target_zone, target_table) = split_zone_table(&row.target);
-        // BLD-1 part 1 review R1-B5: a column this crate wrote and cannot
-        // read is a refusal, never an empty definition — an empty `steps`
-        // would compile to a plain copy and overwrite the output.
-        let transforms: Vec<String> =
-            serde_json::from_value(row.transforms).map_err(|_| StoreError::CorruptDefinition)?;
-        // A row written before migration `0140` (or one its backfill missed)
-        // has `[]`, and D3's rule is what turns it back into one input, so
-        // `inputs` is never empty on a readable pipeline.
-        let inputs: Vec<PipelineInput> =
-            serde_json::from_value(row.inputs).map_err(|_| StoreError::CorruptDefinition)?;
-        let steps: Vec<PipelineStep> =
-            serde_json::from_value(row.steps).map_err(|_| StoreError::CorruptDefinition)?;
-        // BLD-17 D1: the published list is read the same fail-closed way — a
-        // column this crate wrote and cannot read refuses the definition
-        // rather than silently publishing nothing.
-        let published: Vec<PublishedStep> =
-            serde_json::from_value(row.published).map_err(|_| StoreError::CorruptDefinition)?;
-        let (inputs, steps) = if inputs.is_empty() {
-            legacy_definition(&source_zone, &source_table, &transforms)
-        } else {
-            (inputs, steps)
-        };
-        Ok(AuthoredDefinition {
-            inputs,
-            steps,
-            published,
-            on_column_change: row.on_column_change,
-            source_zone,
-            source_table,
-            incremental_column: row.incremental_column,
-            incremental_strategy: row.incremental_strategy.clone(),
-            partition_granularity: row.partition_granularity.clone(),
-            lookback_hours: row.lookback_hours,
-            transforms,
-            fbic_enabled: row.fbic_enabled,
-            target_zone,
-            target_table,
-            connector_id: row.connector_id,
-            max_retries: row.max_retries,
-        })
-    })
-    .transpose()
+    row.map(decode_definition).transpose()
 }
 
 /// Split a `"<zone>.<table>"` location on its first `.`, matching
@@ -2438,8 +2464,8 @@ pub async fn delete_pipeline(
     Ok(true)
 }
 
-/// The columns [`list_runnable_pipelines`] reads in one query, before it
-/// fetches each row's definition separately.
+/// The columns [`list_runnable_pipelines`] reads in one query (`BLD-22`),
+/// avoiding the previous N+1 `get_definition` loop.
 #[derive(Debug, FromRow)]
 struct RunnableRow {
     id: String,
@@ -2450,6 +2476,8 @@ struct RunnableRow {
     kind: String,
     status: String,
     schedule: String,
+    source: String,
+    target: String,
     /// BLD-12: mirrored on [`RunnablePipeline`] next to the definition so a
     /// consumer does not have to reach into `definition` for the materialization
     /// config.
@@ -2457,6 +2485,14 @@ struct RunnableRow {
     incremental_strategy: String,
     partition_granularity: String,
     lookback_hours: i32,
+    transforms: serde_json::Value,
+    inputs: serde_json::Value,
+    steps: serde_json::Value,
+    published: serde_json::Value,
+    on_column_change: String,
+    fbic_enabled: bool,
+    connector_id: Option<String>,
+    max_retries: i16,
     depends_on: Vec<String>,
     /// BLD-2 (migration `0084`), carried to the factory so it can apply
     /// plan D3 (a target lag replaces the schedule while it is set).
@@ -2465,6 +2501,31 @@ struct RunnableRow {
     /// BLD-2 review R3 SHOULD-FIX 8: carried so the lag sensor attaches a
     /// downstream job only from the pipeline's own tenant.
     tenant_id: Option<Uuid>,
+}
+
+/// One runnable pipeline row skipped during [`list_runnable_pipelines`] because
+/// its stored definition JSON could not be decoded (`BLD-22` / `LH-EXTRA-16`).
+///
+/// One corrupt row must never 500 the whole catalog load and wipe every healthy
+/// authored job in `Dagster`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedRunnablePipeline {
+    /// The pipeline id (`pl-...`).
+    pub id: String,
+    /// Fixed, classified reason (never raw upstream or parser error text).
+    pub reason: String,
+}
+
+/// Result of [`list_runnable_pipelines`]: every decodable runnable pipeline
+/// plus any row skipped for a corrupt stored definition (`BLD-22`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnablePipelinesPage {
+    /// Decodable `ready` and `paused` authored pipelines in `created_at` order.
+    pub pipelines: Vec<RunnablePipeline>,
+    /// Rows skipped because their stored definition JSON could not be decoded.
+    pub skipped: Vec<SkippedRunnablePipeline>,
 }
 
 /// One authored pipeline the orchestrator should build a job for.
@@ -2520,49 +2581,120 @@ pub struct RunnablePipeline {
 }
 
 /// Every authored pipeline in status `ready` or `paused`, across all
-/// tenants: the orchestrator runs every tenant's pipelines, the way
+/// tenants, fetched in ONE SQL query (`BLD-22` / `LH-EXTRA-16`): the
+/// orchestrator runs every tenant's pipelines, the way
 /// `connectors::list_ingestible_connectors` feeds every tenant's ingest.
 /// Only `GET /api/pipelines/runnable` reads this, and that route refuses
 /// anyone but a service identity.
 ///
+/// A row whose stored definition JSON cannot be decoded is skipped and
+/// recorded in [`RunnablePipelinesPage::skipped`] instead of failing the
+/// entire catalog load.
+///
 /// # Errors
 ///
-/// Returns [`StoreError::Database`] if a query fails.
-pub async fn list_runnable_pipelines(pool: &PgPool) -> Result<Vec<RunnablePipeline>, StoreError> {
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn list_runnable_pipelines(pool: &PgPool) -> Result<RunnablePipelinesPage, StoreError> {
     let rows: Vec<RunnableRow> = sqlx::query_as(
-        "SELECT id, name, kind, status, schedule, incremental_column, \
-             incremental_strategy, partition_granularity, lookback_hours, \
+        "SELECT id, name, kind, status, schedule, \
+             source, target, \
+             incremental_column, incremental_strategy, partition_granularity, lookback_hours, \
+             transforms, inputs, steps, published, on_column_change, fbic_enabled, \
+             connector_id, max_retries, \
              depends_on, target_lag_seconds, target_lag_downstream, tenant_id \
              FROM pipeline_definition \
              WHERE status IN ('ready', 'paused') ORDER BY created_at",
     )
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
+    let mut pipelines = Vec::with_capacity(rows.len());
+    let mut skipped = Vec::new();
     for row in rows {
-        // A row deleted between the two reads simply drops out.
-        if let Some(definition) = get_definition(pool, &row.id).await? {
-            out.push(RunnablePipeline {
-                id: row.id,
-                name: row.name,
-                kind: row.kind,
-                status: row.status,
-                schedule: row.schedule,
-                incremental_column: row.incremental_column,
-                incremental_strategy: row.incremental_strategy,
-                partition_granularity: row.partition_granularity,
-                lookback_hours: row.lookback_hours,
-                definition,
-                depends_on: row.depends_on,
-                target_lag: TargetLag::from_columns(
-                    row.target_lag_seconds,
-                    row.target_lag_downstream,
-                ),
-                tenant_id: row.tenant_id,
-            });
+        let def_row = DefinitionRow {
+            source: row.source,
+            target: row.target,
+            incremental_column: row.incremental_column.clone(),
+            incremental_strategy: row.incremental_strategy.clone(),
+            partition_granularity: row.partition_granularity.clone(),
+            lookback_hours: row.lookback_hours,
+            transforms: row.transforms,
+            inputs: row.inputs,
+            steps: row.steps,
+            published: row.published,
+            on_column_change: row.on_column_change,
+            fbic_enabled: row.fbic_enabled,
+            connector_id: row.connector_id,
+            max_retries: row.max_retries,
+        };
+        match decode_definition(def_row) {
+            Ok(definition) => {
+                pipelines.push(RunnablePipeline {
+                    id: row.id,
+                    name: row.name,
+                    kind: row.kind,
+                    status: row.status,
+                    schedule: row.schedule,
+                    incremental_column: row.incremental_column,
+                    incremental_strategy: row.incremental_strategy,
+                    partition_granularity: row.partition_granularity,
+                    lookback_hours: row.lookback_hours,
+                    definition,
+                    depends_on: row.depends_on,
+                    target_lag: TargetLag::from_columns(
+                        row.target_lag_seconds,
+                        row.target_lag_downstream,
+                    ),
+                    tenant_id: row.tenant_id,
+                });
+            }
+            Err(StoreError::CorruptDefinition) => {
+                tracing::warn!(
+                    pipeline_id = %row.id,
+                    "skipping runnable pipeline with corrupt stored definition"
+                );
+                skipped.push(SkippedRunnablePipeline {
+                    id: row.id,
+                    reason: "corrupt_definition".to_owned(),
+                });
+            }
+            Err(err) => return Err(err),
         }
     }
-    Ok(out)
+    Ok(RunnablePipelinesPage { pipelines, skipped })
+}
+
+/// Count of runnable (`ready` or `paused`) authored pipelines and the most
+/// recent creation or version-change timestamp among them, in one lightweight
+/// query (`OPS-42`, `LH-EXTRA-16`).
+///
+/// Used by `lakehouse-api`'s `Dagster` health probe to detect drift between
+/// runnable authored pipelines in `PostgreSQL` and loaded `authored__*` jobs
+/// in the code location, while honouring a grace window after a recent write.
+/// `pipeline_definition` records `created_at` (not `updated_at`), while edits
+/// stamp `pipeline_definition_version.changed_at`; `GREATEST` across both
+/// covers creates and updates without adding a schema migration.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn runnable_pipeline_health_summary(
+    pool: &PgPool,
+) -> Result<(usize, Option<OffsetDateTime>), StoreError> {
+    let (count, last_write_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
+        "SELECT \
+             COUNT(*) FILTER (WHERE status IN ('ready', 'paused'))::bigint, \
+             GREATEST( \
+                 MAX(created_at) FILTER (WHERE status IN ('ready', 'paused')), \
+                 (SELECT MAX(v.changed_at) \
+                    FROM pipeline_definition_version v \
+                    JOIN pipeline_definition p ON p.id = v.pipeline_id \
+                   WHERE p.status IN ('ready', 'paused')) \
+             ) \
+         FROM pipeline_definition",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok((usize::try_from(count).unwrap_or(0), last_write_at))
 }
 
 /// Recorded dedup of a single orchestrator-emitted pipeline-run event
@@ -3181,6 +3313,60 @@ pub async fn upsert_lag_state_conn(
         .fetch_one(&mut *conn)
         .await?;
     Ok(PipelineLagState::from(row))
+}
+
+/// BLD-22 review fix (SHOULD-FIX S4): read lag states for every id in `ids`
+/// on an existing connection via a plain `SELECT` — no placeholder
+/// `INSERT ... ON CONFLICT` and no `FOR UPDATE` row locks.
+///
+/// Phase 1 of `run_lag_check` takes a consistent read-only snapshot before
+/// releasing the `PostgreSQL` connection for Phase 2 external network I/O;
+/// missing-row seeding and `FOR UPDATE` locking happen in Phase 3 via
+/// [`lock_lag_states_ordered`].
+///
+/// Matches [`lock_lag_states_ordered`]'s return contract so Phase 3 can
+/// compare the re-locked map directly against the Phase 1 snapshot (`PartialEq`
+/// on [`PipelineLagState`]):
+/// - keys are every deduplicated id in sorted order,
+/// - a missing row or a row whose `last_check_at IS NULL` maps to `None`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if a query fails.
+pub async fn read_lag_states_ordered_conn(
+    conn: &mut sqlx::PgConnection,
+    ids: &[String],
+) -> Result<std::collections::BTreeMap<String, Option<PipelineLagState>>, StoreError> {
+    let mut ordered: Vec<&str> = ids.iter().map(String::as_str).collect();
+    ordered.sort_unstable();
+    ordered.dedup();
+    if ordered.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+
+    let sql = format!(
+        "SELECT {LAG_STATE_COLUMNS} FROM pipeline_lag_state WHERE pipeline_id = ANY($1) \
+         ORDER BY pipeline_id"
+    );
+    // safe: only the constant `LAG_STATE_COLUMNS` is formatted in; values are bound.
+    let rows: Vec<LagStateRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&ordered)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut map = std::collections::BTreeMap::new();
+    for row in rows {
+        let pid = row.pipeline_id.clone();
+        let state = if row.last_check_at.is_none() {
+            None
+        } else {
+            Some(PipelineLagState::from(row))
+        };
+        map.insert(pid, state);
+    }
+    for id in &ordered {
+        map.entry((*id).to_owned()).or_insert(None);
+    }
+    Ok(map)
 }
 
 /// BLD-2 review R3 BLOCKER 2 / decision R12; BLD-2 review R4 SHOULD-FIX 1:
@@ -3977,5 +4163,26 @@ mod tests {
         assert_eq!(value["lateAfterSeconds"], 3_600);
         assert_eq!(value["updatedBy"], Uuid::from_u128(1).to_string());
         assert_eq!(value["updatedAt"], "2026-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn target_lag_deserialization_rejects_unknown_fields() {
+        assert_eq!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"lag","minutes":15}"#).unwrap(),
+            TargetLag::Lag { minutes: 15 }
+        );
+        assert_eq!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"downstream"}"#).unwrap(),
+            TargetLag::Downstream
+        );
+        assert!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"lag","minutes":15,"lagSeconds":60}"#)
+                .is_err(),
+            "extra keys on lag must be refused"
+        );
+        assert!(
+            serde_json::from_str::<TargetLag>(r#"{"kind":"downstream","minutes":15}"#).is_err(),
+            "extra keys on downstream must be refused"
+        );
     }
 }

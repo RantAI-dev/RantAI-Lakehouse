@@ -440,3 +440,282 @@ async fn unparseable_source_preserves_existing_state() {
         "consumed_tokens must be preserved"
     );
 }
+
+/// Token reader that mutates `pipeline_lag_state` in `PostgreSQL` during
+/// Phase 2 (strictly after Phase 1 commits and before Phase 3 locks the rows),
+/// deterministically exercising the BLD-22 Phase 1 -> Phase 3 concurrency gap.
+struct ConcurrentWriterTokenReader {
+    pool: PgPool,
+    concurrent_update: lakehouse_store::pipelines::LagStateUpdate,
+    token_value: String,
+    applied: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl lakehouse_api::pipeline_lag::LagTokenReader for ConcurrentWriterTokenReader {
+    async fn token(
+        &self,
+        _input: &lakehouse_api::pipeline_lag::InputTable,
+    ) -> Result<Option<String>, lakehouse_api::pipeline_lag::TokenError> {
+        if !self.applied.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            pipelines::upsert_lag_state(&self.pool, &self.concurrent_update)
+                .await
+                .expect("concurrent writer upsert during Phase 2");
+        }
+        Ok(Some(self.token_value.clone()))
+    }
+}
+
+async fn mock_dagster_empty() -> (lakehouse_dagster::DgClient, wiremock::MockServer) {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "pipelineRunsOrError": { "__typename": "Runs", "results": [] },
+                    "runsOrError": { "__typename": "Runs", "results": [] },
+                }
+            })),
+        )
+        .mount(&server)
+        .await;
+    (
+        lakehouse_dagster::DgClient::new(format!("{}/graphql", server.uri())),
+        server,
+    )
+}
+
+/// BLD-22 review fix (BLOCKER B1): if another writer updates a pipeline's
+/// `pipeline_lag_state` row between Phase 1's snapshot read and Phase 3's
+/// locked write, Phase 3 detects the mismatch, rolls back without applying its
+/// stale staged update, returns a classified `"superseded"` `Wait` outcome,
+/// and leaves the concurrent writer's newer row intact.
+#[sqlx::test(migrations = "../../migrations")]
+async fn phase3_skips_stale_write_when_lag_state_changes_between_phase1_and_phase3(pool: PgPool) {
+    let tenant_id = provision_tenant(&pool, "lag-b1-race").await;
+    let pipeline = pipelines::create_pipeline(
+        &pool,
+        &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            name: "lag-b1-existing".to_owned(),
+            kind: "batch".to_owned(),
+            source_zone: "bronze".to_owned(),
+            source_table: "orders".to_owned(),
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            target_zone: "silver".to_owned(),
+            target_table: "orders_clean".to_owned(),
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            tenant_id: Some(tenant_id),
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: Some("pl-b1-existing".to_owned()),
+            target_lag: Some(TargetLag::Lag { minutes: 10 }),
+            run_as: None,
+        },
+        None,
+    )
+    .await
+    .expect("create pipeline");
+
+    let t0 = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10_000);
+    let t_concurrent = t0 + time::Duration::seconds(15);
+    let t_check = t0 + time::Duration::seconds(30);
+
+    // Seed Phase 1 initial state.
+    pipelines::upsert_lag_state(
+        &pool,
+        &pipelines::LagStateUpdate {
+            pipeline_id: pipeline.id.clone(),
+            tenant_id: Some(tenant_id),
+            consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-1"})),
+            consumed_at: Some(t0),
+            pending_since: None,
+            requested_run_key: None,
+            requested_tokens: None,
+            requested_at: None,
+            request_attempt: 0,
+            last_check_at: t0,
+            last_status: "met".to_owned(),
+            behind_streak: 0,
+        },
+    )
+    .await
+    .expect("seed phase 1 state");
+
+    // Concurrent writer commits a newer state during Phase 2.
+    let newer_update = pipelines::LagStateUpdate {
+        pipeline_id: pipeline.id.clone(),
+        tenant_id: Some(tenant_id),
+        consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-99"})),
+        consumed_at: Some(t_concurrent),
+        pending_since: None,
+        requested_run_key: Some("lag:pl-b1-existing:concurrent:0".to_owned()),
+        requested_tokens: Some(serde_json::json!({"bronze.orders": "snap-100"})),
+        requested_at: Some(t_concurrent),
+        request_attempt: 1,
+        last_check_at: t_concurrent,
+        last_status: "met".to_owned(),
+        behind_streak: 0,
+    };
+    let reader = ConcurrentWriterTokenReader {
+        pool: pool.clone(),
+        concurrent_update: newer_update.clone(),
+        token_value: "snap-2".to_owned(),
+        applied: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (dagster, _server) = mock_dagster_empty().await;
+    let inputs = vec![lakehouse_api::pipeline_lag::InputTable {
+        zone: "bronze".to_owned(),
+        table: "orders".to_owned(),
+    }];
+
+    let outcome = lakehouse_api::pipeline_lag::run_lag_check(
+        &pool, &dagster, &reader, &pipeline, &inputs, t_check,
+    )
+    .await
+    .expect("superseded lag check returns Ok(Wait), not an error");
+
+    assert_eq!(
+        outcome.decision,
+        lakehouse_api::pipeline_lag::Decision::Wait
+    );
+    assert_eq!(outcome.run_key, None);
+    assert_eq!(outcome.behind_streak, 0);
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("superseded")),
+        "expected classified superseded reason, got {:?}",
+        outcome.reason
+    );
+
+    // The concurrent writer's newer row must survive intact — not clobbered by Phase 2's stale decision.
+    let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+        .await
+        .expect("read lag state")
+        .expect("row still exists");
+    assert_eq!(
+        stored.consumed_tokens,
+        Some(serde_json::json!({"bronze.orders": "snap-99"}))
+    );
+    assert_eq!(
+        stored.requested_run_key.as_deref(),
+        Some("lag:pl-b1-existing:concurrent:0")
+    );
+    assert_eq!(stored.request_attempt, 1);
+    assert_eq!(stored.last_check_at, Some(t_concurrent));
+}
+
+/// BLD-22 review fix (BLOCKER B1 + SHOULD-FIX S4): when no `pipeline_lag_state`
+/// row exists in Phase 1 (`None` in snapshot) and a concurrent writer inserts a
+/// fresh row before Phase 3, Phase 3 detects `None != Some(...)`, rolls back,
+/// and preserves the newly inserted row intact.
+#[sqlx::test(migrations = "../../migrations")]
+async fn phase3_skips_stale_write_when_row_is_inserted_between_phase1_and_phase3(pool: PgPool) {
+    let tenant_id = provision_tenant(&pool, "lag-b1-insert").await;
+    let pipeline = pipelines::create_pipeline(
+        &pool,
+        &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            name: "lag-b1-fresh".to_owned(),
+            kind: "batch".to_owned(),
+            source_zone: "bronze".to_owned(),
+            source_table: "orders".to_owned(),
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            target_zone: "silver".to_owned(),
+            target_table: "orders_clean".to_owned(),
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            tenant_id: Some(tenant_id),
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: Some("pl-b1-fresh".to_owned()),
+            target_lag: Some(TargetLag::Lag { minutes: 10 }),
+            run_as: None,
+        },
+        None,
+    )
+    .await
+    .expect("create pipeline");
+
+    let t_concurrent = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20_000);
+    let t_check = t_concurrent + time::Duration::seconds(10);
+
+    let concurrent_insert = pipelines::LagStateUpdate {
+        pipeline_id: pipeline.id.clone(),
+        tenant_id: Some(tenant_id),
+        consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-inserted"})),
+        consumed_at: Some(t_concurrent),
+        pending_since: None,
+        requested_run_key: None,
+        requested_tokens: None,
+        requested_at: None,
+        request_attempt: 0,
+        last_check_at: t_concurrent,
+        last_status: "met".to_owned(),
+        behind_streak: 0,
+    };
+    let reader = ConcurrentWriterTokenReader {
+        pool: pool.clone(),
+        concurrent_update: concurrent_insert,
+        token_value: "snap-stale".to_owned(),
+        applied: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (dagster, _server) = mock_dagster_empty().await;
+    let inputs = vec![lakehouse_api::pipeline_lag::InputTable {
+        zone: "bronze".to_owned(),
+        table: "orders".to_owned(),
+    }];
+
+    let outcome = lakehouse_api::pipeline_lag::run_lag_check(
+        &pool, &dagster, &reader, &pipeline, &inputs, t_check,
+    )
+    .await
+    .expect("superseded lag check returns Ok(Wait)");
+
+    assert_eq!(
+        outcome.decision,
+        lakehouse_api::pipeline_lag::Decision::Wait
+    );
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("superseded")),
+        "expected superseded reason, got {:?}",
+        outcome.reason
+    );
+
+    let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+        .await
+        .expect("read lag state")
+        .expect("concurrently inserted row survives");
+    assert_eq!(
+        stored.consumed_tokens,
+        Some(serde_json::json!({"bronze.orders": "snap-inserted"}))
+    );
+    assert_eq!(stored.last_status.as_deref(), Some("met"));
+    assert_eq!(stored.last_check_at, Some(t_concurrent));
+}

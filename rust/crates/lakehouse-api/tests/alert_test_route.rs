@@ -40,38 +40,40 @@ struct FakeCh {
     /// edit only reads as a change of connector when this fake applies it.
     connector: Arc<Mutex<String>>,
     after_insert: Arc<Mutex<Option<String>>>,
+    /// `SEC-91`: only the rule's owner (or `*:*`) may test-run a rule.
+    owner_id: Arc<Mutex<Uuid>>,
 }
 
-fn plain_rule() -> Value {
+fn plain_rule(owner_id: Uuid) -> Value {
     json!({
         "id": PLAIN, "name": "Visitors over the line", "type": "alert", "mart": "mart_x",
         "measure": "visitors", "agg": "sum", "op": ">", "threshold": "100", "board": "",
         "channel": "email", "target": "bayu@meridian.example", "enabled": "1",
         "created_at": "2026-11-02 00:00:00", "severity": "", "pipeline": "", "metric": "",
         "connector": "", "asset": "", "chart": "", "series": "", "condition": "",
-        "owner_id": "", "filters_json": "[]",
+        "owner_id": owner_id.to_string(), "filters_json": "[]",
     })
 }
 
-fn late_rule() -> Value {
+fn late_rule(owner_id: Uuid) -> Value {
     json!({
         "id": LATE, "name": "Nightly load is late", "type": "pipeline_late", "mart": "",
         "measure": "", "agg": "sum", "op": ">", "threshold": "0", "board": "",
         "channel": "email", "target": "bayu@meridian.example", "enabled": "1",
         "created_at": "2026-11-02 00:00:00", "severity": "", "pipeline": "daily_visits",
         "metric": "", "connector": "", "asset": "", "chart": "", "series": "",
-        "condition": "", "owner_id": "", "filters_json": "[]",
+        "condition": "", "owner_id": owner_id.to_string(), "filters_json": "[]",
     })
 }
 
-fn connector_rule(connector: &str) -> Value {
+fn connector_rule(connector: &str, owner_id: Uuid) -> Value {
     json!({
         "id": CONNECTOR, "name": "Source keeps failing", "type": "connector_failure",
         "mart": "", "measure": "", "agg": "sum", "op": ">", "threshold": "0", "board": "",
         "channel": "email", "target": "bayu@meridian.example", "enabled": "1",
         "created_at": "2026-11-02 00:00:00", "severity": "", "pipeline": "", "metric": "",
         "connector": connector, "asset": "", "chart": "", "series": "",
-        "condition": "", "owner_id": "", "filters_json": "[]",
+        "condition": "", "owner_id": owner_id.to_string(), "filters_json": "[]",
     })
 }
 
@@ -90,20 +92,21 @@ impl Respond for FakeCh {
             return ResponseTemplate::new(200).set_body_string("Ok.\n");
         }
         if sql.contains("FROM console.alert_rule") {
+            let owner_id = *self.owner_id.lock().unwrap();
             // `get_rule` names one id; `list_rules` names none.
             let data = if sql.contains(&format!("id='{PLAIN}'")) {
-                vec![plain_rule()]
+                vec![plain_rule(owner_id)]
             } else if sql.contains(&format!("id='{LATE}'")) {
-                vec![late_rule()]
+                vec![late_rule(owner_id)]
             } else if sql.contains(&format!("id='{CONNECTOR}'")) {
-                vec![connector_rule(&self.connector.lock().unwrap())]
+                vec![connector_rule(&self.connector.lock().unwrap(), owner_id)]
             } else if sql.contains("id=") {
                 Vec::new()
             } else {
                 vec![
-                    plain_rule(),
-                    late_rule(),
-                    connector_rule(&self.connector.lock().unwrap()),
+                    plain_rule(owner_id),
+                    late_rule(owner_id),
+                    connector_rule(&self.connector.lock().unwrap(), owner_id),
                 ]
             };
             return rows(data);
@@ -148,11 +151,13 @@ async fn app() -> (TestApp, MockServer) {
 async fn app_with_connector_edits() -> (TestApp, MockServer, Arc<Mutex<Option<String>>>) {
     let ch = MockServer::start().await;
     let after_insert = Arc::new(Mutex::new(None));
+    let owner_slot = Arc::new(Mutex::new(Uuid::nil()));
     Mock::given(method("POST"))
         .respond_with(FakeCh {
             value: Arc::new(Mutex::new(150.0)),
             connector: Arc::new(Mutex::new(GROUP_CONNECTOR.to_owned())),
             after_insert: Arc::clone(&after_insert),
+            owner_id: Arc::clone(&owner_slot),
         })
         .mount(&ch)
         .await;
@@ -174,6 +179,7 @@ async fn app_with_connector_edits() -> (TestApp, MockServer, Arc<Mutex<Option<St
         .await
         .expect("a seeded user");
     common::in_the_catalog_tenant(&app.pool, user).await;
+    *owner_slot.lock().unwrap() = user;
     (app, ch, after_insert)
 }
 

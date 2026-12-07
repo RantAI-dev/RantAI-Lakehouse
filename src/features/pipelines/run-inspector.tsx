@@ -159,11 +159,19 @@ function FailureCallout({
 export function RunInspector({
   run,
   now,
+  lineageFocus,
+  // BLD-27 review fix (SHOULD-FIX 2): fail closed so any caller omitting
+  // `canWrite` hides Cancel / Re-run actions.
+  canWrite = false,
   onSelectRun,
   onChanged,
 }: {
   run: PipelineRun
   now: number
+  /** Output dataset key (`<zone>.<table>`) for `/lineage?focus=` (BLD-27, LH-BLD-15-08). */
+  lineageFocus?: string
+  /** Hide Cancel / Re-run when the caller lacks `pipeline:write` (BLD-27, LH-BLD-1-11). */
+  canWrite?: boolean
   onSelectRun: (id: string) => void
   onChanged: (focusNewest: boolean) => void
 }) {
@@ -278,13 +286,13 @@ export function RunInspector({
           </dl>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {live ? (
+          {canWrite && live ? (
             <Button size="sm" variant="outline" onClick={() => setCancelOpen(true)}>
               <SquareIcon data-icon="inline-start" />
               Cancel run
             </Button>
           ) : null}
-          {canRetry ? (
+          {canWrite && canRetry ? (
             run.status === "failed" ? (
               <DropdownMenu>
                 <DropdownMenuTrigger
@@ -318,7 +326,7 @@ export function RunInspector({
               </Button>
             )
           ) : null}
-          <Button size="sm" variant="ghost" render={<Link href={`/lineage?focus=${encodeURIComponent(run.pipelineId)}`} />}>
+          <Button size="sm" variant="ghost" render={<Link href={`/lineage?focus=${encodeURIComponent(lineageFocus ?? run.pipelineId)}`} />}>
             <GitForkIcon data-icon="inline-start" />
             Lineage
           </Button>

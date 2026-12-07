@@ -99,7 +99,7 @@ async fn updating_keeps_the_token_and_refuses_an_expired_link(pool: PgPool) -> s
         .await
         .unwrap();
     let later = in_days(90);
-    let changed = update(&pool, "b_1", later, &PasswordChange::Keep)
+    let changed = update(&pool, "b_1", later, &PasswordChange::Keep, None, None)
         .await
         .unwrap()
         .expect("a live link is updated");
@@ -111,14 +111,14 @@ async fn updating_keeps_the_token_and_refuses_an_expired_link(pool: PgPool) -> s
         .execute(&pool)
         .await?;
     assert!(
-        update(&pool, "b_1", later, &PasswordChange::Keep)
+        update(&pool, "b_1", later, &PasswordChange::Keep, None, None)
             .await
             .unwrap()
             .is_none(),
         "an expired link is not revived"
     );
     assert!(
-        update(&pool, "b_none", later, &PasswordChange::Remove)
+        update(&pool, "b_none", later, &PasswordChange::Remove, None, None)
             .await
             .unwrap()
             .is_none()
@@ -158,6 +158,8 @@ async fn a_password_change_bumps_the_version_and_kills_the_tickets(
         "b_1",
         in_days(30),
         &PasswordChange::Set("h2".to_owned()),
+        None,
+        None,
     )
     .await
     .unwrap()
@@ -176,10 +178,17 @@ async fn a_password_change_bumps_the_version_and_kills_the_tickets(
         "no ticket is issued for a password that has been replaced"
     );
 
-    let removed = update(&pool, "b_1", in_days(30), &PasswordChange::Remove)
-        .await
-        .unwrap()
-        .unwrap();
+    let removed = update(
+        &pool,
+        "b_1",
+        in_days(30),
+        &PasswordChange::Remove,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!removed.has_password());
     assert_eq!(removed.password_version, 2);
     Ok(())
@@ -392,13 +401,48 @@ async fn a_link_records_its_tenant_and_keeps_it(pool: PgPool) -> sqlx::Result<()
         Some(tenant)
     );
 
-    // A change of the expiry or the password keeps the tenant: the link
-    // still acts as the tenant it was made in.
-    let updated = update(&pool, "b_1", in_days(60), &PasswordChange::Keep)
-        .await
-        .unwrap()
-        .unwrap();
+    // SEC-88 (LH-GOV-6-02): updating rebinds `created_by` and `tenant_id` to
+    // the person making the update (same user/tenant keeps them; another user
+    // and tenant takes over the link while preserving its token).
+    let updated = update(
+        &pool,
+        "b_1",
+        in_days(60),
+        &PasswordChange::Keep,
+        Some(user),
+        Some(tenant),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(updated.created_by, Some(user));
     assert_eq!(updated.tenant_id, Some(tenant));
+
+    let tenant_b: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO tenant (name, slug, plan, residency) \
+         VALUES ('TB', 'tb-tenant', 'standard', 'id') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let user_b: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO app_user (name, username, email) VALUES ('b', 'b', 'b@example.com') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let rebound = update(
+        &pool,
+        "b_1",
+        in_days(90),
+        &PasswordChange::Keep,
+        Some(user_b),
+        Some(tenant_b),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rebound.token, "p_tenant_token");
+    assert_eq!(rebound.created_by, Some(user_b));
+    assert_eq!(rebound.tenant_id, Some(tenant_b));
     Ok(())
 }
 

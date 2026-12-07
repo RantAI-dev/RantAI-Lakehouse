@@ -470,6 +470,30 @@ describe("a rule whose target is hidden (DEC-16)", () => {
     expect(screen.getByRole("switch").getAttribute("aria-disabled")).toBeNull()
     expect(screen.getByRole("button", { name: "Test run now" })).toBeTruthy()
   })
+
+  it("lets a non-owner with alert:write toggle, edit, and delete a hidden-target rule without showing Test run (SEC-91)", () => {
+    const writerCols = getRuleColumns({
+      onEdit: () => {},
+      onToggle: () => {},
+      onRun: () => {},
+      onDelete: () => {},
+      busy: false,
+      boards: [],
+      connectors: [],
+      canWrite: true,
+    })
+    const writerCell = (id: string, rule: AlertRule) => {
+      const col = writerCols.find((c) => c.id === id)
+      const render_ = col?.cell as (ctx: unknown) => React.ReactNode
+      return render_({ row: { original: rule } })
+    }
+    const hidden = { ...base, channel: "webhook", targetHidden: true } as AlertRule
+    render(<div>{writerCell("delivery", hidden)}{writerCell("enabled", hidden)}{writerCell("actions", hidden)}</div>)
+    expect(screen.getByText("Webhook")).toBeTruthy()
+    expect(screen.getByRole("switch")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "More rule actions" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Test run now" })).toBeNull()
+  })
 })
 
 describe("the digest row's schedule line (BI-65)", () => {

@@ -332,11 +332,16 @@ export function getPipelineColumns({
       header: ({ column }) => (
         <DataTableColumnHeader column={column} label="Last Run" />
       ),
-      cell: ({ row }) => (
-        <span className="text-xs text-muted-foreground whitespace-nowrap">
-          {row.original.lastRunAt ? formatRelativeTime(row.original.lastRunAt) : "Never"}
-        </span>
-      ),
+      cell: ({ row }) => {
+        // BLD-27 (LH-BLD-1-09), BLD-27 review fix (SHOULD-FIX 3):
+        // `formatRelativeTime` already returns "—" for missing or unparseable
+        // timestamps, never blank text or "Invalid Date".
+        return (
+          <span className="text-xs text-muted-foreground whitespace-nowrap">
+            {formatRelativeTime(row.original.lastRunAt)}
+          </span>
+        )
+      },
       enableColumnFilter: true,
       enableSorting: true,
       meta: {
