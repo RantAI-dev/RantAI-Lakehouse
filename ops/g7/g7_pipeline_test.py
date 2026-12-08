@@ -852,10 +852,11 @@ def _dependency_sensor_has_ticked(pipeline_id: str) -> bool:
     then has a storage id strictly greater than the cursor.
 
     The tick is read from `GET /api/pipelines/{id}/schedule-ticks`, which
-    merges the `authored__<id>_after` sensor's ticks in tagged
-    `kind:"sensor"` (`routes::authored_pipelines::schedule_ticks`); a
-    `pl-` id's manual schedule has no ticks of its own, so any `sensor`
-    tick is the cursor-initialising one.
+    merges the consolidated `authored_dependency_sensor` /
+    `authored_chain_sensor` ticks persisted in `pipeline_trigger_check`
+    tagged `kind:"sensor"` (`routes::authored_pipelines::schedule_ticks`,
+    BLD-24 D4b); a `pl-` id's manual schedule has no ticks of its own, so
+    any `sensor` tick is the cursor-initialising (or latest) one.
     """
     resp = API.get(f"{API_URL}/api/pipelines/{pipeline_id}/schedule-ticks", timeout=30)
     # BLD-4 review R1 SHOULD-FIX 7: an API that refuses or errors fails the

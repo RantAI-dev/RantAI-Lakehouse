@@ -2298,7 +2298,7 @@ pub async fn run_batch_with_config(
     let mut seen_run_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
-        while in_flight.len() < concurrency && iter.peek().is_some() {
+        while !budget_exhausted && in_flight.len() < concurrency && iter.peek().is_some() {
             if tokio::time::Instant::now() >= deadline {
                 budget_exhausted = true;
                 break;
@@ -2312,8 +2312,27 @@ pub async fn run_batch_with_config(
         if in_flight.is_empty() {
             break;
         }
-        match tokio::time::timeout_at(deadline, in_flight.next()).await {
-            Ok(Some(Ok((pipeline_id, outcome)))) => {
+        let next_result = if budget_exhausted || iter.peek().is_none() {
+            // BLD-24 D4a Opus R1 S1: once the 20 s batch deadline expires (or
+            // no unstarted pipelines remain), stop starting new checks and
+            // drain every already-running future cleanly instead of dropping
+            // `in_flight` mid-commit and losing a `Run` decision whose
+            // `requested_run_key` was already committed in `PostgreSQL`.
+            in_flight.next().await
+        } else {
+            match tokio::time::timeout_at(deadline, in_flight.next()).await {
+                Ok(item) => item,
+                Err(_elapsed) => {
+                    // BLD-24 D4a Opus R1 S1: deadline reached with unstarted
+                    // pipelines left; stop starting new checks and drain
+                    // `in_flight` on subsequent iterations.
+                    budget_exhausted = true;
+                    continue;
+                }
+            }
+        };
+        match next_result {
+            Some(Ok((pipeline_id, outcome))) => {
                 checked += 1;
                 if behind_alert_due(outcome.behind_streak) {
                     alert_candidates.push((pipeline_id.clone(), outcome.clone()));
@@ -2328,27 +2347,29 @@ pub async fn run_batch_with_config(
                     }
                 }
             }
-            Ok(Some(Err(pipeline_id))) => {
+            Some(Err(pipeline_id)) => {
                 errors += 1;
                 tracing::warn!(
                     pipeline = %pipeline_id,
                     "target lag batch: skipping pipeline whose check failed; next cycle will retry"
                 );
             }
-            Ok(None) => break,
-            Err(_elapsed) => {
-                budget_exhausted = true;
-                break;
-            }
+            None => break,
         }
     }
 
-    let waiting = if budget_exhausted {
-        iter.count() + in_flight.len()
-    } else {
-        0
-    };
-    drop(in_flight);
+    let waiting = iter.count();
+
+    // BLD-24 D4a Opus R1 S2: re-filter `Decision::Run` pipeline IDs against
+    // `status = 'ready'` in one SQL query so a pipeline paused mid-batch never
+    // receives a stale lag launch.
+    if !decisions.is_empty() {
+        let decision_ids: Vec<String> = decisions.iter().map(|d| d.pipeline_id.clone()).collect();
+        let ready_ids = pipelines::filter_ready_pipeline_ids(pool, &decision_ids)
+            .await
+            .map_err(|err| store_err("batch", "ready status recheck failed", err))?;
+        decisions.retain(|d| ready_ids.contains(&d.pipeline_id));
+    }
 
     let elapsed = time::Duration::try_from(started_wall.elapsed()).unwrap_or(time::Duration::ZERO);
     let finished_at = now + elapsed;
@@ -6028,5 +6049,115 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// BLD-24 D4a Opus R1 S1: when the batch deadline expires while an
+    /// in-flight check is already running, `run_batch_with_config` stops
+    /// starting NEW checks and drains the in-flight check cleanly so its
+    /// committed `Run` decision is returned instead of dropped mid-commit.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_drains_in_flight_check_on_deadline_and_keeps_its_run_decision(pool: PgPool) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let (dagster, _server) = dagster_with(&job_name("pl-s1-0"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+        for i in 0..3_usize {
+            seed_batch_lag_pipeline(
+                &pool,
+                tenant_id,
+                &format!("pl-s1-{i}"),
+                &format!("s1_src_{i}"),
+                &format!("s1_dst_{i}"),
+            )
+            .await;
+        }
+
+        let reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::from_millis(250),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            order: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        // Budget (80 ms) expires while the 1st check (250 ms) is still in flight.
+        let res = run_batch_with_config(
+            &pool,
+            &dagster,
+            &reader,
+            at(40_000),
+            BatchConfig {
+                concurrency: 1,
+                budget: std::time::Duration::from_millis(80),
+            },
+        )
+        .await
+        .expect("run_batch_with_config");
+
+        assert!(res.budget_exhausted);
+        assert_eq!(res.checked, 1, "in-flight check must finish cleanly");
+        assert_eq!(res.waiting, 2, "only unstarted checks remain waiting");
+        assert_eq!(
+            res.decisions.len(),
+            1,
+            "the drained in-flight check's Run decision must be returned, never dropped"
+        );
+        let state = pipelines::get_lag_state(&pool, &res.decisions[0].pipeline_id)
+            .await
+            .expect("get_lag_state")
+            .expect("lag state written");
+        assert_eq!(state.requested_run_key, res.decisions[0].run_key);
+    }
+
+    /// BLD-24 D4a Opus R1 S2: a pipeline paused mid-batch (after the initial
+    /// `list_active_lag_pipelines_ordered` read but before `run_batch` returns)
+    /// is re-filtered out of `decisions` via `filter_ready_pipeline_ids`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_excludes_pipeline_paused_mid_batch_from_run_decisions(pool: PgPool) {
+        struct PauseMidBatchReader {
+            pool: PgPool,
+            pause_id: String,
+        }
+
+        #[async_trait::async_trait]
+        impl LagTokenReader for PauseMidBatchReader {
+            async fn token(&self, input: &InputTable) -> Result<Option<String>, TokenError> {
+                if input.table == "s2_src_paused" {
+                    pipelines::set_status(&self.pool, &self.pause_id, "paused")
+                        .await
+                        .expect("pause mid-batch");
+                }
+                Ok(Some("iceberg:fresh".to_owned()))
+            }
+        }
+
+        let (dagster, _server) = dagster_with(&job_name("pl-s2-keep"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-s2-keep", "s2_src_keep", "s2_dst_keep").await;
+        seed_batch_lag_pipeline(
+            &pool,
+            tenant_id,
+            "pl-s2-paused",
+            "s2_src_paused",
+            "s2_dst_paused",
+        )
+        .await;
+
+        let reader = PauseMidBatchReader {
+            pool: pool.clone(),
+            pause_id: "pl-s2-paused".to_owned(),
+        };
+
+        let res = run_batch(&pool, &dagster, &reader, at(50_000))
+            .await
+            .expect("run_batch");
+
+        assert_eq!(res.checked, 2);
+        assert_eq!(
+            res.decisions.len(),
+            1,
+            "mid-batch paused pipeline must be stripped from returned Run decisions"
+        );
+        assert_eq!(res.decisions[0].pipeline_id, "pl-s2-keep");
     }
 }

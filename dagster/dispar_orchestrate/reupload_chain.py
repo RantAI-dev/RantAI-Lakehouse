@@ -1,7 +1,8 @@
-"""Polling sensors that run the pipelines downstream of a re-upload
-(`BLD-14`, `DEC-22`, D5-D9; planner defaults P1-P10). The user asked for
-"run again after this table is re-uploaded" to include what the first
-pipelines feed: a Silver to Gold pipeline must follow the Silver run.
+"""Consolidated polling sensor that runs the pipelines downstream of a re-upload
+(`BLD-14`, `DEC-22`, D5-D9; planner defaults P1-P10; consolidated in `BLD-24`
+D4b / `LH-EXTRA-16`). The user asked for "run again after this table is
+re-uploaded" to include what the first pipelines feed: a Silver to Gold
+pipeline must follow the Silver run.
 
 Why a polling `@sensor` and not a `run_status_sensor`: a chain has to see
 both a failed parent (a FAILURE run) and a diamond where two parents must
@@ -12,22 +13,23 @@ for a pipeline that never got a run at all (D8). The record is posted on
 the tick AFTER the launch, because a run's id exists only once Dagster has
 accepted the `RunRequest`.
 
-One sensor per pipeline that the D3 graph can reach, every 30 seconds.
-`default_status=RUNNING` because a chain sensor shipped STOPPED never
-fires. Each re-upload is identified by two tags on every run the chain
-starts: the `file_ingest_job` run's id and the bronze table it loaded.
-The same tags on the first pipelines' `_after` runs let the two launchers
-step aside for each other (D7). The cursor's floor stops a new sensor from
-replaying last week's re-uploads (P10); its settled list makes a record
-one-shot even if the post's response was lost.
+BLD-24 D4b (`LH-EXTRA-16`): ONE consolidated `authored_chain_sensor` for the
+entire fleet (replacing N per-pipeline `authored__<id>_chain` sensors), every
+30 seconds, `default_status=RUNNING` so the single shared sensor starts
+automatically without manual toggling. On every tick it fetches the live
+`ready` trigger graph from `GET /api/pipelines/runnable/triggers` (paused and
+draft pipelines are excluded live without code-location reload), evaluates
+every active chain pipeline in memory with constant-in-N Dagster storage
+queries, posts settled chain steps to `/api/pipelines/runnable/{id}/chain-step`,
+and batch-posts per-pipeline tick summaries to
+`POST /api/pipelines/runnable/trigger-checks`.
 
 BLD-14 review R2's fix is OPTION A: the chain sensor owns the FIRST
 pipeline's launch too, with the same `run_key` per re-upload and pipeline,
-and `_after` steps aside for a file load whose table starts a chain. A
-newer load ending while an older first run is queued still gets its own
-tagged run, so downstream pipelines never wait on a re-upload that was
-silently dropped. The other option offered (counting a later untagged
-first run as the newer load) was not taken.
+and `authored_dependency_sensor` steps aside for a file load whose table
+starts a chain. A newer load ending while an older first run is queued still
+gets its own tagged run, so downstream pipelines never wait on a re-upload
+that was silently dropped.
 
 BLD-14 G9 (real gate run 44771928694): Dagster's daemon rejects a tick that
 yields both a `RunRequest` and a `SkipReason`. A tick that launches anything
@@ -35,9 +37,8 @@ therefore yields only its `RunRequest`s; the reasons why other roots waited
 go to the log. A tick that launches nothing yields exactly one `SkipReason`.
 
 This module imports from `authored_factory`, never the reverse: the graph
-and the wire helpers live there, and this file only turns them into
-Dagster sensors. With `PIPELINE_RUN_TOKEN` unset it builds no sensors and
-logs once, the code location's degraded posture.
+and the wire helpers live there, and this file only turns them into the
+consolidated chain sensor.
 """
 
 from __future__ import annotations
@@ -46,8 +47,8 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
@@ -63,29 +64,28 @@ from dagster import (
 from dispar_orchestrate import pipeline_events
 from dispar_orchestrate.authored_factory import (
     CHAIN_WAIT_LIMIT_SECONDS,
-    AuthoredPipelineConfig,
     FILE_INGEST_JOB,
     FILE_INGEST_OP_CONFIG,
     REUPLOAD_ROOT_TAG,
     REUPLOAD_TABLE_TAG,
+    TRIGGER_TAG,
+    AuthoredPipelineConfig,
     ChainEntry,
-    _authored_pipeline_jobs,
     _dagster_safe_name,
+    _fetch_runnable_triggers,
+    _log_warning,
+    _post_trigger_checks,
     _run_config_value,
+    authored_jobs,
     reupload_chain_graph,
     reupload_first_pipeline_entries,
 )
 
 _LOGGER = logging.getLogger(__name__)
+AUTHORED_CHAIN_SENSOR_NAME = "authored_chain_sensor"
+CHAIN_TRIGGER_VALUE = "chain"
 CHAIN_STEP_PATH = "/api/pipelines/runnable/{id}/chain-step"
 SETTLED_LIMIT = 100
-
-
-def chain_sensor_name(pipeline_id: str) -> str:
-    """The Rust twin's name (`routes::authored_pipelines::chain_sensor_name`):
-    `authored__<safe_id>_chain`, so pause/resume switches the same sensor.
-    """
-    return f"authored__{_dagster_safe_name(pipeline_id)}_chain"
 
 
 @dataclass(frozen=True)
@@ -218,63 +218,146 @@ def _post_chain_step(cfg: pipeline_events.PipelineEventsConfig, path: str, body:
     return False
 
 
-def _cursor(raw: str | None, now: float) -> tuple[float, list[str]]:
-    """The cursor's floor and settled roots; an absent cursor sets the
-    floor to now and launches nothing (P10).
+def _cursor(raw: str | None) -> tuple[float | None, dict[str, list[str]]]:
+    """Parse the consolidated chain sensor cursor `{"floor": float, "settled": {pid: [root_id, ...]}}`.
+
+    Returns `(None, {})` when absent or unparseable so the first tick sets the
+    cutover floor without replaying historical re-uploads (P10).
     """
     if not raw:
-        return now, []
+        return None, {}
     try:
         value = json.loads(raw)
+        if not isinstance(value, dict) or "floor" not in value:
+            return None, {}
         floor = float(value["floor"])
-        settled = [str(item) for item in value.get("settled", [])]
-        return floor, settled[-SETTLED_LIMIT:]
+        raw_settled = value.get("settled")
+        settled: dict[str, list[str]] = {}
+        if isinstance(raw_settled, dict):
+            for pid, items in raw_settled.items():
+                if isinstance(pid, str) and isinstance(items, list):
+                    settled[pid] = [str(item) for item in items][-SETTLED_LIMIT:]
+        return floor, settled
     except (ValueError, TypeError, KeyError):
-        return now, []
+        return None, {}
 
 
-def build_reupload_chain_sensor(
-    pipeline: dict[str, Any],
-    job: Any,
-    entries: dict[str, ChainEntry],
+def _entries_by_pipeline(
+    triggers: list[dict[str, Any]],
+) -> dict[str, dict[str, ChainEntry]]:
+    """Build `{pipeline_id: {bronze_table: ChainEntry}}` for every ready
+    pipeline participating in any re-upload chain (first pipelines + downstream
+    pipelines, including BLD-26 downstream `targetLag` pipelines)."""
+    graph = reupload_chain_graph(triggers)
+    first_entries = reupload_first_pipeline_entries(triggers)
+    merged: dict[str, dict[str, ChainEntry]] = {}
+    for pid in set(first_entries) | set(graph):
+        entries = {**first_entries.get(pid, {}), **graph.get(pid, {})}
+        if entries:
+            merged[pid] = entries
+    return merged
+
+
+def build_authored_chain_sensor(
+    jobs: list[Any],
     cfg: AuthoredPipelineConfig | None = None,
 ) -> Any:
-    """One polling sensor for the pipelines reachable from `pipeline`.
+    """BLD-24 D4b (`LH-EXTRA-16`): ONE consolidated polling Dagster sensor
+    replacing per-pipeline `authored__<id>_chain` sensors so sensor daemon work
+    stays `O(1)` regardless of fleet size.
 
-    `entries` is this pipeline's `reupload_chain_graph` value (bronze
-    table -> parents/ancestors). The sensor builds its lookups from the
-    Dagster instance on every tick: roots are the newest successful loads
-    of a table in `entries`, and the tagged runs are the runs of each
-    parent's authored job carrying the same root tag.
+    - `minimum_interval_seconds=30`: matches `authored_lag_sensor` and
+      `authored_dependency_sensor`.
+    - `default_status=DefaultSensorStatus.RUNNING`: the single shared sensor
+      must run automatically at startup without manual toggling; pausing or
+      resuming individual pipelines takes effect live via
+      `GET /api/pipelines/runnable/triggers` (`status = 'ready'`).
+    - Security invariant (`BLD-2` R1 BLOCKER 2): builds an explicit allowlist
+      `{job.name: job}` from the loaded authored jobs and verifies EVERY target
+      job name against that allowlist before emitting a `RunRequest`.
+    - Never mixes `RunRequest` and `SkipReason` in one tick (`Dagster` raises
+      `CheckError` if both are yielded).
+    - Records per-pipeline tick summaries to
+      `POST /api/pipelines/runnable/trigger-checks` (best-effort) alongside
+      posting settled chain steps to `/api/pipelines/runnable/{id}/chain-step`.
     """
-    cfg = cfg or AuthoredPipelineConfig.from_env()
-    events_cfg = pipeline_events.PipelineEventsConfig(
-        api_url=cfg.api_url, run_token=cfg.run_token
-    )
-    pipeline_id = str(pipeline.get("id"))
-    job_name = f"authored__{_dagster_safe_name(pipeline_id)}"
+    allowed_jobs: dict[str, Any] = {}
+    for job_def in jobs:
+        job_name = getattr(job_def, "name", None)
+        if isinstance(job_name, str) and job_name and job_name not in allowed_jobs:
+            allowed_jobs[job_name] = job_def
 
     @sensor(
-        name=chain_sensor_name(pipeline_id),
-        job=job,
+        name=AUTHORED_CHAIN_SENSOR_NAME,
+        jobs=list(allowed_jobs.values()),
         minimum_interval_seconds=30,
         default_status=DefaultSensorStatus.RUNNING,
+        description=(
+            "Consolidated Bronze re-upload cascade sensor for all ready "
+            "authored chain pipelines (BLD-14, BLD-24 D4b, BLD-26)."
+        ),
     )
-    def _chain_sensor(context: Any) -> Any:
+    def _authored_chain_sensor(context: Any) -> Any:
+        cfg_ = cfg or AuthoredPipelineConfig.from_env()
+        if not cfg_.run_token:
+            cursor = getattr(context, "cursor", None)
+            if cursor != "token_unset_warned":
+                _LOGGER.warning(
+                    "BLD-14: PIPELINE_RUN_TOKEN is unset; authored_chain_sensor will skip ticks"
+                )
+                if hasattr(context, "update_cursor"):
+                    context.update_cursor("token_unset_warned")
+            yield SkipReason("PIPELINE_RUN_TOKEN is unset; skipping re-upload chain check")
+            return
+
+        events_cfg = pipeline_events.PipelineEventsConfig(
+            api_url=cfg_.api_url, run_token=cfg_.run_token
+        )
         now = time.time()
-        raw = context.cursor
-        floor, settled = _cursor(raw, now)
-        if not raw:
-            context.update_cursor(json.dumps({"floor": floor, "settled": settled}))
+        floor, settled_by_pipeline = _cursor(getattr(context, "cursor", None))
+
+        try:
+            triggers = _fetch_runnable_triggers(cfg_)
+        except (requests.RequestException, ValueError) as exc:
+            _log_warning(
+                context,
+                f"BLD-14: chain sensor failed fetching /api/pipelines/runnable/triggers ({exc}); skipping tick",
+            )
+            yield SkipReason("BLD-14: re-upload chain trigger graph unavailable; skipping tick")
+            return
+
+        entries_by_pipeline = _entries_by_pipeline(triggers)
+
+        if floor is None:
+            if hasattr(context, "update_cursor"):
+                context.update_cursor(json.dumps({"floor": now, "settled": {}}))
+            init_checks = [
+                {
+                    "pipelineId": pid,
+                    "sensorKind": "chain",
+                    "status": "SKIPPED",
+                    "checkedAt": now,
+                    "runId": None,
+                    "skipReason": "BLD-14: the first tick sets the re-upload cursor floor",
+                }
+                for pid in sorted(entries_by_pipeline)
+            ]
+            _post_trigger_checks(cfg_, init_checks, context)
             yield SkipReason("BLD-14: the first tick sets the re-upload cursor floor")
             return
 
-        # BLD-14 review R1 BLOCKER: a chain may wait six hours, so a
-        # recency-capped scan of the newest 20 loads across every table
-        # loses a re-upload behind other tables' loads: no run, no record,
-        # no expiry. Find open re-uploads by their own key instead -- the
-        # six-hour window (P5) -- with no row cap; the table filter below
-        # narrows them to this pipeline's chain.
+        if not entries_by_pipeline:
+            if hasattr(context, "update_cursor"):
+                context.update_cursor(json.dumps({"floor": floor, "settled": {}}))
+            yield SkipReason("BLD-14: no active re-upload chain pipelines")
+            return
+
+        watched_tables: set[str] = {
+            table for entries in entries_by_pipeline.values() for table in entries
+        }
+
+        # BLD-14 review R1 BLOCKER: find open re-uploads by the six-hour
+        # window (P5) with no row cap, in ONE shared query across all chains.
         root_records = context.instance.get_run_records(
             filters=RunsFilter(
                 job_name=FILE_INGEST_JOB,
@@ -284,173 +367,284 @@ def build_reupload_chain_sensor(
                 ),
             ),
         )
-        # BLD-14 review R4: supersession compares against EVERY re-upload
-        # of the table, finished/settled ones included -- not just the
-        # open, windowed roots. A newer load settled on a previous tick
-        # must still supersede an older one left open.
+
+        open_roots: list[Root] = []
+        for record in root_records:
+            table = _run_config_value(record.dagster_run, FILE_INGEST_OP_CONFIG)
+            end_time = record.end_time or 0.0
+            if not table or table not in watched_tables or end_time < floor:
+                continue
+            open_roots.append(
+                Root(run_id=record.dagster_run.run_id, table=table, end_time=end_time)
+            )
+
+        # Keep only roots that are still unsettled for at least one pipeline.
+        active_open_roots = [
+            root
+            for root in open_roots
+            if any(
+                root.table in entries
+                and root.run_id not in settled_by_pipeline.get(pid, ())
+                for pid, entries in entries_by_pipeline.items()
+            )
+        ]
+
+        if not active_open_roots:
+            pruned_settled = {
+                pid: items[-SETTLED_LIMIT:]
+                for pid, items in settled_by_pipeline.items()
+                if pid in entries_by_pipeline and items
+            }
+            if hasattr(context, "update_cursor"):
+                context.update_cursor(
+                    json.dumps({"floor": floor, "settled": pruned_settled})
+                )
+            idle_checks = [
+                {
+                    "pipelineId": pid,
+                    "sensorKind": "chain",
+                    "status": "SKIPPED",
+                    "checkedAt": now,
+                    "runId": None,
+                    "skipReason": "BLD-14: no re-upload in the window for this pipeline",
+                }
+                for pid in sorted(entries_by_pipeline)
+            ]
+            _post_trigger_checks(cfg_, idle_checks, context)
+            yield SkipReason("BLD-14: no re-upload in the window for any chain pipeline")
+            return
+
+        # BLD-14 review R4: supersession compares against EVERY re-upload of
+        # the table (finished/settled included), queried ONCE per tick.
         all_root_records = context.instance.get_run_records(
             filters=RunsFilter(
                 job_name=FILE_INGEST_JOB,
                 statuses=[DagsterRunStatus.SUCCESS],
             ),
         )
-        all_roots = [
-            Root(
-                run_id=record.dagster_run.run_id,
-                table=str(_run_config_value(record.dagster_run, FILE_INGEST_OP_CONFIG)),
-                end_time=record.end_time or 0.0,
-            )
-            for record in all_root_records
-            if _run_config_value(record.dagster_run, FILE_INGEST_OP_CONFIG) in entries
-        ]
-
-        roots: list[Root] = []
-        for record in root_records:
+        newest_end_by_table: dict[str, float] = {}
+        for record in all_root_records:
             table = _run_config_value(record.dagster_run, FILE_INGEST_OP_CONFIG)
-            if not table or table not in entries or (record.end_time or 0.0) < floor:
+            if not table or table not in watched_tables:
                 continue
-            if record.dagster_run.run_id in settled:
-                continue
-            roots.append(
-                Root(run_id=record.dagster_run.run_id, table=table, end_time=record.end_time or 0.0)
-            )
+            end_time = record.end_time or 0.0
+            if end_time > newest_end_by_table.get(table, -1.0):
+                newest_end_by_table[table] = end_time
 
-        def run_for_tag(pid: str, root_id: str) -> RunInfo | None:
-            tagged = context.instance.get_run_records(
-                filters=RunsFilter(
-                    job_name=f"authored__{_dagster_safe_name(pid)}",
-                    tags={REUPLOAD_ROOT_TAG: root_id},
-                ),
-                limit=1,
+        # Query all in-flight runs ONCE per tick (O(1) lookup per pipeline).
+        in_flight_records = context.instance.get_run_records(
+            filters=RunsFilter(
+                statuses=[
+                    DagsterRunStatus.QUEUED,
+                    DagsterRunStatus.NOT_STARTED,
+                    DagsterRunStatus.STARTED,
+                ],
+            ),
+        )
+        in_flight_jobs: set[str] = {
+            record.dagster_run.job_name
+            for record in in_flight_records
+            if getattr(record.dagster_run, "job_name", None)
+        }
+
+        # Query tagged chain runs ONCE per unique open root (independent of N).
+        tagged_by_job_and_root: dict[tuple[str, str], RunInfo] = {}
+        for root_id in sorted({root.run_id for root in active_open_roots}):
+            tagged_records = context.instance.get_run_records(
+                filters=RunsFilter(tags={REUPLOAD_ROOT_TAG: root_id}),
             )
-            for record in tagged:
+            for record in tagged_records:
                 tags = getattr(record.dagster_run, "tags", None) or {}
                 if tags.get(REUPLOAD_TABLE_TAG) is None:
                     continue
+                job_name = getattr(record.dagster_run, "job_name", None)
+                if not isinstance(job_name, str) or not job_name:
+                    continue
+                key = (job_name, root_id)
+                if key in tagged_by_job_and_root:
+                    continue
                 status = record.dagster_run.status
-                return RunInfo(
+                tagged_by_job_and_root[key] = RunInfo(
                     run_id=record.dagster_run.run_id,
                     status=status.name if hasattr(status, "name") else str(status),
                     in_flight=status
-                    in (DagsterRunStatus.QUEUED, DagsterRunStatus.NOT_STARTED, DagsterRunStatus.STARTED),
-                )
-            return None
-
-        def in_flight(pid: str) -> bool:
-            runs = context.instance.get_run_records(
-                filters=RunsFilter(
-                    job_name=f"authored__{_dagster_safe_name(pid)}",
-                    statuses=[
+                    in (
                         DagsterRunStatus.QUEUED,
                         DagsterRunStatus.NOT_STARTED,
                         DagsterRunStatus.STARTED,
-                    ],
-                ),
-                limit=1,
-            )
-            return bool(runs)
+                    ),
+                )
 
-        # BLD-14 review R3: a yielded RunRequest is not yet in the
-        # instance, so `in_flight` alone cannot stop a second launch for
-        # another root in this tick. Newest root first (P4), at most one
-        # launch per pipeline per tick; the other root waits for the next
-        # tick and is then superseded or launched.
-        roots.sort(key=lambda root: root.end_time, reverse=True)
-        launched: set[str] = set()
-        waits: list[str] = []
-        for root in roots:
-            entry = entries[root.table]
-            lookups = Lookups(
-                pipeline_id=pipeline_id,
-                run_for_tag=run_for_tag,
-                newer_root=lambda table, root_id, r=root: any(
-                    other.table == table and other.end_time > r.end_time for other in all_roots
-                ),
-                in_flight=in_flight,
+        def run_for_tag(pid: str, root_id: str) -> RunInfo | None:
+            return tagged_by_job_and_root.get(
+                (f"authored__{_dagster_safe_name(pid)}", root_id)
             )
-            decision = decide(root, entry, lookups, now)
-            if decision.action == "run" and pipeline_id in launched:
-                waits.append(f"{root.run_id}: waiting for the next tick after this tick's launch")
-            elif decision.action == "run":
-                launched.add(pipeline_id)
-                yield RunRequest(run_key=decision.run_key, tags=decision.tags)
-                waits.append(f"{root.run_id}: launched; recording on the next tick")
-            elif decision.action == "record":
-                body = {
-                    "rootRunId": root.run_id,
-                    "sourceTable": f"bronze.{root.table}",
-                    "outcome": decision.outcome,
-                    "reason": decision.reason,
-                    "runId": decision.run_id,
-                    "causePipelineId": decision.cause,
-                }
-                path = CHAIN_STEP_PATH.replace("{id}", pipeline_id)
-                accepted = _post_chain_step(events_cfg, path, body)
-                if accepted:
-                    # Only an accepted record settles a root. A launched
-                    # run is recorded on the next tick, when its id exists.
-                    if root.run_id not in settled:
-                        settled.append(root.run_id)
-                    waits.append(f"{root.run_id}: recorded {decision.outcome}")
-                else:
-                    _LOGGER.warning(
-                        "BLD-14: chain step for %s / %s was not accepted; retry next tick",
-                        pipeline_id,
-                        root.run_id,
+
+        def in_flight(pid: str) -> bool:
+            return f"authored__{_dagster_safe_name(pid)}" in in_flight_jobs
+
+        run_requests: list[RunRequest] = []
+        trigger_checks: list[dict[str, Any]] = []
+        all_waits: list[str] = []
+
+        for pipeline_id in sorted(entries_by_pipeline):
+            entries = entries_by_pipeline[pipeline_id]
+            pipeline_settled = list(settled_by_pipeline.get(pipeline_id, []))
+            pipeline_roots = [
+                root
+                for root in active_open_roots
+                if root.table in entries and root.run_id not in pipeline_settled
+            ]
+            # BLD-14 review R3: newest root first (P4), at most one launch per
+            # pipeline per tick.
+            pipeline_roots.sort(key=lambda root: root.end_time, reverse=True)
+
+            if not pipeline_roots:
+                trigger_checks.append(
+                    {
+                        "pipelineId": pipeline_id,
+                        "sensorKind": "chain",
+                        "status": "SKIPPED",
+                        "checkedAt": now,
+                        "runId": None,
+                        "skipReason": "BLD-14: no re-upload in the window for this pipeline",
+                    }
+                )
+                continue
+
+            target_job_name = f"authored__{_dagster_safe_name(pipeline_id)}"
+            launched_this_pipeline = False
+            pipeline_waits: list[str] = []
+
+            for root in pipeline_roots:
+                entry = entries[root.table]
+                lookups = Lookups(
+                    pipeline_id=pipeline_id,
+                    run_for_tag=run_for_tag,
+                    newer_root=lambda table, _root_id, r=root: newest_end_by_table.get(
+                        table, -1.0
                     )
-                    waits.append(f"{root.run_id}: record not accepted, retrying")
+                    > r.end_time,
+                    in_flight=in_flight,
+                )
+                decision = decide(root, entry, lookups, now)
+                if decision.action == "run" and launched_this_pipeline:
+                    pipeline_waits.append(
+                        f"{root.run_id}: waiting for the next tick after this tick's launch"
+                    )
+                elif decision.action == "run":
+                    # CRITICAL SECURITY INVARIANT (BLD-2 R1 BLOCKER 2): verify EVERY
+                    # target job name against the loaded authored jobs allowlist
+                    # BEFORE emitting a RunRequest.
+                    if target_job_name not in allowed_jobs:
+                        reason = (
+                            f"target job {target_job_name!r} is not in the loaded "
+                            "authored jobs allowlist; skipping until code-location reload"
+                        )
+                        _log_warning(
+                            context,
+                            f"BLD-14: chain sensor for {pipeline_id!r}: {reason}",
+                        )
+                        pipeline_waits.append(f"{root.run_id}: {reason}")
+                        continue
+                    launched_this_pipeline = True
+                    tags = {
+                        **(decision.tags or {}),
+                        TRIGGER_TAG: CHAIN_TRIGGER_VALUE,
+                    }
+                    run_requests.append(
+                        RunRequest(
+                            run_key=decision.run_key,
+                            job_name=target_job_name,
+                            tags=tags,
+                        )
+                    )
+                    pipeline_waits.append(
+                        f"{root.run_id}: launched; recording on the next tick"
+                    )
+                elif decision.action == "record":
+                    body = {
+                        "rootRunId": root.run_id,
+                        "sourceTable": f"bronze.{root.table}",
+                        "outcome": decision.outcome,
+                        "reason": decision.reason,
+                        "runId": decision.run_id,
+                        "causePipelineId": decision.cause,
+                    }
+                    path = CHAIN_STEP_PATH.replace("{id}", pipeline_id)
+                    accepted = _post_chain_step(events_cfg, path, body)
+                    if accepted:
+                        if root.run_id not in pipeline_settled:
+                            pipeline_settled.append(root.run_id)
+                        pipeline_waits.append(f"{root.run_id}: recorded {decision.outcome}")
+                    else:
+                        _LOGGER.warning(
+                            "BLD-14: chain step for %s / %s was not accepted; retry next tick",
+                            pipeline_id,
+                            root.run_id,
+                        )
+                        pipeline_waits.append(
+                            f"{root.run_id}: record not accepted, retrying"
+                        )
+                else:
+                    pipeline_waits.append(f"{root.run_id}: {decision.detail}")
+
+            settled_by_pipeline[pipeline_id] = pipeline_settled[-SETTLED_LIMIT:]
+            if launched_this_pipeline:
+                trigger_checks.append(
+                    {
+                        "pipelineId": pipeline_id,
+                        "sensorKind": "chain",
+                        "status": "SUCCESS",
+                        "checkedAt": now,
+                        "runId": None,
+                        "skipReason": None,
+                    }
+                )
             else:
-                waits.append(f"{root.run_id}: {decision.detail}")
+                reason = "; ".join(pipeline_waits) if pipeline_waits else "BLD-14: waiting"
+                trigger_checks.append(
+                    {
+                        "pipelineId": pipeline_id,
+                        "sensorKind": "chain",
+                        "status": "SKIPPED",
+                        "checkedAt": now,
+                        "runId": None,
+                        "skipReason": reason,
+                    }
+                )
+            if pipeline_waits:
+                all_waits.append(f"{pipeline_id}: {'; '.join(pipeline_waits)}")
 
-        context.update_cursor(
-            json.dumps({"floor": floor, "settled": settled[-SETTLED_LIMIT:]})
-        )
+        pruned_settled = {
+            pid: items[-SETTLED_LIMIT:]
+            for pid, items in settled_by_pipeline.items()
+            if pid in entries_by_pipeline and items
+        }
+        if hasattr(context, "update_cursor"):
+            context.update_cursor(
+                json.dumps({"floor": floor, "settled": pruned_settled})
+            )
+
+        _post_trigger_checks(cfg_, trigger_checks, context)
+
         # BLD-14 G9: Dagster accepts either RunRequests or exactly one
-        # SkipReason per evaluation, never both -- the daemon raised
-        # CheckError when a launch tick also yielded a skip explanation.
-        if launched:
-            # The tick already yielded RunRequests; explanations for the
-            # roots that waited belong in the log, not in a SkipReason.
-            _LOGGER.info("BLD-14: tick for %s: %s", pipeline_id, "; ".join(waits))
-        elif not roots:
-            yield SkipReason("BLD-14: no re-upload in the window for this pipeline")
-        elif waits:
-            yield SkipReason("; ".join(waits))
+        # SkipReason per evaluation, never both.
+        if run_requests:
+            if all_waits:
+                _LOGGER.info("BLD-14: chain tick: %s", "; ".join(all_waits))
+            yield from run_requests
+            return
 
-    return _chain_sensor
+        if all_waits:
+            yield SkipReason("; ".join(all_waits[:5]))
+            return
+        yield SkipReason("BLD-14: no re-upload in the window for any chain pipeline")
 
-
-def build_reupload_chain_sensors(
-    pipeline_jobs: list[tuple[dict[str, Any], Any]],
-    cfg: AuthoredPipelineConfig | None = None,
-) -> list[Any]:
-    """One chain sensor per pipeline with a non-empty `reupload_chain_graph`
-    entry map. With no `PIPELINE_RUN_TOKEN` this logs once and builds none.
-    """
-    cfg = cfg or AuthoredPipelineConfig.from_env()
-    if not cfg.run_token:
-        _LOGGER.warning(
-            "BLD-14: PIPELINE_RUN_TOKEN is unset; no re-upload chain sensors are built"
-        )
-        return []
-    # BLD-14 review R2, option A: the chain owns the first pipeline's
-    # launch as well, with the same per-reupload run_key. Its empty entry
-    # makes `decide` launch it as soon as its parent set is empty, while a
-    # downstream pipeline keeps the graph's real parents.
-    payloads = [pipeline for pipeline, _ in pipeline_jobs]
-    graph = reupload_chain_graph(payloads)
-    first_entries = reupload_first_pipeline_entries(payloads)
-    sensors: list[Any] = []
-    for pipeline, job in pipeline_jobs:
-        pipeline_id = str(pipeline.get("id"))
-        entries = {**first_entries.get(pipeline_id, {}), **graph.get(pipeline_id, {})}
-        if not entries:
-            continue
-        sensors.append(build_reupload_chain_sensor(pipeline, job, entries, cfg))
-    return sensors
+    return _authored_chain_sensor
 
 
-# Code-load time, same pattern as `authored_factory`'s sensor lists: one
-# assignment so `ops/lint/check_intra_package_imports.py` sees the name
-# `definitions.py` imports, and the no-token posture lives in one builder.
-reupload_chain_sensors = build_reupload_chain_sensors(_authored_pipeline_jobs)
+# Code-load time, same pattern as `authored_factory`'s consolidated sensors:
+# one plain assignment so `ops/lint/check_intra_package_imports.py` sees the
+# name `definitions.py` imports.
+authored_chain_sensor = build_authored_chain_sensor(authored_jobs)

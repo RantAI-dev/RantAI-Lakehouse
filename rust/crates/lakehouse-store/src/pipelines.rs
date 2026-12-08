@@ -2672,6 +2672,122 @@ pub async fn list_runnable_pipelines(pool: &PgPool) -> Result<RunnablePipelinesP
     Ok(RunnablePipelinesPage { pipelines, skipped })
 }
 
+/// Slim metadata for one active (`status = 'ready'`) authored pipeline,
+/// returned by `GET /api/pipelines/runnable/triggers` (`BLD-24` D4b,
+/// `LH-EXTRA-16`).
+///
+/// Carries everything `authored_dependency_sensor` and `authored_chain_sensor`
+/// need to build the live dependency and re-upload chain graphs on every tick
+/// without shipping transforms, steps, or full pipeline SQL definitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnablePipelineTrigger {
+    /// Authored pipeline id (`pl-...`).
+    pub id: String,
+    /// Always `"ready"` (paused and draft pipelines are excluded live).
+    pub status: String,
+    /// Owning tenant, omitted when unassigned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<Uuid>,
+    /// Target lag (`null` when schedule/dependency triggered).
+    pub target_lag: Option<TargetLag>,
+    /// Upstream pipeline or native job ids.
+    pub depends_on: Vec<String>,
+    /// Source zone (`bronze`, `silver`, `serving`, ...).
+    pub source_zone: String,
+    /// Source table within `source_zone`.
+    pub source_table: String,
+    /// Target zone (`silver`, `serving`, ...).
+    pub target_zone: String,
+    /// Target table within `target_zone`.
+    pub target_table: String,
+    /// Multi-input table declarations (or legacy single input from `source`).
+    pub inputs: Vec<PipelineInput>,
+    /// Published intermediate step tables (`BLD-17` P8).
+    pub published: Vec<PublishedStep>,
+}
+
+#[derive(FromRow)]
+struct RunnableTriggerRow {
+    id: String,
+    status: String,
+    tenant_id: Option<Uuid>,
+    target_lag_seconds: Option<i32>,
+    target_lag_downstream: bool,
+    depends_on: Vec<String>,
+    source: String,
+    target: String,
+    inputs: serde_json::Value,
+    published: serde_json::Value,
+}
+
+/// Every active (`status = 'ready'`) authored pipeline's slim trigger metadata
+/// in ONE SQL query (`BLD-24` D4b, `LH-EXTRA-16`).
+///
+/// Paused and draft pipelines are excluded live so the consolidated
+/// `authored_dependency_sensor` and `authored_chain_sensor` never need
+/// per-pipeline sensor pause/resume toggling.
+///
+/// Rows with corrupt `inputs` or `published` JSON are logged and skipped rather
+/// than breaking the entire trigger graph fetch.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn list_runnable_pipeline_triggers(
+    pool: &PgPool,
+) -> Result<Vec<RunnablePipelineTrigger>, StoreError> {
+    let rows: Vec<RunnableTriggerRow> = sqlx::query_as(
+        "SELECT id, status, tenant_id, target_lag_seconds, target_lag_downstream, \
+             depends_on, source, target, inputs, published \
+         FROM pipeline_definition \
+         WHERE status = 'ready' \
+         ORDER BY created_at, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut triggers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (source_zone, source_table) = split_zone_table(&row.source);
+        let (target_zone, target_table) = split_zone_table(&row.target);
+        let Ok(mut inputs) = serde_json::from_value::<Vec<PipelineInput>>(row.inputs) else {
+            tracing::warn!(
+                pipeline_id = %row.id,
+                "skipping runnable pipeline trigger with corrupt inputs JSON"
+            );
+            continue;
+        };
+        let Ok(published) = serde_json::from_value::<Vec<PublishedStep>>(row.published) else {
+            tracing::warn!(
+                pipeline_id = %row.id,
+                "skipping runnable pipeline trigger with corrupt published JSON"
+            );
+            continue;
+        };
+        if inputs.is_empty() && !source_zone.is_empty() && !source_table.is_empty() {
+            inputs.push(PipelineInput {
+                name: "source".to_owned(),
+                zone: source_zone.clone(),
+                table: source_table.clone(),
+            });
+        }
+        triggers.push(RunnablePipelineTrigger {
+            id: row.id,
+            status: row.status,
+            tenant_id: row.tenant_id,
+            target_lag: TargetLag::from_columns(row.target_lag_seconds, row.target_lag_downstream),
+            depends_on: row.depends_on,
+            source_zone,
+            source_table,
+            target_zone,
+            target_table,
+            inputs,
+            published,
+        });
+    }
+    Ok(triggers)
+}
+
 /// Count of runnable (`ready` or `paused`) authored pipelines and the most
 /// recent creation or version-change timestamp among them, in one lightweight
 /// query (`OPS-42`, `LH-EXTRA-16`).
@@ -3604,6 +3720,185 @@ pub async fn lag_check_health_summary(pool: &PgPool) -> Result<LagHealthSummary,
         last_lag_write_at,
         latest_cycle,
     })
+}
+
+/// Re-check which of `ids` are still in `status = 'ready'` in one query
+/// (`BLD-24` D4a Opus R1 S2).
+///
+/// Called by `pipeline_lag::run_batch_with_config` right before returning
+/// `Decision::Run` decisions so a pipeline paused mid-batch never gets a stale
+/// lag run launched.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn filter_ready_pipeline_ids(
+    pool: &PgPool,
+    ids: &[String],
+) -> Result<std::collections::HashSet<String>, StoreError> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let ready: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM pipeline_definition WHERE id = ANY($1) AND status = 'ready'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ready.into_iter().collect())
+}
+
+/// How many recent rows [`record_pipeline_trigger_checks`] retains per
+/// `(pipeline_id, sensor_kind)` in `pipeline_trigger_check` (`BLD-24` D4b,
+/// migration `0167`). Matches `MAX_TICKS` (50) on `/schedule-ticks` so the
+/// table stays strictly bounded without losing any visible tick history.
+pub const TRIGGER_CHECK_RETENTION_PER_PIPELINE: i64 = 50;
+
+/// One per-pipeline tick outcome emitted by a consolidated trigger sensor
+/// (`authored_dependency_sensor` or `authored_chain_sensor`, `BLD-24` D4b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPipelineTriggerCheck {
+    /// Authored pipeline id (`pl-...`).
+    pub pipeline_id: String,
+    /// `"dependency"` or `"chain"`.
+    pub sensor_kind: String,
+    /// `"SKIPPED"`, `"SUCCESS"`, `"FAILURE"`, or `"STARTED"`.
+    pub status: String,
+    /// Tick evaluation timestamp.
+    pub checked_at: OffsetDateTime,
+    /// Run id launched on this tick, if any.
+    pub run_id: Option<String>,
+    /// Human-readable skip reason when `status == "SKIPPED"`.
+    pub skip_reason: Option<String>,
+}
+
+/// One persisted row from `pipeline_trigger_check` (`BLD-24` D4b, migration
+/// `0167`).
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PipelineTriggerCheck {
+    /// Monotonic tick identifier.
+    pub id: i64,
+    /// Authored pipeline id (`pl-...`).
+    pub pipeline_id: String,
+    /// `"dependency"` or `"chain"`.
+    pub sensor_kind: String,
+    /// `"SKIPPED"`, `"SUCCESS"`, `"FAILURE"`, or `"STARTED"`.
+    pub status: String,
+    /// Tick evaluation timestamp.
+    pub checked_at: OffsetDateTime,
+    /// Run id launched on this tick, if any.
+    pub run_id: Option<String>,
+    /// Human-readable skip reason when `status == "SKIPPED"`.
+    pub skip_reason: Option<String>,
+}
+
+/// Insert a batch of per-pipeline trigger checks in one `UNNEST` statement and
+/// prune older rows beyond [`TRIGGER_CHECK_RETENTION_PER_PIPELINE`] per
+/// `(pipeline_id, sensor_kind)` in the same transaction (`BLD-24` D4b,
+/// migration `0167`).
+///
+/// Joins against `pipeline_definition` during insert so a pipeline deleted
+/// concurrently with a sensor tick is silently ignored instead of aborting the
+/// rest of the batch on the foreign-key constraint.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if inserting, pruning, or committing fails.
+pub async fn record_pipeline_trigger_checks(
+    pool: &PgPool,
+    checks: &[NewPipelineTriggerCheck],
+) -> Result<usize, StoreError> {
+    if checks.is_empty() {
+        return Ok(0);
+    }
+    let mut pipeline_ids = Vec::with_capacity(checks.len());
+    let mut sensor_kinds = Vec::with_capacity(checks.len());
+    let mut statuses = Vec::with_capacity(checks.len());
+    let mut checked_ats = Vec::with_capacity(checks.len());
+    let mut run_ids = Vec::with_capacity(checks.len());
+    let mut skip_reasons = Vec::with_capacity(checks.len());
+    let mut touched_ids = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for check in checks {
+        pipeline_ids.push(check.pipeline_id.as_str());
+        sensor_kinds.push(check.sensor_kind.as_str());
+        statuses.push(check.status.as_str());
+        checked_ats.push(check.checked_at);
+        run_ids.push(check.run_id.as_deref());
+        skip_reasons.push(check.skip_reason.as_deref());
+        if seen_ids.insert(check.pipeline_id.as_str()) {
+            touched_ids.push(check.pipeline_id.as_str());
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO pipeline_trigger_check \
+             (pipeline_id, sensor_kind, status, checked_at, run_id, skip_reason) \
+         SELECT u.pipeline_id, u.sensor_kind, u.status, u.checked_at, u.run_id, u.skip_reason \
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::timestamptz[], $5::text[], $6::text[]) \
+              AS u(pipeline_id, sensor_kind, status, checked_at, run_id, skip_reason) \
+         JOIN pipeline_definition p ON p.id = u.pipeline_id",
+    )
+    .bind(&pipeline_ids)
+    .bind(&sensor_kinds)
+    .bind(&statuses)
+    .bind(&checked_ats)
+    .bind(&run_ids)
+    .bind(&skip_reasons)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if inserted > 0 {
+        sqlx::query(
+            "DELETE FROM pipeline_trigger_check t \
+             USING ( \
+                 SELECT id, \
+                        ROW_NUMBER() OVER ( \
+                            PARTITION BY pipeline_id, sensor_kind \
+                            ORDER BY checked_at DESC, id DESC \
+                        ) AS rn \
+                 FROM pipeline_trigger_check \
+                 WHERE pipeline_id = ANY($1) \
+             ) ranked \
+             WHERE t.id = ranked.id \
+               AND ranked.rn > $2",
+        )
+        .bind(&touched_ids)
+        .bind(TRIGGER_CHECK_RETENTION_PER_PIPELINE)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(usize::try_from(inserted).unwrap_or(usize::MAX))
+}
+
+/// Read the newest `limit` trigger check ticks for `pipeline_id`, newest first
+/// (`BLD-24` D4b, backing `GET /api/pipelines/{id}/schedule-ticks`).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn list_pipeline_trigger_checks(
+    pool: &PgPool,
+    pipeline_id: &str,
+    limit: i64,
+) -> Result<Vec<PipelineTriggerCheck>, StoreError> {
+    let rows: Vec<PipelineTriggerCheck> = sqlx::query_as(
+        "SELECT id, pipeline_id, sensor_kind, status, checked_at, run_id, skip_reason \
+         FROM pipeline_trigger_check \
+         WHERE pipeline_id = $1 \
+         ORDER BY checked_at DESC, id DESC \
+         LIMIT $2",
+    )
+    .bind(pipeline_id)
+    .bind(limit.max(0))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
 /// Set (or clear, with `None`) a pipeline's target lag — the store half of

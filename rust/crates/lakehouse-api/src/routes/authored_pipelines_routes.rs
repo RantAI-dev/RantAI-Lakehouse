@@ -58,6 +58,17 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/pipelines/runnable",
             axum::routing::get(super::authored_pipelines::runnable),
         )
+        // BLD-24 D4b (`LH-EXTRA-16`): slim live trigger metadata + batched
+        // trigger tick telemetry for `authored_dependency_sensor` &
+        // `authored_chain_sensor` (both orchestrator-only).
+        .route(
+            "/api/pipelines/runnable/triggers",
+            axum::routing::get(super::authored_pipelines::runnable_triggers),
+        )
+        .route(
+            "/api/pipelines/runnable/trigger-checks",
+            axum::routing::post(super::authored_pipelines::record_trigger_checks),
+        )
         .route(
             "/api/pipelines/{id}/schedule-ticks",
             axum::routing::get(super::authored_pipelines::schedule_ticks),

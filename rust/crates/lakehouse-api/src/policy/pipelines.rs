@@ -4,7 +4,7 @@
 use super::Policy;
 
 #[rustfmt::skip]
-pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 39] = [
+pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 41] = [
     // ── Pipelines: seeded Data Engineer permission `pipeline:*`. ─────────
     ("GET",  "/api/pipelines",                        Policy::RequiresPermission("pipeline:read")),
     ("POST", "/api/pipelines",                        Policy::RequiresPermission("pipeline:write")),
@@ -29,6 +29,16 @@ pub(crate) const PIPELINES_ENTRIES: [(&str, &str, Policy); 39] = [
     // factory. `pipeline:read` is the floor; the handler also refuses
     // anyone but a service identity (routes::authored_pipelines).
     ("GET",  "/api/pipelines/runnable",                Policy::RequiresPermission("pipeline:read")),
+    // BLD-24 D4b (`LH-EXTRA-16`): slim trigger metadata for all `status = 'ready'`
+    // authored pipelines, fetched live on each tick by `authored_dependency_sensor`
+    // and `authored_chain_sensor`. Same `pipeline:read` floor and handler-side
+    // orchestrator-only refusal as `runnable`.
+    ("GET",  "/api/pipelines/runnable/triggers",       Policy::RequiresPermission("pipeline:read")),
+    // BLD-24 D4b (`LH-EXTRA-16`): batched per-pipeline trigger tick telemetry
+    // posted by `authored_dependency_sensor` and `authored_chain_sensor` for
+    // `GET /api/pipelines/{id}/schedule-ticks`. Same `pipeline:read` floor and
+    // handler-side orchestrator-only refusal as `lag-checks`.
+    ("POST", "/api/pipelines/runnable/trigger-checks", Policy::RequiresPermission("pipeline:read")),
     // BLD-24 D4a (`LH-BLD-1-12`): the consolidated `authored_lag_sensor`
     // batch decision-maker. Same `pipeline:read` floor and handler-side
     // orchestrator-only refusal as `lag-check` below.

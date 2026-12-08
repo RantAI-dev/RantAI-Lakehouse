@@ -5719,3 +5719,162 @@ async fn list_active_lag_pipelines_ordered_filters_and_orders_oldest_first(
     assert_eq!(summary.latest_cycle, Some(cycle));
     Ok(())
 }
+
+/// BLD-24 D4b (`LH-EXTRA-16`): `list_runnable_pipeline_triggers` returns slim
+/// trigger metadata for `status = 'ready'` pipelines only (excluding `paused`
+/// and `draft` live), and `filter_ready_pipeline_ids` re-filters IDs against
+/// `status = 'ready'` (`BLD-24` D4a Opus R1 S2).
+#[sqlx::test(migrations = "../../migrations")]
+async fn runnable_pipeline_triggers_and_ready_filter_exclude_paused_and_draft(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let tenant_id: Uuid = create_tenant(&pool, &tenant_input("trigger-tenant"))
+        .await
+        .expect("create tenant")
+        .id
+        .parse()
+        .expect("tenant id is a uuid");
+
+    let mut ready_in = input();
+    ready_in.name = "trigger-ready".to_owned();
+    ready_in.tenant_id = Some(tenant_id);
+    ready_in.depends_on = vec!["file_ingest_job".to_owned()];
+    ready_in.published = vec![pipelines::PublishedStep {
+        step: "s1".to_owned(),
+        zone: "silver".to_owned(),
+        table: "published_mid".to_owned(),
+    }];
+    let ready = pipelines::create_pipeline(&pool, &ready_in, None)
+        .await
+        .expect("create ready");
+    pipelines::set_status(&pool, &ready.id, "ready")
+        .await
+        .expect("ready");
+
+    let mut paused_in = input();
+    paused_in.name = "trigger-paused".to_owned();
+    paused_in.tenant_id = Some(tenant_id);
+    let paused = pipelines::create_pipeline(&pool, &paused_in, None)
+        .await
+        .expect("create paused");
+    pipelines::set_status(&pool, &paused.id, "paused")
+        .await
+        .expect("paused");
+
+    let mut draft_in = input();
+    draft_in.name = "trigger-draft".to_owned();
+    draft_in.tenant_id = Some(tenant_id);
+    let draft = pipelines::create_pipeline(&pool, &draft_in, None)
+        .await
+        .expect("create draft");
+
+    let triggers = pipelines::list_runnable_pipeline_triggers(&pool)
+        .await
+        .expect("list runnable pipeline triggers");
+    assert_eq!(triggers.len(), 1);
+    let t = &triggers[0];
+    assert_eq!(t.id, ready.id);
+    assert_eq!(t.status, "ready");
+    assert_eq!(t.tenant_id, Some(tenant_id));
+    assert_eq!(t.depends_on, vec!["file_ingest_job".to_owned()]);
+    assert_eq!(t.source_zone, "bronze");
+    assert_eq!(t.source_table, "orders");
+    assert_eq!(t.target_zone, "silver");
+    assert_eq!(t.target_table, ready_in.target_table);
+    assert_eq!(t.inputs.len(), 1);
+    assert_eq!(t.published.len(), 1);
+    assert_eq!(t.published[0].table, "published_mid");
+
+    let ready_ids = pipelines::filter_ready_pipeline_ids(
+        &pool,
+        &[ready.id.clone(), paused.id.clone(), draft.id.clone()],
+    )
+    .await
+    .expect("filter ready ids");
+    assert_eq!(ready_ids.len(), 1);
+    assert!(ready_ids.contains(&ready.id));
+    Ok(())
+}
+
+/// BLD-24 D4b (`LH-EXTRA-16`): `record_pipeline_trigger_checks` inserts a
+/// batch, ignores unknown/deleted pipeline IDs cleanly, orders newest first in
+/// `list_pipeline_trigger_checks`, and prunes per `(pipeline_id, sensor_kind)`
+/// to `TRIGGER_CHECK_RETENTION_PER_PIPELINE` (50) rows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn pipeline_trigger_checks_insert_query_and_bounded_retention(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut p_in = input();
+    p_in.name = "trigger-check-retention".to_owned();
+    let pl = pipelines::create_pipeline(&pool, &p_in, None)
+        .await
+        .expect("create pipeline");
+
+    let base = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let total = usize::try_from(pipelines::TRIGGER_CHECK_RETENTION_PER_PIPELINE).unwrap() + 15;
+    let mut batch = Vec::with_capacity(total + 2);
+    for i in 0..total {
+        batch.push(pipelines::NewPipelineTriggerCheck {
+            pipeline_id: pl.id.clone(),
+            sensor_kind: "dependency".to_owned(),
+            status: if i % 5 == 0 { "SUCCESS" } else { "SKIPPED" }.to_owned(),
+            checked_at: base + time::Duration::seconds(i64::try_from(i).unwrap() * 30),
+            run_id: (i % 5 == 0).then(|| format!("run-{i}")),
+            skip_reason: (i % 5 != 0).then(|| format!("waiting-{i}")),
+        });
+    }
+    // Separate sensor_kind keeps its own independent retention budget.
+    batch.push(pipelines::NewPipelineTriggerCheck {
+        pipeline_id: pl.id.clone(),
+        sensor_kind: "chain".to_owned(),
+        status: "SKIPPED".to_owned(),
+        checked_at: base,
+        run_id: None,
+        skip_reason: Some("no re-upload".to_owned()),
+    });
+    // Non-existent / concurrently deleted pipeline ID is silently skipped without failing the batch.
+    batch.push(pipelines::NewPipelineTriggerCheck {
+        pipeline_id: "pl-deleted-concurrently".to_owned(),
+        sensor_kind: "dependency".to_owned(),
+        status: "SKIPPED".to_owned(),
+        checked_at: base,
+        run_id: None,
+        skip_reason: Some("ignored".to_owned()),
+    });
+
+    let recorded = pipelines::record_pipeline_trigger_checks(&pool, &batch)
+        .await
+        .expect("record trigger checks");
+    assert_eq!(recorded, total + 1);
+
+    let dep_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_trigger_check WHERE pipeline_id = $1 AND sensor_kind = 'dependency'",
+    )
+    .bind(&pl.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        dep_count,
+        pipelines::TRIGGER_CHECK_RETENTION_PER_PIPELINE,
+        "retention must cap dependency rows at 50"
+    );
+
+    let chain_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_trigger_check WHERE pipeline_id = $1 AND sensor_kind = 'chain'",
+    )
+    .bind(&pl.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(chain_count, 1, "chain rows have independent retention");
+
+    let newest = pipelines::list_pipeline_trigger_checks(&pool, &pl.id, 10)
+        .await
+        .expect("list trigger checks");
+    assert_eq!(newest.len(), 10);
+    assert_eq!(
+        newest[0].checked_at,
+        base + time::Duration::seconds(i64::try_from(total - 1).unwrap() * 30),
+        "newest check must appear first"
+    );
+    Ok(())
+}

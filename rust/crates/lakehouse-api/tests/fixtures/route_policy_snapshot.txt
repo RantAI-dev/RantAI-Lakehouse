@@ -179,6 +179,7 @@ GET /api/overview RequiresAuth
 GET /api/overview/alerts RequiresAnyPermission(["alert:read", "alert:write"])
 GET /api/pipelines RequiresPermission("pipeline:read")
 GET /api/pipelines/runnable RequiresPermission("pipeline:read")
+GET /api/pipelines/runnable/triggers RequiresPermission("pipeline:read")
 GET /api/pipelines/{id} RequiresPermission("pipeline:read")
 GET /api/pipelines/{id}/config-schema RequiresPermission("pipeline:read")
 GET /api/pipelines/{id}/reupload-chain RequiresPermission("pipeline:read")
@@ -338,6 +339,7 @@ POST /api/pipelines/events/run-finished RequiresPermission("pipeline:write")
 POST /api/pipelines/generate RequiresPermission("pipeline:write")
 POST /api/pipelines/preview RequiresPermission("pipeline:write")
 POST /api/pipelines/runnable/lag-checks RequiresPermission("pipeline:read")
+POST /api/pipelines/runnable/trigger-checks RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/chain-step RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/compile RequiresPermission("pipeline:read")
 POST /api/pipelines/runnable/{id}/lag-check RequiresPermission("pipeline:read")
@@ -599,6 +601,7 @@ GET /api/overview
 GET /api/overview/alerts
 GET /api/pipelines
 GET /api/pipelines/runnable
+GET /api/pipelines/runnable/triggers
 GET /api/pipelines/{id}
 GET /api/pipelines/{id}/config-schema
 GET /api/pipelines/{id}/reupload-chain
@@ -756,6 +759,7 @@ POST /api/pipelines/events/run-finished
 POST /api/pipelines/generate
 POST /api/pipelines/preview
 POST /api/pipelines/runnable/lag-checks
+POST /api/pipelines/runnable/trigger-checks
 POST /api/pipelines/runnable/{id}/chain-step
 POST /api/pipelines/runnable/{id}/compile
 POST /api/pipelines/runnable/{id}/lag-check

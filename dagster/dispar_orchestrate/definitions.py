@@ -13,7 +13,7 @@ from dispar_orchestrate.agent_runs import agent_run_job, agent_run_schedules
 from dispar_orchestrate.alerts_run import alerts_run_job, alerts_run_schedule
 from dispar_orchestrate.assets import bronze_ingest_job
 from dispar_orchestrate.authored_factory import (
-    authored_dependency_sensors,
+    authored_dependency_sensor,
     authored_jobs,
     authored_lag_sensor,
     authored_schedules,
@@ -52,7 +52,7 @@ from dispar_orchestrate.replication_metrics import (
     replication_slot_check_job,
     replication_slot_check_schedule,
 )
-from dispar_orchestrate.reupload_chain import reupload_chain_sensors
+from dispar_orchestrate.reupload_chain import authored_chain_sensor
 from dispar_orchestrate.run_queue_sensor import run_queue_near_limit_sensor
 from dispar_orchestrate.storage_snapshot import (
     storage_snapshot_job,
@@ -175,22 +175,21 @@ defs = Definitions(
         pipeline_run_finished_sensor,
         # DATA-66 D8: the per-table watcher, every 15 seconds.
         iceberg_sync_sensor,
-        # R3 plan 2a: one `run_status_sensor` per authored pipeline with
-        # non-empty `depends_on`, named `authored__<safe_id>_after` (the
-        # same name the API layer fetches ticks for via
-        # `GET /api/pipelines/{id}/schedule-ticks`). Pipelines without
-        # `depends_on` contribute no entry, so the sensor list is empty
-        # until an author wires a chain. See `authored_factory.py`'s
-        # module doc for the ALL-semantics and run_key = upstream run id
-        # design choices.
-        *authored_dependency_sensors,
-        # BLD-14 D6: one polling chain sensor per pipeline the D3 graph
-        # can reach, named authored__<id>_chain (the Rust pause/resume
-        # toggle stops the same sensor). No token means the list is empty.
-        *reupload_chain_sensors,
-        # BLD-24 D4a (`LH-BLD-1-12`): one consolidated target-lag sensor for
+        # BLD-24 D4b (`LH-EXTRA-16`): ONE consolidated dependency sensor for
+        # all ready authored pipelines with non-empty `dependsOn` (replacing N
+        # per-pipeline `_after` sensors). Fetches live triggers from
+        # `GET /api/pipelines/runnable/triggers` and records per-pipeline tick
+        # outcomes via `POST /api/pipelines/runnable/trigger-checks`.
+        authored_dependency_sensor,
+        # BLD-24 D4b (`LH-EXTRA-16`): ONE consolidated Bronze re-upload chain
+        # sensor (replacing N per-pipeline `_chain` sensors). Evaluates live
+        # chains from `GET /api/pipelines/runnable/triggers` (including BLD-26
+        # downstream target-lag pipelines).
+        authored_chain_sensor,
+        # BLD-24 D4a (`LH-BLD-1-12`): ONE consolidated target-lag sensor for
         # all authored lag pipelines, polling `POST /api/pipelines/runnable/lag-checks`
         # every 30 seconds instead of N per-pipeline `_lag` sensors.
+        # Total authored sensors across the entire fleet is constant 3!
         authored_lag_sensor,
         # OPS-37: warns when the run queue stays one below its limit for
         # fifteen minutes. It starts no run — the warning is the skipped

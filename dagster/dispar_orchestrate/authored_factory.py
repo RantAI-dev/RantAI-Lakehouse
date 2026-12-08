@@ -13,25 +13,22 @@ all tenants) and builds, per pipeline:
   `paused` one: the schedule the author set is meant to fire, and one that
   is not wanted is paused from the console, which also switches this
   schedule off (`routes::pipelines::authored_status`);
-* an `authored__<id>_after` run_status_sensor when the pipeline's
-  `dependsOn` is non-empty AND its `status` is `ready` (R3 plan 2a, F1.2).
-  The sensor fires after a SUCCESS run of any of its upstreams; it yields
-  a `RunRequest` only when EVERY upstream has had a SUCCESS run that
-  finished AFTER this pipeline's most-recent start time (ALL semantics —
-  see `build_authored_dependency_sensor` for the rule, named
-  upstream-by-upstream in the `SkipReason` so the UI can show "waiting on
-  <id>"). A `paused` pipeline contributes NO sensor: the orchestrator
-  keeps the sensor's RUNNING/STOPPED state across a code-location
-  reload, so the `paused` branch has to skip the sensor AND the API
-  `authored_status` route has to stop the stored sensor next to the
-  schedule (F1.2);
-* an `authored__<id>_lag` sensor when the pipeline has a time-based target lag
-  (`targetLag.kind == 'lag'`) AND its status is `ready` (BLD-2 D3/D6). A target lag
-  replaces both the cron schedule and the dependency `_after` sensor while set (D3).
-  The sensor evaluates `POST /api/pipelines/runnable/{id}/lag-check` every 30 seconds
-  (`minimum_interval_seconds=30`), balancing responsive freshness for pipelines with short
-  targets (down to 1 minute; BLD-2 review R3 BLOCKER 3) against the database cost of querying input snapshot tokens
-  and ClickHouse content fingerprints across authored pipelines (D6).
+* a single consolidated `authored_dependency_sensor` (`BLD-24` D4b,
+  `LH-EXTRA-16`) that fetches the live `ready` trigger graph from
+  `GET /api/pipelines/runnable/triggers` every 30 seconds and evaluates ALL
+  dependency pipelines (`dependsOn` non-empty, `targetLag` unset) in one tick
+  using a single `get_run_records(statuses=[SUCCESS], updated_after=cursor)`
+  query, posting per-pipeline tick summaries to
+  `POST /api/pipelines/runnable/trigger-checks`. Pausing or resuming a
+  pipeline takes effect live on the next tick without per-pipeline `_after`
+  sensors;
+* a single consolidated `authored_chain_sensor` (`reupload_chain.py`,
+  `BLD-24` D4b) for Bronze re-upload cascades;
+* a single consolidated `authored_lag_sensor` (`BLD-24` D4a, `LH-BLD-1-12`)
+  that calls `POST /api/pipelines/runnable/lag-checks` every 30 seconds for
+  every active target-lag pipeline (`targetLag` set, `status == 'ready'`).
+  Total authored sensors across the entire fleet is constant **3**, whether
+  N is 0, 10, or 1,000.
 
    Two upstreams are per-table rather than per-job: `file_ingest_job` loads
    ONE uploaded file into ONE Bronze table per run, and `ingest_job` loads
@@ -108,6 +105,7 @@ import os
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, NoReturn, Sequence
 from urllib.parse import quote
 
@@ -120,7 +118,6 @@ from dagster import (
     DefaultSensorStatus,
     Failure,
     Field,
-    JobSelector,
     RetryPolicy,
     RunRequest,
     RunsFilter,
@@ -128,7 +125,6 @@ from dagster import (
     SkipReason,
     job,
     op,
-    run_status_sensor,
     sensor,
 )
 
@@ -1362,73 +1358,22 @@ def build_authored_definitions(
     return jobs, schedules, deps
 
 
-def build_authored_dependency_sensors(
-    pipeline_jobs: list[tuple[dict[str, Any], Any]],
-) -> list[Any]:
-    """R3 plan 2a: one `run_status_sensor` per authored pipeline with
-    non-empty `depends_on`. Built from the `(pipeline, job)` list
-    `build_authored_definitions` returned so each sensor's
-    `request_job` is the SAME `JobDefinition` instance the code
-    location's `jobs=` list holds (see `build_authored_definitions`'s
-    docstring for the F1.1 BLOCKER this avoids). `run_jobs` does the
-    HTTP fetch itself, so this function takes a plain list and is
-    unit-testable without monkeypatching `requests`."""
-    # BLD-14 D7: one chain per re-upload owns a pipeline's run when the
-    # graph gives it chain parents, so the `_after` sensor must not also
-    # launch it. Both sensors are built from the SAME payload list, so
-    # they derive the same D3 order rather than two copies of the rule.
-    payloads = [p for p, _ in pipeline_jobs]
-    chain_graph = reupload_chain_graph(payloads)
-    # BLD-14 review R2: the chain also owns a first pipeline's launch, so
-    # `_after` must step aside for its file load too. The graph has no entry
-    # for a first pipeline without parents; add the empty one from D4. A
-    # pipeline that is both first and downstream keeps its graph entry.
-    first_entries = reupload_first_pipeline_entries(payloads)
-    sensors: list[Any] = []
-    for pipeline, authored_job in pipeline_jobs:
-        pipeline_id = str(pipeline.get("id"))
-        chain = {**first_entries.get(pipeline_id, {}), **chain_graph.get(pipeline_id, {})}
-        sensor = build_authored_dependency_sensor(
-            pipeline,
-            authored_job,
-            chain=chain,
-        )
-        if sensor is not None:
-            sensors.append(sensor)
-    return sensors
-
-
 def build_authored_jobs(cfg: AuthoredPipelineConfig | None = None) -> list[Any]:
     return build_authored_definitions(cfg)[0]
 
 
-# R3 plan 2a: a run_status_sensor per authored pipeline with non-empty
-# `depends_on`. Named `authored__<safe_id>_after` so the `job_name`/
-# `schedule_name` sanitize rule (`_dagster_safe_name`) matches what the
-# Rust API layer produces (see `routes::authored_pipelines::sensor_name`
-# in `lakehouse-api`, used by `GET /api/pipelines/{id}/schedule-ticks`
-# when fetching this sensor's ticks).
-#
-# Default status RUNNING — a sensor that ships STOPPED silently never
-# fires; if the author did not want chains to trigger they would have
-# left `depends_on` empty (and this function would not have been called
-# for this row). DAGSTER_REPO and DAGSTER_LOCATION match
-# `DgClient::with_repository`'s defaults so the selector targets the
-# same code location the API's launches go to.
 DAGSTER_REPO = "__repository__"
 DAGSTER_LOCATION = "dispar_orchestrate.definitions"
 
 
-def _upstream_job_selector(upstream_id: str) -> JobSelector:
-    """Map an upstream id to a `JobSelector` for the `monitored_jobs`
-    list. Authored ids become the safe job name the factory gave them
-    (`authored__<safe_id>`); Dagster-native ids are used verbatim. R3
-    plan 2a."""
-    job_name = f"authored__{_dagster_safe_name(upstream_id)}" if upstream_id.startswith("pl-") else upstream_id
-    return JobSelector(
-        location_name=DAGSTER_LOCATION,
-        repository_name=DAGSTER_REPO,
-        job_name=job_name,
+def _upstream_job_name(upstream_id: str) -> str:
+    """Map an upstream id to its Dagster job name: authored ids become
+    `authored__<safe_id>`, while Dagster-native ids (like `ingest_job` or
+    `file_ingest_job`) are used verbatim."""
+    return (
+        f"authored__{_dagster_safe_name(upstream_id)}"
+        if upstream_id.startswith("pl-")
+        else upstream_id
     )
 
 
@@ -1633,309 +1578,558 @@ def _latest_record_for_ingest_table(instance: Any, table: str) -> Any | None:
     return None
 
 
-def build_authored_dependency_sensor(
-    pipeline: dict[str, Any], authored_job: Any, chain: dict[str, ChainEntry] | None = None
-) -> Any | None:
-    """One `run_status_sensor` for `pipeline`, or `None` when it has no
-    `dependsOn`. Reads `dependsOn` (camelCase), matching the wire
-    format the Rust `RunnablePipeline` serializes under
-    `#[serde(rename_all = "camelCase")]` — R3 plan 2a wire-format fix.
-    A `paused` pipeline gets no sensor at all (F1.2, #57): the
-    orchestrator keeps a vanished sensor's RUNNING state across a
-    reload, so a paused chain has to be stopped rather than rebuilt.
+AUTHORED_DEPENDENCY_SENSOR_NAME = "authored_dependency_sensor"
+AUTHORED_LAG_SENSOR_NAME = "authored_lag_sensor"
+TRIGGER_TAG = "lakehouse/trigger"
+LAG_TRIGGER_TAG = TRIGGER_TAG
+LAG_TRIGGER_VALUE = "lag"
+DEPENDENCY_TRIGGER_VALUE = "dependency"
+LAG_BATCH_TIMEOUT_SECONDS = 25
+TRIGGERS_FETCH_TIMEOUT_SECONDS = 15
+TRIGGER_CHECKS_TIMEOUT_SECONDS = 10
+TRIGGER_CHECKS_CHUNK_SIZE = 5000
+_DEPENDENCY_CURSOR_OVERLAP_SECONDS = 5.0
 
-    The sensor watches every upstream's SUCCESS run. On each firing
-    tick it requires ALL upstreams to have a SUCCESS run that ended
-    after the downstream's most-recent run started -- or simply a
-    SUCCESS run when the downstream has never run (R3 plan 2a ALL
-    semantics). The downstream's latest run is the freshness anchor;
-    while that run has no `start_time` (queued / not started /
-    started-but-empty) the sensor skips, so a queued launch is never
-    double-fired. When an upstream is behind, the sensor yields a
-    `SkipReason` naming it, stopping the walk at the first one to keep
-    the per-tick work bounded by the number of upstreams.
 
-    When every upstream is fresh, the sensor yields ONE
-    `RunRequest(run_key=f"authored-deps:{sorted latest upstream SUCCESS
-    run ids}")` per round of upstream successes, not one per upstream.
-    Two upstreams that succeed in the same tick ask for the same
-    sorted key, so Dagster's own dedup drops the second and the
-    downstream launches once (R3 plan 2a).
+def _log_warning(context: Any, message: str) -> None:
+    logger = getattr(context, "log", None)
+    if logger is not None and hasattr(logger, "warning"):
+        logger.warning(message)
+    else:
+        print(f"WARNING: dispar_orchestrate.authored_factory: {message}")
 
-    `monitored_jobs` accepts `JobSelector`s (for cross-location
-    upstreams like `ingest_job`); `request_job` must be the
-    `JobDefinition` this code location built -- Dagster 1.13.20's
-    `SensorDefinition.__init__` coerces `request_job` through
-    `AutomationTarget.from_coercible`, which only handles
-    `JobDefinition`/`UnresolvedAssetJobDefinition` (not selectors).
-    Verified against dagster 1.13.20's `run_status_sensor` signature.
 
-    TWO upstreams are per-table, so the freshness walk filters them
-    (`DATA-19` / D1 and `BLD-4` / D1): a pipeline counts only the SUCCESS
-    runs that loaded ITS source table, and a load of any other table never
-    triggers it. `file_ingest_job` writes ONE table per run and reads it from
-    the run's config; `ingest_job` writes EVERY selected object of ONE
-    connector per run and reads it from the materialization that run logged
-    (`_latest_record_for_ingest_table`). Everything else keeps the
-    unfiltered rule above, byte for byte.
+def _fetch_runnable_triggers(cfg: AuthoredPipelineConfig) -> list[dict[str, Any]]:
+    """Fetch slim live trigger metadata for all `status = 'ready'` authored
+    pipelines via `GET /api/pipelines/runnable/triggers` (`BLD-24` D4b).
 
-    BLD-14 D5/D7: `chain` is this pipeline's D3 entry map (`table` ->
-    [`ChainEntry`]). When a file load of a table it belongs to is the fresh
-    upstream, the chain sensor owns that launch and this sensor skips; a
-    run of a chain parent tagged with the same re-upload root skips too.
-    Otherwise a file load's `RunRequest` carries the two re-upload tags so
-    the downstream chain can tell which load it came from. A manual or
-    scheduled upstream still triggers this sensor exactly as before.
+    Paused and draft pipelines are excluded live in SQL, so pausing or resuming
+    a pipeline takes effect on the next sensor tick without a code-location
+    reload. Raises `requests.RequestException` or `ValueError` on failure so
+    the calling sensor can log and skip the tick cleanly.
     """
-    # BLD-2 D3: A target lag (either kind) replaces the dependency (_after) sensor while it is set.
-    # The dependsOn list stays stored, so clearing the target lag restores the chain sensor (AC8).
-    if pipeline.get("targetLag") is not None:
-        return None
-    depends_on = pipeline.get("dependsOn") or []
-    if not depends_on:
-        return None
-    # F1.2 SHOULD-FIX (#57): a paused pipeline must NOT get a chain sensor.
-    # The orchestrator keeps the sensor's RUNNING/STOPPED state across a
-    # reload (Dagster keys instigator state by a name-based `selector_id`
-    # in `sql_schedule_storage.py:110-128`, and the daemon never stops
-    # states that disappeared from code). Pausing a chained pipeline
-    # therefore meant a sensor shipped RUNNING continued to fire; the
-    # `routes::pipelines::authored_status` toggle stops the sensor at
-    # pause time so the chain truly goes quiet (the same toggle that
-    # stops the schedule). A `ready` pipeline re-enters `default_status
-    # =RUNNING` after a reload; the API path that flips `paused` ->
-    # `ready` also re-starts the sensor in the same toggle.
-    if pipeline.get("status") == "paused":
-        return None
-    monitored = [_upstream_job_selector(dep) for dep in depends_on]
-    downstream_safe = _dagster_safe_name(pipeline["id"])
-    upstream_ids = list(depends_on)
-    # BLD-4 / D1 + DATA-19 / D1: the Bronze table whose load may trigger
-    # THIS pipeline, and `None` for every other shape. A `file_ingest_job` or
-    # `ingest_job` upstream only ever means "run me again when this table is
-    # loaded", and only a `bronze` source names such a table -- the zone a
-    # load writes (`routes::uploads::run_config`,
-    # `ingest_factory.py`'s `bronze.<target>` materialization). A pipeline
-    # whose source is `silver`/`serving` (Gold)/... has no Bronze table to match, so
-    # its filtered upstream matches nothing and the chain waits with a
-    # reason rather than firing on every load. The API refuses that
-    # combination on create/update/restore
-    # (`routes::authored_pipelines`'s per-table upstream validator, the
-    # `DATA-19` one `file_ingest_job` introduced); this is the same rule
-    # applied to a stored row that predates it.
-    definition = pipeline.get("definition") or {}
-    source_zone = definition.get("sourceZone")
-    source_table = definition.get("sourceTable")
-    bronze_table = source_table if source_zone == "bronze" else None
+    resp = requests.get(
+        f"{cfg.api_url}/api/pipelines/runnable/triggers",
+        headers=_headers(cfg),
+        timeout=TRIGGERS_FETCH_TIMEOUT_SECONDS,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    if not isinstance(body, dict) or not isinstance(body.get("pipelines"), list):
+        raise ValueError("GET /api/pipelines/runnable/triggers returned unexpected payload shape")
+    return [entry for entry in body["pipelines"] if isinstance(entry, dict)]
+
+
+def _post_trigger_checks(
+    cfg: AuthoredPipelineConfig,
+    checks: list[dict[str, Any]],
+    context: Any = None,
+) -> bool:
+    """Best-effort batched telemetry post to
+    `POST /api/pipelines/runnable/trigger-checks` (`BLD-24` D4b).
+
+    Never raises and never blocks `RunRequest` emission: if the API is briefly
+    unreachable, logs a warning and returns `False`.
+    """
+    if not checks or not cfg.run_token:
+        return True
+    url = f"{cfg.api_url}/api/pipelines/runnable/trigger-checks"
+    ok = True
+    for start in range(0, len(checks), TRIGGER_CHECKS_CHUNK_SIZE):
+        chunk = checks[start : start + TRIGGER_CHECKS_CHUNK_SIZE]
+        try:
+            resp = requests.post(
+                url,
+                headers=_headers(cfg),
+                json={"checks": chunk},
+                timeout=TRIGGER_CHECKS_TIMEOUT_SECONDS,
+            )
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            _log_warning(
+                context,
+                f"Failed posting {len(chunk)} trigger-check record(s) to {url}: {exc}",
+            )
+            ok = False
+    return ok
+
+
+def _pipeline_bronze_source(pipeline: dict[str, Any]) -> tuple[str | None, str]:
+    """Return `(bronze_table, source_label)` from either a slim trigger row
+    (`GET /api/pipelines/runnable/triggers`) or a full `RunnablePipeline` dict
+    with a nested `definition` object."""
+    definition = pipeline.get("definition")
+    defn = definition if isinstance(definition, dict) else {}
+    source_zone = defn.get("sourceZone") or pipeline.get("sourceZone") or pipeline.get("source_zone")
+    source_table = (
+        defn.get("sourceTable") or pipeline.get("sourceTable") or pipeline.get("source_table")
+    )
+    if not source_zone or not source_table:
+        inputs = defn.get("inputs") if isinstance(defn.get("inputs"), list) else pipeline.get("inputs")
+        if isinstance(inputs, list) and inputs and isinstance(inputs[0], dict):
+            source_zone = source_zone or inputs[0].get("zone")
+            source_table = source_table or inputs[0].get("table")
+    bronze_table = str(source_table) if source_zone == "bronze" and source_table else None
     source_label = (
         f"{source_zone}.{source_table}"
         if source_zone and source_table
         else "a source that names no bronze table"
     )
-    chain = chain or {}
+    return bronze_table, source_label
 
-    def _chain_skip(table: str | None) -> str | None:
-        entry = chain.get(table or "")
-        if entry is None:
-            return None
-        parents = ", ".join(entry.parents)
-        return f"BLD-14: the re-upload chain starts this pipeline after {parents}"
 
-    @run_status_sensor(
-        run_status=DagsterRunStatus.SUCCESS,
-        name=f"authored__{downstream_safe}_after",
-        monitored_jobs=monitored,
-        request_job=authored_job,
+def _dependency_cursor(raw: str | None) -> float | None:
+    """Parse the consolidated dependency sensor's JSON cursor `{"floor": float}`.
+    Returns `None` when absent or unparseable so the first tick initializes the
+    cutover floor without replaying historical runs."""
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "floor" in parsed:
+            return float(parsed["floor"])
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
+def _record_end_time(record: Any) -> float:
+    end_time = getattr(record, "end_time", None)
+    if end_time is not None:
+        return float(end_time)
+    update_ts = getattr(record, "update_timestamp", None)
+    if update_ts is not None:
+        return float(update_ts)
+    return 0.0
+
+
+def build_authored_dependency_sensor(
+    jobs: list[Any],
+    cfg: AuthoredPipelineConfig | None = None,
+) -> Any:
+    """BLD-24 D4b (`LH-EXTRA-16`): ONE consolidated polling Dagster sensor
+    replacing per-pipeline `authored__<id>_after` `run_status_sensor`s so
+    sensor daemon work stays `O(1)` regardless of fleet size.
+
+    - `minimum_interval_seconds=30`: matches `authored_lag_sensor` and
+      `authored_chain_sensor`.
+    - `default_status=DefaultSensorStatus.RUNNING`: the single shared sensor
+      must run automatically at startup without manual toggling; pausing or
+      resuming individual pipelines takes effect live on the next tick via
+      `GET /api/pipelines/runnable/triggers` (`status = 'ready'`).
+    - Single global `SUCCESS` query per tick: calls
+      `instance.get_run_records(RunsFilter(statuses=[SUCCESS], updated_after=floor))`
+      ONCE per tick and evaluates only candidate pipelines whose upstream
+      succeeded, preserving exact ALL-semantics, `file_ingest_job` /
+      `ingest_job` per-table filtering, and BLD-14 chain handoff.
+    - Security invariant (`BLD-2` R1 BLOCKER 2): verifies EVERY target job name
+      against the loaded authored jobs allowlist `{job.name: job}` before
+      emitting a `RunRequest`.
+    - Never mixes `RunRequest` and `SkipReason` in one tick (`Dagster` raises
+      `CheckError` if both are yielded).
+    - Records per-pipeline tick summaries to
+      `POST /api/pipelines/runnable/trigger-checks` (best-effort) so
+      `GET /api/pipelines/{id}/schedule-ticks` and `ops/g7` keep working.
+    """
+    allowed_jobs: dict[str, Any] = {}
+    for job_def in jobs:
+        job_name = getattr(job_def, "name", None)
+        if isinstance(job_name, str) and job_name and job_name not in allowed_jobs:
+            allowed_jobs[job_name] = job_def
+
+    @sensor(
+        name=AUTHORED_DEPENDENCY_SENSOR_NAME,
+        jobs=list(allowed_jobs.values()),
+        minimum_interval_seconds=30,
         default_status=DefaultSensorStatus.RUNNING,
         description=(
-            f"Triggers pipeline {pipeline['id']!r} when every upstream in "
-            f"{upstream_ids!r} has had a SUCCESS run after this pipeline's "
-            "most-recent start (R3 plan 2a)."
+            "Consolidated dependency trigger sensor for all ready authored "
+            "pipelines with non-empty dependsOn (BLD-24 D4b)."
         ),
     )
-    def _dependency_sensor(context: Any) -> Any:
-        # D5: a fresh file load gives the RunRequest its two tags; a manual
-        # or scheduled upstream leaves them unset. Both are per-tick state.
-        reupload_root: str | None = None
-        reupload_table: str | None = None
-        # `context.dagster_run` is the upstream run that triggered THIS
-        # tick -- it is always SUCCESS here (`run_status=SUCCESS` on the
-        # decorator).
-        upstream_run = context.dagster_run
-        # The downstream's most-recent run, regardless of outcome:
-        # what we need to beat is "started after this point in time".
-        # F1.3 (#57): a downstream with no `start_time` (its latest run
-        # is QUEUED / NOT_STARTED / STARTED-but-empty) is NOT the same
-        # as "no run yet" -- the queued run is the chain's previous
-        # launch and we MUST wait for it before re-firing. The walk
-        # below checks every upstream against either the downstream's
-        # `start_time` (when it has one) or its `creation_time` (when
-        # the latest run has not started yet) -- never "no comparison
-        # point", which was the buggy "first-success fires the chain"
-        # behaviour the old code shipped.
-        # Why RECORDS and not runs (`DATA-19` gate finding): in Dagster
-        # 1.13.20 a run's times live on the storage record
-        # (`RunRecord.start_time` / `.end_time`), NOT on the `DagsterRun`
-        # that `instance.get_runs` returns -- `DagsterRun.__new__` takes
-        # no `start_time` at all. Reading it off the run raised
-        # `AttributeError: 'DagsterRun' object has no attribute
-        # 'start_time'` on EVERY tick of a real chain, so the chain never
-        # fired; `ops/g9`'s step 10 is what caught it, from the sensor
-        # tick's own FAILURE. `R3 plan 2a`'s unit tests could not: their
-        # stub defined the attributes the storage no longer puts there.
-        downstream_records = context.instance.get_run_records(
-            filters=RunsFilter(job_name=f"authored__{downstream_safe}"),
-            limit=1,
-        )
-        latest_downstream = downstream_records[0] if downstream_records else None
-        # F1.3 (#57): "downstream has a queued run" is the
-        # `latest_downstream is not None and latest_downstream.start_time
-        # is None` branch -- the chain's previous launch is still in
-        # flight, so we MUST NOT yield a fresh RunRequest until the
-        # queued run actually starts (and beats its upstream checks).
-        if latest_downstream is not None and latest_downstream.start_time is None:
-            yield SkipReason(
-                f"downstream has a queued run ({latest_downstream.dagster_run.run_id}); "
-                "skip until it starts so we do not double-launch"
-            )
-            return
-        # The freshness anchor: every upstream must have a SUCCESS run
-        # that finished AFTER this point. `start_time` when the
-        # downstream has run; `None` when it has never run (the
-        # "first-ever" case where the old code already let the chain
-        # fire without waiting -- we keep that branch but ALSO require
-        # EVERY upstream to have had a SUCCESS, see below).
-        downstream_start = (
-            latest_downstream.start_time if latest_downstream is not None else None
-        )
-        # F1.3 (#57): every upstream must have a SUCCESS run, not
-        # "any one upstream has a SUCCESS run". Walking every upstream
-        # in `upstream_ids` and asking `instance.get_runs` with a
-        # SUCCESS filter is what catches the "one upstream never
-        # succeeded, but the others have" case the old code missed --
-        # yielding a SkipReason that names the upstream that is still
-        # behind. The first stale upstream encountered is the one we
-        # name in the skip reason; the walk stops there to keep the
-        # per-tick work bounded by the number of upstreams.
-        #
-        # `run_key` is derived from the SORTED set of the upstreams'
-        # latest SUCCESS run ids, so one round of upstream successes
-        # requests exactly ONE downstream run, not one per upstream:
-        # two upstreams that succeed in the same tick (each firing
-        # its own sensor tick) ask the daemon for the same
-        # `run_key`, and the daemon's own dedup drops the second.
-        latest_success_ids: list[str] = []
-        for upstream_id in upstream_ids:
-            upstream_job_name = (
-                f"authored__{_dagster_safe_name(upstream_id)}"
-                if upstream_id.startswith("pl-")
-                else upstream_id
-            )
-            # DATA-19 / D1 + BLD-4 / D1: two upstreams are per-TABLE, so
-            # their newest run is not enough -- the newest run THAT LOADED
-            # THIS PIPELINE'S TABLE is. `file_ingest_job` is one table per
-            # run and reads it from the run config; `ingest_job` is one
-            # connector per run and reads it from the run's own
-            # materialization. Everything else asks for one run exactly as
-            # before.
-            if upstream_id == INGEST_JOB:
-                latest = _latest_record_for_ingest_table(
-                    context.instance, bronze_table or ""
+    def _authored_dependency_sensor(context: Any) -> Any:
+        cfg_ = cfg or AuthoredPipelineConfig.from_env()
+        if not cfg_.run_token:
+            cursor = getattr(context, "cursor", None)
+            if cursor != "token_unset_warned":
+                _log_warning(
+                    context,
+                    "Dependency sensor: PIPELINE_RUN_TOKEN is unset; skipping tick",
                 )
-            else:
-                filtered = upstream_id == FILE_INGEST_JOB
-                upstream_records = context.instance.get_run_records(
+                if hasattr(context, "update_cursor"):
+                    context.update_cursor("token_unset_warned")
+            yield SkipReason("PIPELINE_RUN_TOKEN is unset; skipping dependency check")
+            return
+
+        now = time.time()
+        floor = _dependency_cursor(getattr(context, "cursor", None))
+
+        try:
+            triggers = _fetch_runnable_triggers(cfg_)
+        except (requests.RequestException, ValueError) as exc:
+            _log_warning(
+                context,
+                f"Dependency sensor failed fetching /api/pipelines/runnable/triggers ({exc}); skipping tick",
+            )
+            yield SkipReason("Dependency trigger graph unavailable; skipping tick")
+            return
+
+        eligible: list[dict[str, Any]] = [
+            p
+            for p in triggers
+            if p.get("status") == "ready"
+            and p.get("targetLag") is None
+            and bool(_pipeline_depends_on(p))
+            and isinstance(p.get("id"), str)
+            and bool(p["id"].strip())
+        ]
+
+        if floor is None:
+            # Cutover floor: initialize cursor to `now` and launch nothing on
+            # the first tick so historical SUCCESS runs are never replayed.
+            if hasattr(context, "update_cursor"):
+                context.update_cursor(json.dumps({"floor": now}))
+            init_checks = [
+                {
+                    "pipelineId": p["id"],
+                    "sensorKind": "dependency",
+                    "status": "SKIPPED",
+                    "checkedAt": now,
+                    "runId": None,
+                    "skipReason": "authored_dependency_sensor: initialized cutover floor",
+                }
+                for p in eligible
+            ]
+            _post_trigger_checks(cfg_, init_checks, context)
+            yield SkipReason("authored_dependency_sensor: initialized cutover floor")
+            return
+
+        if not eligible:
+            if hasattr(context, "update_cursor"):
+                context.update_cursor(
+                    json.dumps({"floor": max(floor, now - _DEPENDENCY_CURSOR_OVERLAP_SECONDS)})
+                )
+            yield SkipReason("No active dependency pipelines")
+            return
+
+        chain_graph = reupload_chain_graph(triggers)
+        first_entries = reupload_first_pipeline_entries(triggers)
+
+        # Single global Dagster query for all SUCCESS runs since the cursor floor.
+        recent_successes = context.instance.get_run_records(
+            filters=RunsFilter(
+                statuses=[DagsterRunStatus.SUCCESS],
+                updated_after=datetime.fromtimestamp(floor, tz=timezone.utc),
+            ),
+        )
+
+        # Index recent successes by job_name (newest end_time first) and
+        # track which Bronze tables `file_ingest_job` loaded in this window.
+        recent_by_job: dict[str, list[Any]] = {}
+        recent_file_ingest_tables: set[str] = set()
+        max_observed_end = floor
+        for record in recent_successes:
+            job_name = getattr(record.dagster_run, "job_name", None)
+            if not isinstance(job_name, str) or not job_name:
+                continue
+            recent_by_job.setdefault(job_name, []).append(record)
+            end_ts = _record_end_time(record)
+            if end_ts > max_observed_end:
+                max_observed_end = end_ts
+            if job_name == FILE_INGEST_JOB:
+                loaded_table = _run_config_value(record.dagster_run, FILE_INGEST_OP_CONFIG)
+                if loaded_table:
+                    recent_file_ingest_tables.add(loaded_table)
+        for job_records in recent_by_job.values():
+            job_records.sort(key=_record_end_time, reverse=True)
+
+        # Per-tick caches so shared upstreams/downstreams are queried at most once.
+        downstream_cache: dict[str, Any | None] = {}
+        upstream_latest_cache: dict[str, Any | None] = {}
+        ingest_table_cache: dict[str, Any | None] = {}
+        file_ingest_window_records: list[Any] | None = None
+
+        def _latest_downstream_for(job_name: str) -> Any | None:
+            if job_name not in downstream_cache:
+                recs = context.instance.get_run_records(
+                    filters=RunsFilter(job_name=job_name),
+                    limit=1,
+                )
+                downstream_cache[job_name] = recs[0] if recs else None
+            return downstream_cache[job_name]
+
+        def _latest_upstream_success(upstream_id: str, bronze_table: str | None) -> Any | None:
+            if upstream_id == INGEST_JOB:
+                key = bronze_table or ""
+                if key not in ingest_table_cache:
+                    ingest_table_cache[key] = _latest_record_for_ingest_table(
+                        context.instance, key
+                    )
+                return ingest_table_cache[key]
+            if upstream_id == FILE_INGEST_JOB:
+                recent_fi = recent_by_job.get(FILE_INGEST_JOB)
+                if recent_fi:
+                    matched = _latest_record_for_table(recent_fi, bronze_table or "")
+                    if matched is not None:
+                        return matched
+                nonlocal file_ingest_window_records
+                if file_ingest_window_records is None:
+                    file_ingest_window_records = list(
+                        context.instance.get_run_records(
+                            filters=RunsFilter(
+                                job_name=FILE_INGEST_JOB,
+                                statuses=[DagsterRunStatus.SUCCESS],
+                            ),
+                            limit=PER_TABLE_UPSTREAM_SCAN_LIMIT,
+                        )
+                    )
+                return _latest_record_for_table(file_ingest_window_records, bronze_table or "")
+            up_job = _upstream_job_name(upstream_id)
+            recent_up = recent_by_job.get(up_job)
+            if recent_up:
+                return recent_up[0]
+            if up_job not in upstream_latest_cache:
+                recs = context.instance.get_run_records(
                     filters=RunsFilter(
-                        job_name=upstream_job_name,
+                        job_name=up_job,
                         statuses=[DagsterRunStatus.SUCCESS],
                     ),
-                    limit=PER_TABLE_UPSTREAM_SCAN_LIMIT if filtered else 1,
+                    limit=1,
                 )
-                latest = (
-                    _latest_record_for_table(upstream_records, bronze_table or "")
-                    if filtered
-                    else (upstream_records[0] if upstream_records else None)
+                upstream_latest_cache[up_job] = recs[0] if recs else None
+            return upstream_latest_cache[up_job]
+
+        run_requests: list[RunRequest] = []
+        trigger_checks: list[dict[str, Any]] = []
+        skip_summaries: list[str] = []
+
+        for pipeline in eligible:
+            pipeline_id = str(pipeline["id"])
+            upstream_ids = _pipeline_depends_on(pipeline)
+            bronze_table, source_label = _pipeline_bronze_source(pipeline)
+
+            # Determine whether any upstream of THIS pipeline succeeded since cursor.
+            triggered_upstreams: list[str] = []
+            file_ingest_other_table_only = False
+            for upstream_id in upstream_ids:
+                up_job = _upstream_job_name(upstream_id)
+                if up_job not in recent_by_job:
+                    continue
+                if upstream_id == FILE_INGEST_JOB:
+                    if bronze_table and bronze_table in recent_file_ingest_tables:
+                        triggered_upstreams.append(upstream_id)
+                    else:
+                        file_ingest_other_table_only = True
+                else:
+                    triggered_upstreams.append(upstream_id)
+
+            if not triggered_upstreams:
+                reason = (
+                    _per_table_upstream_skip(FILE_INGEST_JOB, bronze_table, source_label)
+                    if file_ingest_other_table_only
+                    else "No upstream SUCCESS run since last tick"
                 )
-            if latest is None or latest.end_time is None:
-                if upstream_id in _PER_TABLE_UPSTREAMS:
-                    yield SkipReason(
-                        _per_table_upstream_skip(upstream_id, bronze_table, source_label)
-                    )
-                    return
-                yield SkipReason(
-                    f"upstream {upstream_id!r} has never had a SUCCESS run; "
-                    f"this upstream run ({upstream_run.run_id}) is not enough"
+                trigger_checks.append(
+                    {
+                        "pipelineId": pipeline_id,
+                        "sensorKind": "dependency",
+                        "status": "SKIPPED",
+                        "checkedAt": now,
+                        "runId": None,
+                        "skipReason": reason,
+                    }
                 )
-                return
-            # BLD-14 D5/D7: a fresh file load of a table this pipeline is
-            # in the chain for belongs to the chain sensor, not to this
-            # one. Remember the root so an untagged chain (P10's floor)
-            # still passes the re-upload tags to its RunRequest.
-            if upstream_id == FILE_INGEST_JOB and latest is not None and latest.end_time is not None:
-                if (reason := _chain_skip(bronze_table)) is not None:
-                    yield SkipReason(reason)
-                    return
-                reupload_root = latest.dagster_run.run_id
-                reupload_table = bronze_table or ""
-            elif (
-                upstream_id.startswith("pl-")
-                and latest is not None
-                and latest.end_time is not None
-            ):
-                # An upstream pipeline's run tagged by the chain sensor is
-                # also owned by that chain: this sensor must not launch a
-                # second run for the same re-upload (D7).
-                upstream_tags = getattr(latest.dagster_run, "tags", None) or {}
-                tagged_table = upstream_tags.get(REUPLOAD_TABLE_TAG)
-                if (
-                    upstream_tags.get(REUPLOAD_ROOT_TAG)
-                    and tagged_table in chain
-                    and upstream_id in chain[tagged_table].parents
-                ):
-                    yield SkipReason(
-                        _chain_skip(tagged_table) or "BLD-14: the re-upload chain owns this run"
-                    )
-                    return
-            if latest.end_time <= (downstream_start or 0.0):
-                if upstream_id in _PER_TABLE_UPSTREAMS and bronze_table:
-                    # BLD-4 review R1 SHOULD-FIX 1: name the table in the stale anchor reason
-                    yield SkipReason(
-                        f"upstream {upstream_id!r} has no SUCCESS run that loaded "
-                        f"{bronze_table!r} after the downstream's most-recent "
-                        f"start ({downstream_start}); this upstream run "
-                        f"({upstream_run.run_id}) is stale"
-                    )
-                    return
-                yield SkipReason(
-                    f"upstream {upstream_id!r} has no SUCCESS run after the "
-                    f"downstream's most-recent start ({downstream_start}); "
-                    f"this upstream run ({upstream_run.run_id}) is stale"
+                if file_ingest_other_table_only:
+                    skip_summaries.append(f"{pipeline_id}: {reason}")
+                continue
+
+            downstream_job_name = f"authored__{_dagster_safe_name(pipeline_id)}"
+            # CRITICAL SECURITY INVARIANT (BLD-2 R1 BLOCKER 2): verify EVERY
+            # target job name against the loaded authored jobs allowlist BEFORE
+            # emitting a RunRequest.
+            if downstream_job_name not in allowed_jobs:
+                reason = (
+                    f"target job {downstream_job_name!r} is not in the loaded "
+                    "authored jobs allowlist; skipping until code-location reload"
                 )
-                return
-            latest_success_ids.append(latest.dagster_run.run_id)
-        # ALL upstreams have a fresh SUCCESS run -> one RunRequest,
-        # keyed on the SORTED tuple of those upstream run ids. The
-        # `run_key` is a string the daemon dedups, so two ticks that
-        # see the same set of upstreams ask for the same downstream
-        # launch exactly once.
-        joined = ",".join(sorted(latest_success_ids))
-        tags = (
-            {REUPLOAD_ROOT_TAG: reupload_root, REUPLOAD_TABLE_TAG: reupload_table}
-            if reupload_root is not None and reupload_table is not None
-            else None
+                _log_warning(
+                    context,
+                    f"Dependency sensor for pipeline {pipeline_id!r}: {reason}",
+                )
+                trigger_checks.append(
+                    {
+                        "pipelineId": pipeline_id,
+                        "sensorKind": "dependency",
+                        "status": "SKIPPED",
+                        "checkedAt": now,
+                        "runId": None,
+                        "skipReason": reason,
+                    }
+                )
+                skip_summaries.append(f"{pipeline_id}: {reason}")
+                continue
+
+            chain = {
+                **first_entries.get(pipeline_id, {}),
+                **chain_graph.get(pipeline_id, {}),
+            }
+
+            def _chain_skip(table: str | None, _chain: dict[str, ChainEntry] = chain) -> str | None:
+                entry = _chain.get(table or "")
+                if entry is None:
+                    return None
+                if not entry.parents:
+                    return "BLD-14: the re-upload chain starts this pipeline on the file load"
+                parents = ", ".join(entry.parents)
+                return f"BLD-14: the re-upload chain starts this pipeline after {parents}"
+
+            latest_downstream = _latest_downstream_for(downstream_job_name)
+            # F1.3 (#57): never double-launch while downstream has a queued/unstarted run.
+            if latest_downstream is not None and latest_downstream.start_time is None:
+                reason = (
+                    f"downstream has a queued run ({latest_downstream.dagster_run.run_id}); "
+                    "skip until it starts so we do not double-launch"
+                )
+                trigger_checks.append(
+                    {
+                        "pipelineId": pipeline_id,
+                        "sensorKind": "dependency",
+                        "status": "SKIPPED",
+                        "checkedAt": now,
+                        "runId": None,
+                        "skipReason": reason,
+                    }
+                )
+                skip_summaries.append(f"{pipeline_id}: {reason}")
+                continue
+
+            downstream_start = (
+                latest_downstream.start_time if latest_downstream is not None else None
+            )
+            triggering_run_id = recent_by_job[_upstream_job_name(triggered_upstreams[0])][
+                0
+            ].dagster_run.run_id
+
+            reupload_root: str | None = None
+            reupload_table: str | None = None
+            latest_success_ids: list[str] = []
+            skip_reason: str | None = None
+
+            for upstream_id in upstream_ids:
+                latest = _latest_upstream_success(upstream_id, bronze_table)
+                if latest is None or latest.end_time is None:
+                    if upstream_id in _PER_TABLE_UPSTREAMS:
+                        skip_reason = _per_table_upstream_skip(
+                            upstream_id, bronze_table, source_label
+                        )
+                    else:
+                        skip_reason = (
+                            f"upstream {upstream_id!r} has never had a SUCCESS run; "
+                            f"this upstream run ({triggering_run_id}) is not enough"
+                        )
+                    break
+
+                if upstream_id == FILE_INGEST_JOB:
+                    chain_reason = _chain_skip(bronze_table)
+                    if chain_reason is not None:
+                        skip_reason = chain_reason
+                        break
+                    reupload_root = latest.dagster_run.run_id
+                    reupload_table = bronze_table or ""
+                elif upstream_id.startswith("pl-"):
+                    upstream_tags = getattr(latest.dagster_run, "tags", None) or {}
+                    tagged_table = upstream_tags.get(REUPLOAD_TABLE_TAG)
+                    if (
+                        upstream_tags.get(REUPLOAD_ROOT_TAG)
+                        and tagged_table in chain
+                        and upstream_id in chain[tagged_table].parents
+                    ):
+                        skip_reason = (
+                            _chain_skip(tagged_table)
+                            or "BLD-14: the re-upload chain owns this run"
+                        )
+                        break
+
+                if downstream_start is not None and latest.end_time <= downstream_start:
+                    if upstream_id in _PER_TABLE_UPSTREAMS and bronze_table:
+                        skip_reason = (
+                            f"upstream {upstream_id!r} has no SUCCESS run that loaded "
+                            f"{bronze_table!r} after the downstream's most-recent "
+                            f"start ({downstream_start}); this upstream run "
+                            f"({triggering_run_id}) is stale"
+                        )
+                    else:
+                        skip_reason = (
+                            f"upstream {upstream_id!r} has no SUCCESS run after the "
+                            f"downstream's most-recent start ({downstream_start}); "
+                            f"this upstream run ({triggering_run_id}) is stale"
+                        )
+                    break
+                latest_success_ids.append(latest.dagster_run.run_id)
+
+            if skip_reason is not None:
+                trigger_checks.append(
+                    {
+                        "pipelineId": pipeline_id,
+                        "sensorKind": "dependency",
+                        "status": "SKIPPED",
+                        "checkedAt": now,
+                        "runId": None,
+                        "skipReason": skip_reason,
+                    }
+                )
+                skip_summaries.append(f"{pipeline_id}: {skip_reason}")
+                continue
+
+            joined = ",".join(sorted(latest_success_ids))
+            tags: dict[str, str] = {TRIGGER_TAG: DEPENDENCY_TRIGGER_VALUE}
+            if reupload_root is not None and reupload_table is not None:
+                tags[REUPLOAD_ROOT_TAG] = reupload_root
+                tags[REUPLOAD_TABLE_TAG] = reupload_table
+            # Include `pipeline_id` in the consolidated sensor's run_key so two
+            # distinct downstream pipelines sharing the same upstream run do not
+            # collide in Dagster's sensor-scoped run_key deduplication.
+            run_requests.append(
+                RunRequest(
+                    run_key=f"authored-deps:{pipeline_id}:{joined}",
+                    job_name=downstream_job_name,
+                    tags=tags,
+                )
+            )
+            trigger_checks.append(
+                {
+                    "pipelineId": pipeline_id,
+                    "sensorKind": "dependency",
+                    "status": "SUCCESS",
+                    "checkedAt": now,
+                    "runId": None,
+                    "skipReason": None,
+                }
+            )
+
+        next_floor = (
+            max(floor, max_observed_end)
+            if recent_successes
+            else max(floor, now - _DEPENDENCY_CURSOR_OVERLAP_SECONDS)
         )
-        # The run_key stays exactly as before: D5 adds tags, not a new
-        # dedup key. A manual or scheduled upstream has no root and keeps
-        # an untagged request.
-        yield RunRequest(run_key=f"authored-deps:{joined}", tags=tags)
+        if hasattr(context, "update_cursor"):
+            context.update_cursor(json.dumps({"floor": next_floor}))
 
-    return _dependency_sensor
+        _post_trigger_checks(cfg_, trigger_checks, context)
 
+        # Never mix RunRequest and SkipReason in one tick (Dagster raises CheckError).
+        if run_requests:
+            yield from run_requests
+            return
 
-AUTHORED_LAG_SENSOR_NAME = "authored_lag_sensor"
-LAG_TRIGGER_TAG = "lakehouse/trigger"
-LAG_TRIGGER_VALUE = "lag"
-LAG_BATCH_TIMEOUT_SECONDS = 25
+        if skip_summaries:
+            yield SkipReason("; ".join(skip_summaries[:5]))
+            return
+        yield SkipReason(
+            f"No dependency runs due (checked={len(eligible)}, recent_successes={len(recent_successes)})"
+        )
+
+    return _authored_dependency_sensor
 
 
 def build_authored_lag_sensor(
@@ -2108,17 +2302,15 @@ def _pipeline_outputs(p: dict[str, Any]) -> list[str]:
     """Every table a pipeline writes (BLD-17 P8): its declared target, then
     each step it publishes as a table of its own.
 
-    A published table is an output of its pipeline everywhere the product asks
-    "which pipeline writes this table" — the lag sensors and the re-upload
-    chain below match through this, not through `_pipeline_target` alone, so a
-    pipeline reading a published table follows the pipeline that writes it.
+    Accepts both full `RunnablePipeline` dicts (`definition.published`) and
+    slim `GET /api/pipelines/runnable/triggers` rows (top-level `published`).
     Zones are canonicalised (`gold` is served as `serving`) the way every other
     table name in this module is, and a published entry the payload does not
     describe as `{zone, table}` is skipped rather than guessed at.
     """
     outputs = [_pipeline_target(p)]
     defn = p.get("definition") or {}
-    published = defn.get("published")
+    published = defn.get("published") if isinstance(defn.get("published"), list) else p.get("published")
     if isinstance(published, list):
         for entry in published:
             if not isinstance(entry, dict):
@@ -2133,17 +2325,16 @@ def _pipeline_outputs(p: dict[str, Any]) -> list[str]:
 def _pipeline_sources(p: dict[str, Any]) -> list[str]:
     """Every table a pipeline reads (BLD-1 part 1 / D11, review R1-B7).
 
-    `definition.inputs` is the shape; a payload that predates it (or a stored
-    row the backfill never reached) falls back to `source`, then to
-    `sourceZone`/`sourceTable` — the same fallback the store's own
-    `input_tables_of` makes. A pipeline with two inputs must be watched at
-    both: the lag sensor below attaches a downstream pipeline that produces
-    the SECOND one too, or that pipeline never runs.
+    Accepts both full `RunnablePipeline` dicts (`definition.inputs`) and slim
+    `GET /api/pipelines/runnable/triggers` rows (top-level `inputs`), falling
+    back to `source` and `sourceZone`/`sourceTable` — the same fallback the
+    store's own `input_tables_of` makes.
     """
     defn = p.get("definition") or {}
+    raw_inputs = defn.get("inputs") if isinstance(defn.get("inputs"), list) and defn.get("inputs") else p.get("inputs")
     tables = [
         f"{_canonical_clickhouse_zone(str(i.get('zone')))}.{i.get('table')}"
-        for i in (defn.get("inputs") or [])
+        for i in (raw_inputs or [])
         if isinstance(i, dict) and i.get("zone") and i.get("table")
     ]
     if tables:
@@ -2246,15 +2437,18 @@ def _reupload_starter_table(pipeline: dict[str, Any]) -> str | None:
     setting a target lag on the Bronze-reading pipeline itself replaces its
     `file_ingest_job` trigger so `BLD-2-AC1`/`AC3` still hold),
     `file_ingest_job` in `dependsOn`, and a first input in `bronze`.
+    Accepts both full `RunnablePipeline` dicts and slim trigger rows.
     """
     if pipeline.get("targetLag") is not None:
         return None
     if FILE_INGEST_JOB not in _pipeline_depends_on(pipeline):
         return None
     definition = pipeline.get("definition") or {}
-    if definition.get("sourceZone") == "bronze" and definition.get("sourceTable"):
-        return str(definition["sourceTable"])
-    inputs = definition.get("inputs")
+    source_zone = definition.get("sourceZone") or pipeline.get("sourceZone")
+    source_table = definition.get("sourceTable") or pipeline.get("sourceTable")
+    if source_zone == "bronze" and source_table:
+        return str(source_table)
+    inputs = definition.get("inputs") if isinstance(definition.get("inputs"), list) and definition.get("inputs") else pipeline.get("inputs")
     if isinstance(inputs, list) and inputs:
         first_input = inputs[0]
         if (
@@ -2281,29 +2475,35 @@ def _reupload_chain_nodes_edges(
     [`_reupload_starter_table`], preserving BLD-2 D3 / AC1 / AC3).
     """
     nodes: dict[str, dict[str, Any]] = {}
+    tenants: dict[str, str] = {}
     for pipeline in pipelines:
         pipeline_id = pipeline.get("id")
         if not isinstance(pipeline_id, str) or not pipeline_id:
             continue
-        if pipeline.get("status") != "ready" or _pipeline_tenant(pipeline) is None:
+        tenant = _pipeline_tenant(pipeline)
+        if pipeline.get("status") != "ready" or tenant is None:
             continue
         nodes[pipeline_id] = pipeline
+        tenants[pipeline_id] = tenant
 
-    successors: dict[str, set[str]] = {pid: set() for pid in nodes}
-    predecessors: dict[str, set[str]] = {pid: set() for pid in nodes}
+    # Index `(tenant, output_table) -> list[upstream_id]` so edge construction
+    # runs in O(N + E) instead of O(N^2) at 1,000+ pipelines (`BLD-24` D4b).
+    producers_by_key: dict[tuple[str, str], list[str]] = {}
     for upstream_id, upstream in nodes.items():
         # BLD-17 P8: a downstream pipeline reading any table this one writes —
         # its output or a published step — is downstream of it.
-        outputs = _pipeline_outputs(upstream)
-        if not outputs:
-            continue
-        for downstream_id, downstream in nodes.items():
-            if upstream_id == downstream_id:
-                continue
-            if _pipeline_tenant(upstream) != _pipeline_tenant(downstream):
-                continue
-            sources = _pipeline_sources(downstream)
-            if any(output in sources for output in outputs):
+        tenant = tenants[upstream_id]
+        for output in _pipeline_outputs(upstream):
+            producers_by_key.setdefault((tenant, output), []).append(upstream_id)
+
+    successors: dict[str, set[str]] = {pid: set() for pid in nodes}
+    predecessors: dict[str, set[str]] = {pid: set() for pid in nodes}
+    for downstream_id, downstream in nodes.items():
+        tenant = tenants[downstream_id]
+        for source in _pipeline_sources(downstream):
+            for upstream_id in producers_by_key.get((tenant, source), ()):
+                if upstream_id == downstream_id:
+                    continue
                 successors[upstream_id].add(downstream_id)
                 predecessors[downstream_id].add(upstream_id)
 
@@ -2325,8 +2525,9 @@ def reupload_first_pipeline_entries(
     entry (BLD-14 review R2 BLOCKER, option A). The chain sensor owns THEIR
     launch too -- same `run_key` per re-upload and pipeline -- so a newer
     load that ends while an older first run is queued still gets its own
-    tagged run; `_after` steps aside for the file load instead. Uses the
-    same P1/P2/D4 helpers as `reupload_chain_graph`, never a second order.
+    tagged run; `authored_dependency_sensor` steps aside for the file load
+    instead. Uses the same P1/P2/D4 helpers as `reupload_chain_graph`, never a
+    second order.
     """
     nodes, _successors, _predecessors = _reupload_chain_nodes_edges(pipelines)
     entries: dict[str, dict[str, ChainEntry]] = {}
@@ -2398,10 +2599,10 @@ def reupload_chain_graph(
 #
 # Plain assignments rather than tuple unpacking, so
 # `ops/lint/check_intra_package_imports.py` (which reads module-level
-# names statically) sees all four names `definitions.py` imports.
+# names statically) sees every name `definitions.py` imports.
 _authored_jobs_and_schedules_and_deps = build_authored_definitions()
 authored_jobs = _authored_jobs_and_schedules_and_deps[0]
 authored_schedules = _authored_jobs_and_schedules_and_deps[1]
 _authored_pipeline_jobs = _authored_jobs_and_schedules_and_deps[2]
-authored_dependency_sensors = build_authored_dependency_sensors(_authored_pipeline_jobs)
+authored_dependency_sensor = build_authored_dependency_sensor(authored_jobs)
 authored_lag_sensor = build_authored_lag_sensor(authored_jobs)

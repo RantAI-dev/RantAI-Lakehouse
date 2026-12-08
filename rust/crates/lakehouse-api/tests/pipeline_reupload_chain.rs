@@ -414,11 +414,39 @@ async fn another_tenants_pipeline_answers_the_same_404_as_an_unknown_one() {
     );
 }
 
-/// Pausing stops the chain sensor as well as the `_after` sensor and the
-/// cron schedule; resuming starts it. BLD-14 D6's sensor ships RUNNING, so
-/// an untouched stored state would keep starting the chain after a pause.
+async fn trigger_graph_contains(router: &axum::Router, token: &str, id: &str) -> bool {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/pipelines/runnable/triggers")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("build triggers request"),
+        )
+        .await
+        .expect("triggers answers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+        .await
+        .expect("read triggers body");
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("parse triggers json");
+    payload["pipelines"]
+        .as_array()
+        .expect("pipelines array")
+        .iter()
+        .any(|p| p["id"] == id)
+}
+
+/// BLD-24 D4b (`LH-EXTRA-16`): per-pipeline `_chain` and `_after` sensors are
+/// gone (consolidated into one `authored_chain_sensor` and one
+/// `authored_dependency_sensor`). Pausing and resuming only toggles the cron
+/// schedule in Dagster — never `sensorOrError`/`stopSensor`/`startSensor` —
+/// while `GET /api/pipelines/runnable/triggers` drops the paused pipeline live
+/// and restores it on resume.
 #[tokio::test]
-async fn pausing_a_pipeline_stops_its_chain_sensor_and_resuming_starts_it() {
+async fn pausing_and_resuming_toggles_schedule_and_live_triggers_without_chain_sensor() {
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/graphql"))
@@ -426,16 +454,7 @@ async fn pausing_a_pipeline_stops_its_chain_sensor_and_resuming_starts_it() {
             "data": {
                 "startSchedule": { "__typename": "ScheduleStateResult" },
                 "stopRunningSchedule": { "__typename": "ScheduleStateResult" },
-                "sensorOrError": {
-                    "__typename": "Sensor",
-                    "sensorState": { "id": "state-id", "status": "RUNNING" }
-                },
-                "stopSensor": {
-                    "__typename": "StopSensorMutationResult",
-                    "instigationState": { "id": "state-id", "status": "STOPPED" }
-                },
-                "startSensor": { "__typename": "Sensor", "sensorState": { "status": "RUNNING" } },
-                "reloadLocation": {
+                "reloadRepositoryLocation": {
                     "__typename": "WorkspaceLocationEntry",
                     "name": "dispar_orchestrate.definitions"
                 }
@@ -455,8 +474,10 @@ async fn pausing_a_pipeline_stops_its_chain_sensor_and_resuming_starts_it() {
         .await
         .expect("mark it ready");
     let cookie = session_cookie_for_seeded_user(&app.pool, "fajar@meridian.example").await;
+    let token = "chain-pause-triggers-token";
+    seed_orchestrator(&app.pool, token).await;
 
-    for action in ["pause", "resume"] {
+    for (action, expect_present) in [("pause", false), ("resume", true)] {
         let response = app
             .router
             .clone()
@@ -475,6 +496,11 @@ async fn pausing_a_pipeline_stops_its_chain_sensor_and_resuming_starts_it() {
             "{action}: {}",
             response.status()
         );
+        assert_eq!(
+            trigger_graph_contains(&app.router, token, &id).await,
+            expect_present,
+            "after {action}, presence in /runnable/triggers should be {expect_present}"
+        );
     }
 
     let requests = server
@@ -485,27 +511,24 @@ async fn pausing_a_pipeline_stops_its_chain_sensor_and_resuming_starts_it() {
         .iter()
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
         .collect();
-    // `authored__<safe_id>_chain`: safe_id replaces `-` with `_`, the same
-    // `_dagster_safe_name` rule the factory and the Rust helper use.
-    let chain = format!("authored__{}_chain", id.replace('-', "_"));
+    let schedule = format!("authored__{}_schedule", id.replace('-', "_"));
     assert!(
         bodies
             .iter()
-            .any(|b| b.contains(&chain) && b.contains("sensorOrError")),
-        "pausing looked up the chain sensor's stored state: {bodies:?}"
-    );
-    // `stopSensor` carries only the instigation-state id, not the name:
-    // two stops (after and chain) are the proof the chain was switched.
-    assert_eq!(
-        bodies.iter().filter(|b| b.contains("stopSensor")).count(),
-        2,
-        "pausing stopped both sensors: {bodies:?}"
+            .any(|b| b.contains(&schedule) && b.contains("stopRunningSchedule")),
+        "pausing stopped the cron schedule: {bodies:?}"
     );
     assert!(
         bodies
             .iter()
-            .any(|b| b.contains(&chain) && b.contains("startSensor")),
-        "resuming started the chain sensor: {bodies:?}"
+            .any(|b| b.contains(&schedule) && b.contains("startSchedule")),
+        "resuming started the cron schedule: {bodies:?}"
+    );
+    assert!(
+        !bodies.iter().any(|b| b.contains("sensorOrError")
+            || b.contains("stopSensor")
+            || b.contains("startSensor")),
+        "BLD-24 D4b: pausing/resuming must never toggle per-pipeline sensors: {bodies:?}"
     );
 }
 
