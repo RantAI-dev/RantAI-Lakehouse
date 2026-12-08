@@ -73,7 +73,7 @@ is `DATA-19`
     run and waits for it to succeed, and reads the Silver table through
     `POST /api/query/run`. Then it re-uploads the same table with ONE row
     changed, expects the pipeline to run AGAIN on its own (no trigger call:
-    the `authored__<id>_after` sensor fired on the new `file_ingest_job`
+    the consolidated `authored_chain_sensor` fired on the new `file_ingest_job`
     SUCCESS), and expects the Silver table to show the change. Then it loads
     a file into a DIFFERENT table and expects the pipeline NOT to run again
     -- the sensor counts only the runs that loaded its own source table.
@@ -1562,7 +1562,8 @@ CHAIN_QUIET_S = 75
 
 def _dagster_lists_sensor(requests, sensor_name: str) -> bool:
     """Whether the code location's sensor list holds `sensor_name`.
-    `authored__<id>_chain` must exist before a re-upload can start a chain."""
+    The consolidated `authored_chain_sensor` (`BLD-24` D4b) must be registered
+    before a re-upload can start a chain."""
     query = "{ repositoriesOrError { ... on RepositoryConnection { nodes { sensors { name } } } } }"
     resp = requests.post(DAGSTER_URL, json={"query": query}, timeout=10)
     resp.raise_for_status()
@@ -1573,7 +1574,9 @@ def _dagster_lists_sensor(requests, sensor_name: str) -> bool:
 def step_create_gold_after_silver(api, requests, silver_table: str, gold_table: str) -> tuple[str, str]:
     """Author a `silver.<table>_clean` -> `serving.<table>_daily` pipeline with
     NO `dependsOn`: only BLD-14's chain can start it on a re-upload. Wait
-    for both its job and its `_chain` sensor to be built (BLD-14 D6).
+    for its job to be built and confirm the consolidated
+    `authored_chain_sensor` (`BLD-24` D4b, replacing per-pipeline
+    `authored__<id>_chain`) is registered.
     Gold lives in ClickHouse `serving` since BLD-19."""
     resp = api.post(
         f"{API_URL}/api/pipelines",
@@ -1607,12 +1610,14 @@ def step_create_gold_after_silver(api, requests, silver_table: str, gold_table: 
         lambda: _dagster_lists_job(requests, f"authored__{safe}"),
         JOB_BUILT_TIMEOUT_S,
     )
+    # BLD-24 D4b (PR #819 CI fix): per-pipeline `authored__<id>_chain` sensors
+    # were consolidated into the single fleet-wide `authored_chain_sensor`.
     _wait_for(
-        f"the orchestrator built authored__{safe}_chain",
-        lambda: _dagster_lists_sensor(requests, f"authored__{safe}_chain"),
+        "the orchestrator lists authored_chain_sensor",
+        lambda: _dagster_lists_sensor(requests, "authored_chain_sensor"),
         JOB_BUILT_TIMEOUT_S,
     )
-    print(f"[g9] chain: Gold pipeline {pipeline_id} ({name}) and its chain sensor are built")
+    print(f"[g9] chain: Gold pipeline {pipeline_id} ({name}) is built and authored_chain_sensor is registered")
     return pipeline_id, name or ""
 
 
