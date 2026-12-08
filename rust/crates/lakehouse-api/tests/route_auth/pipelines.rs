@@ -1,3 +1,8 @@
+use axum::body::Body;
+use axum::http::Request;
+use lakehouse_auth::Secret;
+use tower::ServiceExt;
+
 use super::{
     POLICY_TABLE, Policy, StatusCode, TestApp, create_principal_with_permissions,
     request_with_cookie, request_with_cookie_and_body, session_cookie_for_seeded_user,
@@ -539,4 +544,129 @@ async fn target_lag_route_rejects_disallowed_methods_with_405_and_unknown_put_fi
         Some(lakehouse_store::pipelines::TargetLag::Lag { minutes: 15 }),
         "rejected PUT payloads must leave stored target lag untouched"
     );
+}
+
+async fn bearer_status(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body_bytes: Vec<u8>,
+) -> StatusCode {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body_bytes))
+                .expect("build bearer request"),
+        )
+        .await
+        .expect("dispatch bearer request")
+        .status()
+}
+
+async fn assert_orchestrator_trigger_route_auth(
+    router: &axum::Router,
+    pool: &sqlx::PgPool,
+    method: &str,
+    uri: &str,
+    body_bytes: Vec<u8>,
+) {
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(m, p, _)| *m == method && *p == uri)
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::RequiresPermission("pipeline:read")),
+        "{method} {uri} must carry pipeline:read in POLICY_TABLE"
+    );
+
+    // 1. Unauthenticated -> 401.
+    let unauth = request_with_cookie_and_body(router, method, uri, "", body_bytes.clone()).await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Bad bearer token -> 401.
+    let bad = bearer_status(
+        router,
+        method,
+        uri,
+        "invalid-trigger-token",
+        body_bytes.clone(),
+    )
+    .await;
+    assert_eq!(bad, StatusCode::UNAUTHORIZED);
+
+    // 3. Human without pipeline:read -> 403.
+    let no_perm_user = create_principal_with_permissions(pool, "query:read").await;
+    let no_perm_cookie = session_cookie_for_user(pool, no_perm_user).await;
+    let resp =
+        request_with_cookie_and_body(router, method, uri, &no_perm_cookie, body_bytes.clone())
+            .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Human with pipeline:read (non-admin) -> 403 (orchestrator-only handler gate).
+    let reader_user = create_principal_with_permissions(pool, "pipeline:read").await;
+    let reader_cookie = session_cookie_for_user(pool, reader_user).await;
+    let resp =
+        request_with_cookie_and_body(router, method, uri, &reader_cookie, body_bytes.clone()).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Platform Admin -> allowed (200).
+    let admin_cookie = session_cookie_for_seeded_user(pool, "fajar@meridian.example").await;
+    let resp =
+        request_with_cookie_and_body(router, method, uri, &admin_cookie, body_bytes.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{method} {uri} admin");
+
+    // 6. Valid orchestrator service token -> allowed (200).
+    let token = format!("orc-trig-{}", uuid::Uuid::new_v4().simple());
+    let identity = lakehouse_store::identity::create_service_identity(
+        pool,
+        &lakehouse_store::identity::CreateServiceIdentityInput {
+            name: format!("triggers-auth-{}", uuid::Uuid::new_v4().simple()),
+            scopes: vec!["pipeline:read".to_owned()],
+            environment: "test".to_owned(),
+        },
+    )
+    .await
+    .expect("create service identity");
+    lakehouse_auth::service_token::ensure_service_credential(
+        pool,
+        identity.id.parse().expect("uuid"),
+        &Secret::new(token.clone()),
+    )
+    .await
+    .expect("seed credential");
+    let ok = bearer_status(router, method, uri, &token, body_bytes).await;
+    assert_eq!(ok, StatusCode::OK, "{method} {uri} orchestrator bearer");
+}
+
+/// BLD-24 D4b (`LH-EXTRA-16`): `GET /api/pipelines/runnable/triggers` and
+/// `POST /api/pipelines/runnable/trigger-checks` are in `POLICY_TABLE` as
+/// `pipeline:read` and enforce orchestrator-only access both ways: unauth 401,
+/// bad bearer 401, human non-admin (`query:read` and `pipeline:read`) 403,
+/// while Platform Admin and a valid orchestrator service token pass the gate.
+#[tokio::test]
+async fn the_runnable_triggers_and_trigger_checks_routes_authorization_is_asserted_both_ways() {
+    let TestApp { router, pool } = spin_up().await;
+
+    assert_orchestrator_trigger_route_auth(
+        &router,
+        &pool,
+        "GET",
+        "/api/pipelines/runnable/triggers",
+        Vec::new(),
+    )
+    .await;
+    assert_orchestrator_trigger_route_auth(
+        &router,
+        &pool,
+        "POST",
+        "/api/pipelines/runnable/trigger-checks",
+        br#"{"checks":[]}"#.to_vec(),
+    )
+    .await;
 }

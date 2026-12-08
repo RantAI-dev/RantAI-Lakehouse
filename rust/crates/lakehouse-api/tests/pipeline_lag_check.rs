@@ -781,3 +781,245 @@ async fn batch_lag_checks_route_requires_orchestrator_and_records_cycle() {
     assert_eq!(latest.waiting_count, 0);
     assert!(!latest.budget_exhausted);
 }
+
+async fn seed_trigger_pipeline_with_status(
+    pool: &sqlx::PgPool,
+    name: &str,
+    target_table: &str,
+    status: Option<&str>,
+) -> String {
+    let input = CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
+        inputs: Vec::new(),
+        steps: Vec::new(),
+        name: name.to_owned(),
+        kind: "batch".to_owned(),
+        source_zone: "bronze".to_owned(),
+        source_table: "orders".to_owned(),
+        incremental_column: None,
+        transforms: Vec::new(),
+        fbic_enabled: false,
+        target_zone: "silver".to_owned(),
+        target_table: target_table.to_owned(),
+        schedule: "manual".to_owned(),
+        owner: None,
+        description: None,
+        max_retries: None,
+        tenant_id: None,
+        depends_on: vec!["ingest_job".to_owned()],
+        connector_id: None,
+        id: None,
+        target_lag: None,
+        run_as: None,
+    };
+    let created = pipelines::create_pipeline(pool, &input, None)
+        .await
+        .expect("create pipeline");
+    if let Some(st) = status {
+        pipelines::set_status(pool, &created.id, st)
+            .await
+            .expect("set pipeline status");
+    }
+    created.id
+}
+
+async fn bearer_json_call(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Value {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(payload) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(payload).expect("encode json"))
+        }
+        None => Body::empty(),
+    };
+    let resp = router
+        .clone()
+        .oneshot(builder.body(body).expect("build request"))
+        .await
+        .expect("dispatch request");
+    assert_eq!(resp.status(), StatusCode::OK, "{method} {uri}");
+    let bytes = to_bytes(resp.into_body(), 256 * 1024)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("parse json")
+}
+
+async fn start_mock_dagster_no_schedule() -> wiremock::MockServer {
+    let dagster = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_string_contains("scheduleOrError"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "scheduleOrError": {
+                        "__typename": "ScheduleNotFoundError",
+                        "message": "manual pipeline has no cron schedule"
+                    }
+                }
+            })),
+        )
+        .mount(&dagster)
+        .await;
+    dagster
+}
+
+async fn admin_get_json(router: &axum::Router, pool: &sqlx::PgPool, uri: &str) -> Value {
+    let admin = common::session_cookie_for_seeded_user(pool, "fajar@meridian.example").await;
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("cookie", admin)
+                .body(Body::empty())
+                .expect("build admin GET"),
+        )
+        .await
+        .expect("dispatch admin GET");
+    assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+    let bytes = to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("parse json")
+}
+
+fn assert_ready_trigger_entry(entry: &serde_json::Value) {
+    assert_eq!(entry["sourceZone"], "bronze");
+    assert_eq!(entry["sourceTable"], "orders");
+    assert_eq!(entry["targetZone"], "silver");
+    assert_eq!(entry["targetTable"], "orders_clean");
+    let created_at = entry["createdAt"]
+        .as_str()
+        .expect("createdAt string on runnable trigger");
+    time::OffsetDateTime::parse(created_at, &time::format_description::well_known::Rfc3339)
+        .expect("createdAt must be valid RFC 3339");
+    assert!(entry["inputs"].is_array());
+    assert!(entry["published"].is_array());
+}
+
+/// BLD-24 D4b (`LH-EXTRA-16`): `GET /api/pipelines/runnable/triggers` returns
+/// active `ready` pipelines with slim trigger fields while excluding `paused`
+/// and `draft` pipelines; `POST /api/pipelines/runnable/trigger-checks`
+/// persists ticks; and `GET /api/pipelines/{id}/schedule-ticks` merges those
+/// persisted checks with the exact `ScheduleTick` + `kind: "sensor"` JSON shape.
+#[tokio::test]
+async fn runnable_triggers_and_trigger_checks_round_trip_through_schedule_ticks() {
+    let dagster = start_mock_dagster_no_schedule().await;
+    let app = common::spin_up_with_env(&std::collections::HashMap::from([(
+        "DAGSTER_URL".to_owned(),
+        format!("{}/graphql", dagster.uri()),
+    )]))
+    .await;
+    let token = format!("trig-orc-{}", uuid::Uuid::new_v4().simple());
+    seed_orchestrator(&app.pool, &token).await;
+
+    let ready_id = seed_lagged_pipeline(&app.pool, "trig-ready-http", 10).await;
+    let tenant: uuid::Uuid = "11111111-1111-4111-8111-000000000001"
+        .parse()
+        .expect("seeded tenant uuid");
+    pipelines::assign_tenant(&app.pool, &ready_id, tenant)
+        .await
+        .expect("assign tenant");
+    pipelines::set_status(&app.pool, &ready_id, "ready")
+        .await
+        .expect("mark ready");
+    let paused_id = seed_trigger_pipeline_with_status(
+        &app.pool,
+        "trig-paused-http",
+        "orders_paused_http",
+        Some("paused"),
+    )
+    .await;
+    let draft_id =
+        seed_trigger_pipeline_with_status(&app.pool, "trig-draft-http", "orders_draft_http", None)
+            .await;
+
+    // 1. GET /api/pipelines/runnable/triggers returns ONLY the ready pipeline.
+    let body = bearer_json_call(
+        &app.router,
+        "GET",
+        "/api/pipelines/runnable/triggers",
+        &token,
+        None,
+    )
+    .await;
+    let list = body["pipelines"].as_array().expect("pipelines array");
+    let ids: Vec<&str> = list.iter().filter_map(|p| p["id"].as_str()).collect();
+    assert!(ids.contains(&ready_id.as_str()), "ready missing: {ids:?}");
+    assert!(!ids.contains(&paused_id.as_str()), "paused leaked: {ids:?}");
+    assert!(!ids.contains(&draft_id.as_str()), "draft leaked: {ids:?}");
+    let ready_entry = list
+        .iter()
+        .find(|p| p["id"] == ready_id)
+        .expect("ready entry");
+    assert_ready_trigger_entry(ready_entry);
+
+    // 2. POST /api/pipelines/runnable/trigger-checks persists dependency & chain ticks.
+    let post_body = serde_json::json!({
+        "checks": [
+            {
+                "pipelineId": ready_id,
+                "sensorKind": "dependency",
+                "status": "SKIPPED",
+                "checkedAt": 1_800_000_030.5,
+                "runId": null,
+                "skipReason": "waiting on upstream"
+            },
+            {
+                "pipelineId": ready_id,
+                "sensorKind": "chain",
+                "status": "SUCCESS",
+                "checkedAt": 1_800_000_060.0,
+                "runId": "run-chain-1",
+                "skipReason": null
+            }
+        ]
+    });
+    let rec_body = bearer_json_call(
+        &app.router,
+        "POST",
+        "/api/pipelines/runnable/trigger-checks",
+        &token,
+        Some(&post_body),
+    )
+    .await;
+    assert_eq!(rec_body["recorded"], 2);
+
+    // 3. GET /api/pipelines/{id}/schedule-ticks returns those ticks with exact
+    // ScheduleTick + kind: "sensor" JSON shape.
+    let ticks_body = admin_get_json(
+        &app.router,
+        &app.pool,
+        &format!("/api/pipelines/{ready_id}/schedule-ticks"),
+    )
+    .await;
+    let ticks = ticks_body["ticks"].as_array().expect("ticks array");
+    assert_eq!(ticks.len(), 2, "expected 2 sensor ticks: {ticks_body}");
+    assert_eq!(ticks[0]["kind"], "sensor");
+    assert_eq!(ticks[0]["status"], "SUCCESS");
+    assert_eq!(ticks[0]["runIds"], serde_json::json!(["run-chain-1"]));
+    assert_eq!(ticks[0]["failed"], false);
+    assert!(ticks[0]["tickId"].is_string());
+    assert_eq!(ticks[0]["timestamp"].as_f64(), Some(1_800_000_060.0));
+
+    assert_eq!(ticks[1]["kind"], "sensor");
+    assert_eq!(ticks[1]["status"], "SKIPPED");
+    assert_eq!(ticks[1]["skipReason"], "waiting on upstream");
+    assert_eq!(ticks[1]["runIds"], serde_json::json!([]));
+    assert_eq!(ticks[1]["failed"], false);
+    assert_eq!(ticks[1]["timestamp"].as_f64(), Some(1_800_000_030.5));
+}

@@ -28,7 +28,7 @@ use lakehouse_auth::{Principal, PrincipalId};
 use lakehouse_core::ApiError;
 use lakehouse_dagster::{
     ConfigValidationOutcome, DgClient, DgError, DgJob, DgRun, ReexecutionStrategy, ScheduleOutcome,
-    SensorOutcome, iso_from_unix_seconds, map_run_status,
+    iso_from_unix_seconds, map_run_status,
 };
 use lakehouse_notify::EmailSender;
 use lakehouse_store::audit::NewAuditEvent;
@@ -1758,17 +1758,27 @@ fn run_trigger(r: &DgRun) -> Value {
     };
     if let Some(name) = tag("dagster/schedule_name") {
         json!({ "kind": "schedule", "name": name })
-    } else if tag("lakehouse/trigger").as_deref() == Some("lag") {
-        // BLD-24 D4a: the single consolidated `authored_lag_sensor` tags every
-        // `RunRequest` with `lakehouse/trigger = "lag"` so lag-triggered runs
-        // keep a clear `"sensor"` / `"lag"` trigger label independent of the
-        // per-pipeline `authored__<id>_lag` sensor names it replaced.
-        json!({ "kind": "sensor", "name": "lag" })
+    } else if let Some(trigger) =
+        tag("lakehouse/trigger").filter(|v| matches!(v.as_str(), "lag" | "dependency" | "chain"))
+    {
+        // BLD-24 D4a/D4b: the three consolidated sensors (`authored_lag_sensor`,
+        // `authored_dependency_sensor`, `authored_chain_sensor`) stamp
+        // `lakehouse/trigger = "lag" | "dependency" | "chain"` so run trigger
+        // labels stay explicit independent of per-pipeline sensor names.
+        json!({ "kind": "sensor", "name": trigger })
     } else if let Some(name) = tag("dagster/sensor_name") {
         let normalized = if name == authored_pipelines::AUTHORED_LAG_SENSOR_NAME
             || (name.starts_with("authored__") && name.ends_with("_lag"))
         {
             "lag".to_owned()
+        } else if name == authored_pipelines::AUTHORED_DEPENDENCY_SENSOR_NAME
+            || (name.starts_with("authored__") && name.ends_with("_after"))
+        {
+            "dependency".to_owned()
+        } else if name == authored_pipelines::AUTHORED_CHAIN_SENSOR_NAME
+            || (name.starts_with("authored__") && name.ends_with("_chain"))
+        {
+            "chain".to_owned()
         } else {
             name
         };
@@ -4336,21 +4346,20 @@ async fn authored_status(
     Ok(updated)
 }
 
-/// Switch the stored `Dagster` state of every per-pipeline automation that can
-/// launch an authored pipeline: its cron schedule, its dependency `_after`
-/// sensor, and the re-upload chain `_chain` sensor (BLD-14).
+/// Switch the stored `Dagster` state of the one remaining per-pipeline
+/// automation for an authored pipeline: its cron schedule
+/// (`authored__<id>_schedule`).
 ///
-/// Target-lag pipelines are evaluated by the single shared
-/// `authored_lag_sensor` (`BLD-24` D4a) which queries `status = 'ready'` live
-/// on every tick, so pausing/resuming one pipeline NEVER stops or starts the
-/// shared lag sensor (and per-pipeline `_lag` sensors no longer exist).
+/// `BLD-24` D4a + D4b (`LH-EXTRA-16`): all three authored trigger sensors
+/// (`authored_lag_sensor`, `authored_dependency_sensor`, and
+/// `authored_chain_sensor`) are consolidated fleet-wide sensors that read
+/// `status = 'ready'` live from `PostgreSQL` on every tick, so pausing or
+/// resuming one pipeline NEVER stops or starts any sensor (and per-pipeline
+/// `_lag`, `_after`, and `_chain` sensors no longer exist).
 ///
-/// Each flip is best effort: the status is the record, and a definition that
-/// was never built (no cron schedule, no `dependsOn`, no chain sensor) is not
-/// an error. [`lakehouse_dagster::DgClient::set_sensor_running`] already treats
-/// a missing sensor on `running=false` as already stopped; a missing schedule
-/// or a `startSensor` on an undefined sensor comes back as an `Ok` outcome
-/// with `error` set, which is logged here and never surfaced.
+/// The flip is best effort: the status is the record, and a pipeline without a
+/// cron schedule returns an `Ok` outcome with `error` set, which is logged
+/// here and never surfaced.
 async fn toggle_authored_automation(state: &AppState, id: &str, running: bool) {
     // The status is the record; the orchestrator's schedule is what
     // actually fires. Its stored on/off state outlives a reload, so it
@@ -4367,35 +4376,6 @@ async fn toggle_authored_automation(state: &AppState, id: &str, running: bool) {
     }) = switched
     {
         tracing::info!(%err, pipeline_id = id, "authored schedule not switched");
-    }
-    // F1.2 (#57): chained pipelines ALSO ship an
-    // `authored__<id>_after` run-status sensor. Like the schedule,
-    // its stored RUNNING/STOPPED state outlives a code-location
-    // reload, so a `paused` pipeline keeps firing the chain
-    // unless the sensor is switched explicitly.
-    let sensor = authored_pipelines::sensor_name(id);
-    let sensor_switched = state.dagster.set_sensor_running(&sensor, running).await;
-    if let Ok(SensorOutcome {
-        error: Some(err), ..
-    }) = &sensor_switched
-    {
-        tracing::info!(%err, pipeline_id = id, "authored sensor not switched");
-    }
-    // BLD-14 D6/D7: the re-upload chain sensor is a third per-pipeline
-    // automation. Its stored state also outlives a reload, so a paused
-    // pipeline would otherwise keep launching the downstream chain. A pipeline
-    // without a chain sensor is tolerated just like a missing `_after` sensor
-    // (SensorNotFoundError on stop, error outcome on start).
-    let chain_sensor = authored_pipelines::chain_sensor_name(id);
-    let chain_switched = state
-        .dagster
-        .set_sensor_running(&chain_sensor, running)
-        .await;
-    if let Ok(SensorOutcome {
-        error: Some(err), ..
-    }) = &chain_switched
-    {
-        tracing::info!(%err, pipeline_id = id, "authored chain sensor not switched");
     }
 }
 
@@ -5620,23 +5600,42 @@ mod tests {
         assert_eq!(run_trigger(&r)["kind"], "sensor");
         assert_eq!(run_trigger(&r)["name"], "on_bronze");
 
-        // BLD-24 D4a: consolidated `authored_lag_sensor` attaches
-        // `lakehouse/trigger = "lag"` so lag runs carry the same trigger
-        // shape as historical per-pipeline `authored__<id>_lag` runs.
-        r.tags = vec![
-            tag(
-                "dagster/sensor_name",
+        // BLD-24 D4a/D4b: consolidated sensors (`authored_lag_sensor`,
+        // `authored_dependency_sensor`, `authored_chain_sensor`) attach
+        // `lakehouse/trigger = "lag" | "dependency" | "chain"` and map to the
+        // exact same trigger shape as legacy `authored__<id>_{lag,after,chain}`
+        // sensor names.
+        for (sensor_const, trigger_name, legacy_name) in [
+            (
                 authored_pipelines::AUTHORED_LAG_SENSOR_NAME,
+                "lag",
+                "authored__pl_orders_1_lag",
             ),
-            tag("lakehouse/trigger", "lag"),
-        ];
-        let consolidated = run_trigger(&r);
-        assert_eq!(consolidated["kind"], "sensor");
-        assert_eq!(consolidated["name"], "lag");
+            (
+                authored_pipelines::AUTHORED_DEPENDENCY_SENSOR_NAME,
+                "dependency",
+                "authored__pl_orders_1_after",
+            ),
+            (
+                authored_pipelines::AUTHORED_CHAIN_SENSOR_NAME,
+                "chain",
+                "authored__pl_orders_1_chain",
+            ),
+        ] {
+            r.tags = vec![
+                tag("dagster/sensor_name", sensor_const),
+                tag("lakehouse/trigger", trigger_name),
+            ];
+            let with_tag = run_trigger(&r);
+            assert_eq!(with_tag["kind"], "sensor");
+            assert_eq!(with_tag["name"], trigger_name);
 
-        r.tags = vec![tag("dagster/sensor_name", "authored__pl_orders_1_lag")];
-        let historical = run_trigger(&r);
-        assert_eq!(historical, consolidated);
+            r.tags = vec![tag("dagster/sensor_name", sensor_const)];
+            assert_eq!(run_trigger(&r), with_tag);
+
+            r.tags = vec![tag("dagster/sensor_name", legacy_name)];
+            assert_eq!(run_trigger(&r), with_tag);
+        }
     }
 
     #[test]
@@ -10293,6 +10292,10 @@ mod tests {
             let state = state_with_dagster(&pool, &dagster.uri());
             let pipeline = create_lag_pipeline(&state).await;
             let legacy_lag_sensor = format!("{}_lag", authored_pipelines::job_name(&pipeline.id));
+            let legacy_after_sensor =
+                format!("{}_after", authored_pipelines::job_name(&pipeline.id));
+            let legacy_chain_sensor =
+                format!("{}_chain", authored_pipelines::job_name(&pipeline.id));
 
             let response = pause(
                 State(state),
@@ -10314,27 +10317,32 @@ mod tests {
 
             let requests = dagster.received_requests().await.expect("read requests");
             let bodies = request_bodies(&requests);
-            assert!(
-                !bodies.iter().any(|b| b.contains(&legacy_lag_sensor)),
-                "BLD-24 D4a: per-pipeline _lag sensor {legacy_lag_sensor} no longer exists: {bodies:?}"
-            );
-            assert!(
-                !bodies
-                    .iter()
-                    .any(|b| b.contains(authored_pipelines::AUTHORED_LAG_SENSOR_NAME)),
-                "BLD-24 D4a: pausing one pipeline must never stop the shared authored_lag_sensor: {bodies:?}"
-            );
-            let stop = bodies
+            for forbidden in [
+                legacy_lag_sensor.as_str(),
+                legacy_after_sensor.as_str(),
+                legacy_chain_sensor.as_str(),
+                authored_pipelines::AUTHORED_LAG_SENSOR_NAME,
+                authored_pipelines::AUTHORED_DEPENDENCY_SENSOR_NAME,
+                authored_pipelines::AUTHORED_CHAIN_SENSOR_NAME,
+                "stopSensor",
+                "startSensor",
+            ] {
+                assert!(
+                    !bodies.iter().any(|b| b.contains(forbidden)),
+                    "BLD-24 D4a/D4b: pausing one pipeline must never toggle {forbidden}: {bodies:?}"
+                );
+            }
+            let stop_schedule = bodies
                 .iter()
-                .position(|b| b.contains("stopSensor"))
-                .expect("per-pipeline _after/_chain stopSensor was still called");
+                .position(|b| b.contains("stopRunningSchedule"))
+                .expect("per-pipeline cron schedule stopRunningSchedule was called");
             let reload = bodies
                 .iter()
                 .position(|b| b.contains("reloadRepositoryLocation"))
                 .expect("the code location was reloaded");
             assert!(
-                stop < reload,
-                "stop per-pipeline sensors before the reload removes their definitions: {bodies:?}"
+                stop_schedule < reload,
+                "stop the cron schedule before the reload removes its definition: {bodies:?}"
             );
         }
 
@@ -10350,6 +10358,10 @@ mod tests {
                 .await
                 .expect("the pipeline starts paused");
             let legacy_lag_sensor = format!("{}_lag", authored_pipelines::job_name(&pipeline.id));
+            let legacy_after_sensor =
+                format!("{}_after", authored_pipelines::job_name(&pipeline.id));
+            let legacy_chain_sensor =
+                format!("{}_chain", authored_pipelines::job_name(&pipeline.id));
 
             let response = resume(
                 State(state),
@@ -10371,28 +10383,32 @@ mod tests {
 
             let requests = dagster.received_requests().await.expect("read requests");
             let bodies = request_bodies(&requests);
-            assert!(
-                !bodies.iter().any(|b| b.contains(&legacy_lag_sensor)),
-                "BLD-24 D4a: per-pipeline _lag sensor {legacy_lag_sensor} no longer exists: {bodies:?}"
-            );
-            assert!(
-                !bodies
-                    .iter()
-                    .any(|b| b.contains(authored_pipelines::AUTHORED_LAG_SENSOR_NAME)),
-                "BLD-24 D4a: resuming one pipeline must never toggle the shared authored_lag_sensor: {bodies:?}"
-            );
+            for forbidden in [
+                legacy_lag_sensor.as_str(),
+                legacy_after_sensor.as_str(),
+                legacy_chain_sensor.as_str(),
+                authored_pipelines::AUTHORED_LAG_SENSOR_NAME,
+                authored_pipelines::AUTHORED_DEPENDENCY_SENSOR_NAME,
+                authored_pipelines::AUTHORED_CHAIN_SENSOR_NAME,
+                "stopSensor",
+                "startSensor",
+            ] {
+                assert!(
+                    !bodies.iter().any(|b| b.contains(forbidden)),
+                    "BLD-24 D4a/D4b: resuming one pipeline must never toggle {forbidden}: {bodies:?}"
+                );
+            }
             let reload = bodies
                 .iter()
                 .position(|b| b.contains("reloadRepositoryLocation"))
                 .expect("the code location was reloaded");
-            let after_sensor = authored_pipelines::sensor_name(&pipeline.id);
-            let start = bodies
+            let start_schedule = bodies
                 .iter()
-                .position(|b| b.contains("startSensor") && b.contains(&after_sensor))
-                .expect("per-pipeline _after sensor startSensor was still called");
+                .position(|b| b.contains("startSchedule"))
+                .expect("per-pipeline cron schedule startSchedule was called");
             assert!(
-                reload < start,
-                "reload before starting per-pipeline sensors: {bodies:?}"
+                reload < start_schedule,
+                "reload before starting the per-pipeline cron schedule: {bodies:?}"
             );
         }
     }

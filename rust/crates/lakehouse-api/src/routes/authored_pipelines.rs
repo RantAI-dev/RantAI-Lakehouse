@@ -132,27 +132,6 @@ pub fn schedule_name(id: &str) -> String {
     format!("{}_schedule", job_name(id))
 }
 
-/// The dependency-sensor name `authored_factory.py` gives pipeline `id`
-/// when `id` has `depends_on` populated. The Python factory builds one
-/// `run_status_sensor` per downstream pipeline with non-empty
-/// `depends_on`, named `authored__<safe_id>_after` so the same sanitize
-/// rule that gives `job_name` / `schedule_name` matches here. R3 plan 2a.
-#[must_use]
-pub fn sensor_name(id: &str) -> String {
-    format!("{}_after", job_name(id))
-}
-
-/// The re-upload chain sensor `reupload_chain.py` builds for pipeline `id`
-/// (`BLD-14`, D6): `authored__<safe_id>_chain`. The Python twin is
-/// `chain_sensor_name` in `dagster/dispar_orchestrate/reupload_chain.py`,
-/// which imports the same `_dagster_safe_name` rule this name uses. The
-/// stored RUNNING/STOPPED state outlives a code-location reload, so pausing
-/// the pipeline must switch this sensor too, like `sensor_name` above.
-#[must_use]
-pub fn chain_sensor_name(id: &str) -> String {
-    format!("{}_chain", job_name(id))
-}
-
 /// Name of the single consolidated `Dagster` target-lag sensor built by
 /// `dagster/dispar_orchestrate/authored_factory.py` (`BLD-24` D4a,
 /// `LH-BLD-1-12`).
@@ -162,6 +141,24 @@ pub fn chain_sensor_name(id: &str) -> String {
 /// every authored lag pipeline, pause/resume never toggles it — `run_batch`
 /// filters `status = 'ready'` live on every tick.
 pub const AUTHORED_LAG_SENSOR_NAME: &str = "authored_lag_sensor";
+
+/// Name of the single consolidated `Dagster` dependency sensor built by
+/// `dagster/dispar_orchestrate/authored_factory.py` (`BLD-24` D4b,
+/// `LH-EXTRA-16`).
+///
+/// Replaces per-pipeline `authored__<id>_after` sensors; reads live
+/// `status = 'ready'` trigger metadata from `GET /api/pipelines/runnable/triggers`
+/// on every tick, so pause/resume never toggles it.
+pub const AUTHORED_DEPENDENCY_SENSOR_NAME: &str = "authored_dependency_sensor";
+
+/// Name of the single consolidated `Dagster` re-upload chain sensor built by
+/// `dagster/dispar_orchestrate/reupload_chain.py` (`BLD-24` D4b,
+/// `LH-EXTRA-16`).
+///
+/// Replaces per-pipeline `authored__<id>_chain` sensors; reads live
+/// `status = 'ready'` trigger metadata from `GET /api/pipelines/runnable/triggers`
+/// on every tick, so pause/resume never toggles it.
+pub const AUTHORED_CHAIN_SENSOR_NAME: &str = "authored_chain_sensor";
 
 /// The id part of an `authored__<id>` Dagster job name (the prefix every
 /// authored factory job carries, see [`job_name`]). Used by the
@@ -2179,6 +2176,179 @@ pub async fn runnable(
     })))
 }
 
+/// `GET /api/pipelines/runnable/triggers` — slim live trigger metadata for all
+/// `status = 'ready'` authored pipelines across every tenant (`BLD-24` D4b,
+/// `LH-EXTRA-16`).
+///
+/// Called on each tick by `authored_dependency_sensor` and
+/// `authored_chain_sensor` so paused and draft pipelines are excluded live
+/// without per-pipeline sensor toggling.
+///
+/// # Errors
+///
+/// `403` for anyone other than a service identity or a Platform Admin; `503`
+/// when no `PostgreSQL` pool is configured; `500` on a database failure.
+pub async fn runnable_triggers(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<ApiJson<Value>> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(&principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity reads every tenant's pipeline triggers"
+                .to_owned(),
+        )
+        .into());
+    }
+    let pool = crate::routes::pipelines::pool(&state)?;
+    let triggers = pipelines::list_runnable_pipeline_triggers(pool).await?;
+    Ok(ApiJson(json!({
+        "pipelines": triggers,
+    })))
+}
+
+/// Maximum number of per-pipeline trigger checks accepted in one batch POST.
+const MAX_TRIGGER_CHECK_BATCH: usize = 5_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum CheckedAtWire {
+    UnixSeconds(f64),
+    Rfc3339(String),
+}
+
+impl CheckedAtWire {
+    fn into_offset_date_time(self) -> Result<time::OffsetDateTime, ApiError> {
+        match self {
+            Self::UnixSeconds(secs) => {
+                if !secs.is_finite() {
+                    return Err(ApiError::BadRequest(
+                        "checkedAt must be a finite Unix timestamp or RFC 3339 string".to_owned(),
+                    ));
+                }
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "validated finite Unix seconds converted to integer nanoseconds for OffsetDateTime"
+                )]
+                let nanos = (secs * 1_000_000_000.0) as i128;
+                time::OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| {
+                    ApiError::BadRequest("checkedAt timestamp is out of supported range".to_owned())
+                })
+            }
+            Self::Rfc3339(raw) => {
+                time::OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| {
+                        ApiError::BadRequest(
+                            "checkedAt must be a valid Unix timestamp or RFC 3339 string"
+                                .to_owned(),
+                        )
+                    })
+            }
+        }
+    }
+}
+
+/// One per-pipeline tick summary posted to `POST
+/// /api/pipelines/runnable/trigger-checks` (`BLD-24` D4b).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriggerCheckItem {
+    /// Authored pipeline id (`pl-...`).
+    pub pipeline_id: String,
+    /// `"dependency"` or `"chain"`.
+    pub sensor_kind: String,
+    /// `"SKIPPED"`, `"SUCCESS"`, `"FAILURE"`, or `"STARTED"`.
+    pub status: String,
+    /// Unix timestamp (seconds) or RFC 3339 timestamp when the tick ran.
+    pub checked_at: CheckedAtWire,
+    /// Launched run id, when `status` is `"SUCCESS"`.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Skip explanation, when `status` is `"SKIPPED"`.
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+}
+
+/// Batch body accepted by `POST /api/pipelines/runnable/trigger-checks`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordTriggerChecksBody {
+    /// Per-pipeline tick summaries to persist.
+    pub checks: Vec<TriggerCheckItem>,
+}
+
+/// `POST /api/pipelines/runnable/trigger-checks` — persist a batch of
+/// per-pipeline trigger tick outcomes from `authored_dependency_sensor` or
+/// `authored_chain_sensor` (`BLD-24` D4b, `LH-EXTRA-16`).
+///
+/// Orchestrator-only, matching [`lag_checks`]: `POLICY_TABLE` enforces the
+/// `pipeline:read` floor, and this handler refuses anyone who is neither a
+/// service identity nor a Platform Admin (`403`).
+///
+/// # Errors
+///
+/// `403` for a non-orchestrator human caller; `400` on invalid JSON, invalid
+/// `sensorKind`/`status`/`checkedAt`, or oversized batch; `503` when no
+/// `PostgreSQL` pool is configured; `500` on a database failure.
+pub async fn record_trigger_checks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    body: Bytes,
+) -> ApiResult<ApiJson<Value>> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(&principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity records pipeline trigger checks".to_owned(),
+        )
+        .into());
+    }
+    let payload: RecordTriggerChecksBody = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::BadRequest("invalid trigger-checks payload".to_owned()))?;
+    if payload.checks.len() > MAX_TRIGGER_CHECK_BATCH {
+        return Err(ApiError::BadRequest(format!(
+            "trigger-checks batch exceeds limit of {MAX_TRIGGER_CHECK_BATCH} items"
+        ))
+        .into());
+    }
+    let mut rows = Vec::with_capacity(payload.checks.len());
+    for item in payload.checks {
+        if item.pipeline_id.trim().is_empty() {
+            return Err(ApiError::BadRequest("pipelineId must not be empty".to_owned()).into());
+        }
+        if !matches!(item.sensor_kind.as_str(), "dependency" | "chain") {
+            return Err(ApiError::BadRequest(
+                "sensorKind must be 'dependency' or 'chain'".to_owned(),
+            )
+            .into());
+        }
+        if !matches!(
+            item.status.as_str(),
+            "SKIPPED" | "SUCCESS" | "FAILURE" | "STARTED"
+        ) {
+            return Err(ApiError::BadRequest(
+                "status must be one of SKIPPED, SUCCESS, FAILURE, STARTED".to_owned(),
+            )
+            .into());
+        }
+        let checked_at = item.checked_at.into_offset_date_time()?;
+        rows.push(pipelines::NewPipelineTriggerCheck {
+            pipeline_id: item.pipeline_id,
+            sensor_kind: item.sensor_kind,
+            status: item.status,
+            checked_at,
+            run_id: item.run_id,
+            skip_reason: item.skip_reason,
+        });
+    }
+    let pool = crate::routes::pipelines::pool(&state)?;
+    let recorded = pipelines::record_pipeline_trigger_checks(pool, &rows).await?;
+    Ok(ApiJson(json!({
+        "recorded": recorded,
+    })))
+}
+
 /// `POST /api/pipelines/runnable/{id}/lag-check` — one target-lag check
 /// for one authored pipeline (plan D5). The orchestrator's `lag` sensor
 /// calls it every [`crate::pipeline_lag::CHECK_INTERVAL_SECONDS`] seconds
@@ -2380,8 +2550,18 @@ pub async fn lag_checks(
         time::OffsetDateTime::now_utc(),
     )
     .await?;
-    for (pipeline_id, outcome) in &batch.alert_candidates {
-        maybe_fire_behind_target_alert(&state, pipeline_id, outcome).await;
+    // BLD-24 D4a Opus R1 S4: run behind-target alert evaluation in a detached
+    // background task after the batch completes so slow ClickHouse queries or
+    // webhook deliveries never push `POST /api/pipelines/runnable/lag-checks`
+    // past the consolidated sensor's 25 s HTTP timeout.
+    if !batch.alert_candidates.is_empty() {
+        let alert_state = state.clone();
+        let candidates = batch.alert_candidates;
+        tokio::spawn(async move {
+            for (pipeline_id, outcome) in candidates {
+                maybe_fire_behind_target_alert(&alert_state, &pipeline_id, &outcome).await;
+            }
+        });
     }
     Ok(ApiJson(json!({
         "checked": batch.checked,
@@ -3454,34 +3634,35 @@ pub async fn schedule_ticks(
         )
             .into_response();
     };
-    // Fetch the schedule ticks and, for authored pipelines with
-    // `depends_on`, the dependency sensor ticks in parallel — the UI
-    // would otherwise show "no upstream checks" until the schedule's
-    // own ticks returned. A missing sensor (no `depends_on`, or one not
-    // yet rebuilt) is normal: empty list, no warning.
+    // BLD-24 D4b (`LH-EXTRA-16`): per-pipeline `_after` and `_chain` sensors
+    // are consolidated into `authored_dependency_sensor` and
+    // `authored_chain_sensor`. Read the pipeline's recent trigger checks from
+    // `pipeline_trigger_check` in parallel with its cron schedule ticks so
+    // `GET /api/pipelines/{id}/schedule-ticks` keeps the exact same merged
+    // JSON shape (`kind: "sensor"`) for the console and G7.
     let is_authored = id.starts_with("pl-");
-    let sensor = is_authored.then(|| sensor_name(&id));
-    let (schedule_ticks, sensor_ticks) =
+    let (schedule_ticks, trigger_checks) =
         tokio::join!(state.dagster.schedule_ticks(&schedule, MAX_TICKS), async {
-            match sensor {
-                Some(name) => state
-                    .dagster
-                    .sensor_ticks(&name, MAX_TICKS)
-                    .await
-                    .map_err(|err| {
-                        tracing::warn!(
-                            %err,
-                            sensor = %name,
-                            "schedule ticks: orchestrator sensor unreachable"
-                        );
-                        err
-                    })
-                    .unwrap_or_default(),
-                None => Vec::new(),
+            if !is_authored {
+                return Vec::new();
             }
-        },);
+            let Some(pool) = state.pg.as_deref() else {
+                return Vec::new();
+            };
+            pipelines::list_pipeline_trigger_checks(pool, &id, i64::from(MAX_TICKS))
+                .await
+                .map_err(|err| {
+                    tracing::warn!(
+                        %err,
+                        pipeline_id = %id,
+                        "schedule ticks: failed reading pipeline_trigger_check"
+                    );
+                    err
+                })
+                .unwrap_or_default()
+        });
     let mut ticks: Vec<Value> =
-        Vec::with_capacity(schedule_ticks.as_ref().map_or(0, Vec::len) + sensor_ticks.len());
+        Vec::with_capacity(schedule_ticks.as_ref().map_or(0, Vec::len) + trigger_checks.len());
     match schedule_ticks {
         Ok(t) => ticks.extend(t.into_iter().map(|t| {
             let mut v = serde_json::to_value(&t).unwrap_or_else(|_| json!({}));
@@ -3495,14 +3676,25 @@ pub async fn schedule_ticks(
             return unavailable();
         }
     }
-    // Sensor ticks already carry `kind:"sensor"` in the merged shape;
-    // merge in the rest, each tagged so the UI can distinguish them.
-    ticks.extend(sensor_ticks.into_iter().map(|t| {
-        let mut v = serde_json::to_value(&t).unwrap_or_else(|_| json!({}));
-        if let Value::Object(obj) = &mut v {
-            obj.insert("kind".to_owned(), json!("sensor"));
-        }
-        v
+    // Emit each persisted trigger check in the exact `ScheduleTick` + `kind: "sensor"`
+    // wire shape expected by the console tick list and G7 (`_dependency_sensor_has_ticked`).
+    ticks.extend(trigger_checks.into_iter().map(|check| {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Unix seconds in f64 match Dagster ScheduleTick.timestamp precision"
+        )]
+        let timestamp = (check.checked_at.unix_timestamp() as f64)
+            + f64::from(check.checked_at.nanosecond()) / 1_000_000_000.0;
+        let run_ids: Vec<String> = check.run_id.into_iter().collect();
+        json!({
+            "tickId": check.id.to_string(),
+            "status": check.status,
+            "timestamp": timestamp,
+            "runIds": run_ids,
+            "skipReason": check.skip_reason,
+            "failed": check.status == "FAILURE",
+            "kind": "sensor",
+        })
     }));
     (
         StatusCode::OK,
