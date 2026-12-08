@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -86,6 +87,12 @@ AUTHORED_CHAIN_SENSOR_NAME = "authored_chain_sensor"
 CHAIN_TRIGGER_VALUE = "chain"
 CHAIN_STEP_PATH = "/api/pipelines/runnable/{id}/chain-step"
 SETTLED_LIMIT = 100
+# PR #819 G9 failure / BLD-14 P10: 3-minute grace window covering Dagster
+# code-location reload latency after creating a new pipeline so a fast
+# re-upload finishing between creation and the first 30s tick is never
+# swallowed, while older drafts activated or paused pipelines resumed later
+# anchor to `now` and ignore historical uploads.
+NEW_PIPELINE_CREATED_GRACE_SECONDS = 180.0
 
 
 @dataclass(frozen=True)
@@ -218,28 +225,96 @@ def _post_chain_step(cfg: pipeline_events.PipelineEventsConfig, path: str, body:
     return False
 
 
-def _cursor(raw: str | None) -> tuple[float | None, dict[str, list[str]]]:
-    """Parse the consolidated chain sensor cursor `{"floor": float, "settled": {pid: [root_id, ...]}}`.
+def _cursor(
+    raw: str | None,
+) -> tuple[float | None, dict[str, float] | None, dict[str, list[str]]]:
+    """Parse the consolidated chain sensor cursor:
+    `{"floor": float, "floors": {pid: float}, "settled": {pid: [root_id, ...]}}`.
 
-    Returns `(None, {})` when absent or unparseable so the first tick sets the
-    cutover floor without replaying historical re-uploads (P10).
+    Returns `(None, None, {})` when absent or unparseable so the first tick
+    sets the cutover floor without replaying historical re-uploads (BLD-14 P10).
+    When `"floors"` is absent in a legacy cursor (e.g. pre-PR-#819 cursor or
+    unit tests seeding `{"floor": 0.0, "settled": {}}`), returns `floors = None`
+    so existing pipelines inherit `floor` cleanly.
     """
     if not raw:
-        return None, {}
+        return None, None, {}
     try:
         value = json.loads(raw)
         if not isinstance(value, dict) or "floor" not in value:
-            return None, {}
-        floor = float(value["floor"])
+            return None, None, {}
+        raw_floor = value["floor"]
+        if isinstance(raw_floor, bool):
+            return None, None, {}
+        floor = float(raw_floor)
+        if not math.isfinite(floor):
+            return None, None, {}
+
+        floors: dict[str, float] | None = None
+        if "floors" in value and isinstance(value["floors"], dict):
+            floors = {}
+            for pid, ts in value["floors"].items():
+                if not isinstance(pid, str) or isinstance(ts, bool):
+                    continue
+                try:
+                    ts_val = float(ts)
+                except (ValueError, TypeError):
+                    continue
+                if math.isfinite(ts_val):
+                    floors[pid] = ts_val
+
         raw_settled = value.get("settled")
         settled: dict[str, list[str]] = {}
         if isinstance(raw_settled, dict):
             for pid, items in raw_settled.items():
                 if isinstance(pid, str) and isinstance(items, list):
                     settled[pid] = [str(item) for item in items][-SETTLED_LIMIT:]
-        return floor, settled
+        return floor, floors, settled
     except (ValueError, TypeError, KeyError):
-        return None, {}
+        return None, None, {}
+
+
+def _parse_trigger_created_at(raw: Any) -> float | None:
+    """Parse a trigger row's `createdAt` field (RFC 3339 / ISO 8601 string or
+    numeric Unix epoch seconds) into a finite POSIX timestamp, or `None`."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = f"{text[:-1]}+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        val = dt.timestamp()
+        return val if math.isfinite(val) else None
+    return None
+
+
+def _pipeline_created_at(triggers: list[dict[str, Any]]) -> dict[str, float]:
+    """Extract `{pipeline_id: created_at_epoch}` from runnable trigger rows."""
+    result: dict[str, float] = {}
+    for row in triggers:
+        if not isinstance(row, dict):
+            continue
+        pid = row.get("id")
+        if not isinstance(pid, str) or not pid:
+            continue
+        raw_ts = row.get("createdAt")
+        if raw_ts is None:
+            raw_ts = row.get("created_at")
+        parsed = _parse_trigger_created_at(raw_ts)
+        if parsed is not None:
+            result[pid] = parsed
+    return result
 
 
 def _entries_by_pipeline(
@@ -314,7 +389,7 @@ def build_authored_chain_sensor(
             api_url=cfg_.api_url, run_token=cfg_.run_token
         )
         now = time.time()
-        floor, settled_by_pipeline = _cursor(getattr(context, "cursor", None))
+        floor, parsed_floors, settled_by_pipeline = _cursor(getattr(context, "cursor", None))
 
         try:
             triggers = _fetch_runnable_triggers(cfg_)
@@ -329,8 +404,11 @@ def build_authored_chain_sensor(
         entries_by_pipeline = _entries_by_pipeline(triggers)
 
         if floor is None:
+            initial_floors = {pid: now for pid in entries_by_pipeline}
             if hasattr(context, "update_cursor"):
-                context.update_cursor(json.dumps({"floor": now, "settled": {}}))
+                context.update_cursor(
+                    json.dumps({"floor": now, "floors": initial_floors, "settled": {}})
+                )
             init_checks = [
                 {
                     "pipelineId": pid,
@@ -347,10 +425,43 @@ def build_authored_chain_sensor(
             return
 
         if not entries_by_pipeline:
+            # PR #819 G9 failure / BLD-14 P10: always persist `"floors": {}` on
+            # idle ticks so pipelines created later are recognized as new and
+            # receive their own per-pipeline floor rather than inheriting the
+            # boot-time global floor.
             if hasattr(context, "update_cursor"):
-                context.update_cursor(json.dumps({"floor": floor, "settled": {}}))
+                context.update_cursor(
+                    json.dumps({"floor": floor, "floors": {}, "settled": {}})
+                )
             yield SkipReason("BLD-14: no active re-upload chain pipelines")
             return
+
+        # PR #819 G9 failure / BLD-14 P10: per-pipeline floors ensure a newly
+        # created (or resumed) chain pipeline never replays historical
+        # `file_ingest_job` uploads from before it existed. Pipelines created
+        # within `NEW_PIPELINE_CREATED_GRACE_SECONDS` anchor to
+        # `max(floor, created_at)` so a fast re-upload finishing before the
+        # next 30s tick is not swallowed; older drafts or resumed paused
+        # pipelines anchor to `now`.
+        created_at_by_pipeline = _pipeline_created_at(triggers)
+        if parsed_floors is None:
+            floors_by_pipeline: dict[str, float] = {
+                pid: floor for pid in entries_by_pipeline
+            }
+        else:
+            floors_by_pipeline = {}
+            for pid in entries_by_pipeline:
+                if pid in parsed_floors:
+                    floors_by_pipeline[pid] = parsed_floors[pid]
+                else:
+                    created_ts = created_at_by_pipeline.get(pid)
+                    if (
+                        created_ts is not None
+                        and 0.0 <= (now - created_ts) <= NEW_PIPELINE_CREATED_GRACE_SECONDS
+                    ):
+                        floors_by_pipeline[pid] = max(floor, created_ts)
+                    else:
+                        floors_by_pipeline[pid] = now
 
         watched_tables: set[str] = {
             table for entries in entries_by_pipeline.values() for table in entries
@@ -378,12 +489,14 @@ def build_authored_chain_sensor(
                 Root(run_id=record.dagster_run.run_id, table=table, end_time=end_time)
             )
 
-        # Keep only roots that are still unsettled for at least one pipeline.
+        # Keep only roots that are still unsettled and at/after the floor for
+        # at least one pipeline (PR #819 G9 failure / BLD-14 P10).
         active_open_roots = [
             root
             for root in open_roots
             if any(
                 root.table in entries
+                and root.end_time >= floors_by_pipeline.get(pid, floor)
                 and root.run_id not in settled_by_pipeline.get(pid, ())
                 for pid, entries in entries_by_pipeline.items()
             )
@@ -397,7 +510,13 @@ def build_authored_chain_sensor(
             }
             if hasattr(context, "update_cursor"):
                 context.update_cursor(
-                    json.dumps({"floor": floor, "settled": pruned_settled})
+                    json.dumps(
+                        {
+                            "floor": floor,
+                            "floors": floors_by_pipeline,
+                            "settled": pruned_settled,
+                        }
+                    )
                 )
             idle_checks = [
                 {
@@ -490,10 +609,13 @@ def build_authored_chain_sensor(
         for pipeline_id in sorted(entries_by_pipeline):
             entries = entries_by_pipeline[pipeline_id]
             pipeline_settled = list(settled_by_pipeline.get(pipeline_id, []))
+            pipeline_floor = floors_by_pipeline.get(pipeline_id, floor)
             pipeline_roots = [
                 root
                 for root in active_open_roots
-                if root.table in entries and root.run_id not in pipeline_settled
+                if root.table in entries
+                and root.end_time >= pipeline_floor
+                and root.run_id not in pipeline_settled
             ]
             # BLD-14 review R3: newest root first (P4), at most one launch per
             # pipeline per tick.
@@ -623,7 +745,13 @@ def build_authored_chain_sensor(
         }
         if hasattr(context, "update_cursor"):
             context.update_cursor(
-                json.dumps({"floor": floor, "settled": pruned_settled})
+                json.dumps(
+                    {
+                        "floor": floor,
+                        "floors": floors_by_pipeline,
+                        "settled": pruned_settled,
+                    }
+                )
             )
 
         _post_trigger_checks(cfg_, trigger_checks, context)

@@ -5776,6 +5776,15 @@ async fn runnable_pipeline_triggers_and_ready_filter_exclude_paused_and_draft(
     assert_eq!(t.id, ready.id);
     assert_eq!(t.status, "ready");
     assert_eq!(t.tenant_id, Some(tenant_id));
+    assert!(
+        !t.created_at.is_empty(),
+        "created_at must be populated on RunnablePipelineTrigger"
+    );
+    time::OffsetDateTime::parse(
+        &t.created_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("created_at must be valid RFC 3339");
     assert_eq!(t.depends_on, vec!["file_ingest_job".to_owned()]);
     assert_eq!(t.source_zone, "bronze");
     assert_eq!(t.source_table, "orders");

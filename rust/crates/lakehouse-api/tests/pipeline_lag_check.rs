@@ -897,6 +897,20 @@ async fn admin_get_json(router: &axum::Router, pool: &sqlx::PgPool, uri: &str) -
     serde_json::from_slice(&bytes).expect("parse json")
 }
 
+fn assert_ready_trigger_entry(entry: &serde_json::Value) {
+    assert_eq!(entry["sourceZone"], "bronze");
+    assert_eq!(entry["sourceTable"], "orders");
+    assert_eq!(entry["targetZone"], "silver");
+    assert_eq!(entry["targetTable"], "orders_clean");
+    let created_at = entry["createdAt"]
+        .as_str()
+        .expect("createdAt string on runnable trigger");
+    time::OffsetDateTime::parse(created_at, &time::format_description::well_known::Rfc3339)
+        .expect("createdAt must be valid RFC 3339");
+    assert!(entry["inputs"].is_array());
+    assert!(entry["published"].is_array());
+}
+
 /// BLD-24 D4b (`LH-EXTRA-16`): `GET /api/pipelines/runnable/triggers` returns
 /// active `ready` pipelines with slim trigger fields while excluding `paused`
 /// and `draft` pipelines; `POST /api/pipelines/runnable/trigger-checks`
@@ -952,12 +966,7 @@ async fn runnable_triggers_and_trigger_checks_round_trip_through_schedule_ticks(
         .iter()
         .find(|p| p["id"] == ready_id)
         .expect("ready entry");
-    assert_eq!(ready_entry["sourceZone"], "bronze");
-    assert_eq!(ready_entry["sourceTable"], "orders");
-    assert_eq!(ready_entry["targetZone"], "silver");
-    assert_eq!(ready_entry["targetTable"], "orders_clean");
-    assert!(ready_entry["inputs"].is_array());
-    assert!(ready_entry["published"].is_array());
+    assert_ready_trigger_entry(ready_entry);
 
     // 2. POST /api/pipelines/runnable/trigger-checks persists dependency & chain ticks.
     let post_body = serde_json::json!({

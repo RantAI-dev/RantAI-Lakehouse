@@ -27,6 +27,7 @@ def pipeline(
     status: str = "ready",
     depends_on: list[str] | None = None,
     target_lag: dict | None = None,
+    created_at: str | float | None = None,
 ) -> dict:
     """One `GET /api/pipelines/runnable` row in the shape D3 reads."""
     definition: dict = {
@@ -45,6 +46,8 @@ def pipeline(
     }
     if target_lag is not None:
         result["targetLag"] = target_lag
+    if created_at is not None:
+        result["createdAt"] = created_at
     return result
 
 
@@ -1008,4 +1011,341 @@ def test_legacy_gold_and_serving_zones_match_in_the_reupload_chain() -> None:
     assert graph["pl-serving-final"]["orders"] == ChainEntry(
         parents=("pl-gold-mid",), ancestors=("pl-gold-mid", "pl-silver")
     )
+
+
+# ── PR #819 G9 regression / BLD-14 P10: per-pipeline floors ───────────────
+
+
+def _iso_utc(epoch: float) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+
+
+def _silver_and_gold_jobs() -> list[Any]:
+    @job(name="authored__pl_silver")
+    def silver_job() -> None:
+        return None
+
+    @job(name="authored__pl_gold")
+    def gold_job() -> None:
+        return None
+
+    return [silver_job, gold_job]
+
+
+def test_newly_created_gold_ignores_prior_settled_reupload_and_runs_only_on_next() -> None:
+    """PR #819 G9 regression / BLD-14 P10: when Gold is created after Silver
+    already settled re-upload R1, Gold gets its own per-pipeline floor from
+    `createdAt`, ignores R1, and only runs on subsequent re-upload R2."""
+    now = 1_800_000_600.0
+    boot_floor = now - 500.0
+    r1_end = now - 200.0
+    gold_created = now - 30.0
+
+    silver = first_pipeline(
+        "pl-silver",
+        "orders",
+        target="silver.orders_clean",
+        created_at=_iso_utc(boot_floor - 10.0),
+    )
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        created_at=_iso_utc(gold_created),
+    )
+    triggers = [silver, gold]
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    sensor = build_authored_chain_sensor(_silver_and_gold_jobs(), cfg)
+
+    silver_r1 = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-r1",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.SUCCESS,
+            tags={REUPLOAD_ROOT_TAG: "R1", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        end_time=r1_end + 15.0,
+    )
+    ctx = _StubContext(
+        json.dumps(
+            {
+                "floor": boot_floor,
+                "floors": {"pl-silver": boot_floor},
+                "settled": {"pl-silver": ["R1"]},
+            }
+        ),
+        _StubInstance([_root_record("R1", "orders", r1_end)], [silver_r1]),
+    )
+
+    # Tick 1 after Gold creation: R1 predates Gold -> Gold must NOT launch.
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=now),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=triggers),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out1 = list(sensor._raw_fn(ctx))
+
+    assert not [item for item in out1 if isinstance(item, RunRequest)], (
+        f"Gold must ignore pre-creation re-upload R1: {out1}"
+    )
+    cursor1 = json.loads(ctx.cursor or "{}")
+    assert cursor1["floors"]["pl-silver"] == boot_floor
+    assert cursor1["floors"]["pl-gold"] == gold_created
+
+    # Subsequent re-upload R2 completes after Gold existed; Silver succeeds for R2.
+    r2_end = now + 10.0
+    silver_r2 = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-r2",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.SUCCESS,
+            tags={REUPLOAD_ROOT_TAG: "R2", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        end_time=r2_end + 15.0,
+    )
+    ctx.instance = _StubInstance(
+        [
+            _root_record("R2", "orders", r2_end),
+            _root_record("R1", "orders", r1_end),
+        ],
+        [silver_r1, silver_r2],
+    )
+
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=now + 40.0),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=triggers),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out2 = list(sensor._raw_fn(ctx))
+
+    gold_reqs = [
+        item
+        for item in out2
+        if isinstance(item, RunRequest) and item.job_name == "authored__pl_gold"
+    ]
+    assert len(gold_reqs) == 1, f"Gold must launch once for R2: {out2}"
+    assert gold_reqs[0].run_key == "reupload-chain:R2:pl-gold"
+
+
+def test_fast_reupload_after_new_gold_created_before_first_tick_is_not_swallowed() -> None:
+    """PR #819 G9 / BLD-14 P10: a fast re-upload R2 finishing AFTER new Gold's
+    `createdAt` but BEFORE the next 30s sensor tick (`now - createdAt <= 180s`)
+    must NOT be swallowed because Gold anchors to `max(floor, createdAt)`."""
+    now = 1_800_000_600.0
+    boot_floor = now - 500.0
+    r1_end = now - 200.0
+    gold_created = now - 25.0
+    r2_end = now - 10.0  # Finished after Gold createdAt, before this tick!
+
+    silver = first_pipeline(
+        "pl-silver",
+        "orders",
+        target="silver.orders_clean",
+        created_at=_iso_utc(boot_floor - 10.0),
+    )
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        created_at=_iso_utc(gold_created),
+    )
+    triggers = [silver, gold]
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    sensor = build_authored_chain_sensor(_silver_and_gold_jobs(), cfg)
+
+    silver_r1 = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-r1",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.SUCCESS,
+            tags={REUPLOAD_ROOT_TAG: "R1", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        end_time=r1_end + 10.0,
+    )
+    roots = [
+        _root_record("R2", "orders", r2_end),
+        _root_record("R1", "orders", r1_end),
+    ]
+    ctx = _StubContext(
+        json.dumps(
+            {
+                "floor": boot_floor,
+                "floors": {"pl-silver": boot_floor},
+                "settled": {"pl-silver": ["R1"]},
+            }
+        ),
+        _StubInstance(roots, [silver_r1]),
+    )
+
+    # First tick seeing Gold: Silver launches for R2; Gold ignores R1 and waits on Silver for R2.
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=now),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=triggers),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out1 = list(sensor._raw_fn(ctx))
+
+    reqs1 = [item for item in out1 if isinstance(item, RunRequest)]
+    assert [r.run_key for r in reqs1] == ["reupload-chain:R2:pl-silver"], out1
+    cursor1 = json.loads(ctx.cursor or "{}")
+    assert cursor1["floors"]["pl-gold"] == gold_created
+
+    # Silver finishes R2 -> next tick launches Gold for R2 (not swallowed).
+    silver_r2 = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-r2",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.SUCCESS,
+            tags={REUPLOAD_ROOT_TAG: "R2", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        end_time=now + 10.0,
+    )
+    ctx.instance = _StubInstance(roots, [silver_r1, silver_r2])
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=now + 30.0),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=triggers),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out2 = list(sensor._raw_fn(ctx))
+
+    gold_reqs = [
+        item
+        for item in out2
+        if isinstance(item, RunRequest) and item.job_name == "authored__pl_gold"
+    ]
+    assert len(gold_reqs) == 1, f"fast R2 must not be swallowed: {out2}"
+    assert gold_reqs[0].run_key == "reupload-chain:R2:pl-gold"
+
+
+def test_resumed_or_old_draft_pipeline_beyond_grace_anchors_floor_to_now() -> None:
+    """PR #819 G9 / BLD-14 P10: an old draft activated or a paused pipeline
+    resumed hours after creation (`now - createdAt > NEW_PIPELINE_CREATED_GRACE_SECONDS`)
+    gets `floor = now` and ignores historical uploads from while it was inactive."""
+    now = 1_800_010_000.0
+    boot_floor = now - 7_200.0
+    old_created = now - 10_800.0  # 3 hours ago (> 180s grace)
+    hist_end = now - 300.0
+
+    silver = first_pipeline(
+        "pl-silver",
+        "orders",
+        target="silver.orders_clean",
+        created_at=_iso_utc(old_created),
+    )
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        created_at=_iso_utc(old_created),
+    )
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    sensor = build_authored_chain_sensor(_silver_and_gold_jobs(), cfg)
+
+    silver_hist = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-hist",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.SUCCESS,
+            tags={REUPLOAD_ROOT_TAG: "R-hist", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        end_time=hist_end + 10.0,
+    )
+    ctx = _StubContext(
+        json.dumps(
+            {
+                "floor": boot_floor,
+                "floors": {"pl-silver": boot_floor},
+                "settled": {"pl-silver": ["R-hist"]},
+            }
+        ),
+        _StubInstance([_root_record("R-hist", "orders", hist_end)], [silver_hist]),
+    )
+
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=now),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[silver, gold]),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out = list(sensor._raw_fn(ctx))
+
+    assert not [item for item in out if isinstance(item, RunRequest)], (
+        f"resumed/old draft must not replay historical R-hist: {out}"
+    )
+    cursor = json.loads(ctx.cursor or "{}")
+    assert cursor["floors"]["pl-gold"] == now
+    assert cursor["floors"]["pl-silver"] == boot_floor
+
+
+def test_idle_boot_persists_empty_floors_so_later_pipelines_ignore_pre_creation_uploads() -> None:
+    """PR #819 G9 / BLD-14 P10: idle boot ticks (empty `entries_by_pipeline`)
+    must persist `"floors": {}` on EVERY tick so pipelines created later are
+    recognized as new and receive their own per-pipeline floors rather than
+    inheriting the boot-time global floor."""
+    t0 = 1_800_000_000.0
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    sensor = build_authored_chain_sensor(_silver_and_gold_jobs(), cfg)
+    ctx = _StubContext(None, _StubInstance([]))
+
+    # Tick 1 (idle boot, floor is None).
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=t0),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[]),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out1 = list(sensor._raw_fn(ctx))
+    assert len(out1) == 1 and isinstance(out1[0], SkipReason)
+    assert json.loads(ctx.cursor or "{}") == {"floor": t0, "floors": {}, "settled": {}}
+
+    # Tick 2 (still idle, entries_by_pipeline empty).
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=t0 + 30.0),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[]),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out2 = list(sensor._raw_fn(ctx))
+    assert len(out2) == 1 and isinstance(out2[0], SkipReason)
+    assert json.loads(ctx.cursor or "{}") == {"floor": t0, "floors": {}, "settled": {}}
+
+    # Pre-creation upload R-old happened at t0 + 60s; Silver and Gold are created at t0 + 100s.
+    r_old_end = t0 + 60.0
+    created_ts = t0 + 100.0
+    silver = first_pipeline(
+        "pl-silver",
+        "orders",
+        target="silver.orders_clean",
+        created_at=_iso_utc(created_ts),
+    )
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        created_at=_iso_utc(created_ts),
+    )
+    ctx.instance = _StubInstance([_root_record("R-old", "orders", r_old_end)])
+
+    # Tick 3 (after pipelines appear): both get floor = created_ts and ignore R-old.
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=t0 + 120.0),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[silver, gold]),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out3 = list(sensor._raw_fn(ctx))
+
+    assert not [item for item in out3 if isinstance(item, RunRequest)], (
+        f"pipelines created after idle boot must ignore pre-creation R-old: {out3}"
+    )
+    cursor3 = json.loads(ctx.cursor or "{}")
+    assert cursor3["floor"] == t0
+    assert cursor3["floors"] == {"pl-silver": created_ts, "pl-gold": created_ts}
+
 

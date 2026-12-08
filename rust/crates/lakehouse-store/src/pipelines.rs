@@ -2689,6 +2689,10 @@ pub struct RunnablePipelineTrigger {
     /// Owning tenant, omitted when unassigned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<Uuid>,
+    /// Creation timestamp in UTC ISO 8601 milliseconds (`PR #819` G9 / `BLD-14` P10),
+    /// used by `authored_chain_sensor` to initialize per-pipeline floors for newly
+    /// created pipelines without replaying historical `file_ingest_job` uploads.
+    pub created_at: String,
     /// Target lag (`null` when schedule/dependency triggered).
     pub target_lag: Option<TargetLag>,
     /// Upstream pipeline or native job ids.
@@ -2712,6 +2716,7 @@ struct RunnableTriggerRow {
     id: String,
     status: String,
     tenant_id: Option<Uuid>,
+    created_at: OffsetDateTime,
     target_lag_seconds: Option<i32>,
     target_lag_downstream: bool,
     depends_on: Vec<String>,
@@ -2738,7 +2743,7 @@ pub async fn list_runnable_pipeline_triggers(
     pool: &PgPool,
 ) -> Result<Vec<RunnablePipelineTrigger>, StoreError> {
     let rows: Vec<RunnableTriggerRow> = sqlx::query_as(
-        "SELECT id, status, tenant_id, target_lag_seconds, target_lag_downstream, \
+        "SELECT id, status, tenant_id, created_at, target_lag_seconds, target_lag_downstream, \
              depends_on, source, target, inputs, published \
          FROM pipeline_definition \
          WHERE status = 'ready' \
@@ -2775,6 +2780,7 @@ pub async fn list_runnable_pipeline_triggers(
             id: row.id,
             status: row.status,
             tenant_id: row.tenant_id,
+            created_at: iso_millis(row.created_at),
             target_lag: TargetLag::from_columns(row.target_lag_seconds, row.target_lag_downstream),
             depends_on: row.depends_on,
             source_zone,
