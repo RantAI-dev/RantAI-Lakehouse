@@ -107,7 +107,9 @@ async fn without_a_public_address_the_connection_is_not_ready_and_no_button_show
     assert_eq!(providers["oidc"], false, "{providers}");
 }
 
-/// D5: a settings:write-only caller gets 403 on PUT and test routes.
+/// D5: a settings:write-only caller gets 403 on PUT and test routes, and the
+/// refusal is a permission refusal, not the embed feature's fixed body
+/// (QA LH-ADM-12-04, `ADM-21`).
 #[tokio::test]
 async fn settings_write_alone_gets_403_on_put_and_test() {
     let mut env = HashMap::new();
@@ -124,8 +126,12 @@ async fn settings_write_alone_gets_403_on_put_and_test() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["canEdit"], false);
 
-    // PUT returns 403 Forbidden.
-    let (status, _, _) = call(
+    // The sentence a permission refusal carries, not `embedding_disabled`
+    // (which belongs to the embed feature, not to this one).
+    let refused = "permission_denied: Only a Platform Admin can change single sign-on settings.";
+
+    // PUT returns 403 with that sentence.
+    let (status, body, _) = call(
         &router,
         "PUT",
         SSO,
@@ -134,9 +140,10 @@ async fn settings_write_alone_gets_403_on_put_and_test() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], refused, "{body}");
 
-    // POST test returns 403 Forbidden.
-    let (status, _, _) = call(
+    // POST test returns the same 403.
+    let (status, body, _) = call(
         &router,
         "POST",
         SSO_TEST,
@@ -145,6 +152,19 @@ async fn settings_write_alone_gets_403_on_put_and_test() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], refused, "{body}");
+
+    // And so does reading a test result: the same choke point, one answer.
+    let (status, body, _) = call(
+        &router,
+        "GET",
+        &format!("{SSO_TEST}/{}", uuid::Uuid::new_v4()),
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], refused, "{body}");
 }
 
 /// D8: another admin reading a test result gets 404, and an expired run gets
