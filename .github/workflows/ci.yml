@@ -314,6 +314,15 @@ jobs:
       - name: Test the CI download retry helper (OPS-18)
         run: bash ./scripts/ci/tests/test_retry_download.sh
 
+      # QA LH-EXTRA-11 (OPS-43): the staging deploy records the image it ran
+      # in the staging `.env`, so a hand `docker compose up -d` starts the
+      # image the applied schema belongs to instead of the `:local` default.
+      # That write is the half that can be tested without a host: it must
+      # leave exactly one `LAKEHOUSE_API_IMAGE=` line, leave every other key
+      # untouched, and refuse a value that is not an image reference.
+      - name: Test the staging image recorder (OPS-43)
+        run: bash ./scripts/ci/tests/test_record_staging_api_image.sh
+
       # REL-2 S2-T1 … S2-T3: the release tooling (the version check, the
       # Compose renderer, the manifest). Its own tests are pytest cases;
       # `setup-python` pins the interpreter because the version check

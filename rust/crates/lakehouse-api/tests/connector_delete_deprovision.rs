@@ -283,8 +283,8 @@ async fn saw_a_connection(listener: &tokio::net::TcpListener) -> bool {
 /// `SEC-15` (K4): deleting a connector whose registered target is an
 /// internal address is refused with a fixed message before anything is
 /// dialled, and the row stays. The message names the slot and publication
-/// and the `force` escape hatch like any failed clean-up, and no address
-/// beyond the caller's own host string.
+/// and the `force` escape hatch like any failed clean-up; the address
+/// refusal inside it names no host, address or operator setting (`SEC-99`).
 #[tokio::test]
 async fn delete_of_a_connector_aimed_at_an_internal_address_is_refused_and_never_dialled() {
     let app = spin_up().await;
@@ -299,7 +299,10 @@ async fn delete_of_a_connector_aimed_at_an_internal_address_is_refused_and_never
         .await
         .expect("read body");
     let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("private/internal"), "{text}");
+    assert!(
+        text.contains(lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED),
+        "{text}"
+    );
     assert!(text.contains("force"), "{text}");
     assert!(
         text.contains(&format!("{}_slot", id.replace('-', "_"))),

@@ -33,6 +33,7 @@ import {
 } from "./connector-form-parts"
 import { DIRECTION_LABEL } from "./connectors-columns"
 import { saasAccountProblem, saasVendorForType } from "@/lib/connectors/saas-vendors"
+import { apiKeyHeaderProblem } from "@/lib/connectors/rest-auth"
 import { readableErrorMessage } from "@/lib/notify-message"
 import { connectionReviewItems } from "./connector-review"
 import { ScopeFields } from "./connector-scope-fields"
@@ -204,13 +205,20 @@ export function ConnectorCreatePage() {
   const saasVendor = adapter === "saas" ? saasVendorForType(selectedType?.name) : undefined
   const saasAccount = typeof dial?.account === "string" ? dial.account : ""
   const saasAccountIssue = saasVendor ? saasAccountProblem(saasVendor, saasAccount) : null
+  // QA `LH-SEC-15-02` (`SEC-99`): a REST api_key connector cannot be saved
+  // with an empty or non-token header name, so the form does not let it get
+  // that far (the server answers 400 for the same field).
+  const restHeaderIssue = apiKeyHeaderProblem(adapter, dial)
+  const restAuthHeader = (dial?.auth as { header?: unknown } | undefined)?.header
+  const restHeader = typeof restAuthHeader === "string" ? restAuthHeader : ""
 
   const canProceed =
     (step === 0 && Boolean(name.trim() && selectedType?.supported)) ||
     (step === 1 &&
       problems.primary === null &&
       problems.secondary === null &&
-      saasAccountIssue === null) ||
+      saasAccountIssue === null &&
+      restHeaderIssue === null) ||
     (step === 2 && Boolean(environment.trim() && tenantId && residency.trim())) ||
     step === 3
 
@@ -499,6 +507,14 @@ export function ConnectorCreatePage() {
               {saasAccountIssue !== null && saasAccount !== "" ? (
                 <p role="alert" className="text-xs text-destructive">
                   {saasAccountIssue}
+                </p>
+              ) : null}
+              {/* QA `LH-SEC-15-02` (`SEC-99`): show the header-name problem
+                  while it is true, including the empty case, because the
+                  field is required and the placeholder is only an example. */}
+              {restHeaderIssue !== null && restHeader !== "" ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {restHeaderIssue}
                 </p>
               ) : null}
             </section>

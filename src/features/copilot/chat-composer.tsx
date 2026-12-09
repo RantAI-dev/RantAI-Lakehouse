@@ -10,7 +10,7 @@ import { useSlidingIndicator } from "@/hooks/use-sliding-indicator";
 import { useService } from "@/hooks/use-service";
 import { cn } from "@/lib/utils";
 import { assetService, type Asset } from "@/services";
-import type { Mode, TableMention } from "./use-copilot";
+import { useCopilotSelect, type Mode, type TableMention } from "./use-copilot";
 import { capsForMode } from "./capabilities";
 
 /** The chat body takes only five mentions; the composer stops at the same cap. */
@@ -150,11 +150,18 @@ export function ToolsMenu({
  * The Ask/Build switch. Shared by the composer and Home's prompt so both
  * drive the same `useCopilot` mode.
  */
-export function ModeToggle({ mode, setMode, chooseMode }: {
+export function ModeToggle({ mode, setMode, chooseMode, canBuild = true }: {
   mode: Mode;
   setMode: (m: Mode) => void;
   /** The person's own pick, saved for the next start (AI-21 follow-up). Without it the pick is not saved. */
   chooseMode?: (m: Mode) => void;
+  /**
+   * Whether Build is available to this role at all. The server already forces
+   * Ask for a principal without `assistant:use` (`CopilotProvider`'s own
+   * `canBuild`); the switch shows the same fact instead of offering a side
+   * that can only refuse (QA `LH-ADM-13-05`, SEC-95).
+   */
+  canBuild?: boolean;
 }) {
   // Micro-interaction audit 2026-11-14 (emil): the raised fill is one pill that slides between Ask and
   // Build, so the switch reads as a switch; each side gives a little under the press.
@@ -163,25 +170,36 @@ export function ModeToggle({ mode, setMode, chooseMode }: {
     <div ref={listRef} className="relative isolate inline-flex rounded-lg bg-muted/60 p-0.5" role="group" aria-label="AI Copilot mode">
       <span ref={indicatorRef} aria-hidden data-slot="mode-pill"
         className="pointer-events-none absolute top-0 left-0 -z-10 rounded-md bg-background shadow-xs data-ready:transition-[transform,width,height] data-ready:duration-[220ms] data-ready:ease-move" />
-      {(["ask", "build"] as Mode[]).map((m) => (
-        <button
-          key={m}
-          type="button"
-          aria-pressed={mode === m}
-          title={m === "ask" ? "Ask: answers questions, changes nothing" : "Build: can create and change things, asking you first"}
-          onClick={() => (chooseMode ?? setMode)(m)}
-          data-indicator-item
-          data-indicator-active={mode === m || undefined}
-          className={cn(
-            "rounded-md px-2.5 py-1 text-xs font-medium transition-[color,scale] duration-200 ease-ui active:scale-[0.97]",
-            // Neutral, not `text-primary`: primary is too dark to read on the
-            // dark theme, where the selected mode all but disappeared.
-            mode === m ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {m === "ask" ? "Ask" : "Build"}
-        </button>
-      ))}
+      {(["ask", "build"] as Mode[]).map((m) => {
+        const buildUnavailable = m === "build" && !canBuild;
+        return (
+          <button
+            key={m}
+            type="button"
+            aria-pressed={mode === m}
+            disabled={buildUnavailable}
+            title={
+              buildUnavailable
+                ? "Build isn't available for your role; the assistant stays in Ask"
+                : m === "ask"
+                  ? "Ask: answers questions, changes nothing"
+                  : "Build: can create and change things, asking you first"
+            }
+            onClick={() => (chooseMode ?? setMode)(m)}
+            data-indicator-item
+            data-indicator-active={mode === m || undefined}
+            className={cn(
+              "rounded-md px-2.5 py-1 text-xs font-medium transition-[color,scale] duration-200 ease-ui active:scale-[0.97]",
+              // Neutral, not `text-primary`: primary is too dark to read on the
+              // dark theme, where the selected mode all but disappeared.
+              mode === m ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+              buildUnavailable && "cursor-not-allowed opacity-40",
+            )}
+          >
+            {m === "ask" ? "Ask" : "Build"}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -200,13 +218,19 @@ export type ChatComposerHandle = {
 export function ChatComposer({
   ref, mode, setMode, chooseMode, onSend, onStop, busy, placeholder, autoFocus, rows = 2,
   enabledCaps, toggleCap, onFocus, glass, compact, solid, examples, footer, value, onValueChange,
-  mentions: mentionsProp, onMentionsChange,
+  mentions: mentionsProp, onMentionsChange, canBuild: canBuildProp,
 }: {
   ref?: React.Ref<ChatComposerHandle>;
   mode: Mode;
   setMode: (m: Mode) => void;
   /** The toggle's pick, saved for the next start (AI-21 follow-up). */
   chooseMode?: (m: Mode) => void;
+  /**
+   * Override for the role's Build access. Defaults to the Copilot value's own
+   * `canBuild` (see [`ModeToggle`]); a caller outside a provider, or a test,
+   * can set it directly.
+   */
+  canBuild?: boolean;
   onSend: (text: string, mentions?: TableMention[]) => void;
   /** Stop the answer in flight; the send button becomes Stop while busy. */
   onStop?: () => void;
@@ -257,6 +281,11 @@ export function ChatComposer({
   mentions?: ChosenTable[];
   onMentionsChange?: React.Dispatch<React.SetStateAction<ChosenTable[]>>;
 }) {
+  // QA `LH-ADM-13-05` (SEC-95): the switch offers Build only when the role
+  // has it. Read as its own derived value so the composer does not re-render
+  // on every message (BI-32); outside a provider the no-op value says yes.
+  const canBuildFromRole = useCopilotSelect((c) => c.canBuild);
+  const canBuild = canBuildProp ?? canBuildFromRole;
   const [ownInput, setOwnInput] = React.useState("");
   const input = value ?? ownInput;
   const setInput = onValueChange ?? setOwnInput;
@@ -579,7 +608,7 @@ export function ChatComposer({
         ) : null}
       </div>
       <div className="flex items-center gap-1.5 px-1 pb-0.5">
-        <ModeToggle mode={mode} setMode={setMode} chooseMode={chooseMode} />
+        <ModeToggle mode={mode} setMode={setMode} chooseMode={chooseMode} canBuild={canBuild} />
 
         {enabledCaps && toggleCap ? (
           <ToolsMenu mode={mode} enabledCaps={enabledCaps} toggleCap={toggleCap} />
