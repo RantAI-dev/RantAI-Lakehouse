@@ -71,6 +71,37 @@ describe("identityService: a role's table access (GOV-7 D7)", () => {
   })
 })
 
+describe("identityService: giving a user a tenant (ADM-23, QA LH-EXTRA-06)", () => {
+  it("PUTs the user and tenant ids in the path with no body, and keeps the API's sentence on refusal", async () => {
+    const calls = stubFetch(() =>
+      json({
+        id: "u1",
+        name: "Rina Wijaya",
+        username: "rina",
+        email: null,
+        status: "active",
+        roles: [],
+        tenants: ["Meridian Group"],
+        lastActivity: null,
+      })
+    )
+    const user = await service.addUserToTenant("u1", "t1")
+    expect(user.tenants).toEqual(["Meridian Group"])
+    expect(calls[0].url).toBe("/api/identity/users/u1/tenants/t1")
+    expect(calls[0].init.method).toBe("PUT")
+    // The route takes no body: the tenant is in the path.
+    expect(calls[0].init.body).toBeUndefined()
+  })
+
+  it("maps an unknown tenant onto not_found with the server's message", async () => {
+    stubFetch(() => json({ error: "tenant not found" }, 404))
+    await expect(service.addUserToTenant("u1", "nope")).rejects.toMatchObject({
+      code: "not_found",
+      message: "tenant not found",
+    })
+  })
+})
+
 describe("identity refusals (LH-BLD-2-03, WEB-12)", () => {
   it("a refused user list rejects with permission_denied, the status and the sentence", async () => {
     stubFetch(() => json({ error: "permission_denied: identity:read" }, 403))

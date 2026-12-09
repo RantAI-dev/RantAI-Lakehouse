@@ -291,6 +291,20 @@ export interface IdentityService {
     signal?: AbortSignal
   ): Promise<User>
   /**
+   * Give an existing user a tenant (ADM-23, QA `LH-EXTRA-06`) — the
+   * counterpart of {@link removeUserFromTenant}, and the existing
+   * `PUT /api/identity/users/{id}/tenants/{tenantId}` route.
+   *
+   * The caller must hold `*:*` or already be a member of the tenant;
+   * anyone else gets the same 404 an unknown tenant gets. Adding a user
+   * who is already a member is the same 200 and changes nothing.
+   */
+  addUserToTenant(
+    id: string,
+    tenantId: string,
+    signal?: AbortSignal
+  ): Promise<User>
+  /**
    * Take a user out of a tenant (ADM-4 D2) — the counterpart of giving
    * one to a tenant.
    */
