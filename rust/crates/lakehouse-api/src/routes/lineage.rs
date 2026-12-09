@@ -32,7 +32,10 @@
 //! deployment with no tenant column; they are included only when
 //! `catalog::catalog_tenant_refusal` allows this caller to read the shared
 //! catalog, the same single rule the catalog route applies (`SEC-20`, plan
-//! 96: the charts too, on every route that draws them).
+//! 96: the charts too, on every route that draws them). A registry row whose
+//! table an upload of another tenant claimed is not drawn even for the
+//! catalog's own tenant (`SEC-97`): the row's label and its `serving.`
+//! mapping are that tenant's alone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -151,12 +154,17 @@ fn referenced_tables(sql: &str, known: &BTreeSet<String>) -> BTreeSet<String> {
 }
 
 /// Every shared, one-per-deployment record (see the module doc).
-async fn add_shared(state: &AppState, g: &mut Graph) {
+async fn add_shared(
+    state: &AppState,
+    reach: crate::routes::query::TenantReach,
+    g: &mut Graph,
+) -> Result<(), ApiError> {
     let ch = &state.clickhouse;
     add_tables_and_views(ch, g).await;
-    add_catalog(ch, g).await;
+    add_catalog(state, reach, g).await?;
     add_exports(ch, g).await;
     builds::add(ch, g).await;
+    Ok(())
 }
 
 /// `silver`/`serving` tables, and each view's edges from the tables its
@@ -220,8 +228,27 @@ async fn add_tables_and_views(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph
 
 /// Datasets from the catalog registry, the Gold table each is served
 /// from, and each dataset's publisher.
-async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
-    let catalog = ch
+///
+/// QA `LH-ADM-18-03` (`SEC-97`): the registry is shared, but an upload's row
+/// names the Bronze table its tenant claimed — the registry's own
+/// `table_name`, which is the key the catalog list filters on too. A row whose
+/// `bronze.<table_name>` another tenant holds is not drawn at all — the
+/// dataset node and its label, and the `serving.` node its row would map to —
+/// so `?focus=` on that slug or table answers exactly as an unknown one. One
+/// claims read for the whole registry ([`held_by_others`], the rule the graph
+/// already applies to every Bronze node). A row with no table name has no
+/// claim to look up and stays, as it does in the catalog list.
+///
+/// # Errors
+///
+/// 503 when the claims cannot be read: the datasets are not drawn on a guess.
+async fn add_catalog(
+    state: &AppState,
+    reach: crate::routes::query::TenantReach,
+    g: &mut Graph,
+) -> Result<(), ApiError> {
+    let catalog = state
+        .clickhouse
         .rows(
             &format!(
                 "SELECT slug, title, table_name FROM {}",
@@ -230,14 +257,28 @@ async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
             None,
         )
         .await;
+    let mut held_slugs: BTreeSet<String> = BTreeSet::new();
     match catalog {
         Ok(rows) => {
+            let keys: Vec<String> = rows
+                .iter()
+                .filter_map(|row| {
+                    crate::routes::catalog::bronze_table_key(&text(row, "table_name"))
+                })
+                .collect();
+            let held = held_by_others(state, reach, &keys).await?;
             for row in &rows {
                 let (slug, title, table) = (
                     text(row, "slug"),
                     text(row, "title"),
                     text(row, "table_name"),
                 );
+                if crate::routes::catalog::bronze_table_key(&table)
+                    .is_some_and(|key| held.contains(&key))
+                {
+                    held_slugs.insert(slug);
+                    continue;
+                }
                 let dataset = format!("dataset:{slug}");
                 g.node(
                     &dataset,
@@ -279,10 +320,16 @@ async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
          UNION ALL SELECT slug, author FROM lake.`bronze_meta_sec.dataset_sync` FINAL
          WHERE slug {NOT_IN_PRIMARY}"
     );
-    let publishers = ch.rows(&publishers_sql, None).await.unwrap_or_default();
+    let publishers = state
+        .clickhouse
+        .rows(&publishers_sql, None)
+        .await
+        .unwrap_or_default();
     for row in &publishers {
         let (slug, author) = (text(row, "slug"), text(row, "author"));
-        if author.is_empty() {
+        // A held dataset's publisher would name it (and its own source node)
+        // even though the dataset row itself was left out.
+        if author.is_empty() || held_slugs.contains(&slug) {
             continue;
         }
         let source = format!("source:{author}");
@@ -294,6 +341,7 @@ async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
             "dataset sync record (bronze_meta.dataset_sync.author)",
         );
     }
+    Ok(())
 }
 
 /// Gold tables exported to Iceberg by a successful Gold export.
@@ -573,6 +621,9 @@ struct Assembled {
     g: Graph,
     tenant: Option<uuid::Uuid>,
     shared: bool,
+    /// The caller's table reach (`SEC-20`), resolved once: the registry rows
+    /// `add_catalog` draws need it, and `build` filters the graph with it.
+    reach: crate::routes::query::TenantReach,
 }
 
 /// Every record the graph draws, for `principal`.
@@ -586,11 +637,12 @@ async fn assemble(
     headers: &HeaderMap,
 ) -> Result<Assembled, ApiError> {
     let tenant = crate::tenant_scope::resolve(principal, headers)?;
+    let reach = crate::routes::query::resolve_reach(state, principal, headers).await?;
     let mut g = Graph::default();
     let shared =
         match crate::routes::catalog::catalog_tenant_refusal(state, principal, headers).await? {
             None => {
-                add_shared(state, &mut g).await;
+                add_shared(state, reach, &mut g).await?;
                 true
             }
             Some(reason) => {
@@ -607,7 +659,12 @@ async fn assemble(
          that last wrote it, so a table filled some other way has no incoming edge"
             .to_owned(),
     );
-    Ok(Assembled { g, tenant, shared })
+    Ok(Assembled {
+        g,
+        tenant,
+        shared,
+        reach,
+    })
 }
 
 /// `SEC-20`, plan 95: which of `tables` are Bronze tables an upload of
@@ -673,6 +730,7 @@ pub(crate) async fn build(
         mut g,
         tenant,
         shared,
+        reach,
     } = assemble(state, principal, headers).await?;
     // BI-14 (D2, D5): the charts, SQL sources and metrics the caller may see,
     // downstream of the tables they read.
@@ -716,8 +774,7 @@ pub(crate) async fn build(
     // is not drawn either, and neither are the edges that touch it, even for
     // the tenant that owns the shared catalog. A tenant's own records name
     // only its own claims, but an authored pipeline can name any table as an
-    // input.
-    let reach = crate::routes::query::resolve_reach(state, principal, headers).await?;
+    // input. The reach was resolved once, for the registry rows above.
     let in_graph: Vec<String> = keep.iter().filter_map(|id| node_table_key(id)).collect();
     let held = held_by_others(state, reach, &in_graph).await?;
     keep.retain(|id| node_table_key(id).is_none_or(|key| !held.contains(&key)));
@@ -1426,6 +1483,15 @@ mod tests {
             clickhouse, seed_catalog, seed_sync_with_author,
         };
 
+        /// A state whose `ClickHouse` is the test container and which has no
+        /// Postgres: the reach `All` needs no claims, so the registry rows are
+        /// drawn without one.
+        fn state_with(url: &str) -> AppState {
+            let mut env = HashMap::new();
+            env.insert("CH_URL".to_owned(), url.to_owned());
+            AppState::new(Config::from_map(&env).expect("a config with a ClickHouse only"))
+        }
+
         /// The publisher edges that point at `dataset:<slug>`.
         fn publishers_of<'a>(
             g: &'a Graph,
@@ -1482,8 +1548,11 @@ mod tests {
             )
             .await;
 
+            let state = state_with(&url);
             let mut g = Graph::default();
-            add_catalog(&ch, &mut g).await;
+            add_catalog(&state, crate::routes::query::TenantReach::All, &mut g)
+                .await
+                .expect("the registry rows are read");
 
             let publishers = publishers_of(&g, "clash_lineage");
             assert_eq!(
@@ -1534,8 +1603,11 @@ mod tests {
             )
             .await;
 
+            let state = state_with(&url);
             let mut g = Graph::default();
-            add_catalog(&ch, &mut g).await;
+            add_catalog(&state, crate::routes::query::TenantReach::All, &mut g)
+                .await
+                .expect("the registry rows are read");
 
             let publishers = publishers_of(&g, "twice_lineage");
             assert_eq!(

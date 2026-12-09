@@ -4668,3 +4668,80 @@ async fn certifying_another_tenants_upload_asset_is_the_unknown_404_and_changes_
         "a refused write changed nothing"
     );
 }
+/// `ClickHouse` whose catalog registry holds both upload datasets, in the
+/// shape `GET /api/governance/lineage` reads it: the other tenant's row names
+/// the table it holds, as a real upload's row does.
+async fn mount_the_lineage_registry(server: &MockServer) {
+    mount_empty_clickhouse(server).await;
+    clickhouse_rows(
+        server,
+        "SELECT slug, title, table_name",
+        vec![
+            registry_row(GROUP_SLUG, "Group orders sheet", "orders", GROUP_TABLE),
+            registry_row(RETAIL_SLUG, "Retail orders sheet", "orders", RETAIL_TABLE),
+        ],
+    )
+    .await;
+}
+
+/// The deployment of the lineage tests: no Lakekeeper, a registry with both
+/// upload datasets, and Meridian Group owning the shared catalog.
+async fn spin_up_for_lineage(ch: &MockServer) -> TestApp {
+    let mut env = HashMap::new();
+    env.insert("CH_URL".to_owned(), ch.uri());
+    env.insert("CATALOG_TENANT_ID".to_owned(), CATALOG_TENANT.to_owned());
+    spin_up_with_env(&env).await
+}
+
+#[tokio::test]
+async fn the_lineage_page_does_not_mention_another_tenants_upload_dataset() {
+    let ch = MockServer::start().await;
+    mount_the_lineage_registry(&ch).await;
+    let TestApp { router, pool } = spin_up_for_lineage(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, LINEAGE_ROUTE_READER, CATALOG_TENANT).await;
+    let operator = operator_cookie(&pool).await;
+
+    // The owner's own upload dataset is drawn, as before.
+    let (status, own) = get(
+        &router,
+        &format!("/api/governance/lineage?focus={GROUP_SLUG}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert!(
+        node_ids(&own).contains(&format!("dataset:{GROUP_SLUG}")),
+        "{own}"
+    );
+
+    // The other tenant's dataset is not drawn, by its slug or by the table
+    // its registry row names: no dataset node, no Gold node named after the
+    // upload's table, and neither its title nor that table.
+    for focus in [RETAIL_SLUG, &format!("serving.{RETAIL_TABLE}")] {
+        let uri = format!("/api/governance/lineage?focus={focus}");
+        let (status, body) = get(&router, &uri, &owner, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(node_ids(&body), Vec::<String>::new(), "{body}");
+        assert_eq!(body["edges"], json!([]), "{body}");
+        // The note echoes the focus the caller sent; the registry's own title
+        // is what must not come back.
+        assert!(!body.to_string().contains("Retail orders sheet"), "{body}");
+    }
+
+    // An operator reaches everything, so the row is theirs to see: the rule
+    // narrows a caller, it does not delete the record.
+    let (status, all) = get(
+        &router,
+        &format!("/api/governance/lineage?focus={RETAIL_SLUG}"),
+        &operator,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert!(
+        node_ids(&all).contains(&format!("dataset:{RETAIL_SLUG}")),
+        "{all}"
+    );
+}
