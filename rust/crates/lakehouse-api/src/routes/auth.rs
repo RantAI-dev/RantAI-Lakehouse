@@ -613,6 +613,18 @@ async fn refuse_sign_in(
 /// replayed copy of the old cookie value is rejected, not just the
 /// browser's copy cleared) and clear the cookie.
 ///
+/// # Best effort: the clearing answer never depends on the session
+///
+/// `QA LH-EXTRA-09` (ADM-22): this route used to require
+/// [`AuthenticatedPrincipal`], so an expired or already-revoked cookie was a
+/// 401 and the `Set-Cookie` that clears it never ran — the browser kept a
+/// dead cookie forever, and every later request was a 401 that "Sign out"
+/// could not fix. The route is `Policy::Public` and the principal is
+/// optional: the server-side revoke happens when the credential is live, and
+/// **every** answer carries the clearing cookie, whatever the session's
+/// state. A revoke that fails (the database is down, say) is logged and the
+/// browser still gets the answer it asked for; the row expires on its own.
+///
 /// The answer also carries the provider's own logout address, when the
 /// deployment has one (`OIDC_POST_LOGOUT_REDIRECT_URI`) and the provider
 /// publishes an `end_session_endpoint`: the browser is sent there as well,
@@ -623,25 +635,37 @@ async fn refuse_sign_in(
 ///
 /// # Errors
 ///
-/// Returns a 503 if no Postgres pool is configured, or the underlying
-/// [`lakehouse_auth::AuthError`] on a storage failure.
+/// Returns a 503 if no Postgres pool is configured at all: such a deployment
+/// cannot hold a session (every authenticated route answers the same 503),
+/// so there is nothing to sign out of and the answer says why.
 pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    principal: Option<AuthenticatedPrincipal>,
 ) -> ApiResult<Response> {
     let pool = pool(&state)?;
     if let Some(token) = session_cookie_from_headers(&headers) {
-        session::revoke_session(pool, &Secret::new(token)).await?;
-        // `GOV-1`: only a session that was revoked is a sign-out; a bearer
-        // call has nothing to end. The row names the person, never the
-        // cookie. (`auth.session.revoke` is the row of ending another
-        // session by id, `DELETE /api/auth/sessions/{id}`.)
-        audit_coverage::record_best_effort(
-            &state,
-            principal_audit_event(&principal, "auth.logout", "executed"),
-        )
-        .await;
+        match session::revoke_session(pool, &Secret::new(token)).await {
+            Ok(()) => {
+                // `GOV-1`: only a session that was revoked is a sign-out; a
+                // bearer call has nothing to end. The row names the person,
+                // never the cookie. (`auth.session.revoke` is the row of
+                // ending another session by id, `DELETE
+                // /api/auth/sessions/{id}`.) A dead cookie extracts no
+                // principal, so it writes no row — nobody was signed in.
+                if let Some(AuthenticatedPrincipal(principal)) = principal {
+                    audit_coverage::record_best_effort(
+                        &state,
+                        principal_audit_event(&principal, "auth.logout", "executed"),
+                    )
+                    .await;
+                }
+            }
+            // The browser's copy is still cleared below: a sign-out that
+            // answered an error here would leave that cookie in place, which
+            // is the failure this route exists to end.
+            Err(err) => tracing::warn!(%err, "a session could not be revoked at sign-out"),
+        }
     }
     let mut response = (
         StatusCode::OK,

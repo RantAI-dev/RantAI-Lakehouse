@@ -255,7 +255,7 @@ POST /api/alerts/run RequiresAuth
 POST /api/alerts/test RequiresAuth
 POST /api/auth/change-password RequiresAuth
 POST /api/auth/login Public
-POST /api/auth/logout RequiresAuth
+POST /api/auth/logout Public
 POST /api/catalog/access-requests/{id}/decide RequiresPermission("access:approve")
 POST /api/catalog/{id}/access-request RequiresPermission("catalog:read")
 POST /api/catalog/{id}/drop RequiresPermission("governance:write")

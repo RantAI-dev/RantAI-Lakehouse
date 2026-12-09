@@ -1,7 +1,9 @@
 use super::{
-    Body, Request, ServiceExt, StatusCode, TestApp, Uuid, request_with_cookie,
-    session_cookie_for_seeded_user, session_cookie_for_user, spin_up, to_bytes,
+    Body, POLICY_TABLE, Policy, Request, ServiceExt, StatusCode, TestApp, Uuid,
+    request_with_cookie, session_cookie_for_seeded_user, session_cookie_for_user, spin_up,
+    to_bytes,
 };
+use lakehouse_api::auth::SESSION_COOKIE_NAME;
 
 /// # Input validation: malformed body -> 400 with the `{"error": "..."}`
 /// envelope
@@ -118,6 +120,107 @@ async fn me_response_returns_structured_tenants_not_bare_uuid_strings() {
         entry["slug"].as_str(),
         Some("meridian-retail"),
         "sari's only seeded tenant is meridian-retail (0002_seed_identity.sql)"
+    );
+}
+
+/// A sign-out must answer with the `Set-Cookie` that clears
+/// [`SESSION_COOKIE_NAME`] — `Max-Age=0`, and the same `Path`/`HttpOnly`/
+/// `SameSite` attributes the login cookie sets, so the browser replaces the
+/// cookie instead of keeping a variant of it (`QA LH-EXTRA-09`, ADM-22).
+fn assert_clears_the_session_cookie(response: &axum::http::Response<Body>, case: &str) {
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .unwrap_or_else(|| panic!("{case}: a sign-out must carry a Set-Cookie"))
+        .to_str()
+        .expect("the Set-Cookie value is ASCII");
+    assert!(
+        cookie.starts_with(&format!("{SESSION_COOKIE_NAME}=;")),
+        "{case}: the cookie must be emptied, got {cookie}"
+    );
+    for attribute in ["Max-Age=0", "Path=/", "HttpOnly", "SameSite=Lax"] {
+        assert!(
+            cookie.contains(attribute),
+            "{case}: the clearing cookie must keep {attribute}, got {cookie}"
+        );
+    }
+}
+
+/// `QA LH-EXTRA-09` (ADM-22): signing out is best effort.
+///
+/// Before this, `POST /api/auth/logout` extracted
+/// [`lakehouse_api::auth::AuthenticatedPrincipal`], whose extractor refuses a
+/// dead cookie with 401 — so the `Set-Cookie` that clears `lh_session` never
+/// ran, and a browser whose session had expired or been revoked kept that
+/// cookie forever. The route is `Policy::Public` now: an anonymous caller and
+/// a caller carrying a dead cookie both reach the handler and both get the
+/// clearing answer. Both directions: a live session must still be revoked
+/// (below), and no session state ever yields a 401/403.
+#[tokio::test]
+async fn logout_clears_the_session_cookie_for_a_dead_or_missing_session() {
+    let TestApp { router, .. } = spin_up().await;
+
+    assert_eq!(
+        POLICY_TABLE
+            .iter()
+            .find(|(method, path, _)| *method == "POST" && *path == "/api/auth/logout")
+            .map(|(_, _, policy)| *policy),
+        Some(Policy::Public),
+        "logout must admit an unauthenticated caller: the clearing cookie is \
+         the whole point of the route"
+    );
+
+    // No cookie at all: nothing to revoke, still a sign-out.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails a request outright");
+    assert_eq!(resp.status(), StatusCode::OK, "a missing session");
+    assert_clears_the_session_cookie(&resp, "a missing session");
+
+    // A cookie no live session row matches — what an expired or already
+    // revoked session leaves in the browser. It used to be the 401.
+    let resp = request_with_cookie(
+        &router,
+        "POST",
+        "/api/auth/logout",
+        &format!("{SESSION_COOKIE_NAME}=deadbeefdeadbeef"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "a dead cookie");
+    assert_clears_the_session_cookie(&resp, "a dead cookie");
+}
+
+/// The other half of `QA LH-EXTRA-09` (ADM-22): a live session is still
+/// revoked, and the answer still carries the clearing cookie — the fix must
+/// not trade the server-side revoke for the browser-side one.
+#[tokio::test]
+async fn logout_revokes_a_live_session_and_clears_the_cookie() {
+    let TestApp { router, pool } = spin_up().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
+
+    let resp = request_with_cookie(&router, "POST", "/api/auth/logout", &cookie).await;
+    assert_eq!(resp.status(), StatusCode::OK, "a live session");
+    assert_clears_the_session_cookie(&resp, "a live session");
+
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM session s JOIN app_user u ON u.id = s.app_user_id \
+         WHERE u.email = 'sari@meridian.example' \
+           AND s.revoked_at IS NULL AND s.expires_at > now()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count the user's live sessions");
+    assert_eq!(
+        live, 0,
+        "logout must revoke the live session it was sent, not just clear the cookie"
     );
 }
 
