@@ -223,6 +223,31 @@ async fn load_user_permissions(
 /// conflating the two would let a caller demote an account it is not
 /// allowed to demote.
 ///
+/// # SSO-mapped grants (`SEC-93`, QA `LH-ADM-12-01`)
+///
+/// An OIDC login maps the provider's groups onto local role NAMES and
+/// merges those roles' permissions into the principal at runtime
+/// (`session::validate_session` re-resolves them on every request, and
+/// [`crate::oidc::OidcAuthenticator`] merges them at sign-in). Nothing is
+/// written to `app_user_role`, so a read of the local roles alone misses
+/// an administrator who holds `*:*` only through SSO — and that is
+/// exactly the account this check failed to protect from a delegated
+/// identity manager.
+///
+/// This check therefore also reads the role names recorded on the
+/// account's sessions (`session.oidc_mapped_roles`), the only record
+/// this database has of those mappings. Every session row counts, not
+/// only a live one: the server cannot know the provider's CURRENT group
+/// membership, and a role that applied at an earlier sign-in can apply
+/// again at the next one.
+///
+/// One more fail-closed step: an account that can sign in through a
+/// non-`local` provider is protected even when no session recorded a
+/// mapped role, because its `IdP`-derived grants cannot be determined from
+/// this database at all. Under-protecting such an account is the
+/// escalation this check exists to stop; over-protecting it only means
+/// that an unrestricted caller must make the change.
+///
 /// # Errors
 ///
 /// Returns [`AuthError::Database`] on any storage failure. An id that
@@ -230,7 +255,40 @@ async fn load_user_permissions(
 /// grant, which is the answer.
 pub async fn user_holds_unrestricted(pool: &PgPool, user_id: Uuid) -> Result<bool, AuthError> {
     let (permissions, _role_names) = load_user_permissions(pool, user_id).await?;
-    Ok(permissions.grants_unrestricted())
+    if permissions.grants_unrestricted() {
+        return Ok(true);
+    }
+
+    // SEC-93 / QA LH-ADM-12-01: the `OIDC_ROLE_MAP` role names are recorded
+    // on the session row (0045_session_oidc_mapped_roles.sql), never on
+    // `app_user_role`. Resolve them through the same `role.permissions`
+    // text and the same `PermissionSet` parser every other grant uses.
+    let mapped_rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT r.permissions FROM session s \
+         CROSS JOIN LATERAL unnest(s.oidc_mapped_roles) AS mapped(name) \
+         JOIN role r ON r.name = mapped.name \
+         WHERE s.app_user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    if mapped_rows
+        .iter()
+        .any(|(raw,)| PermissionSet::parse(raw).grants_unrestricted())
+    {
+        return Ok(true);
+    }
+
+    // Fail closed: an SSO account's effective grants are not determinable
+    // here, so it is treated as protected.
+    let external: Option<(bool,)> = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM auth_identity \
+         WHERE app_user_id = $1 AND provider <> 'local')",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(external.is_some_and(|(present,)| present))
 }
 
 /// The ids of every ACTIVE user who holds the unrestricted `"*:*"` grant

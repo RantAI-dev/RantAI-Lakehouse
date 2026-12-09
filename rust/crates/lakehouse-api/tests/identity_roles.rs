@@ -277,6 +277,87 @@ mod identity {
         assert_eq!(created, 0, "a refused invite creates no account");
     }
 
+    /// SEC-93 / QA LH-ADM-12-01 (2): an OIDC account whose `IdP` group is
+    /// mapped to Platform Admin holds `*:*` at runtime while its record's
+    /// `roles` stays empty. The protected-user rule reads the effective
+    /// grants, so a delegated identity manager is refused every write
+    /// against it with the SAME 404 a local administrator gets.
+    #[tokio::test]
+    async fn delegated_writes_against_an_sso_mapped_admin_are_refused() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+
+        // The target: no `app_user_role` rows, an external identity, and a
+        // session recording the mapped role exactly as the OIDC callback does.
+        let target = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO app_user (id, name, username, email) VALUES ($1, 'SSO Admin', $2, $3)",
+        )
+        .bind(target)
+        .bind(format!("sso-admin-{}", target.simple()))
+        .bind(format!("sso-admin-{target}@meridian.example"))
+        .execute(&app.pool)
+        .await
+        .expect("insert the SSO-linked target");
+        sqlx::query(
+            "INSERT INTO auth_identity (provider, external_subject, app_user_id) \
+             VALUES ('oidc:test', $1, $2)",
+        )
+        .bind(format!("subject-{target}"))
+        .bind(target)
+        .execute(&app.pool)
+        .await
+        .expect("link the external identity");
+        let _session = lakehouse_auth::session::create_session(
+            &app.pool,
+            target,
+            lakehouse_auth::session::DEFAULT_SESSION_TTL,
+            None,
+            None,
+            &["Platform Admin".to_owned()],
+        )
+        .await
+        .expect("record the mapped role on a session");
+
+        for (method, suffix, body) in [
+            ("PUT", "roles", Some(json!({ "roles": ["Analyst"] }))),
+            ("POST", "deactivate", None),
+            ("POST", "reactivate", None),
+            ("POST", "reset-password", None),
+        ] {
+            let (status, refusal) = request(
+                &app,
+                method,
+                &format!("/api/identity/users/{target}/{suffix}"),
+                Some(&caller_cookie),
+                body,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} …/{suffix} against an SSO admin: {refusal}"
+            );
+            assert_eq!(
+                refusal["error"], "record not found",
+                "the same answer a local administrator gets: {refusal}"
+            );
+        }
+
+        let (status, has_local_roles): (String, bool) = sqlx::query_as(
+            "SELECT status, EXISTS (SELECT 1 FROM app_user_role WHERE user_id = $1) \
+             FROM app_user WHERE id = $1",
+        )
+        .bind(target)
+        .fetch_one(&app.pool)
+        .await
+        .expect("re-read the untouched account");
+        assert_eq!(status, "active", "no refused write changed the status");
+        assert!(!has_local_roles, "no refused write granted a local role");
+    }
+
     /// ADM-4 D5, the other side of the same rule: only an unrestricted
     /// caller may change the roles of a user who HOLDS `*:*`. The rule is
     /// about the TARGET here, not about the role being granted.

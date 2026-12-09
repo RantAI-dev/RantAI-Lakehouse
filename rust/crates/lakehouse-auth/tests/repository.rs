@@ -24,7 +24,8 @@
 use lakehouse_test_support as _;
 
 use lakehouse_auth::AuthError;
-use lakehouse_auth::repository::load_principal_for_user;
+use lakehouse_auth::repository::{load_principal_for_user, user_holds_unrestricted};
+use lakehouse_auth::session::{DEFAULT_SESSION_TTL, create_session};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -264,5 +265,115 @@ async fn the_first_tenant_is_the_lowest_id_whatever_the_insert_order(
         .unwrap();
 
     assert_eq!(principal.tenant_ids, vec![lower, higher]);
+    Ok(())
+}
+
+// ── SEC-93 / QA LH-ADM-12-01: the protected-user check sees SSO grants ───
+
+/// A local account with a local identity row, no roles, for the "nothing
+/// here is an SSO account" half of the tests below.
+async fn insert_local_user(pool: &PgPool, label: &str) -> Uuid {
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO app_user (id, name, username, email) VALUES ($1, $2, $3, $4)")
+        .bind(user_id)
+        .bind(format!("{label} user"))
+        .bind(format!("{label}-{user_id}"))
+        .bind(format!("{label}-{user_id}@meridian.example"))
+        .execute(pool)
+        .await
+        .expect("insert a local-only test user");
+    user_id
+}
+
+/// A user whose only way in is an external provider: an `auth_identity`
+/// row with `provider <> 'local'` and no password hash (the schema's
+/// `auth_identity_local_password_shape` CHECK refuses one).
+async fn insert_sso_user(pool: &PgPool, label: &str) -> Uuid {
+    let user_id = insert_local_user(pool, label).await;
+    sqlx::query(
+        "INSERT INTO auth_identity (provider, external_subject, app_user_id) \
+         VALUES ('oidc:test', $1, $2)",
+    )
+    .bind(format!("subject-{user_id}"))
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("link an external identity");
+    user_id
+}
+
+/// SEC-93 / QA LH-ADM-12-01 (2): an account whose `IdP` group is mapped to
+/// Platform Admin holds `*:*` at runtime while `app_user_role` stays empty.
+/// The protected-user check must read that mapping (recorded on the
+/// session by `0045_session_oidc_mapped_roles.sql`), or a delegated
+/// identity manager can change an administrator's account.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_sso_mapped_platform_admin_holds_the_unrestricted_grant(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let user_id = insert_sso_user(&pool, "sso-mapped-admin").await;
+
+    let local_roles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM app_user_role WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(local_roles, 0, "the mapped role is never written locally");
+
+    // Exactly what `routes::auth::oidc_callback` records at sign-in.
+    let _session = create_session(
+        &pool,
+        user_id,
+        DEFAULT_SESSION_TTL,
+        None,
+        None,
+        &["Platform Admin".to_owned()],
+    )
+    .await
+    .expect("mint a session with a mapped role");
+
+    let holds = user_holds_unrestricted(&pool, user_id)
+        .await
+        .expect("read the account's effective grants");
+    assert!(
+        holds,
+        "the mapped Platform Admin must count as an unrestricted account"
+    );
+    Ok(())
+}
+
+/// SEC-93 / QA LH-ADM-12-01 (2), fail closed: with no recorded mapping the
+/// server cannot determine an SSO account's `IdP`-derived grants, so the
+/// account is protected rather than left open to a delegated manager.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_sso_account_with_no_recorded_mapping_is_protected(pool: PgPool) -> sqlx::Result<()> {
+    let user_id = insert_sso_user(&pool, "sso-no-session").await;
+    let holds = user_holds_unrestricted(&pool, user_id)
+        .await
+        .expect("read the account's effective grants");
+    assert!(
+        holds,
+        "an SSO account whose grants cannot be determined is protected"
+    );
+    Ok(())
+}
+
+/// The other side of the same rule: a local account without the grant is
+/// still ordinary, so the check did not become "everyone is protected".
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_local_account_without_the_grant_is_not_protected(pool: PgPool) -> sqlx::Result<()> {
+    let rina_id = Uuid::parse_str("33333333-3333-4333-8333-000000000001").unwrap();
+    assert!(
+        !user_holds_unrestricted(&pool, rina_id)
+            .await
+            .expect("read Rina's grants")
+    );
+
+    let fajar_id = Uuid::parse_str("33333333-3333-4333-8333-000000000006").unwrap();
+    assert!(
+        user_holds_unrestricted(&pool, fajar_id)
+            .await
+            .expect("read the seeded admin's grants")
+    );
     Ok(())
 }
