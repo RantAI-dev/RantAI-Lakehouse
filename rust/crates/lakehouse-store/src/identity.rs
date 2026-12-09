@@ -174,6 +174,9 @@ struct UserRow {
     /// `app_user.last_activity_at`, `NULL` until a sign-in records one
     /// (`0168_app_user_last_activity_on_sign_in.sql`). Rendered through
     /// [`iso_millis`] in [`User::last_activity`].
+    ///
+    /// `USER_SELECT` aliases the column to this field's name (PR #835
+    /// review 2 BLOCKER): `sqlx` maps by column name, not by position.
     last_activity: Option<OffsetDateTime>,
 }
 
@@ -210,8 +213,17 @@ pub struct UserFilter {
 /// yields an empty array (not a `[null]` from `array_agg`), and the two
 /// independent many-to-many relationships cannot multiply each other's row
 /// counts the way two joins in one query would.
+///
+/// Every read that decodes [`UserRow`] uses THIS select — `list_users`,
+/// `get_user`, and the re-read after `update_user` — so the column aliases
+/// here define the row shape once. `last_activity_at` is aliased to
+/// `last_activity` because `sqlx`'s `FromRow` maps by column NAME (PR #835
+/// review 2 BLOCKER: without the alias it looked for a bare `last_activity`
+/// column and every user read failed with
+/// `ColumnNotFound("last_activity")`). A column added to [`UserRow`] gets
+/// its alias here, never in one query alone.
 const USER_SELECT: &str = "SELECT u.id, u.name, u.username, u.email, u.status, \
-     u.last_activity_at, \
+     u.last_activity_at AS last_activity, \
      ARRAY(SELECT r.name FROM app_user_role ur JOIN role r ON r.id = ur.role_id \
            WHERE ur.user_id = u.id ORDER BY r.name) AS roles, \
      ARRAY(SELECT DISTINCT r.name FROM session s \
