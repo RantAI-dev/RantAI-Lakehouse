@@ -454,12 +454,24 @@ fn parse_body(body: &Bytes, may_write: bool) -> Result<AlertRuleInput, ApiError>
 /// keeps the schema's own messages, which are useful to somebody who may
 /// write rules.
 ///
+/// A request with **no** principal is not a permission question: it is an
+/// authentication failure, and the handler's existing checks answer 401 for
+/// it. `PR #834 review 2 BLOCKER`: gating on "no principal" turned that 401
+/// into this gate's 403, so the gate runs only for a signed-in caller and a
+/// `None` caller reaches the existing path unchanged.
+///
 /// # Errors
 ///
-/// 403 [`ApiError::PermissionDenied`] for a caller without `alert:write`
-/// whose body does not name a chart.
-fn refuse_unless_may_write_alerts(may_write: bool, body: &Bytes) -> Result<(), ApiError> {
-    if may_write {
+/// 403 [`ApiError::PermissionDenied`] for a signed-in caller without
+/// `alert:write` whose body does not name a chart.
+fn refuse_unless_may_write_alerts(
+    caller: Option<&Principal>,
+    body: &Bytes,
+) -> Result<(), ApiError> {
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    if caller.has("alert:write") {
         return Ok(());
     }
     let names_a_chart = serde_json::from_slice::<Value>(body)
@@ -1020,8 +1032,9 @@ async fn check_digest_schedule(
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body or a
 /// validation failure (see `lakehouse_alerts::save_rule`) — matching the
 /// `TypeScript`'s single `catch` around both. For the `SRC-7` rule kinds, a
-/// 401, 403 or 404 from [`authorise_rule_scope`]; 403 for a caller without
-/// `alert:write` whose body is not their own chart alert.
+/// 401, 403 or 404 from [`authorise_rule_scope`]; 403 for a signed-in caller
+/// without `alert:write` whose body is not their own chart alert (a request
+/// with no principal keeps its 401, `PR #834 review 2`).
 pub async fn create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1030,7 +1043,9 @@ pub async fn create(
 ) -> ApiResult<ApiJson<Value>> {
     let caller = principal.as_ref().map(|Extension(p)| p);
     let may_write = caller.is_some_and(|p| p.has("alert:write"));
-    refuse_unless_may_write_alerts(may_write, &body)?;
+    // `PR #834 review 2 BLOCKER`: only a signed-in caller is asked for the
+    // permission; a request with no principal reaches the handler's own 401.
+    refuse_unless_may_write_alerts(caller, &body)?;
     let mut input = parse_body(&body, may_write)?;
     let rule = save_rule_with_checks(&state, caller, &headers, None, &mut input).await?;
     Ok(ApiJson(json!({ "ok": true, "rule": rule })))
@@ -1047,9 +1062,10 @@ pub async fn create(
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body, a missing
 /// `id`, or a validation failure — matching the `TypeScript`. For the
 /// `SRC-7` rule kinds, a 401, 403 or 404 from [`authorise_rule_update`];
-/// 403 for a caller without `alert:write` whose body is not their own chart
-/// alert, decided before the body is parsed
-/// ([`refuse_unless_may_write_alerts`], `QA LH-ADM-13-03`, ADM-22).
+/// 403 for a signed-in caller without `alert:write` whose body is not their
+/// own chart alert, decided before the body is parsed
+/// ([`refuse_unless_may_write_alerts`], `QA LH-ADM-13-03`, ADM-22). A request
+/// with no principal keeps its 401 (`PR #834 review 2`).
 pub async fn update(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1058,7 +1074,8 @@ pub async fn update(
 ) -> ApiResult<ApiJson<Value>> {
     let caller = principal.as_ref().map(|Extension(p)| p);
     let may_write = caller.is_some_and(|p| p.has("alert:write"));
-    refuse_unless_may_write_alerts(may_write, &body)?;
+    // `PR #834 review 2 BLOCKER`: the same signed-in-only gate as `create`.
+    refuse_unless_may_write_alerts(caller, &body)?;
     let mut input = parse_body(&body, may_write)?;
     let Some(id) = input.id.clone() else {
         return Err(ApiError::BadRequest("id is required".to_owned()).into());
@@ -4340,6 +4357,37 @@ mod rule_scope_authorisation {
         create_as(&state, Some(engineer()), "pipeline_failure", None)
             .await
             .unwrap();
+    }
+
+    /// `PR #834 review 2 BLOCKER`: a request with no principal is an
+    /// authentication failure (401), never a missing permission — and the
+    /// pre-parse `alert:write` gate must not turn the one into the other.
+    ///
+    /// The two answers are asserted together so they cannot drift: no caller
+    /// keeps the handler's 401 for an `SRC-7` kind, while a signed-in caller
+    /// without `alert:write` whose body names no chart is still the gate's
+    /// permission refusal (403), decided before the body is parsed.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn no_principal_is_a_401_and_a_signed_in_reader_without_the_permission_is_a_403(
+        pool: sqlx::PgPool,
+    ) {
+        let (state, _ch) = setup(&pool, ("connector_failure", OWN_CONNECTOR)).await;
+        let err = create_as(&state, None, "connector_failure", Some(OWN_CONNECTOR))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 401, "no principal is not a permission answer");
+        let reader = Principal {
+            permissions: PermissionSet::parse("alert:read"),
+            ..engineer()
+        };
+        let err = create_as(&state, Some(reader), "pipeline_failure", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            403,
+            "a signed-in reader without alert:write names no chart"
+        );
     }
 
     /// An update may not take over or move a rule the caller could not have
