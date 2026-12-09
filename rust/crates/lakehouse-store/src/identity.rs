@@ -129,6 +129,16 @@ pub struct User {
     /// Role *names* (not ids) this user holds, matching the contract's
     /// `roles: string[]`.
     pub roles: Vec<String>,
+    /// Role names an identity provider's groups grant this account right
+    /// now (`SEC-93`, QA `LH-ADM-12-01`).
+    ///
+    /// These are NOT rows of `app_user_role`: an OIDC login maps the
+    /// provider's groups onto local role names and records them on the
+    /// session (`0045_session_oidc_mapped_roles.sql`), never on the user.
+    /// The list is read from the account's live sessions, is read-only, and
+    /// is empty for a local account. It exists because `roles` alone made an
+    /// SSO administrator look role-less ("—") in the console.
+    pub sso_roles: Vec<String>,
     /// Tenant *names* (not ids or slugs) this user belongs to, matching the
     /// contract's `tenants: string[]` and the mock fixtures, which use
     /// `"Meridian Group"` rather than `"meridian-group"`.
@@ -156,6 +166,7 @@ struct UserRow {
     email: Option<String>,
     status: String,
     roles: Vec<String>,
+    sso_roles: Vec<String>,
     tenants: Vec<String>,
 }
 
@@ -168,6 +179,7 @@ impl From<UserRow> for User {
             email: row.email,
             status: row.status,
             roles: row.roles,
+            sso_roles: row.sso_roles,
             tenants: row.tenants,
             last_activity: None,
         }
@@ -194,6 +206,11 @@ pub struct UserFilter {
 const USER_SELECT: &str = "SELECT u.id, u.name, u.username, u.email, u.status, \
      ARRAY(SELECT r.name FROM app_user_role ur JOIN role r ON r.id = ur.role_id \
            WHERE ur.user_id = u.id ORDER BY r.name) AS roles, \
+     ARRAY(SELECT DISTINCT r.name FROM session s \
+           CROSS JOIN LATERAL unnest(s.oidc_mapped_roles) AS mapped(name) \
+           JOIN role r ON r.name = mapped.name \
+           WHERE s.app_user_id = u.id AND s.revoked_at IS NULL AND s.expires_at > now() \
+           ORDER BY r.name) AS sso_roles, \
      ARRAY(SELECT t.name FROM app_user_tenant ut JOIN tenant t ON t.id = ut.tenant_id \
            WHERE ut.user_id = u.id ORDER BY t.name) AS tenants \
      FROM app_user u";
@@ -2006,6 +2023,7 @@ mod tests {
             email: Some("rina@meridian.example".to_owned()),
             status: "active".to_owned(),
             roles: vec!["Analyst".to_owned()],
+            sso_roles: vec!["Platform Admin".to_owned()],
             tenants: vec!["Meridian Group".to_owned()],
             last_activity: None,
         };
@@ -2017,6 +2035,7 @@ mod tests {
             "email",
             "status",
             "roles",
+            "ssoRoles",
             "tenants",
             "lastActivity",
         ] {

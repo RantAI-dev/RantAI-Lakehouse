@@ -58,6 +58,55 @@ export function PillList({ values }: { readonly values: readonly string[] }) {
   )
 }
 
+/**
+ * A user's roles: the local set (editable through the role editor) plus the
+ * roles the identity provider maps this account to (SEC-93, QA
+ * LH-ADM-12-01). The SSO half is marked "via SSO" and is never offered by
+ * the editor, because it is resolved from the provider's claims on every
+ * sign-in and is not stored on the user.
+ *
+ * Before this, an SSO administrator whose local roles were empty showed "—"
+ * and looked role-less.
+ */
+export function RolePillList({
+  roles,
+  ssoRoles,
+  note,
+}: {
+  readonly roles: readonly string[]
+  readonly ssoRoles?: readonly string[]
+  /** Optional sentence after the pills (the detail drawer uses it). */
+  readonly note?: string
+}) {
+  const local = roles ?? []
+  const sso = ssoRoles ?? []
+  if (local.length === 0 && sso.length === 0) {
+    return <span className="text-muted-foreground">—</span>
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex flex-wrap gap-1">
+        {local.map((v) => (
+          <Pill key={`local-${v}`} tone="neutral">
+            {v}
+          </Pill>
+        ))}
+        {sso.map((v) => (
+          <Pill
+            key={`sso-${v}`}
+            tone="neutral"
+            title="Granted by the identity provider; not editable here"
+          >
+            {v}
+            <span className="text-muted-foreground">via SSO</span>
+          </Pill>
+        ))}
+      </div>
+      {note ? <span className="text-xs text-muted-foreground">{note}</span> : null}
+    </div>
+  )
+}
+
 export function getUserColumns({
   onSelect,
   canWrite = false,
@@ -200,7 +249,14 @@ export function getUserColumns({
       header: ({ column }) => (
         <DataTableColumnHeader column={column} label="Roles" />
       ),
-      cell: ({ row }) => <PillList values={row.original.roles} />,
+      // SEC-93 / QA LH-ADM-12-01: the SSO-mapped roles are shown read-only
+      // beside the local ones, so an SSO administrator is not "-" here.
+      cell: ({ row }) => (
+        <RolePillList
+          roles={row.original.roles}
+          ssoRoles={row.original.ssoRoles}
+        />
+      ),
       enableColumnFilter: true,
       enableSorting: false,
       meta: {

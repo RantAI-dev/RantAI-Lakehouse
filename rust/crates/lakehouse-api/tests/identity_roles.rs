@@ -531,6 +531,30 @@ mod identity {
         .expect("re-read the untouched account");
         assert_eq!(status, "active", "no refused write changed the status");
         assert!(!has_local_roles, "no refused write granted a local role");
+
+        // SEC-93 / QA LH-ADM-12-01 (1): the Users list names the mapped role
+        // read-only, so the account is not shown as role-less.
+        let (status, list) = request(
+            &app,
+            "GET",
+            "/api/identity/users",
+            Some(&caller_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let row = list
+            .as_array()
+            .expect("a list of users")
+            .iter()
+            .find(|user| user["id"] == target.to_string())
+            .expect("the SSO account in the list");
+        assert_eq!(row["roles"], json!([]), "no local roles");
+        assert_eq!(
+            row["ssoRoles"],
+            json!(["Platform Admin"]),
+            "the mapped role is served read-only: {row}"
+        );
     }
 
     /// ADM-4 D5, the other side of the same rule: only an unrestricted
