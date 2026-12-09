@@ -76,6 +76,14 @@ export function InviteUserPage() {
 
   const availableRoles = rolesState.status === "success" ? rolesState.data : []
   const knownTenants = tenantsState.status === "success" ? tenantsState.data : []
+  // QA LH-ADM-11-05 (ADM-20) TEMUAN 1: a password below the minimum used to
+  // only disable the Invite button, so the person had no sentence saying what
+  // was wrong. The minimum is the server's own answer
+  // (`GET /api/auth/password-rules`) — the same number the button checks and
+  // the hint states — never a second, hard-coded one.
+  const minPasswordLength = passwordRulesState.data?.minLength ?? 8
+  const setPasswordTooShort =
+    passwordMode === "set" && setPassword.length > 0 && setPassword.length < minPasswordLength
 
   return (
     <FormPage
@@ -88,7 +96,7 @@ export function InviteUserPage() {
       canSubmit={Boolean(
         name.trim() &&
           (username.trim() || email.trim()) &&
-          (passwordMode === "generate" || setPassword.length >= 8)
+          (passwordMode === "generate" || setPassword.length >= minPasswordLength)
       )}
       submitting={create.status === "pending"}
       error={create.status === "error" ? create.error.message : null}
@@ -225,11 +233,24 @@ export function InviteUserPage() {
               onChange={(e) => setSetPassword(e.target.value)}
               placeholder="Enter password"
               aria-label="Password"
+              aria-invalid={setPasswordTooShort}
+              aria-describedby={setPasswordTooShort ? "user-set-password-error" : undefined}
             />
             <p className="text-xs text-muted-foreground">
-              At least {passwordRulesState.data?.minLength ?? 8} characters. Must not equal the
+              At least {minPasswordLength} characters. Must not equal the
               username or email.
             </p>
+            {/* QA LH-ADM-11-05 (ADM-20) TEMUAN 1: the rule is stated here the
+                moment the field breaks it, not only by a disabled button. */}
+            {setPasswordTooShort ? (
+              <p
+                id="user-set-password-error"
+                role="alert"
+                className="text-xs text-destructive"
+              >
+                Too short: the password must be at least {minPasswordLength} characters.
+              </p>
+            ) : null}
           </div>
         ) : (
           <p className="text-xs text-muted-foreground">
