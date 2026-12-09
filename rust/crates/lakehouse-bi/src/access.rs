@@ -194,7 +194,7 @@ impl Scope {
     }
 }
 
-/// The tenants a [`Viewer`] reads dashboards, charts, folders and sources in
+/// The tenants a [`Viewer`] reads dashboards, charts and folders in
 /// (`SEC-96`, QA `LH-ADM-18-04`).
 ///
 /// WHY this is on the viewer and not decided per route: every dashboard read
@@ -312,7 +312,7 @@ pub struct Viewer {
     /// the source's folder ACL is still decided by the fields above.
     hidden_sources: Vec<String>,
     /// `SEC-96` (QA `LH-ADM-18-04`): the tenants this viewer reads dashboards,
-    /// charts, folders and sources in. See [`TenantScope`] for why it rides on
+    /// charts and folders in. See [`TenantScope`] for why it rides on
     /// the viewer; every constructor sets it, and the API resolver narrows a
     /// request's viewer before any read.
     tenants: TenantScope,
