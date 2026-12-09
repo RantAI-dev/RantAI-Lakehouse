@@ -4522,3 +4522,149 @@ async fn a_saved_term_of_two_words_matches_a_table_only_when_the_query_holds_bot
         "{listed}"
     );
 }
+
+// ── SEC-97 / QA ADM-18: the catalog's own tenant still does not read or
+//    change another tenant's upload asset ─────────────────────────────────
+//
+// The catalog belongs to Meridian Group, so its members pass the catalog's
+// own shared-catalog rule. The upload Meridian Retail made is still Retail's:
+// its annotation is not the owner's to read or write, and the lineage page
+// does not name the dataset it was registered under (QA `LH-ADM-18-02`,
+// `LH-ADM-18-03`).
+
+/// What a member of the catalog's tenant needs to write an annotation (and
+/// a certification) as well as to read one.
+const CATALOG_ANNOTATOR: &str = "catalog:read, catalog:write, governance:write";
+
+#[tokio::test]
+async fn the_annotation_of_another_tenants_upload_asset_is_the_unknown_404() {
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+
+    // The owner reads its own upload asset's annotation, as before.
+    let own_uri = format!("/api/catalog/{GROUP_SLUG}/annotation");
+    let (status, own) = get(&router, &own_uri, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+
+    // The answer an id nobody has gets.
+    let (status, unknown) = get(
+        &router,
+        "/api/catalog/no_such_asset/annotation",
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+
+    // Another tenant's upload asset is the same answer, byte for byte: no
+    // owner, tags, description, or that the asset exists at all.
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/annotation");
+    let (status, refused) = get(&router, &uri, &owner, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_eq!(refused, unknown, "another tenant's asset is no oracle");
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+}
+
+#[tokio::test]
+async fn writing_the_annotation_of_another_tenants_upload_asset_changes_nothing() {
+    use lakehouse_store::annotation::{AnnotationInput, get_annotation, upsert_annotation};
+
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+    // The other tenant's own note, stored the way its own save would.
+    upsert_annotation(
+        &pool,
+        &AnnotationInput {
+            asset_id: RETAIL_SLUG.to_owned(),
+            owner: None,
+            steward: None,
+            tags: Vec::new(),
+            description: Some("retail's own note".to_owned()),
+        },
+    )
+    .await
+    .expect("seed the other tenant's annotation");
+
+    let hacked = json!({ "description": "HACKED cross-tenant" });
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/annotation");
+    let (status, refused) = send(&router, "PUT", &uri, &owner, None, Some(hacked.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+
+    // An id nobody has answers the same, so the refusal says nothing about
+    // which ids exist.
+    let (status, unknown) = send(
+        &router,
+        "PUT",
+        "/api/catalog/no_such_asset/annotation",
+        &owner,
+        None,
+        Some(hacked),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(refused, unknown, "another tenant's asset is no oracle");
+
+    let stored = get_annotation(&pool, RETAIL_SLUG)
+        .await
+        .expect("read the annotation")
+        .expect("the other tenant's row is still there");
+    assert_eq!(
+        stored.description.as_deref(),
+        Some("retail's own note"),
+        "a refused write changed nothing"
+    );
+}
+
+#[tokio::test]
+async fn certifying_another_tenants_upload_asset_is_the_unknown_404_and_changes_nothing() {
+    use lakehouse_store::annotation::{AnnotationInput, get_annotation, upsert_annotation};
+
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+    upsert_annotation(
+        &pool,
+        &AnnotationInput {
+            asset_id: RETAIL_SLUG.to_owned(),
+            owner: None,
+            steward: None,
+            tags: Vec::new(),
+            description: None,
+        },
+    )
+    .await
+    .expect("seed the other tenant's annotation");
+    let body = json!({ "status": "certified" });
+
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/certification");
+    let (status, refused) = send(&router, "PUT", &uri, &owner, None, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+
+    let (status, unknown) = send(
+        &router,
+        "PUT",
+        "/api/catalog/no_such_asset/certification",
+        &owner,
+        None,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(refused, unknown, "another tenant's asset is no oracle");
+
+    let stored = get_annotation(&pool, RETAIL_SLUG)
+        .await
+        .expect("read the annotation")
+        .expect("the other tenant's row is still there");
+    assert_eq!(
+        stored.certification, None,
+        "a refused write changed nothing"
+    );
+}
