@@ -3559,9 +3559,10 @@ pub async fn restore_version(
         connector_id: ConnectorChange::Keep,
         run_as: new_run_as,
     };
-    let updated = pipelines::restore_pipeline(pool, &id, &input, Some(principal.id.uuid()))
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    let updated =
+        pipelines::restore_pipeline(pool, &id, &input, Some(principal.id.uuid()), version)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
     // F2.10 (PR #59 review): the audit action was `pipeline.restore.{N}`
     // — encoding the version in the action NAME. That couples the audit
     // table's action vocabulary to per-event values, which makes it
