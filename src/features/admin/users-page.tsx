@@ -120,6 +120,16 @@ export function UsersPage() {
       identityService.updateUser(id, input, signal)
   )
 
+  // QA LH-ADM-11-04 (ADM-20) TEMUAN 1: the dialog shows the server's refusal
+  // (a 409 naming the taken username or email) and stays open, so the admin
+  // fixes it there. Opening the dialog clears the last attempt's refusal;
+  // so does typing, below (a stale sentence about a value no longer in the
+  // field reads as a refusal of the new one).
+  const resetUpdateIdentity = updateIdentity.reset
+  React.useEffect(() => {
+    if (editTarget !== null) resetUpdateIdentity()
+  }, [editTarget, resetUpdateIdentity])
+
   // `state.reload` is stable (it is a `useCallback` inside `useService`),
   // so it can be a dependency without re-creating the callbacks below on
   // every render.
@@ -535,7 +545,10 @@ export function UsersPage() {
               <Input
                 id="edit-username"
                 value={editUsername}
-                onChange={(e) => setEditUsername(e.target.value)}
+                onChange={(e) => {
+                  setEditUsername(e.target.value)
+                  if (updateIdentity.status === "error") updateIdentity.reset()
+                }}
               />
             </div>
             <div className="space-y-1.5">
@@ -544,10 +557,26 @@ export function UsersPage() {
                 id="edit-email"
                 type="email"
                 value={editEmail}
-                onChange={(e) => setEditEmail(e.target.value)}
+                onChange={(e) => {
+                  setEditEmail(e.target.value)
+                  if (updateIdentity.status === "error") updateIdentity.reset()
+                }}
                 placeholder="Empty clears email"
               />
             </div>
+            {/* QA LH-ADM-11-04 (ADM-20) TEMUAN 1: a refused save is explained
+                in the dialog ("Username already in use" / "Email already in
+                use"), the same answer the invite form gives, instead of a
+                dialog that stays open with nothing said. */}
+            {updateIdentity.status === "error" ? (
+              <p
+                id="edit-identity-error"
+                role="alert"
+                className="rounded-lg bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive"
+              >
+                {updateIdentity.error.message}
+              </p>
+            ) : null}
           </div>
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => setEditTarget(null)}>
