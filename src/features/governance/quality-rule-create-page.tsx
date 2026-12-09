@@ -41,8 +41,13 @@ export function QualityRuleCreatePage() {
   const [checkForm, setCheckForm] = React.useState<RuleForm>(EMPTY_FORM)
   const builtThreshold = ruleThreshold(checkForm)
   const finalThreshold = typedThreshold ? threshold.trim() : (builtThreshold ?? "")
-  const finalDimension =
-    formDimension.trim() || (typedThreshold ? "" : KINDS[checkForm.kind].dimension)
+  // QA LH-GOV-7-05 finding 3 (GOV-24): the dimension is not something the
+  // person has to supply — a picked check carries its own — so it is shown as
+  // the field's default, not a starred required input. The typed threshold
+  // has no check to take it from, so there it stays empty and the form's
+  // canSubmit still asks for one.
+  const defaultDimension = typedThreshold ? "" : KINDS[checkForm.kind].dimension
+  const finalDimension = formDimension.trim() || defaultDimension
   const [severity, setSeverity] = React.useState<Severity>("medium")
   // BLD-17 P11: off by default, so no new rule starts blocking a pipeline.
   const [blocksPublish, setBlocksPublish] = React.useState(false)
@@ -153,13 +158,12 @@ export function QualityRuleCreatePage() {
         {typedThreshold ? "Pick a check instead" : "Write the threshold myself"}
       </Button>
       <div className="space-y-1.5">
-        <Label htmlFor="qr-dim" required>Dimension</Label>
+        <Label htmlFor="qr-dim">Dimension</Label>
         <Input
           id="qr-dim"
-          aria-required
-          value={formDimension}
+          value={finalDimension}
           onChange={(e) => setFormDimension(e.target.value)}
-          placeholder={typedThreshold ? "completeness" : KINDS[checkForm.kind].dimension}
+          placeholder="completeness"
         />
       </div>
       <div className="space-y-1.5">

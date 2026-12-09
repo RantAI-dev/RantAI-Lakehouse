@@ -1492,12 +1492,12 @@ fn tables_named(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> Vec<Str
     tables
 }
 
-/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version
-/// BY TIMESTAMP is still refused on `Trino` — no engine has a timestamp
-/// form, `ClickHouse` included — while a past version by its id runs on
-/// both engines now.
-const PAST_VERSION_TRINO_MESSAGE: &str =
-    "Querying a past version of a table is available on the ClickHouse engine only.";
+/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version is
+/// selected by its version id (`FOR VERSION AS OF`), which both engines run,
+/// while no engine has a timestamp form (`ClickHouse` included). The sentence
+/// says both, so a caller who typed `FOR TIMESTAMP AS OF` learns what is
+/// missing and what to use instead (QA `LH-GOV-6-01` finding 1, `GOV-24`).
+const PAST_VERSION_TRINO_MESSAGE: &str = "A past version is selected by its version id (FOR VERSION AS OF); a timestamp is not supported on any engine.";
 
 /// Whether `sql`'s tokens contain the keyword run `TIMESTAMP AS OF` —
 /// the one past-version form no engine has (`DATA-21` D2/D4). Reads

@@ -252,6 +252,23 @@ describe("QualityRuleCreatePage (WEB-7 D2/T3)", () => {
     expect(pushed).toEqual(["/governance/data-quality"])
     expect(writes).toEqual([])
   })
+  // QA LH-GOV-7-05 finding 3 (GOV-24): the dimension the check carries is
+  // the field's value, so it is not a starred required input the person must
+  // fill in to save.
+  it("shows the picked check's dimension as the default and is not a required field", async () => {
+    stubApi()
+    renderPage()
+    const dimension = (await screen.findByLabelText("Dimension")) as HTMLInputElement
+    expect(dimension.value).toBe("completeness")
+    expect(dimension.hasAttribute("aria-required")).toBe(false)
+    const label = screen.getByText("Dimension").closest("label")
+    expect(label?.hasAttribute("data-required")).toBe(false)
+    // The default follows the check the person picks.
+    chooseOption(await screen.findByRole("combobox", { name: "Check" }), "Row count is at least…")
+    await waitFor(() =>
+      expect((screen.getByLabelText("Dimension") as HTMLInputElement).value).toBe("volume")
+    )
+  })
 })
 
 describe("QualityRuleCreatePage table and column pickers (WEB-8 D8)", () => {
