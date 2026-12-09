@@ -3629,10 +3629,19 @@ fn not_found() -> ApiRejection {
     asset_not_found().into()
 }
 
+/// The one sentence every not-found asset answers with, on every catalog
+/// route (`SEC-97`, PR #830 review 1). Three producers answer it — the reach
+/// and table-access refusals ([`asset_not_found`]), [`ensure_asset_exists`],
+/// and the Bronze resolution in [`crate::bronze_inventory`] — and an unknown
+/// slug, an unknown `serving.`/`silver.` table and another tenant's asset must
+/// be indistinguishable on each route, so they all name this one constant
+/// rather than three near-copies.
+pub(crate) const ASSET_NOT_FOUND: &str = "Asset not found";
+
 /// `GOV-7` D2/D6: an asset a role's table access hides answers the SAME 404
 /// an unknown id answers, so the refusal is not an oracle.
 pub(super) fn asset_not_found() -> ApiError {
-    ApiError::NotFound("Asset not found".to_owned())
+    ApiError::NotFound(ASSET_NOT_FOUND.to_owned())
 }
 
 /// The principal's table access for a catalog read (`GOV-7` D6). A store that
@@ -3677,7 +3686,7 @@ pub(crate) fn asset_table_key(asset: &Value) -> Option<&str> {
 /// stays out of the list row, where it made the R11 text guard read a
 /// `count(` of `system.parts` as a count of a Bronze table (`GOV-7` S2, CI
 /// on #468).
-fn bronze_table_key(table_name: &str) -> Option<String> {
+pub(crate) fn bronze_table_key(table_name: &str) -> Option<String> {
     (!table_name.is_empty()).then(|| format!("bronze.{table_name}"))
 }
 
@@ -4228,16 +4237,14 @@ fn validate_annotation_body(body: &AnnotationBody) -> Result<(), ApiError> {
 ///
 /// # Errors
 ///
-/// [`ApiError::NotFound`] (`Asset not found.`) when no asset has that id;
+/// [`ApiError::NotFound`] ([`ASSET_NOT_FOUND`]) when no asset has that id;
 /// [`ApiError::Unavailable`] with a fixed sentence when the catalog cannot be
 /// asked, so the answer fails closed and never carries upstream text.
 async fn ensure_asset_exists(state: &AppState, id: &str) -> Result<(), ApiError> {
     let by_table = id.starts_with("silver.") || id.starts_with("serving.");
     match super::catalog_profile::resolve_source(state, id).await {
         Ok(source) if !by_table || source.is_some() => Ok(()),
-        Ok(_) | Err(ApiError::NotFound(_)) => {
-            Err(ApiError::NotFound("Asset not found.".to_owned()))
-        }
+        Ok(_) | Err(ApiError::NotFound(_)) => Err(ApiError::NotFound(ASSET_NOT_FOUND.to_owned())),
         Err(err) => {
             tracing::warn!(%err, "the catalog could not be asked whether an asset exists");
             Err(ApiError::Unavailable(
@@ -4256,8 +4263,10 @@ async fn ensure_asset_exists(state: &AppState, id: &str) -> Result<(), ApiError>
 /// `SEC-16`: the tenant gate runs first, as for the write. It answers
 /// [`ApiError::PermissionDenied`] (`403`) with the gate's fixed reason, and
 /// passes through the [`ApiError::NotFound`] (`404`) of a malformed or
-/// foreign `X-Tenant`. Then `400` for an `id` over the bound; `404`
-/// (`Asset not found.`) when the catalog holds no asset of that id, `503`
+/// foreign `X-Tenant`. Then `SEC-97`: `404` when the asset's table is out of
+/// the caller's reach ([`ensure_asset_in_reach`]), so an upload another
+/// tenant claimed answers as an unknown id; `400` for an `id` over the bound;
+/// `404` ([`ASSET_NOT_FOUND`]) when the catalog holds no asset of that id, `503`
 /// when it cannot be asked ([`ensure_asset_exists`]); then
 /// [`ApiError::Unavailable`] if no Postgres pool is configured; a
 /// classified [`lakehouse_store::StoreError`] on any other database
@@ -4275,6 +4284,11 @@ pub async fn get_annotation(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
+    // QA LH-ADM-18-02 (SEC-97): the catalog's own tenant passes the gate
+    // above, but an upload another tenant claimed is still that tenant's. The
+    // reach check runs before any row is read, so the annotation of a foreign
+    // asset answers the 404 an unknown id answers.
+    ensure_asset_in_reach(&state, &principal, &headers, &id).await?;
     // GOV-7 D6: a hidden asset's annotation answers the same 404 as an
     // unknown id, before any row is read.
     ensure_asset_readable(&state, &principal, &id).await?;
@@ -4322,7 +4336,9 @@ pub async fn get_annotation(
 /// [`ApiError::NotFound`] (`404`) that `tenant_scope::resolve` returns for an
 /// `X-Tenant` header that is malformed or names a tenant the caller does not
 /// belong to, again before the body is read. A caller the gate admits then gets
-/// `404` (`Asset not found.`) when the catalog holds no asset of that id and
+/// `404` ([`asset_not_found`]) when the asset's table is out of its reach
+/// (`SEC-97`, [`ensure_asset_in_reach`]) — the same 404 an unknown id answers —
+/// and `404` ([`ASSET_NOT_FOUND`]) when the catalog holds no asset of that id and
 /// `503` when it cannot be asked ([`ensure_asset_exists`]), before the body is
 /// read and with nothing written; then `400` if the body is not JSON,
 /// or if `id`/`owner`/`steward`/`description`/any `tags` entry exceeds its
@@ -4345,6 +4361,11 @@ pub async fn put_annotation(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
+    // QA LH-ADM-18-02 (SEC-97): the catalog's own tenant passes the gate
+    // above, but an upload another tenant claimed is still that tenant's. The
+    // reach check runs before the body is read, so a write on a foreign asset
+    // answers the 404 an unknown id answers and stores nothing.
+    ensure_asset_in_reach(&state, &principal, &headers, &id).await?;
     // SEC-16: an annotation for a table that is not in the catalog is
     // refused before anything is stored.
     ensure_asset_exists(&state, &id).await?;
@@ -4576,8 +4597,11 @@ fn validate_certification(
 /// # Errors
 /// The tenant gate runs first and answers [`ApiError::PermissionDenied`]
 /// (`403`) with a fixed reason, exactly as [`put_annotation`] does, before
-/// the body is read and with nothing written. Then `404` (`Asset not found.`)
-/// when the catalog holds no asset of that id and `503` when it cannot be asked
+/// the body is read and with nothing written. Then `SEC-97`: `404`
+/// ([`asset_not_found`]) when the asset's table is out of the caller's reach,
+/// as an unknown id answers, before the body is read. Then `404`
+/// ([`ASSET_NOT_FOUND`]) when the catalog holds no asset of that id and `503`
+/// when it cannot be asked
 /// ([`ensure_asset_exists`]); then `400` with a fixed
 /// sentence for each refusal of [`validate_certification`], for a
 /// replacement that is not a table in the catalog, and for a replacement
@@ -4600,6 +4624,11 @@ pub async fn put_certification(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
+    // QA LH-ADM-18-02 (SEC-97): the mark is part of the asset's annotation
+    // row, so it follows the same reach rule as the details write above: a
+    // foreign asset answers the 404 an unknown id answers, and nothing is
+    // stored.
+    ensure_asset_in_reach(&state, &principal, &headers, &id).await?;
     // PR #106 review R1 SHOULD-FIX DATA-12 1: ensure asset exists before mutating certification mark
     ensure_asset_exists(&state, &id).await?;
     let parsed: CertificationBody = serde_json::from_slice(&body).map_err(|_| {
@@ -6678,7 +6707,7 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err.0, StatusCode::NOT_FOUND);
-            assert_eq!(err.1, "Asset not found.");
+            assert_eq!(err.1, crate::routes::catalog::ASSET_NOT_FOUND);
         }
 
         #[sqlx::test(migrations = "../../migrations")]
@@ -7010,7 +7039,11 @@ mod tests {
                 };
                 let (status, body) = response_json(rejection.into_response()).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
-                assert_eq!(body["error"], json!("Asset not found."), "{id}");
+                assert_eq!(
+                    body["error"],
+                    json!(crate::routes::catalog::ASSET_NOT_FOUND),
+                    "{id}"
+                );
             }
         }
 
@@ -7038,7 +7071,11 @@ mod tests {
                 };
                 let (status, body) = response_json(rejection.into_response()).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
-                assert_eq!(body["error"], json!("Asset not found."), "{id}");
+                assert_eq!(
+                    body["error"],
+                    json!(crate::routes::catalog::ASSET_NOT_FOUND),
+                    "{id}"
+                );
                 assert_eq!(annotation_rows(&pool, id).await, 0, "{id}: no row");
             }
         }
