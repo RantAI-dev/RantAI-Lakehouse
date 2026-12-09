@@ -1871,10 +1871,10 @@ pub(super) async fn get_lineage(
     out
 }
 
-/// Counts the latest verdict per `(tabel, cek)` a narrowed caller may read,
+/// Counts the latest verdict per `(asset, rule)` a narrowed caller may read,
 /// grouped by verdict (`GOV-16`).
 ///
-/// The rows come from the per-table query below rather than a `GROUP BY
+/// The rows come from the query in [`get_quality`] rather than a `GROUP BY
 /// verdict` in `ClickHouse`, because a table the caller's role hides must be
 /// dropped before the counts are made: an aggregate taken over every table
 /// cannot be narrowed afterwards. Filtering in [`crate::routes::quality::
@@ -1919,11 +1919,17 @@ pub(super) async fn get_quality(state: &AppState, principal: Option<&Principal>)
         },
         None => crate::table_access::TableAccess::All,
     };
+    // QA LH-GOV-7-05 finding 2 (GOV-24): a rule's runs are written to
+    // `console.quality_run` (`routes::quality`), while this summary read the
+    // legacy `_silver_meta.quality` the platform no longer writes — so it
+    // answered "no data quality checks have been run yet" right after a rule
+    // passed. Read what the runs are written to, one latest verdict per
+    // (asset, rule), through the same per-row table filter as before.
     match state
         .clickhouse
         .rows(
-            "SELECT tabel, verdict FROM ( \
-               SELECT tabel, cek, argMax(verdict, dibuat_pada) verdict FROM _silver_meta.quality GROUP BY tabel, cek \
+            "SELECT asset AS tabel, status AS verdict FROM ( \
+               SELECT asset, rule_id, argMax(status, at) status FROM console.quality_run GROUP BY asset, rule_id \
              )",
             None,
         )

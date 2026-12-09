@@ -2288,7 +2288,7 @@ async fn a_hidden_tables_learning_state_reads_like_a_table_nobody_holds() {
 async fn the_assistant_quality_summary_counts_only_the_tables_the_person_may_read() {
     let (router, pool, ch) = app().await;
     Mock::given(method("POST"))
-        .and(body_string_contains("_silver_meta.quality"))
+        .and(body_string_contains("console.quality_run"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "meta": [{"name": "tabel", "type": "String"}, {"name": "verdict", "type": "String"}],
             "data": [
@@ -2340,6 +2340,58 @@ async fn the_assistant_quality_summary_counts_only_the_tables_the_person_may_rea
             {"verdict": "warn", "n": "1"},
         ]),
         "an unrestricted caller sees every table's verdict"
+    );
+}
+
+/// QA `LH-GOV-7-05` finding 2 (GOV-24): a rule's latest run lives in
+/// `console.quality_run`, where every run is written, so the assistant
+/// reports a rule that just passed instead of "no data quality checks have
+/// been run yet". The legacy `_silver_meta.quality` source is not read.
+#[tokio::test]
+async fn the_assistant_quality_summary_reports_a_rule_run_from_the_console_table() {
+    let (router, pool, ch) = app().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("console.quality_run"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [{"name": "tabel", "type": "String"}, {"name": "verdict", "type": "String"}],
+            "data": [{"tabel": "silver.orders", "verdict": "passed"}],
+            "rows": 1,
+        })))
+        .with_priority(1)
+        .mount(&ch)
+        .await;
+
+    let user = create_assistant_principal(&pool, "governance:read").await;
+    common::in_the_catalog_tenant(&pool, user).await;
+    let cookie = session_cookie_for_user(&pool, user).await;
+    let (code, body) = call(
+        &router,
+        &cookie,
+        "POST",
+        "/api/ai/tool",
+        Some(json!({"tool": "get_quality", "args": {}, "mode": "ask"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "executed", "{body}");
+    assert_eq!(
+        body["result"]["summary"],
+        json!([{"verdict": "passed", "n": "1"}]),
+        "a passing run is reported, not 'nothing has run yet': {body}"
+    );
+    assert!(
+        sent_to_clickhouse(&ch)
+            .await
+            .iter()
+            .any(|sql| sql.contains("console.quality_run")),
+        "the summary reads where the runs are written"
+    );
+    assert!(
+        !sent_to_clickhouse(&ch)
+            .await
+            .iter()
+            .any(|sql| sql.contains("_silver_meta.quality")),
+        "the legacy source is no longer read"
     );
 }
 
