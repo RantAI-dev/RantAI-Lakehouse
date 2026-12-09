@@ -34,6 +34,13 @@ const NOTICES: Record<string, string> = {
   // account is active or not.
   email_not_verified:
     "Your identity provider did not confirm your email address, so this sign-in cannot be joined to your existing account. Ask an administrator.",
+  // `ADM-21` (`LH-ADM-12-03`, `LH-ADM-16-03`): every other refusal in the
+  // callback — a stale or replayed callback, a cancelled sign-in, an
+  // account that is switched off or not provisioned — lands here. The API
+  // deliberately sends one code for all of them, so this sentence says
+  // only that the sign-in did not complete, never which check refused it.
+  sso_refused:
+    "Signing in with single sign-on did not complete. Try again from this page, and ask an administrator if it keeps happening.",
 };
 
 /**
