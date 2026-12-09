@@ -18,7 +18,7 @@ import {
 import { cn } from "@/lib/utils"
 import { formatRelativeTime } from "@/lib/format"
 import { useMentionsRead } from "@/lib/mention-events"
-import { pageTitleFor } from "./nav-config"
+import { canOpen, pageTitleFor } from "./nav-config"
 import { openCommandPalette } from "@/components/command-palette"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useBranding } from "@/hooks/use-branding"
@@ -141,6 +141,13 @@ export function AppNavbar() {
   const { user, activeTenantId, setActiveTenant, hasPermission } = useAuth()
   const copilot = useCopilot()
   const hasAssistant = hasPermission("assistant:use") || hasPermission("assistant:ask")
+  // QA LH-ADM-13-04 (ADM-22): the bell's /alerts parts are drawn only for a
+  // caller the route guard lets into /alerts, asked through the same table the
+  // guard and the sidebar ask (`canOpen`, `nav-config.ts`) — no second list of
+  // permissions lives here. The mention list is NOT one of those parts: its
+  // rows open `/dashboards/<board>?comments=1`, so a Dashboard Viewer who was
+  // @mentioned keeps the bell (review 1 on ADM-22).
+  const canOpenAlerts = canOpen("/alerts", hasPermission)
   const isCopilotPage = pathname?.startsWith("/copilot")
   // Bell dot lights only for a real, currently open/pending item — never
   // on `supported: false` (an unsupported deployment shows no dot, not a
@@ -267,11 +274,15 @@ export function AppNavbar() {
                     {mentionsNote}
                   </p>
                 ) : null}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem render={<Link href="/alerts" />}>Alerts and approvals</DropdownMenuItem>
+                {canOpenAlerts ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem render={<Link href="/alerts" />}>Alerts and approvals</DropdownMenuItem>
+                  </>
+                ) : null}
               </DropdownMenuContent>
             </DropdownMenu>
-          ) : (
+          ) : canOpenAlerts ? (
             <Button
               variant="ghost"
               size="icon"
@@ -286,7 +297,7 @@ export function AppNavbar() {
                 </Link>
               }
             />
-          )}
+          ) : null}
           {!isCopilotPage && hasAssistant ? (
             <CopilotButton open={copilot.expanded} onToggle={() => copilot.setExpanded((prev) => !prev)} />
           ) : null}

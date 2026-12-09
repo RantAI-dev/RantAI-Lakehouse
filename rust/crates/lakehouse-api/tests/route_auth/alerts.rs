@@ -80,6 +80,100 @@ async fn the_alert_routes_are_signed_in_at_the_router_and_the_handler_asks_for_t
     );
 }
 
+/// `QA LH-ADM-13-03` (ADM-22): the permission is decided on the raw body,
+/// before `AlertRuleInput`'s `deny_unknown_fields` parse.
+///
+/// The Analyst (seeded, no `alert:write`) used to get serde's answer for
+/// every body that reached the deserialiser: `{}` read "name is required",
+/// and an unknown field read a 400 listing every field of the write schema —
+/// an unprivileged caller could map the API. Now every body that is not a
+/// chart alert of their own is the permission's own refusal, which names no
+/// field. Both directions are asserted: a `alert:write` holder still reaches
+/// the handler's real validation (the first test), and a plain rule is never
+/// refused to them.
+#[tokio::test]
+async fn an_analyst_without_alert_write_never_sees_the_alert_body_schema() {
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        "CATALOG_TENANT_ID".to_owned(),
+        common::CATALOG_TENANT.to_owned(),
+    );
+    let TestApp { router, pool } = spin_up_with_env(&overrides).await;
+    let analyst = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
+    let refusal = serde_json::json!({ "error": "permission_denied: alert:write" });
+    let bodies = [
+        ("an empty body", Vec::new()),
+        ("an empty object", br"{}".to_vec()),
+        ("an unparseable body", b"not json at all".to_vec()),
+        (
+            "an unknown field",
+            br#"{"name":"n","notAField":true}"#.to_vec(),
+        ),
+        (
+            "a valid threshold rule",
+            br#"{"name":"n","type":"alert","mart":"m","measure":"x","target":"https://hooks.example.com/x"}"#
+                .to_vec(),
+        ),
+    ];
+    for (case, body) in bodies {
+        for method in ["POST", "PUT"] {
+            let resp = request_with_cookie_and_body(
+                &router,
+                method,
+                "/api/alerts",
+                &analyst,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{case} on {method}");
+            let bytes = to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            let answer: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("a JSON error envelope");
+            assert_eq!(
+                answer, refusal,
+                "{case} on {method}: the permission's own sentence, no body text"
+            );
+            let text = String::from_utf8_lossy(&bytes);
+            for leak in [
+                "unknown field",
+                "expected one of",
+                "name is required",
+                "notAField",
+            ] {
+                assert!(
+                    !text.contains(leak),
+                    "{case} on {method}: `{leak}` reached an unprivileged caller: {text}"
+                );
+            }
+        }
+    }
+
+    // `BI-19` part C (C3) is not narrowed: a chart alert to the viewer's own
+    // address still reaches the checks that decide it (and then the dead
+    // `ClickHouse`, which this test does not stand up). Only an unprivileged
+    // body that is NOT their own chart alert is refused up front.
+    let viewer_id = create_principal_with_permissions(&pool, "dashboard:read").await;
+    let viewer_email: String = sqlx::query_scalar("SELECT email FROM app_user WHERE id = $1")
+        .bind(viewer_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the single-permission user's email");
+    let viewer = session_cookie_for_user(&pool, viewer_id).await;
+    let own_chart = format!(
+        r#"{{"name":"n","type":"alert","chart":"c1","condition":"any_rows","channel":"email","target":"{viewer_email}"}}"#
+    )
+    .into_bytes();
+    let resp =
+        request_with_cookie_and_body(&router, "POST", "/api/alerts", &viewer, own_chart).await;
+    assert!(
+        resp.status() != StatusCode::FORBIDDEN && resp.status() != StatusCode::UNAUTHORIZED,
+        "a viewer's own chart alert must not be refused by the pre-check, got {}",
+        resp.status()
+    );
+}
+
 // `BI-40` T2 (`D1`, `D2`, `D6`): `POST /api/alerts/test` is a person's door, so
 // it is `RequiresAuth` at the router and the handler decides who may run which
 // rule. The `ClickHouse` below serves the two rule reads the guard makes: a

@@ -645,6 +645,18 @@ async fn refuse_sign_in(
 /// replayed copy of the old cookie value is rejected, not just the
 /// browser's copy cleared) and clear the cookie.
 ///
+/// # Best effort: the clearing answer never depends on the session
+///
+/// `QA LH-EXTRA-09` (ADM-22): this route used to require
+/// [`AuthenticatedPrincipal`], so an expired or already-revoked cookie was a
+/// 401 and the `Set-Cookie` that clears it never ran — the browser kept a
+/// dead cookie forever, and every later request was a 401 that "Sign out"
+/// could not fix. The route is `Policy::Public` and the principal is
+/// optional: the server-side revoke happens when the credential is live, and
+/// **every** answer carries the clearing cookie, whatever the session's
+/// state. A revoke that fails (the database is down, say) is logged and the
+/// browser still gets the answer it asked for; the row expires on its own.
+///
 /// The answer also carries the provider's own logout address, when the
 /// deployment has one (`OIDC_POST_LOGOUT_REDIRECT_URI`) and the provider
 /// publishes an `end_session_endpoint`: the browser is sent there as well,
@@ -655,25 +667,37 @@ async fn refuse_sign_in(
 ///
 /// # Errors
 ///
-/// Returns a 503 if no Postgres pool is configured, or the underlying
-/// [`lakehouse_auth::AuthError`] on a storage failure.
+/// Returns a 503 if no Postgres pool is configured at all: such a deployment
+/// cannot hold a session (every authenticated route answers the same 503),
+/// so there is nothing to sign out of and the answer says why.
 pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    principal: Option<AuthenticatedPrincipal>,
 ) -> ApiResult<Response> {
     let pool = pool(&state)?;
     if let Some(token) = session_cookie_from_headers(&headers) {
-        session::revoke_session(pool, &Secret::new(token)).await?;
-        // `GOV-1`: only a session that was revoked is a sign-out; a bearer
-        // call has nothing to end. The row names the person, never the
-        // cookie. (`auth.session.revoke` is the row of ending another
-        // session by id, `DELETE /api/auth/sessions/{id}`.)
-        audit_coverage::record_best_effort(
-            &state,
-            principal_audit_event(&principal, "auth.logout", "executed"),
-        )
-        .await;
+        match session::revoke_session(pool, &Secret::new(token)).await {
+            Ok(()) => {
+                // `GOV-1`: only a session that was revoked is a sign-out; a
+                // bearer call has nothing to end. The row names the person,
+                // never the cookie. (`auth.session.revoke` is the row of
+                // ending another session by id, `DELETE
+                // /api/auth/sessions/{id}`.) A dead cookie extracts no
+                // principal, so it writes no row — nobody was signed in.
+                if let Some(AuthenticatedPrincipal(principal)) = principal {
+                    audit_coverage::record_best_effort(
+                        &state,
+                        principal_audit_event(&principal, "auth.logout", "executed"),
+                    )
+                    .await;
+                }
+            }
+            // The browser's copy is still cleared below: a sign-out that
+            // answered an error here would leave that cookie in place, which
+            // is the failure this route exists to end.
+            Err(err) => tracing::warn!(%err, "a session could not be revoked at sign-out"),
+        }
     }
     let mut response = (
         StatusCode::OK,
@@ -871,6 +895,23 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
     }
 }
 
+/// One row of `GET /api/auth/sessions`: [`SessionRow`]'s own wire shape plus
+/// whether this row is the session the request itself is using.
+///
+/// `QA LH-ADM-19-02` (ADM-22): the list did not mark the browser in use, so
+/// an administrator could revoke their own session by accident. Additive by
+/// design — `#[serde(flatten)]` keeps every field `SessionRow` already
+/// exposed, and the only new key is `current`. No token and no token hash is
+/// on the wire (see [`SessionRow`]'s doc comment); the comparison happens
+/// server-side by session id.
+#[derive(Debug, Serialize)]
+pub struct SessionView {
+    #[serde(flatten)]
+    session: SessionRow,
+    /// `true` for the one row the caller's own cookie belongs to.
+    current: bool,
+}
+
 /// `GET /api/auth/sessions` — list the caller's own live browser sessions,
 /// or every live session in the deployment if the caller holds
 /// `identity:sessions:manage`. Route-level policy is `Policy::RequiresAuth`
@@ -886,6 +927,12 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
 /// wrong one (`ADM-14` D10; `SEC-82` may change this); see
 /// `lakehouse_store::sessions::SessionRow`'s own doc comment.
 ///
+/// `current` is `true` on the row the presented cookie belongs to
+/// (`QA LH-ADM-19-02`, ADM-22) and `false` on every other row — including
+/// every row of a caller that authenticates with a bearer token, which has
+/// no browser session. The look-up hashes the cookie and compares the hash in
+/// Postgres; nothing derived from the token reaches the response.
+///
 /// # Errors
 ///
 /// Returns 503 [`ApiError::Unavailable`] when no Postgres pool is
@@ -893,9 +940,21 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
 /// [`lakehouse_store::StoreError`] on any storage failure.
 pub async fn sessions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
-) -> ApiResult<ApiJson<Vec<SessionRow>>> {
+) -> ApiResult<ApiJson<Vec<SessionView>>> {
     let pool = pool(&state)?;
+    // Which row is this browser? Resolved before the rows are read, from the
+    // same cookie `AuthenticatedPrincipal` just validated. A failure here is
+    // a storage failure (the classified store error), not "no session": the
+    // principal proved the session is live, so the answer exists.
+    let current_id = match session_cookie_from_headers(&headers) {
+        Some(token) => {
+            let token_hash = lakehouse_auth::hash_token(&Secret::new(token));
+            lakehouse_store::sessions::live_session_id_for_token_hash(pool, &token_hash).await?
+        }
+        None => None,
+    };
     let rows = match sessions_decision_for(&principal) {
         SessionsDecision::Empty => Vec::new(),
         SessionsDecision::Own(user_id) => {
@@ -905,7 +964,14 @@ pub async fn sessions(
             lakehouse_store::sessions::list_sessions_for_caller(pool, user_id, true).await?
         }
     };
-    Ok(ApiJson(rows))
+    Ok(ApiJson(
+        rows.into_iter()
+            .map(|row| SessionView {
+                current: current_id.as_deref() == Some(row.id.as_str()),
+                session: row,
+            })
+            .collect(),
+    ))
 }
 
 /// `DELETE /api/auth/sessions/{id}` — revoke one live browser session. An
