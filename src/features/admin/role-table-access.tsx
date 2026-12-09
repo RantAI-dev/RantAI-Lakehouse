@@ -212,7 +212,22 @@ export function RoleTableAccessSection({
     if (value) onChange({ scope: value.scope, grants: next })
   }
 
+  /**
+   * A schema the person is working in stays open. QA LH-WEB-13-01 (WEB-20)
+   * finding 5: the open set followed the grants until the first toggle, so
+   * unticking the only table of a schema closed that schema under the
+   * keyboard — the checkbox vanished mid-press and focus fell to the body.
+   */
+  function holdOpen(schema: string) {
+    setToggled((previous) => {
+      const next = new Set(previous ?? defaultExpanded)
+      next.add(schema.toLowerCase())
+      return next
+    })
+  }
+
   function toggleWholeSchema(schema: string, checked: boolean) {
+    holdOpen(schema)
     // The schema's single-table grants are kept, not cleared: turning the
     // whole schema off again must not silently drop tables the person had
     // picked, and the engine reads `*` as covering them anyway.
@@ -223,6 +238,7 @@ export function RoleTableAccessSection({
   }
 
   function toggleTable(schema: string, table: string, checked: boolean) {
+    holdOpen(schema)
     const rest = grants.filter(
       (grant) => !(sameName(grant.schema, schema) && sameName(grant.table, table))
     )

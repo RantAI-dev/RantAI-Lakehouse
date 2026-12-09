@@ -741,7 +741,35 @@ async fn gate_rule_statement(
         crate::routes::gold::gold_export_gate_actor(principal, headers),
     )
     .check(&sql)
-    .await
+    .await?;
+    // QA LH-GOV-7-03 finding 1 (GOV-24): the tenant gate answers "may this
+    // person reach that table at all"; it does not ask the other question
+    // Query Studio asks, "do this person's roles read it". Without this, a
+    // rule over a mart the role does not include — or one that does not
+    // exist — was saved and only failed when it was evaluated. Ask the
+    // guard Query Studio asks, on the statement the run would send, so the
+    // save is refused with the same 404 for a hidden table and an unknown
+    // one, before any row is written.
+    if let Some(principal) = principal {
+        let access = crate::routes::catalog::table_access_for(state, principal).await?;
+        let hidden = crate::policy_engine::hidden_read(
+            &sql,
+            &crate::routes::query::CLICKHOUSE_DIALECT,
+            &access,
+        );
+        if let Some(hidden) = hidden {
+            let refusal = match hidden {
+                crate::policy_engine::HiddenRead::Table(table) => {
+                    crate::policy_engine::EnforcementError::TableNotReadable(table)
+                }
+                crate::policy_engine::HiddenRead::Listing => {
+                    crate::policy_engine::EnforcementError::Unresolvable
+                }
+            };
+            return Err(crate::routes::support::enforcement_refusal(&sql, &refusal));
+        }
+    }
+    Ok(())
 }
 
 /// The check on a stored rule that an update or a delete acts on (`SRC-7`
@@ -4102,6 +4130,148 @@ mod save_tenant_scope {
             alert_rule_inserts(&server).await,
             0,
             "a refused rule must not be written"
+        );
+        Ok(())
+    }
+
+    /// A person in the catalog's tenant holding `alert:read, alert:write`
+    /// whose role reads ONLY `grants` (`GOV-7` D2's "Only these").
+    async fn narrowed_writer(pool: &PgPool, grants: &[(&str, &str)]) -> Principal {
+        let role_name = format!("GOV-24 narrow {}", Uuid::new_v4());
+        let role_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO role (name, permissions, read_scope, description) \
+             VALUES ($1, 'alert:read,alert:write', 'listed', 'test: GOV-24') RETURNING id",
+        )
+        .bind(&role_name)
+        .fetch_one(pool)
+        .await
+        .expect("insert the narrowed role");
+        for (schema, table) in grants {
+            sqlx::query(
+                "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, $2, $3)",
+            )
+            .bind(role_id)
+            .bind(*schema)
+            .bind(*table)
+            .execute(pool)
+            .await
+            .expect("insert the role's read grant");
+        }
+        Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: vec![CATALOG_TENANT.parse().expect("a seeded tenant id")],
+            display_name: "Narrowed writer".to_owned(),
+            permissions: lakehouse_auth::PermissionSet::parse("alert:read, alert:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: vec![role_name],
+        }
+    }
+
+    fn mart_rule_body_for(mart: &str) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "name": "Mart spike",
+                "type": "alert",
+                "mart": mart,
+                "measure": "visitors",
+                "agg": "sum",
+                "op": ">",
+                "threshold": 10,
+                "channel": "email",
+                "target": "ops@example.com",
+            }))
+            .expect("serialisable"),
+        )
+    }
+
+    /// QA `LH-GOV-7-03` finding 1 (GOV-24): a rule over a mart the person's
+    /// role does not read is refused AT SAVE with Query Studio's own 404,
+    /// and nothing is written; the refusal only arrived when the rule was
+    /// evaluated before this.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_mart_rule_the_role_does_not_read_is_a_404(pool: PgPool) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_kuliner"),
+        )
+        .await;
+
+        let rejection = result.expect_err("the role does not read mart_kuliner");
+        assert_eq!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            rejection.0.to_string(),
+            "Table not found or not available to your organisation: serving.mart_kuliner"
+        );
+        assert_eq!(
+            alert_rule_inserts(&server).await,
+            0,
+            "a refused rule must not be written"
+        );
+        Ok(())
+    }
+
+    /// QA `LH-GOV-7-03` finding 1 (GOV-24): a mart the deployment does not
+    /// have reads byte for byte like the one the role hides, so the save
+    /// cannot be used to learn which marts exist.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_rule_on_an_unknown_mart_reads_like_the_hidden_one(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_nope_gov7"),
+        )
+        .await;
+
+        let rejection = result.expect_err("the role does not read an unknown mart either");
+        assert_eq!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            rejection.0.to_string(),
+            "Table not found or not available to your organisation: serving.mart_nope_gov7"
+        );
+        assert_eq!(alert_rule_inserts(&server).await, 0, "nothing is written");
+        Ok(())
+    }
+
+    /// The other side of the same rule (GOV-24): a mart the role DOES read is
+    /// saved, so the new refusal is the check answering, not one that refuses
+    /// every narrowed writer.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_mart_rule_the_role_reads_reaches_the_write(pool: PgPool) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_wisman"),
+        )
+        .await;
+
+        // As for the catalog tenant above: the read-back from a fake engine
+        // that answers no rows is `save_rule`'s own error, never the gate's.
+        if let Err(rejection) = &result {
+            assert_ne!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            alert_rule_inserts(&server).await,
+            1,
+            "the role's own mart is saved: {result:?}"
         );
         Ok(())
     }

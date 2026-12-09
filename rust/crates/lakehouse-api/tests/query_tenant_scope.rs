@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
-use wiremock::matchers::{body_string_contains, method};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use common::{
@@ -75,6 +75,40 @@ async fn spin_up_with_clickhouse(ch_uri: &str) -> TestApp {
     overrides.insert("CH_URL".to_owned(), ch_uri.to_owned());
     overrides.insert("CATALOG_TENANT_ID".to_owned(), OWNER_TENANT.to_owned());
     spin_up_with_env(&overrides).await
+}
+
+/// The same deployment with the `Trino` client pointed at a mock, so a
+/// `SEC-98` test can prove what does and does not reach that engine.
+async fn spin_up_with_clickhouse_and_trino(ch_uri: &str, trino_uri: &str) -> TestApp {
+    let mut overrides = HashMap::new();
+    overrides.insert("CH_URL".to_owned(), ch_uri.to_owned());
+    overrides.insert("TRINO_URL".to_owned(), trino_uri.to_owned());
+    overrides.insert("CATALOG_TENANT_ID".to_owned(), OWNER_TENANT.to_owned());
+    spin_up_with_env(&overrides).await
+}
+
+/// Answers every statement the `Trino` client sends with one row.
+async fn mount_trino_answer(trino: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/statement"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "q1",
+            "columns": [{"name": "n", "type": "bigint"}],
+            "data": [[1]],
+        })))
+        .mount(trino)
+        .await;
+}
+
+/// The statements the `Trino` mock received.
+async fn trino_requests(trino: &MockServer) -> Vec<String> {
+    trino
+        .received_requests()
+        .await
+        .expect("mock records requests")
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect()
 }
 
 /// Answers the column lookup the rewrite prefetches with an empty table, and
@@ -135,11 +169,18 @@ async fn engine_requests(ch: &MockServer) -> usize {
 
 /// A tenant claims the upload table, the way an upload does.
 async fn claim_table_for(pool: &PgPool, tenant: &str) {
+    claim_table_named_for(pool, tenant, OWNED_TABLE).await;
+}
+
+/// A tenant claims `table`, the way an upload does. The QA fixture's tables
+/// are named per tenant (`qa_adm18_a`, `qa_adm18_b`), so a test can give the
+/// two sides a table each (`SEC-98`).
+async fn claim_table_named_for(pool: &PgPool, tenant: &str, table: &str) {
     let claimed = claim_table(
         pool,
         tenant.parse::<Uuid>().expect("a seeded tenant id"),
-        OWNED_TABLE,
-        "upload-group-orders",
+        table,
+        &format!("upload-{table}"),
     )
     .await
     .expect("claim the upload table for the tenant");
@@ -190,6 +231,56 @@ async fn post_sql(
                 .header("cookie", cookie)
                 .header("content-type", "application/json")
                 .body(Body::from(json!({ "sql": sql }).to_string()))
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails a request outright");
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, body)
+}
+
+/// The same request, naming the engine the statement runs on.
+async fn post_sql_on_engine(
+    router: &axum::Router,
+    cookie: &str,
+    sql: &str,
+    engine: &str,
+) -> (StatusCode, Value) {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/query/run")
+                .header("cookie", cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "sql": sql, "engine": engine }).to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails a request outright");
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, body)
+}
+
+/// A `GET` of any route, as the console sends it.
+async fn get_json(router: &axum::Router, cookie: &str, uri: &str) -> (StatusCode, Value) {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("cookie", cookie)
+                .body(Body::empty())
                 .expect("build request"),
         )
         .await
@@ -528,6 +619,129 @@ async fn a_desc_and_a_show_columns_of_another_tenants_upload_table_are_refused()
         engine_requests(&ch).await,
         0,
         "the refusals precede the engine: nothing may be asked"
+    );
+}
+
+/// `SEC-98` (QA `LH-ADM-18-01`, direction A→B): the catalog's own tenant may
+/// not read another tenant's upload table, and the table's Iceberg metadata
+/// tables are that table. Before the guard resolved the suffix, `$files`,
+/// `$partitions`, `$snapshots`, … looked like unclaimed tables and the
+/// catalog's tenant — who is refused the base table — read the file sizes,
+/// partition bounds and uploader names through them.
+#[tokio::test]
+async fn another_tenants_table_metadata_is_refused_like_the_table_itself() {
+    let ch = MockServer::start().await;
+    mount_engine(&ch).await;
+    let trino = MockServer::start().await;
+    mount_trino_answer(&trino).await;
+    let TestApp { router, pool } = spin_up_with_clickhouse_and_trino(&ch.uri(), &trino.uri()).await;
+    claim_table_named_for(&pool, OTHER_TENANT, "qa_adm18_b").await;
+    let cookie = session_cookie_for_seeded_user(&pool, "rina@meridian.example").await;
+
+    for sql in [
+        // The QA's own shapes, quoted and unquoted, and every metadata
+        // direction it read.
+        "SELECT * FROM iceberg.bronze.\"qa_adm18_b$files\"",
+        "SELECT * FROM iceberg.bronze.qa_adm18_b$files",
+        "SELECT * FROM iceberg.bronze.\"qa_adm18_b$partitions\"",
+        "SELECT * FROM iceberg.bronze.\"qa_adm18_b$snapshots\"",
+        "SELECT * FROM iceberg.bronze.\"qa_adm18_b$history\"",
+        "SELECT * FROM iceberg.bronze.\"qa_adm18_b$manifests\"",
+        "DESCRIBE iceberg.bronze.\"qa_adm18_b$files\"",
+    ] {
+        let (status, body) = post_sql_on_engine(&router, &cookie, sql, "trino").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{sql}: {body}");
+        assert_eq!(
+            body["error"],
+            "Table not found or not available to your organisation: bronze.qa_adm18_b",
+            "{sql}: {body}"
+        );
+    }
+    assert!(
+        trino_requests(&trino).await.is_empty(),
+        "a refused metadata read never reaches Trino"
+    );
+    assert_eq!(
+        engine_requests(&ch).await,
+        0,
+        "a refused metadata read never reaches ClickHouse either"
+    );
+}
+
+/// `SEC-98` (QA `LH-ADM-18-01`): the catalog tenant still reads the metadata
+/// of its own upload — the rule maps a metadata table to its base, it does
+/// not refuse every metadata read.
+#[tokio::test]
+async fn the_catalog_tenant_still_reads_its_own_upload_metadata() {
+    let ch = MockServer::start().await;
+    mount_engine(&ch).await;
+    let trino = MockServer::start().await;
+    mount_trino_answer(&trino).await;
+    let TestApp { router, pool } = spin_up_with_clickhouse_and_trino(&ch.uri(), &trino.uri()).await;
+    claim_table_named_for(&pool, OWNER_TENANT, "qa_adm18_a").await;
+    let cookie = session_cookie_for_seeded_user(&pool, "rina@meridian.example").await;
+
+    let (status, body) = post_sql_on_engine(
+        &router,
+        &cookie,
+        "SELECT * FROM iceberg.bronze.\"qa_adm18_a$files\"",
+        "trino",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        trino_requests(&trino)
+            .await
+            .iter()
+            .any(|statement| statement.contains("qa_adm18_a$files")),
+        "the base table's own tenant reads the metadata it asked for"
+    );
+}
+
+/// `SEC-98` (QA `LH-ADM-18-01`): `information_schema` lists every tenant's
+/// schemas, tables and columns — including the column names and statistics
+/// the QA found. A narrowed caller is refused it, the catalog's own tenant
+/// included, because another tenant's uploads live in the same catalog.
+#[tokio::test]
+async fn information_schema_is_refused_for_a_narrowed_caller() {
+    let ch = MockServer::start().await;
+    mount_engine(&ch).await;
+    let trino = MockServer::start().await;
+    mount_trino_answer(&trino).await;
+    let TestApp { router, pool } = spin_up_with_clickhouse_and_trino(&ch.uri(), &trino.uri()).await;
+    claim_table_named_for(&pool, OTHER_TENANT, "qa_adm18_b").await;
+    let cookie = session_cookie_for_seeded_user(&pool, "rina@meridian.example").await;
+
+    for (sql, table) in [
+        (
+            "SELECT table_schema, table_name FROM iceberg.information_schema.tables",
+            "information_schema.tables",
+        ),
+        (
+            "SELECT table_schema, table_name, column_name FROM iceberg.information_schema.columns",
+            "information_schema.columns",
+        ),
+        (
+            "SELECT schema_name FROM iceberg.information_schema.schemata",
+            "information_schema.schemata",
+        ),
+        (
+            "SELECT * FROM iceberg.system.iceberg_tables",
+            "system.iceberg_tables",
+        ),
+    ] {
+        let (status, body) = post_sql_on_engine(&router, &cookie, sql, "trino").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{sql}: {body}");
+        assert_eq!(
+            body["error"],
+            format!("Table not found or not available to your organisation: {table}"),
+            "{sql}: {body}"
+        );
+    }
+    assert!(
+        trino_requests(&trino).await.is_empty(),
+        "a refused catalog metadata read never reaches Trino"
     );
 }
 
@@ -911,11 +1125,66 @@ async fn a_saved_query_of_another_tenant_is_not_listed_and_cannot_be_run() {
     );
 }
 
+/// `SEC-98` (QA `LH-ADM-18-01`): a saved query of another tenant answers by
+/// its id exactly as an id that does not exist does — the same 404 and the
+/// same sentence on every read route, so an id cannot be used to learn that
+/// another tenant's query exists. The QA found saved queries clean; this
+/// pins it.
+#[tokio::test]
+async fn another_tenants_saved_query_id_answers_like_an_unknown_id() {
+    let ch = MockServer::start().await;
+    mount_engine(&ch).await;
+    let TestApp { router, pool } = spin_up_with_clickhouse(&ch.uri()).await;
+    let owner_cookie = session_cookie_for_seeded_user(&pool, "rina@meridian.example").await;
+    let other_cookie = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
+
+    let (status, body) = post_saved(
+        &router,
+        &owner_cookie,
+        "QA ADM18 A saved",
+        "SELECT * FROM serving.mart_pelanggan",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let foreign_id = body["id"]
+        .as_str()
+        .expect("the saved query's id")
+        .to_owned();
+    let unknown_id = Uuid::new_v4().to_string();
+
+    for route in ["", "/versions", "/access"] {
+        let (foreign_status, foreign_body) = get_json(
+            &router,
+            &other_cookie,
+            &format!("/api/query/saved/{foreign_id}{route}"),
+        )
+        .await;
+        let (unknown_status, unknown_body) = get_json(
+            &router,
+            &other_cookie,
+            &format!("/api/query/saved/{unknown_id}{route}"),
+        )
+        .await;
+        assert_eq!(
+            foreign_status,
+            StatusCode::NOT_FOUND,
+            "another tenant's saved query must not be found: {route}: {foreign_body}"
+        );
+        assert_eq!(
+            foreign_status, unknown_status,
+            "an id of another tenant and an unknown id must answer the same: {route}"
+        );
+        assert_eq!(
+            foreign_body, unknown_body,
+            "the sentence must not say which it was: {route}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // `OPS-8`: every run records the tenant it acted as, so a usage view can
 // sum per tenant without showing one organisation to another.
 // ---------------------------------------------------------------------
-
 #[tokio::test]
 async fn a_run_records_the_tenant_of_the_user_who_ran_it() {
     let ch = MockServer::start().await;

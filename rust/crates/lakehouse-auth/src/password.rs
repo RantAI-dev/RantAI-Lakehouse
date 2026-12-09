@@ -14,6 +14,13 @@
 //! step being skipped. Always doing the hash makes both branches do
 //! comparable work.
 //!
+//! [`verify`] is [`resolve_identifier`] followed by [`verify_resolved`]. The
+//! sign-in route calls the two halves itself so the same resolution picks the
+//! account throttle's key and then the password verdict (`SEC-94`,
+//! `QA LH-ADM-11-06`): one lookup, so an unknown identifier still costs
+//! exactly what a known account costs. Neither half adds a refusal the other
+//! does not make.
+//!
 //! # `must_change_password`
 //!
 //! `auth_identity.must_change_password` exists so a bootstrapped account
@@ -362,6 +369,59 @@ pub fn check_rules(
     Ok(())
 }
 
+/// The `provider = 'local'` identity an identifier resolves to, resolved ONCE
+/// per sign-in try (`SEC-94`, `QA LH-ADM-11-06`).
+///
+/// A sign-in needs this answer twice: to pick the throttle key (every alias
+/// of one account must share one lock) and to check the password. Resolving
+/// twice would make a known account and an unknown identifier differ by an
+/// extra round trip, which is the account-existence oracle this type exists
+/// to avoid; the route calls [`resolve_identifier`] and hands the result to
+/// [`verify_resolved`].
+///
+/// No `Debug`: the rows carry the stored password hash.
+pub struct ResolvedIdentifier {
+    rows: Vec<(Uuid, String, bool)>,
+}
+
+impl ResolvedIdentifier {
+    /// The one account this identifier names, or `None` when it names no
+    /// account or several (`ADM-11` D6 refuses an ambiguous identifier).
+    #[must_use]
+    pub fn account_id(&self) -> Option<Uuid> {
+        match self.rows.as_slice() {
+            [(app_user_id, _, _)] => Some(*app_user_id),
+            _ => None,
+        }
+    }
+}
+
+/// Look up every `local` identity `identifier` (username or email,
+/// case-insensitive) matches.
+///
+/// The ONE lookup behind [`verify`]; [`ResolvedIdentifier::account_id`] turns
+/// its answer into the throttle key (`SEC-94`) and [`verify_resolved`] into a
+/// verdict on the password.
+///
+/// # Errors
+///
+/// Returns [`AuthError::Database`] on a storage failure.
+pub async fn resolve_identifier(
+    pool: &PgPool,
+    identifier: &str,
+) -> Result<ResolvedIdentifier, AuthError> {
+    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT ai.app_user_id, ai.password_hash, ai.must_change_password FROM auth_identity ai \
+         JOIN app_user u ON u.id = ai.app_user_id \
+         WHERE (lower(u.username) = lower($1) OR lower(u.email) = lower($1)) \
+           AND ai.provider = 'local'",
+    )
+    .bind(identifier)
+    .fetch_all(pool)
+    .await?;
+    Ok(ResolvedIdentifier { rows })
+}
+
 /// Verify `identifier` (username or email, case-insensitive) and `password`
 /// against `auth_identity`.
 ///
@@ -378,16 +438,25 @@ pub async fn verify(
     identifier: &str,
     password: &Secret,
 ) -> Result<Principal, AuthError> {
-    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
-        "SELECT ai.app_user_id, ai.password_hash, ai.must_change_password FROM auth_identity ai \
-         JOIN app_user u ON u.id = ai.app_user_id \
-         WHERE (lower(u.username) = lower($1) OR lower(u.email) = lower($1)) \
-           AND ai.provider = 'local'",
-    )
-    .bind(identifier)
-    .fetch_all(pool)
-    .await?;
+    let resolved = resolve_identifier(pool, identifier).await?;
+    verify_resolved(pool, resolved, password).await
+}
 
+/// [`verify`] against an identifier already resolved by
+/// [`resolve_identifier`] — the same verdicts, with no second lookup
+/// (`SEC-94`).
+///
+/// # Errors
+///
+/// Returns [`AuthError::InvalidCredentials`] if the resolution names no user,
+/// matches multiple users, or `password` does not match.
+/// Returns [`AuthError::Database`] on any other failure.
+pub async fn verify_resolved(
+    pool: &PgPool,
+    resolved: ResolvedIdentifier,
+    password: &Secret,
+) -> Result<Principal, AuthError> {
+    let ResolvedIdentifier { rows } = resolved;
     if rows.len() != 1 {
         // D6: with 0 rows, check against DUMMY_HASH as today. With 2 or more
         // (ambiguous identifier), also check against DUMMY_HASH (same timing) and refuse.
@@ -464,6 +533,24 @@ impl LocalPasswordAuthenticator {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// [`verify_resolved`] on this authenticator's pool (`SEC-94`): the
+    /// sign-in route resolves the identifier once, keys the throttle by the
+    /// account it names, and proves the password here without a second
+    /// lookup.
+    ///
+    /// # Errors
+    ///
+    /// The [`verify_resolved`] verdicts: [`AuthError::InvalidCredentials`] on
+    /// a wrong password or an identifier that names no single account,
+    /// [`AuthError::Database`] on a storage failure.
+    pub async fn authenticate_resolved(
+        &self,
+        resolved: ResolvedIdentifier,
+        password: &Secret,
+    ) -> Result<Principal, AuthError> {
+        verify_resolved(&self.pool, resolved, password).await
     }
 }
 
