@@ -2033,11 +2033,14 @@ async fn marking_ready_an_incremental_cursor_missing_from_the_source_table_is_40
     );
 }
 
-/// BLD-30 (QA `LH-BLD-2-01` finding F4), the fail-closed half: when the
-/// source table's columns cannot be read, the save is refused rather than
-/// accepted, because accepting would be the bug the check exists to stop.
+/// BLD-30 (QA `LH-BLD-2-01` finding F4), PR #840 review 1 SHOULD-FIX 2: a
+/// draft is allowed to name a source that has not materialized yet (a chained
+/// pipeline's first input is an upstream pipeline's output), so an
+/// incremental draft saves even when the column lookup fails. The same check
+/// runs at `draft -> ready`, where the result is not a draft and the
+/// unreadable source is refused.
 #[tokio::test]
-async fn saving_an_incremental_cursor_whose_source_columns_cannot_be_read_is_refused() {
+async fn an_incremental_draft_saves_when_its_source_cannot_be_read_and_ready_refuses_it() {
     let ch = MockServer::builder().start().await;
     Mock::given(method("POST"))
         .and(body_string_contains("system.columns"))
@@ -2064,13 +2067,13 @@ async fn saving_an_incremental_cursor_whose_source_columns_cannot_be_read_is_ref
         "name": "bld30-unreadable-source",
         "kind": "incremental",
         "incrementalColumn": "updated_at",
-        "inputs": [{"name": "orders", "zone": "silver", "table": "orders"}],
-        "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM orders"}],
+        "inputs": [{"name": "future_upstream", "zone": "silver", "table": "future_upstream"}],
+        "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM future_upstream"}],
         "targetZone": "silver",
         "targetTable": "bld30_unreadable_out",
         "schedule": "manual",
     });
-    let (status, answer) = send(
+    let (status, created) = send(
         &router,
         request(
             "POST",
@@ -2078,6 +2081,25 @@ async fn saving_an_incremental_cursor_whose_source_columns_cannot_be_read_is_ref
             &cookie,
             Some(GROUP_TENANT),
             Some(body),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "an incremental draft must save while its source does not exist: {created}"
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["status"], "draft");
+
+    let (status, answer) = send(
+        &router,
+        request(
+            "POST",
+            &format!("/api/pipelines/{id}/status"),
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(json!({"status": "ready"})),
         ),
     )
     .await;
@@ -2090,5 +2112,81 @@ async fn saving_an_incremental_cursor_whose_source_columns_cannot_be_read_is_ref
     assert!(
         !message.contains("DB::Exception") && !message.contains("Memory limit"),
         "SEC-11: raw ClickHouse text must never leak: {message}"
+    );
+    let still: String = sqlx::query_scalar("SELECT status FROM pipeline_definition WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        still, "draft",
+        "a refused promotion must leave the row draft"
+    );
+}
+
+/// BLD-30, PR #840 review 1 SHOULD-FIX 2, the update half: a READY pipeline
+/// being edited is not a draft save, so an unreadable source is refused
+/// instead of leaving a runnable row whose cursor cannot be verified.
+#[tokio::test]
+async fn editing_a_ready_pipeline_whose_source_cannot_be_read_is_refused() {
+    let ch = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.columns"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string("Code: 241. DB::Exception: Memory limit (total) exceeded"),
+        )
+        .mount(&ch)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.tables"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [], "data": [], "rows": 0,
+        })))
+        .mount(&ch)
+        .await;
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert("CH_URL".to_owned(), ch.uri());
+    overrides.insert("CATALOG_TENANT_ID".to_owned(), GROUP_TENANT.to_owned());
+    let TestApp { router, pool } = spin_up_with_env(&overrides).await;
+    let tenant = Uuid::parse_str(GROUP_TENANT).unwrap();
+    sqlx::query(
+        "INSERT INTO pipeline_definition \
+            (id, name, kind, status, source, target, schedule, tenant_id, \
+             incremental_column, incremental_strategy) \
+         VALUES ('pl-bld30-ready', 'bld30 ready', 'incremental', 'ready', \
+                 'silver.future_upstream', 'silver.bld30_ready_unreadable_out', \
+                 'manual', $1, 'updated_at', 'append')",
+    )
+    .bind(tenant)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let (status, answer) = send(
+        &router,
+        request(
+            "PUT",
+            "/api/pipelines/pl-bld30-ready",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(json!({
+                "kind": "incremental",
+                "incrementalColumn": "updated_at",
+                "inputs": [{"name": "future_upstream", "zone": "silver", "table": "future_upstream"}],
+                "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM future_upstream"}],
+                "targetZone": "silver",
+                "targetTable": "bld30_ready_unreadable_out",
+                "schedule": "manual",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let message = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("could not be read"),
+        "the refusal must say the source schema could not be read: {message}"
     );
 }
