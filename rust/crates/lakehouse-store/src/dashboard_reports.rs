@@ -40,11 +40,11 @@ pub const LIST_LIMIT: i64 = 1000;
 /// Which reports a caller may read (`SEC-96`, QA `LH-ADM-18-04`).
 ///
 /// The states mirror the saved-query scope (`crate::queries::SavedQueryScope`),
-/// the tenant rule the rest of the console uses: a principal holding `*:*` or
-/// a deployment that holds a single tenant sees every report (there is no
-/// other tenant's report to hide); every other caller sees its own tenants'
-/// reports, plus the rows that record no tenant at all; a caller in no tenant
-/// sees none.
+/// but not its tenantless rule: here a principal holding `*:*` or a deployment
+/// that holds a single tenant sees every report (there is no other tenant's
+/// report to hide), every other caller sees its own tenants' reports plus the
+/// rows that record no tenant at all, and a caller in no tenant sees only
+/// those unattributed rows (`PR #838 review 1 SHOULD-FIX 3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportScope {
     /// Every report.
@@ -54,7 +54,7 @@ pub enum ReportScope {
         /// The tenants whose reports are read.
         tenant_ids: Vec<Uuid>,
     },
-    /// No report: a caller in no tenant.
+    /// No tenant at all: only the reports that record none.
     None,
 }
 

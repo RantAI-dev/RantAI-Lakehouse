@@ -12,10 +12,13 @@
 -- made it. Attributing those rows to a tenant would be a guess that decides
 -- who may read a page of somebody's analysis, which is worse than the gap it
 -- closes. The read rule settles them instead
--- (`lakehouse_store::dashboard_reports::ReportScope`): a report with no
--- tenant is read by the tenant that owns the shared catalog
--- (`CATALOG_TENANT_ID`), and by nobody else in a deployment that holds a
--- second tenant. The same rule `0099_saved_query_tenant` uses.
+-- (`lakehouse_store::dashboard_reports::ReportScope`): a report that records
+-- no tenant is read by every tenant that may read its folder, the reach it
+-- had before this column existed — never hidden from the tenant that made it.
+-- Every report a request writes from now on records its tenant. This is NOT
+-- the rule `0099_saved_query_tenant` uses for saved queries (the catalog's
+-- tenant only): `PR #838 review 1 SHOULD-FIX 3` corrected this header to say
+-- what the code does.
 --
 -- `ON DELETE SET NULL`, the same treatment the other tenant-scoped columns
 -- get (`saved_query.tenant_id`, `dashboard_public_link.tenant_id`,

@@ -124,7 +124,8 @@ fn refused() -> ApiError {
 ///   column existed (every dashboard reader) rather than vanishing from the
 ///   tenant that made them; every row a request writes from now on records its
 ///   tenant;
-/// - no tenant at all for a caller in none: nothing is read.
+/// - a caller in no tenant reads only the rows that record none: never an
+///   attributed row of anybody.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tenants {
     /// Every tenant (see the struct docs).
