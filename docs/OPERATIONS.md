@@ -3213,9 +3213,20 @@ with `GIT_SHA` taken from the checkout, the same wrapper the deploy uses.
 - **A deploy that failed before recording leaves no line.** The deploy rewrites
   `.env` from `.env.example` at its first step, so a run that died before the
   recording step leaves a `.env` without `LAKEHOUSE_API_IMAGE` while the
-  previous containers still run. Read the tag off the running container
-  (`docker ps --filter label=com.docker.compose.service=lakehouse-api --format
-  '{{.Image}}'`), and record it before restarting anything.
+  previous containers still run. Ask this stack — not the host, which may run
+  someone else's — and record the answer before restarting anything:
+
+  ```bash
+  # the same wrapper and files as the restart above; `ps -q` is this project only
+  scripts/compose.sh \
+    -f docker-compose.yml \
+    -f ops/sso/docker-compose.staging-keycloak.override.yml \
+    --profile sso --profile seaweedfs --profile dagster --profile trino --profile cdc \
+    ps -q lakehouse-api |
+    xargs -r docker inspect --format '{{.Config.Image}}'
+  ```
+
+  Then `scripts/record-staging-api-image.sh <that image>`.
 - **A change reaches staging through a merge, not a restart.** `up -d` starts
   containers; it does not change which image they run. To deploy, merge to
   `main` (or run the workflow from the Actions tab).

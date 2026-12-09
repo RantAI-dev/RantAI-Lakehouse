@@ -602,18 +602,41 @@ jobs:
       # image of their own, and what a restart has to reuse is what actually
       # runs.
       #
-      # A second `lakehouse-api` container would make that answer ambiguous,
-      # and a wrong answer here is what took staging down, so it fails
-      # closed instead of guessing.
+      # A second `lakehouse-api` container IN THIS PROJECT would make that
+      # answer ambiguous, and a wrong answer here is what took staging down, so
+      # it fails closed instead of guessing.
+      #
+      # The question is asked of THIS deploy's project, never of the host
+      # (`OPS-43 review 1, SHOULD-FIX 1`): the host also runs whatever a
+      # tester started, a project an earlier checkout left behind, or a future
+      # runner job, and a `docker ps` label filter finds all of them -- which
+      # would fail a deploy whose own stack is up and healthy. `compose ps`
+      # answers only for the project its files and directory name describe,
+      # the same way the rest of this job talks to the stack.
       - name: Record the API image this deploy runs (for a hand restart)
         run: |
           set -uo pipefail
-          mapfile -t api_images < <(docker ps --filter 'label=com.docker.compose.service=lakehouse-api' --format '{{.Image}}')
-          if [ "${#api_images[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one running lakehouse-api container, found ${#api_images[@]} (${api_images[*]}); cannot record the image a hand restart has to reuse"
+          compose() {
+            scripts/compose.sh \
+              -f docker-compose.yml \
+              -f ops/sso/docker-compose.staging-keycloak.override.yml \
+              --profile sso \
+              --profile seaweedfs \
+              --profile dagster \
+              --profile trino \
+              --profile cdc \
+              "$@"
+          }
+          mapfile -t api_containers < <(compose ps -q lakehouse-api)
+          if [ "${#api_containers[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one running lakehouse-api container in this compose project, found ${#api_containers[@]} (${api_containers[*]}); cannot record the image a hand restart has to reuse"
             exit 1
           fi
-          scripts/record-staging-api-image.sh "${api_images[0]}" .env
+          # `{{.Config.Image}}`, not `docker ps`'s `.Image`: it is the
+          # reference the container was CREATED with, which is the one a
+          # restart will resolve again.
+          api_image="$(docker inspect --format '{{.Config.Image}}' "${api_containers[0]}")"
+          scripts/record-staging-api-image.sh "$api_image" .env
 
       # The cache this build just wrote is what makes the NEXT deploy fast,
       # so it is kept; what grows without bound is the cache of the builds
