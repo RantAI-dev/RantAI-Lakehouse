@@ -2772,6 +2772,13 @@ async fn source_fields_body(ch: &ChClient, viewer: &Viewer, id: &str) -> Result<
 /// rewrite: governance here masks and filters DATA, and the builder needs
 /// the column list to exist at all. (`/values`, which reads data, is
 /// rewritten.)
+///
+/// QA `LH-DATA-1-03` (`DATA-70`): a `View` is not a mart — it stores no rows
+/// of its own, cannot be published, and used to appear in the publish
+/// overview (and the chart builder's picker) as a table with 0 rows. A
+/// `MaterializedView` stays: `catalog::gold_catalog_row` treats only
+/// `engine == "View"` as a view, and a materialized view holds its own
+/// parts, so it is a publishable mart.
 async fn fields_body(
     ch: &ChClient,
     mart: Option<&str>,
@@ -2780,7 +2787,8 @@ async fn fields_body(
         let rows = ch
             .rows(
                 "SELECT name, toString(total_rows) AS total_rows FROM system.tables \
-                 WHERE database='serving' AND name NOT LIKE '%\\_baru' ORDER BY name",
+                 WHERE database='serving' AND name NOT LIKE '%\\_baru' AND engine != 'View' \
+                 ORDER BY name",
                 None,
             )
             .await?;
@@ -10061,6 +10069,79 @@ mod sec58_mart_name_gate {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["pairs"].is_array());
+    }
+}
+
+// QA `LH-DATA-1-03` (`DATA-70`): the mart list used to be every table in
+// `serving`, Views included, so the publish overview listed a view as a
+// mart with 0 rows and offered to publish it. The regression this guards:
+// dropping the engine filter puts the view back in the list.
+#[cfg(test)]
+mod mart_list_views {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use lakehouse_clickhouse::ChClient;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::fields_body;
+
+    /// What `ClickHouse` answers for a mart list: `name` and `total_rows` as
+    /// strings, exactly the shape [`fields_body`] parses.
+    fn marts_body(names: &[&str]) -> Value {
+        json!({
+            "meta": [
+                {"name": "name", "type": "String"},
+                {"name": "total_rows", "type": "String"},
+            ],
+            "data": names
+                .iter()
+                .map(|name| json!({"name": name, "total_rows": "7"}))
+                .collect::<Vec<_>>(),
+            "rows": names.len(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_mart_list_leaves_views_out_and_keeps_a_materialized_view() {
+        let server = MockServer::start().await;
+        // The view-excluding statement is answered with what `ClickHouse`
+        // would return for it. Anything else — the pre-fix statement, which
+        // carried no engine filter — gets the `View` row too, so a regression
+        // fails the assertion below instead of hiding in the mock.
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.tables"))
+            .and(body_string_contains("engine != 'View'"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(marts_body(&["mart_atlas", "mart_mv"])),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.tables"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marts_body(&[
+                "mart_atlas",
+                "mart_mv",
+                "replication_slot_health",
+            ])))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let body = fields_body(&ch, None).await.expect("the mart list answers");
+
+        let names: Vec<&str> = body["marts"]
+            .as_array()
+            .expect("marts is an array")
+            .iter()
+            .filter_map(|mart| mart["name"].as_str())
+            .collect();
+        // `replication_slot_health` is a `View` (the Dagster replication view);
+        // `mart_mv` is a `MaterializedView`, which the catalog lists as a mart.
+        assert_eq!(names, ["mart_atlas", "mart_mv"]);
     }
 }
 

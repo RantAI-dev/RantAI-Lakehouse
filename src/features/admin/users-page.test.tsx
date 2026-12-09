@@ -640,6 +640,29 @@ describe("UsersPage edit username and email (ADM-11 D8/D11)", () => {
   })
 })
 
+describe("UsersPage SSO-mapped roles (SEC-93, QA LH-ADM-12-01)", () => {
+  it("shows an SSO-mapped administrator as a via SSO role instead of roles \"—\"", async () => {
+    setupFetch({ row: { ...ROW, roles: [], ssoRoles: ["Platform Admin"] } })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+
+    // The local role set is empty, but the mapped role is named and marked
+    // as the provider's, not as an editable local role.
+    expect(screen.getByText(/Platform Admin/)).toBeDefined()
+    expect(screen.getByText("via SSO")).toBeDefined()
+  })
+
+  it("names the SSO roles in the detail drawer as read-only", async () => {
+    setupFetch({ row: { ...ROW, roles: [], ssoRoles: ["Platform Admin"] } })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    fireEvent.click(screen.getByText("Rina Wijaya"))
+    expect(
+      await screen.findByText(/come from the identity provider and cannot be edited/)
+    ).toBeDefined()
+  })
+})
+
 describe("UsersPage email display (ADM-11 D2/D11)", () => {
   it("a user with null email displays an em dash in the email column", async () => {
     setupFetch({ row: { ...ROW, email: null } })

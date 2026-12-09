@@ -267,7 +267,7 @@ pub fn enforcement_error_message(err: &EnforcementError) -> String {
 /// A statement a narrowed principal may not read, as [`hidden_read`] finds it
 /// (`GOV-7` D5, `BI-51` plan D19): one table its roles do not include, or a
 /// statement that lists objects and so names no table to answer for.
-enum HiddenRead {
+pub(crate) enum HiddenRead {
     /// `schema.table`, named by the statement, that the roles do not read.
     Table(String),
     /// The statement lists objects (`SHOW TABLES` and the like).
@@ -284,7 +284,11 @@ enum HiddenRead {
 /// `schema.table` names, are refused rather than passed — no per-table answer
 /// exists (D5). An unparseable statement is left to the rewrite's own
 /// `Unparseable`.
-fn hidden_read<D: Dialect>(
+///
+/// `pub(crate)` for the alert save gate (`GOV-24`, QA `LH-GOV-7-03` finding
+/// 1): a rule's statement is refused the same way Query Studio refuses it,
+/// rather than with a second copy of this rule.
+pub(crate) fn hidden_read<D: Dialect>(
     sql: &str,
     dialect: &D,
     access: &crate::table_access::TableAccess,
@@ -298,6 +302,15 @@ fn hidden_read<D: Dialect>(
             .find(|table| !access.allows_key(table))
             .map(HiddenRead::Table),
         Some(sql_rewrite::GateTargets::ListsObjects) => Some(HiddenRead::Listing),
+        // `SEC-98`: a catalog's own metadata and an unknown metadata
+        // suffix are answered with the table refusal — a role that may read
+        // only some tables has no grant that covers either, and the answer
+        // says nothing about which of the two it was beyond the name the
+        // caller wrote.
+        Some(
+            sql_rewrite::GateTargets::CatalogMetadata { table }
+            | sql_rewrite::GateTargets::UnknownMetadata { table },
+        ) => Some(HiddenRead::Table(table)),
         None => None,
     }
 }

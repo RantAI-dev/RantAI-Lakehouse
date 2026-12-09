@@ -82,7 +82,9 @@
 //!   for a route whose id travels in the body, and for a request that did not
 //!   send the query parameter. A value in a body or in a response is never
 //!   read for it (feature page Decision 3): the row then names the kind and
-//!   the action, not the object.
+//!   the action, not the object. One `Handler` family names its object: an
+//!   `identity.user.*` route's `{id}` path parameter (`SEC-93`), so a
+//!   refused attempt against an account says which account.
 //! - A key name in a body is recorded as sent, except that a NUL character
 //!   becomes U+FFFD. At most [`MAX_FIELD_NAMES`] names of at most
 //!   [`MAX_FIELD_NAME_CHARS`] characters are kept, so one request cannot write
@@ -631,7 +633,18 @@ pub async fn record_gate_refusal(
         Some(Coverage::Handler {
             action,
             resource_kind,
-        }) => (action, Some(resource_kind.to_owned()), None),
+        }) => (
+            action,
+            Some(resource_kind.to_owned()),
+            // SEC-93 / QA LH-EXTRA-10: an `identity.user.*` handler names the
+            // account it was asked to change, so the gate's refusal row can
+            // too. A `Handler` entry carries no `id_param`, so this reads the
+            // one path parameter every identity user route uses (`{id}`);
+            // `invite` and the collection routes have none, and stay null.
+            (action.starts_with("identity.user."))
+                .then(|| object_id(IdParam::Path("id"), params, query))
+                .flatten(),
+        ),
         Some(Coverage::Central {
             action,
             resource_kind,
