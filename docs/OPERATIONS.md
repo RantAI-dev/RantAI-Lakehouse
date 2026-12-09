@@ -1297,6 +1297,50 @@ acted and the user affected. Neither carries the password.
   old password first. A self-reset is refused with a 400 naming that
   route.
 
+## QA on staging: one administrator per tester
+
+QA shares one staging stack, so two testers sharing one account share one
+identity in the audit log and one set of changes in the catalog. On 30 Nov two
+sessions signed in as the **Bootstrap Admin** at the same time (back-to-back
+logins, `pl-bld1-masked-*` pipelines, `connector.update`, `bronze_ingest_job`
+and `bronze_maintenance_job` recorded as running with no completion, upload
+create and delete in a row, `catalog.drop` then `catalog.restore`). Every admin
+query against the bronze tables failed afterwards (ClickHouse and Trino both
+answered 422 "does not exist"), the bronze picker dropped from 32 to 23 tables,
+and a fixture that had just been ingested was listed as "Not in the catalog".
+Nothing in the log said which session had done which part, so the
+`catalog.drop`/`catalog.restore` could not be traced to one tester or one case
+(`QA LH-EXTRA-13`). The catalog half
+of that finding was a product defect, fixed by `DATA-67`, `DATA-68` and
+`OPS-41`; this section is the process half.
+
+**Each tester gets their own account.** The Bootstrap Admin is the
+break-glass account, not a shared login:
+
+- an operator invites one account per tester — Administration → Users →
+  **Invite User** — with the roles the cases need (Platform Admin only for the
+  cases that require it) and "Must change password at first sign-in" left on.
+  The full flow, the password rules and the API equivalent are in "Adding a
+  user without SSO" above;
+- the tester signs in with their own account and the case's evidence names it,
+  so the audit log can be read one tester at a time;
+- nobody signs in as the Bootstrap Admin for a case that is not about the
+  Bootstrap Admin itself. A case that is (first boot, the seed, a lost
+  password) is run by one tester, alone, and the others are told;
+- passwords are never written in a case, a chat or a ticket: see "Bootstrap
+  admin: there is no default credential" above, and reset a lost one from
+  the Users page.
+
+**Each tester gets their own stack for a case that changes catalog state.**
+Upload, drop, restore, connector edits and runs are not read-only: a second
+session on the same stack observes them. The automated gates do not share
+staging at all — every acceptance job in `ci.yml` starts its own compose
+project (`-p g1ci`, `-p g2ci`, …) on a GitHub-hosted runner, and the only
+workflows that run on the staging host are the deploy and the daily cache
+prune. A manual case that needs an undisturbed stack waits for the running one
+to finish, or runs on the tester's own machine (`scripts/compose.sh up
+--build`), rather than assuming nobody else is looking.
+
 ## Changing what a user may do, and switching a user off
 
 `app_user.status` has been in the schema since `0001_init.sql`, but
@@ -3119,6 +3163,78 @@ services only.
   select the latest export time (`_exported_at`) or it sees every past
   copy — see "Gold export: growth and background merges" above.
 - The read history is kept for 90 days; the page shows 7.
+
+## Staging: restart it by hand
+
+A staging deploy (`deploy-staging.yml`, on every push to `main`) builds
+`lakehouse-api`'s image in CI, loads it into the staging VM, and starts the
+stack with that image. A restart you run yourself must start **the same
+image**: the one-shot `lakehouse-db-migrate` applies the schema before the API
+starts, and an API image older than that schema fails to migrate — the deploy
+log says `migration N was previously applied but is missing in the resolved
+migrations` and the API never comes up (`QA LH-EXTRA-11`).
+
+The deploy therefore records the tag it ran in the staging `.env`
+(`LAKEHOUSE_API_IMAGE=<image>`), which is the file `docker compose` reads in
+that directory. Reuse it, do not type a tag of your own:
+
+```bash
+# In the deploy's checkout on the staging host (the deploy job's $GITHUB_WORKSPACE).
+grep '^LAKEHOUSE_API_IMAGE=' .env      # the image the last deploy ran
+
+scripts/compose.sh \
+  -f docker-compose.yml \
+  -f ops/sso/docker-compose.staging-keycloak.override.yml \
+  --profile sso --profile seaweedfs --profile dagster --profile trino --profile cdc \
+  up -d --no-build
+```
+
+`--no-build` is the point of the command: without it compose builds
+`lakehouse-api` from the checkout — 22 minutes on a cold cache, the longest
+successful deploy build — and tags a second image of its own, instead of
+starting the one the deploy loaded. `scripts/compose.sh` is `docker compose`
+with `GIT_SHA` taken from the checkout, the same wrapper the deploy uses.
+
+- **Do not pass `-p`.** The project name is the directory's, and it is the one
+  the deploy's containers run under; a `-p` of your own makes a second stack
+  (new volumes, an empty database) next to the one you meant to restart.
+- **One container, one tag.** If you restart only part of the stack, restart
+  `lakehouse-api` and `lakehouse-db-migrate` together (`up -d --no-build
+  lakehouse-api` starts the migrator too, through `depends_on`); a new API over
+  an old schema is the failure above in the other direction.
+- **Do not roll back by unsetting the variable.** `LAKEHOUSE_API_IMAGE=` (or
+  deleting the line) puts compose back on its default,
+  `rantai-lakehouse-api:local` — whatever that tag happens to point at, which
+  is how staging broke the first time. To run another image, name it:
+  `LAKEHOUSE_API_IMAGE=rantai-lakehouse-api:ci scripts/compose.sh … up -d
+  --no-build`, and record it afterwards with
+  `scripts/record-staging-api-image.sh <image>` so the next restart starts that
+  one.
+- **A deploy that failed before recording leaves no line.** The deploy rewrites
+  `.env` from `.env.example` at its first step, so a run that died before the
+  recording step leaves a `.env` without `LAKEHOUSE_API_IMAGE` while the
+  previous containers still run. Ask this stack — not the host, which may run
+  someone else's — and record the answer before restarting anything:
+
+  ```bash
+  # the same wrapper and files as the restart above; `ps -q` is this project only
+  scripts/compose.sh \
+    -f docker-compose.yml \
+    -f ops/sso/docker-compose.staging-keycloak.override.yml \
+    --profile sso --profile seaweedfs --profile dagster --profile trino --profile cdc \
+    ps -q lakehouse-api |
+    xargs -r docker inspect --format '{{.Config.Image}}'
+  ```
+
+  Then `scripts/record-staging-api-image.sh <that image>`.
+- **A change reaches staging through a merge, not a restart.** `up -d` starts
+  containers; it does not change which image they run. To deploy, merge to
+  `main` (or run the workflow from the Actions tab).
+- **CI never touches this stack.** Every acceptance job in `ci.yml` runs on a
+  GitHub-hosted runner with a compose project of its own (`-p g1ci`, `-p g2ci`,
+  …), so it cannot use the staging host's project name or its database. The
+  only workflows that run on the staging runner are the deploy and the daily
+  cache prune, and the prune runs no compose command at all.
 
 ## Releases: where a release comes from
 
