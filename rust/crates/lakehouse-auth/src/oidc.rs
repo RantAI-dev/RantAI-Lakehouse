@@ -1032,6 +1032,10 @@ impl OidcAuthenticator {
         .map_err(|_| AuthError::InvalidCredentials)?;
         let mapped = self.mapped_permissions(claims).await?;
         principal.permissions = PermissionSet::merge([principal.permissions, mapped]);
+        // ADM-23 / QA LH-EXTRA-04: the provider's token verified and named
+        // this account, so the person themself just proved who they are.
+        // Only sign-in and live-session paths record activity (review 1).
+        repository::record_last_activity(&self.pool, app_user_id).await;
         Ok(principal)
     }
 

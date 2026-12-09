@@ -49,7 +49,7 @@ type UsersTab = (typeof USERS_TABS)[number]
  */
 export function UsersPage() {
   const [tab, setTab] = useUrlTab("tab", USERS_TABS)
-  const { hasPermission, user } = useAuth()
+  const { hasPermission, user: principal } = useAuth()
   const canWrite = hasPermission("identity:write")
   const state = useService((s) => identityService.listUsers(s), [])
   // ADM-4 D7: the role editor needs the roles that exist, and the tenant
@@ -72,6 +72,12 @@ export function UsersPage() {
   const [roleSelection, setRoleSelection] = React.useState<string[]>([])
   // ADM-4 D7: the user a tenant is being taken away from.
   const [tenantTarget, setTenantTarget] = React.useState<User | null>(null)
+  // ADM-23 / QA LH-EXTRA-06: the user a tenant is being given to, the
+  // tenant names added in this dialog (so the picker stops offering them),
+  // and which tenant's Add button is in flight.
+  const [addTenantTarget, setAddTenantTarget] = React.useState<User | null>(null)
+  const [addedTenantNames, setAddedTenantNames] = React.useState<string[]>([])
+  const [addingTenantId, setAddingTenantId] = React.useState<string | null>(null)
   // ADM-4 D7: the user whose status is being switched, and the dialog
   // that asks for confirmation first.
   const [statusTarget, setStatusTarget] = React.useState<User | null>(null)
@@ -85,7 +91,7 @@ export function UsersPage() {
   // for THAT id, so a password left by a signed-out administrator is
   // cleared here (and not shown) instead of reaching whoever signs in next
   // in this tab.
-  const authUserId = user?.id ?? null
+  const authUserId = principal?.id ?? null
   React.useEffect(() => {
     if (!authUserId) return
     const pending = takeInvitePassword(authUserId)
@@ -108,6 +114,13 @@ export function UsersPage() {
   const removeTenant = useServiceAction(
     (signal, id: string, tenantId: string) =>
       identityService.removeUserFromTenant(id, tenantId, signal)
+  )
+
+  // ADM-23 / QA LH-EXTRA-06: give a user a tenant — the PUT the invite
+  // form uses at creation, now reachable for an account that already
+  // exists (the bootstrap admin could previously never get one).
+  const addTenant = useServiceAction((signal, id: string, tenantId: string) =>
+    identityService.addUserToTenant(id, tenantId, signal)
   )
 
   // ADM-4 D3: switch a user off, and back on again.
@@ -144,6 +157,13 @@ export function UsersPage() {
     setRoleSelection([...user.roles])
   }, [])
 
+  // ADM-23 / QA LH-EXTRA-06: open a fresh picker every time — the names
+  // added in a previous visit are not "pending" in this one.
+  const openAddTenant = React.useCallback((user: User) => {
+    setAddedTenantNames([])
+    setAddTenantTarget(user)
+  }, [])
+
   const columns = React.useMemo(
     () =>
       getUserColumns({
@@ -151,6 +171,7 @@ export function UsersPage() {
         canWrite,
         onResetPassword: (user) => void handleResetPassword(user),
         onEditRoles: openRoleEditor,
+        onAddToTenant: openAddTenant,
         onRemoveFromTenant: (user) => setTenantTarget(user),
         onToggleStatus: (user) => setStatusTarget(user),
         onEditIdentity: (user) => {
@@ -159,7 +180,7 @@ export function UsersPage() {
           setEditEmail(user.email ?? "")
         },
       }),
-    [canWrite, handleResetPassword, openRoleEditor]
+    [canWrite, handleResetPassword, openRoleEditor, openAddTenant]
   )
 
   const filteredData = React.useMemo(() => {
@@ -228,6 +249,19 @@ export function UsersPage() {
     reloadUsers()
   }
 
+  // ADM-23 / QA LH-EXTRA-06: an added tenant stays in the dialog's own
+  // list so the picker no longer offers it, and the users list reloads so
+  // the row's tenant pills and the removal dialog see it too.
+  async function handleAddToTenant(tenant: Tenant) {
+    if (!addTenantTarget) return
+    setAddingTenantId(tenant.id)
+    const result = await addTenant.run(addTenantTarget.id, tenant.id)
+    setAddingTenantId(null)
+    if (!result) return
+    setAddedTenantNames((names) => [...names, tenant.name])
+    reloadUsers()
+  }
+
   async function handleToggleStatus() {
     if (!statusTarget) return
     const active = statusTarget.status !== "active"
@@ -239,6 +273,25 @@ export function UsersPage() {
 
   const availableRoles: Role[] = rolesState.status === "success" ? rolesState.data : []
   const knownTenants: Tenant[] = tenantsState.status === "success" ? tenantsState.data : []
+
+  // ADM-23 / QA LH-EXTRA-06: `PUT …/tenants/{tenant_id}` refuses a tenant
+  // the caller is not a member of (404, the same answer an unknown tenant
+  // gets); only a `*:*` holder may use any. The picker therefore offers
+  // exactly the tenants the route would accept, instead of every tenant the
+  // Tenants page lists and a refusal the admin cannot act on. Membership
+  // comes from `GET /api/auth/me`, which names the caller's own tenants.
+  const manageableTenants = React.useMemo(() => {
+    const unrestricted = hasPermission("*:*")
+    const mine = new Set((principal?.tenants ?? []).map((tenant) => tenant.id))
+    return knownTenants.filter((tenant) => unrestricted || mine.has(tenant.id))
+  }, [hasPermission, knownTenants, principal])
+
+  // ADM-23 / QA LH-EXTRA-06: the tenants worth offering — not one the user
+  // already carries, and not one added earlier in this same dialog.
+  const addableTenants = React.useMemo(() => {
+    const held = new Set([...(addTenantTarget?.tenants ?? []), ...addedTenantNames])
+    return manageableTenants.filter((tenant) => !held.has(tenant.name))
+  }, [manageableTenants, addTenantTarget, addedTenantNames])
 
   return (
     <div className="flex flex-col gap-4">
@@ -456,11 +509,6 @@ export function UsersPage() {
               The tenant {tenantTarget?.name ?? "this user"} should leave.
             </DialogDescription>
           </DialogHeader>
-          {tenantTarget !== null && tenantTarget.tenants.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              This user is in no tenant.
-            </p>
-          ) : null}
           <ul className="grid gap-1">
             {(tenantTarget?.tenants ?? []).map((tenantName) => {
               const tenant = knownTenants.find((candidate) => candidate.name === tenantName)
@@ -486,6 +534,92 @@ export function UsersPage() {
               )
             })}
           </ul>
+        </DialogContent>
+      </Dialog>
+
+      {/* ADM-23 / QA LH-EXTRA-06: giving a user a tenant. Same shape as the
+          removal dialog above — tenant NAMES on the left, an action per
+          row — because the directory only knows names, and the id behind
+          each one is looked up in the tenant list. The picker is narrowed
+          to the tenants the PUT route would accept (`manageableTenants`),
+          and the dialog reports pending, failure and success in place so
+          the admin never loses the list they were working in. */}
+      <Dialog
+        open={addTenantTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setAddTenantTarget(null)
+            setAddedTenantNames([])
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Add to tenant</DialogTitle>
+            <DialogDescription>
+              A tenant {addTenantTarget?.name ?? "this user"} should join.
+            </DialogDescription>
+          </DialogHeader>
+          {tenantsState.status === "loading" ? (
+            <p className="text-sm text-muted-foreground">Loading tenants…</p>
+          ) : null}
+          {tenantsState.status === "error" ? (
+            <p role="alert" className="text-sm text-destructive">
+              {tenantsState.error.message}
+            </p>
+          ) : null}
+          {addTenant.status === "error" ? (
+            <p role="alert" className="text-sm text-destructive">
+              {addTenant.error?.message ?? "Could not add the user to the tenant."}
+            </p>
+          ) : null}
+          {addedTenantNames.length > 0 ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              Added to {addedTenantNames.join(", ")}.
+            </p>
+          ) : null}
+          {tenantsState.status === "success" && addableTenants.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              {addTenantTarget !== null && addTenantTarget.tenants.length === 0
+                ? "This user is in no tenant, and there is no tenant you may add them to."
+                : "This user is already in every tenant you may manage."}
+            </p>
+          ) : null}
+          <ul className="grid gap-1">
+            {addableTenants.map((tenant) => (
+              <li
+                key={tenant.id}
+                className="flex items-center justify-between gap-2 rounded-md border border-border px-2 py-1.5 text-sm"
+              >
+                <span className="min-w-0 flex-1 truncate">{tenant.name}</span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  aria-label={`Add to ${tenant.name}`}
+                  disabled={addTenant.status === "pending"}
+                  onClick={() => {
+                    void handleAddToTenant(tenant)
+                  }}
+                >
+                  {addingTenantId === tenant.id && addTenant.status === "pending"
+                    ? "Adding…"
+                    : "Add"}
+                </Button>
+              </li>
+            ))}
+          </ul>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setAddTenantTarget(null)
+              }}
+            >
+              Close
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
