@@ -1096,9 +1096,10 @@ pub async fn specs_create(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the statement is checked under the
     // caller's limit, and a limit that ends it is a 422 with the sentence
     // instead of a stored chart.
-    // SEC-96 (QA LH-ADM-18-04): the tile is written in its dashboard's tenant.
-    let tenant =
-        crate::routes::dashboard_access::chart_tenant(&state, &principal, &spec.board).await?;
+    // SEC-96 (QA LH-ADM-18-04): the tile records the caller's tenant. A chart
+    // is read in its own tenant OR through its dashboard's, so a board shared
+    // with another of the caller's tenants still shows it.
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
     crate::routes::support::insert_chart_checked(&state.clickhouse, &spec, &tenant)
         .await
         .map_err(|failure| {
@@ -1397,9 +1398,9 @@ pub async fn specs_update(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): as a create, the statement runs once
     // under the caller's limit first; a limit that ends it is a 422 with the
     // sentence and the old chart stays as it was.
-    // SEC-96 (QA LH-ADM-18-04): the tile keeps its dashboard's tenant.
-    let tenant =
-        crate::routes::dashboard_access::chart_tenant(&state, &principal, &spec.board).await?;
+    // SEC-96 (QA LH-ADM-18-04): the tile records the caller's tenant (see the
+    // create path).
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
     crate::routes::support::insert_chart_checked(ch, &spec, &tenant)
         .await
         .map_err(|failure| {

@@ -363,12 +363,14 @@ pub async fn import(
     let task = tokio::spawn({
         let (state, principal, viewer) = (state.clone(), principal.clone(), scope.viewer.clone());
         let board_id = board.id.clone();
+        let tenant = tenant.clone();
         async move {
             let built = build(
                 &state,
                 &principal,
                 &viewer,
                 &board_id,
+                &tenant,
                 (&document, &mapping),
             )
             .await;
@@ -414,6 +416,7 @@ async fn build(
     principal: &Principal,
     viewer: &lakehouse_bi::access::Viewer,
     board: &str,
+    tenant: &str,
     (document, mapping): (&DashboardFile, &BTreeMap<String, String>),
 ) -> Result<Built, ApiError> {
     let ch = &state.clickhouse;
@@ -423,7 +426,16 @@ async fn build(
     let mut made = Vec::new();
     let mut left_out = Vec::new();
     for chart in &document.charts {
-        let outcome = make_chart(state, viewer, board, chart, (mapping, may_sql), &time).await?;
+        let outcome = make_chart(
+            state,
+            viewer,
+            board,
+            tenant,
+            chart,
+            (mapping, may_sql),
+            &time,
+        )
+        .await?;
         match outcome {
             Outcome::Made(new_id) => {
                 made.push(json!({ "id": new_id, "title": chart.def.title }));
@@ -465,6 +477,7 @@ async fn make_chart(
     state: &AppState,
     viewer: &lakehouse_bi::access::Viewer,
     board: &str,
+    tenant: &str,
     chart: &file::FileChart,
     (mapping, may_sql): (&BTreeMap<String, String>, bool),
     time: &lakehouse_bi::grain::TimeContext,
@@ -498,10 +511,7 @@ async fn make_chart(
         return Ok(Outcome::LeftOut(QUERY_FAILED));
     }
     // SEC-96: the tiles land in the dashboard's own tenant.
-    let tenant = store::board_tenant(ch, board)
-        .await
-        .map_err(|err| classify_ch_error(&err))?;
-    store::insert_chart_unchecked(ch, &spec, &tenant)
+    store::insert_chart_unchecked(ch, &spec, tenant)
         .await
         .map_err(|err| classify_ch_error(&err))?;
     Ok(Outcome::Made(spec.spec.id))

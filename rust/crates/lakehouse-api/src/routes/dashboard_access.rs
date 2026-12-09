@@ -117,12 +117,13 @@ fn refused() -> ApiError {
 /// per request and then applied to every viewer and every report read:
 ///
 /// - `all` for a principal holding `*:*`, and for a deployment that holds a
-///   single tenant (there is no other tenant's dashboard to hide, and the
-///   dashboards written before the column existed stay readable there);
-/// - the caller's own tenants otherwise, plus the dashboards that record no
-///   tenant when the caller is in the tenant that owns the shared catalog
-///   (`CATALOG_TENANT_ID`), which is how a row written before `tenant_id`
-///   existed is read;
+///   single tenant (there is no other tenant's dashboard to hide);
+/// - the caller's own tenants otherwise. The rows that record no tenant —
+///   written before the column existed, or by a caller in no tenant — cannot
+///   be attributed to anybody, so they keep the reach they had before the
+///   column existed (every dashboard reader) rather than vanishing from the
+///   tenant that made them; every row a request writes from now on records its
+///   tenant;
 /// - no tenant at all for a caller in none: nothing is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tenants {
@@ -130,8 +131,6 @@ pub(crate) struct Tenants {
     all: bool,
     /// The caller's own tenants.
     ids: Vec<Uuid>,
-    /// Whether rows with no tenant are read too.
-    include_unowned: bool,
 }
 
 impl Tenants {
@@ -146,7 +145,6 @@ impl Tenants {
         }
         lakehouse_bi::access::TenantScope::Tenants {
             ids: self.ids.iter().map(ToString::to_string).collect(),
-            include_unowned: self.include_unowned,
         }
     }
 
@@ -162,7 +160,6 @@ impl Tenants {
         }
         ReportScope::Tenant {
             tenant_ids: self.ids.clone(),
-            include_untenanted: self.include_unowned,
         }
     }
 }
@@ -181,35 +178,15 @@ pub(crate) async fn tenants_of(
 ) -> Result<Tenants, ApiError> {
     let ids = principal.tenant_ids.clone();
     if crate::routes::catalog::is_unrestricted(principal) {
-        return Ok(Tenants {
-            all: true,
-            ids,
-            include_unowned: true,
-        });
+        return Ok(Tenants { all: true, ids });
     }
     if ids.is_empty() {
-        return Ok(Tenants {
-            all: false,
-            ids,
-            include_unowned: false,
-        });
+        return Ok(Tenants { all: false, ids });
     }
     let count = crate::routes::query::deployment_tenant_count(state).await?;
-    if count.is_some_and(|count| count <= 1) {
-        return Ok(Tenants {
-            all: true,
-            ids,
-            include_unowned: true,
-        });
-    }
-    let include_unowned = state
-        .config
-        .catalog_tenant_id
-        .is_some_and(|catalog| ids.contains(&catalog));
     Ok(Tenants {
-        all: false,
+        all: count.is_some_and(|count| count <= 1),
         ids,
-        include_unowned,
     })
 }
 
@@ -242,46 +219,15 @@ pub(crate) fn report_scope_for(viewer: &Viewer) -> lakehouse_store::dashboard_re
     match viewer.tenants() {
         TenantScope::All => ReportScope::All,
         TenantScope::None => ReportScope::None,
-        TenantScope::Tenants {
-            ids,
-            include_unowned,
-        } => {
+        TenantScope::Tenants { ids } => {
             let tenant_ids: Vec<Uuid> = ids.iter().filter_map(|id| id.parse().ok()).collect();
             if tenant_ids.is_empty() {
                 ReportScope::None
             } else {
-                ReportScope::Tenant {
-                    tenant_ids,
-                    include_untenanted: *include_unowned,
-                }
+                ReportScope::Tenant { tenant_ids }
             }
         }
     }
-}
-
-/// `SEC-96`: the tenant a new CHART is written in. A chart belongs to the
-/// dashboard it sits on, so a named board's tenant wins; the built-in board has
-/// no row of its own and takes the caller's tenant.
-///
-/// # Errors
-///
-/// As [`tenants_of`], and the classified store error when the board's tenant
-/// cannot be read.
-pub(crate) async fn chart_tenant(
-    state: &AppState,
-    principal: &Principal,
-    board: &str,
-) -> Result<String, ApiError> {
-    let board = board.trim();
-    if !board.is_empty() && board != lakehouse_bi::store::DEFAULT_BOARD_ID {
-        let tenant = lakehouse_bi::store::board_tenant(&state.clickhouse, board)
-            .await
-            .map_err(|err| classify_ch_error(&err))?;
-        if !tenant.is_empty() {
-            return Ok(tenant);
-        }
-    }
-    Ok(first_tenant(principal))
 }
 
 /// Refuse a caller who holds neither `dashboard:read` nor any rule naming them

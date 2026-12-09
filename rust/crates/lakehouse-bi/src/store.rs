@@ -1406,31 +1406,6 @@ pub async fn list_boards(ch: &ChClient, viewer: &Viewer) -> Result<Vec<Board>, C
     Ok(rows.iter().map(row_to_board).collect())
 }
 
-/// The tenant of board `id`, `""` when it records none (a row written before
-/// the column existed, or the built-in board, which has no row) — `SEC-96`.
-/// The chart and revert writers read it so a page of tiles always lands in the
-/// tenant the dashboard belongs to, whatever tenant the writer acts as.
-///
-/// # Errors
-///
-/// Returns [`ChError`] on a `ClickHouse` failure.
-pub async fn board_tenant(ch: &ChClient, id: &str) -> Result<String, ChError> {
-    ensure_bi_table(ch).await?;
-    let rows = ch
-        .rows(
-            &format!(
-                "SELECT tenant_id FROM console.bi_board FINAL WHERE id = {} LIMIT 1",
-                SqlLiteral::from(id)
-            ),
-            None,
-        )
-        .await?;
-    Ok(rows
-        .first()
-        .map(|r| row_str(r, "tenant_id").to_owned())
-        .unwrap_or_default())
-}
-
 /// What the store holds for a board id, whatever its state: the latest row's
 /// `is_deleted`, `owner_id` and `tenant_id` (the tenant is `SEC-96`'s
 /// ownership; a write check compares it with the caller's reach, or a foreign

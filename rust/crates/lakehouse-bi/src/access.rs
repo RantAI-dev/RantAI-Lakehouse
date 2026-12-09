@@ -212,24 +212,25 @@ impl Scope {
 ///   own tenant separately), a principal holding `*:*`, and a deployment that
 ///   holds a single tenant — there is no other tenant's dashboard to hide.
 /// - [`Self::Tenants`]: the caller's own tenants, plus the rows that record no
-///   tenant at all when `include_unowned` is set. Those are the rows written
-///   before the column existed, and the rows whose tenant was deleted: nobody
-///   recorded which tenant wrote them, so they are read as the shared
-///   catalog's own, by the tenant that owns that catalog (`CATALOG_TENANT_ID`)
-///   and by nobody else.
-/// - [`Self::None`]: a caller in no tenant reads no dashboard, fail closed.
+///   tenant at all. Those are the rows written before the column existed, and
+///   the rows whose tenant was deleted: nobody recorded which tenant wrote
+///   them, so there is no honest way to attribute them. They keep the reach
+///   they had before the column existed (every dashboard reader) rather than
+///   being hidden from the tenant that made them; every row written from now
+///   on records its tenant.
+/// - [`Self::None`]: a caller in no tenant cannot be placed in one, so it reads
+///   only the rows that record no tenant — never another tenant's, fail
+///   closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TenantScope {
     /// Every tenant (the default the constructors set; see the enum docs).
     All,
-    /// The caller's own tenants, and the unattributed rows when allowed.
+    /// The caller's own tenants, and the rows that record none.
     Tenants {
         /// The tenant ids the caller belongs to.
         ids: Vec<String>,
-        /// Whether `tenant_id = ''` rows are read too.
-        include_unowned: bool,
     },
-    /// No tenant at all: no row.
+    /// No tenant at all: only the rows that record none.
     None,
 }
 
@@ -240,44 +241,24 @@ impl TenantScope {
     pub fn allows(&self, tenant: &str) -> bool {
         match self {
             Self::All => true,
-            Self::None => false,
-            Self::Tenants {
-                ids,
-                include_unowned,
-            } => {
-                if tenant.is_empty() {
-                    *include_unowned
-                } else {
-                    ids.iter().any(|id| id == tenant)
-                }
-            }
+            Self::None => tenant.is_empty(),
+            Self::Tenants { ids } => tenant.is_empty() || ids.iter().any(|id| id == tenant),
         }
     }
 
     /// The `AND (...)` fragment for a `tenant_id` column, empty for
     /// [`Self::All`]. The ids are `SqlLiteral`-quoted, never interpolated raw.
-    /// An empty "only these tenants" list fails closed (`AND 1 = 0`) instead
-    /// of producing `IN ()`, which is not valid SQL.
+    /// A caller in no tenant (or with an empty list) reads only the rows that
+    /// record none: never an invalid `IN ()`, and never an attributed row.
     #[must_use]
     pub fn clause(&self, column: &str) -> String {
         match self {
             Self::All => String::new(),
-            Self::None => " AND 1 = 0".to_owned(),
-            Self::Tenants { ids, .. } if ids.is_empty() => " AND 1 = 0".to_owned(),
-            Self::Tenants {
-                ids,
-                include_unowned,
-            } => {
-                let list = ids
-                    .iter()
-                    .map(|id| SqlLiteral::from(id.as_str()).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if *include_unowned {
-                    format!(" AND ({column} IN ({list}) OR {column} = '')")
-                } else {
-                    format!(" AND {column} IN ({list})")
-                }
+            Self::None => format!(" AND {column} = ''"),
+            Self::Tenants { ids } if ids.is_empty() => format!(" AND {column} = ''"),
+            Self::Tenants { ids } => {
+                let list = tenant_list(ids);
+                format!(" AND ({column} IN ({list}) OR {column} = '')")
             }
         }
     }
@@ -648,20 +629,13 @@ impl Viewer {
     fn chart_tenant_clause(&self) -> String {
         match &self.tenants {
             TenantScope::All => String::new(),
-            TenantScope::None => " AND 1 = 0".to_owned(),
-            TenantScope::Tenants {
-                ids,
-                include_unowned,
-            } => {
+            TenantScope::None => " AND tenant_id = ''".to_owned(),
+            TenantScope::Tenants { ids } => {
                 if ids.is_empty() {
-                    return " AND 1 = 0".to_owned();
+                    return " AND tenant_id = ''".to_owned();
                 }
                 let list = tenant_list(ids);
-                let board_own = if *include_unowned {
-                    format!("tenant_id IN ({list}) OR tenant_id = ''")
-                } else {
-                    format!("tenant_id IN ({list})")
-                };
+                let board_own = format!("tenant_id IN ({list}) OR tenant_id = ''");
                 // A chart written before the column existed on the built-in
                 // dashboard (`board = ''`/`default`) has no board row to read a
                 // tenant from and no tenant of its own: it is the starting
@@ -671,7 +645,7 @@ impl Viewer {
                 // dashboards.
                 format!(
                     " AND (tenant_id IN ({list}) \
-                       OR (tenant_id = '' AND (board = '' OR board = 'default')) \
+                       OR tenant_id = '' \
                        OR board IN (SELECT id FROM console.bi_board FINAL WHERE {board_own}))"
                 )
             }
@@ -1490,7 +1464,6 @@ mod tests {
     fn a_foreign_tenants_board_is_invisible_in_memory_and_in_the_clause() {
         let viewer = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
             ids: vec![TENANT_A.to_owned()],
-            include_unowned: false,
         });
         assert!(viewer.sees_board("b_mine", "", TENANT_A));
         assert!(
@@ -1502,40 +1475,38 @@ mod tests {
         assert!(!clause.contains("tenant-b"), "{clause}");
     }
 
-    /// The rows written before the column existed (`tenant_id = ''`) are the
-    /// shared catalog's own: read when the caller acts for the tenant that owns
-    /// it (`CATALOG_TENANT_ID`), and by nobody else.
+    /// The rows written before the column existed (`tenant_id = ''`) cannot be
+    /// attributed to any tenant: nobody recorded which one wrote them. They keep
+    /// the reach they had (every dashboard reader) instead of disappearing from
+    /// the tenant that made them; every row written from now on records one.
     #[test]
-    fn unattributed_rows_are_read_only_when_the_catalog_tenant_allows_it() {
-        let mine = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
+    fn unattributed_rows_keep_the_reach_they_had() {
+        let viewer = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
             ids: vec![TENANT_A.to_owned()],
-            include_unowned: true,
         });
-        assert!(mine.sees_board("legacy", "", ""));
-        assert!(mine.owner_clause().contains("OR tenant_id = '')"));
-
-        let not_mine = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
-            ids: vec![TENANT_A.to_owned()],
-            include_unowned: false,
-        });
-        assert!(!not_mine.sees_board("legacy", "", ""));
+        assert!(viewer.sees_board("legacy", "", ""));
+        assert!(
+            viewer.owner_clause().contains("OR tenant_id = '')"),
+            "{}",
+            viewer.owner_clause()
+        );
+        assert!(!viewer.sees_board("b_theirs", "", TENANT_B));
     }
 
-    /// A caller in no tenant reads nothing, and an empty "only these tenants"
-    /// list is `AND 1 = 0`, never an invalid `IN ()`.
+    /// A caller in no tenant reads only the rows that record none: never an
+    /// attributed row of anybody, and never an invalid `IN ()`.
     #[test]
-    fn no_tenant_fails_closed_in_every_clause() {
+    fn a_caller_in_no_tenant_reads_only_unattributed_rows() {
         let none = Viewer::user("u1", false).with_tenants(TenantScope::None);
-        assert!(!none.sees_board("b", "", ""));
-        assert!(none.owner_clause().contains("AND 1 = 0"));
-        assert!(none.folder_clause().contains("AND 1 = 0"));
-        assert!(none.chart_clause().contains("AND 1 = 0"));
+        assert!(!none.sees_board("b", "", TENANT_A));
+        assert!(none.sees_board("legacy", "", ""));
+        assert!(none.owner_clause().contains("AND tenant_id = ''"));
+        assert!(none.folder_clause().contains("AND tenant_id = ''"));
+        assert!(none.chart_clause().contains("AND tenant_id = ''"));
 
-        let empty = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
-            ids: Vec::new(),
-            include_unowned: false,
-        });
-        assert!(empty.owner_clause().contains("AND 1 = 0"));
+        let empty =
+            Viewer::user("u1", false).with_tenants(TenantScope::Tenants { ids: Vec::new() });
+        assert!(empty.owner_clause().contains("AND tenant_id = ''"));
     }
 
     /// The chart clause follows its chart's tenant, and a chart placed on a
@@ -1545,13 +1516,12 @@ mod tests {
     fn a_chart_is_read_in_its_own_tenant_or_its_boards() {
         let viewer = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
             ids: vec![TENANT_A.to_owned()],
-            include_unowned: false,
         });
         let clause = viewer.chart_owner_clause();
         assert!(clause.contains("tenant_id IN ('tenant-a')"), "{clause}");
         assert!(
             clause.contains(
-                "board IN (SELECT id FROM console.bi_board FINAL WHERE tenant_id IN ('tenant-a'))"
+                "board IN (SELECT id FROM console.bi_board FINAL WHERE tenant_id IN ('tenant-a') OR tenant_id = '')"
             ),
             "{clause}"
         );

@@ -602,10 +602,8 @@ pub(super) async fn move_chart(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the move stores the chart through
     // the checked save. Its engine failure keeps this tool's own
     // `upstream_error_json`; a limit or a refusal is the shared reply.
-    // SEC-96: the moved tile keeps its dashboard's tenant.
-    let tenant = crate::routes::dashboard_access::chart_tenant(state, principal, &spec.board)
-        .await
-        .unwrap_or_default();
+    // SEC-96: the moved tile records the caller's tenant.
+    let tenant = crate::routes::dashboard_access::first_tenant(principal);
     if let Err(failure) = crate::routes::support::insert_chart_checked(ch, &spec, &tenant).await {
         return match failure {
             crate::routes::support::SpecRunFailure::Clickhouse(err) => {
@@ -1119,19 +1117,19 @@ mod tests {
         };
         mount(
             server,
-            "SELECT is_deleted, owner_id FROM console.bi_board FINAL WHERE id = 'b1'",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board FINAL WHERE id = 'b1'",
             vec![json!({ "is_deleted": 0, "owner_id": owner })],
         )
         .await;
         mount(
             server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "" })],
         )
         .await;
         mount(
             server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "b1" })],
         )
         .await;

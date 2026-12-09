@@ -404,7 +404,7 @@ mod tests {
         };
         let rules: Vec<(&str, Vec<Value>)> = vec![
             (
-                "SELECT is_deleted, owner_id FROM console.bi_board",
+                "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
                 vec![json!({ "is_deleted": 0, "owner_id": "" })],
             ),
             (

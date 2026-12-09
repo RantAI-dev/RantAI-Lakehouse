@@ -13,13 +13,13 @@
 //!
 //! # Tenant (`SEC-96`, QA `LH-ADM-18-04`)
 //!
-//! A report belongs to the tenant that made it, as a saved query does
-//! (`0099`): every read takes a [`ReportScope`], and a report whose tenant is
-//! outside it is `None` — the same answer as an unknown id, never a second
-//! status that confirms the id exists. The rows written before the column
-//! existed (`tenant_id IS NULL`) are the shared catalog's own: only the tenant
-//! that owns that catalog (`CATALOG_TENANT_ID`) reads them, and only in a
-//! deployment that holds a second tenant at all.
+//! A report belongs to the tenant that made it: every read takes a
+//! [`ReportScope`], and a report whose tenant is outside it is `None` — the
+//! same answer as an unknown id, never a second status that confirms the id
+//! exists. The rows written before the column existed (`tenant_id IS NULL`)
+//! cannot be attributed to any tenant, so they keep the reach they had before
+//! the column existed (every report reader) rather than vanishing from the
+//! tenant that made them; every row a request writes from now on records one.
 //!
 //! # Errors
 //!
@@ -43,19 +43,16 @@ pub const LIST_LIMIT: i64 = 1000;
 /// the tenant rule the rest of the console uses: a principal holding `*:*` or
 /// a deployment that holds a single tenant sees every report (there is no
 /// other tenant's report to hide); every other caller sees its own tenants'
-/// reports, plus the rows that record no tenant when it is the tenant that
-/// owns the shared catalog; a caller in no tenant sees none.
+/// reports, plus the rows that record no tenant at all; a caller in no tenant
+/// sees none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportScope {
     /// Every report.
     All,
-    /// The caller's own tenants' reports, and the rows that record none when
-    /// allowed.
+    /// The caller's own tenants' reports, and the rows that record none.
     Tenant {
         /// The tenants whose reports are read.
         tenant_ids: Vec<Uuid>,
-        /// Whether `tenant_id IS NULL` rows are read too.
-        include_untenanted: bool,
     },
     /// No report: a caller in no tenant.
     None,
@@ -65,31 +62,21 @@ impl ReportScope {
     /// The tenants bound to the query, `None` for every row.
     fn tenant_ids(&self) -> Option<Vec<Uuid>> {
         match self {
-            Self::All | Self::None => None,
+            Self::All => None,
+            // An empty list matches no tenant, so a caller in no tenant reads
+            // only the rows that record none (the predicate's `IS NULL` arm).
+            Self::None => Some(Vec::new()),
             Self::Tenant { tenant_ids, .. } => Some(tenant_ids.clone()),
         }
     }
-
-    /// Whether the rows with no tenant are read too.
-    fn includes_untenanted(&self) -> bool {
-        matches!(
-            self,
-            Self::Tenant {
-                include_untenanted: true,
-                ..
-            }
-        )
-    }
 }
 
-/// The tenant predicate for a query whose tenant parameters are bound at
-/// positions `at` and `at + 1`. The snippet is fixed text and the values are
-/// bound, never formatted in (SEC-41).
+/// The tenant predicate for a query whose tenant list is bound at position
+/// `at`. The snippet is fixed text and the values are bound, never formatted
+/// in (SEC-41). A row that records no tenant cannot be attributed, so it stays
+/// readable; every row a request writes records one.
 fn tenant_predicate(at: usize) -> String {
-    format!(
-        "(${at}::uuid[] IS NULL OR tenant_id = ANY(${at}) OR (${next}::boolean AND tenant_id IS NULL))",
-        next = at + 1
-    )
+    format!("(${at}::uuid[] IS NULL OR tenant_id = ANY(${at}) OR tenant_id IS NULL)")
 }
 
 /// A live report, blocks and all.
@@ -202,9 +189,6 @@ pub async fn list_live(
     pool: &PgPool,
     scope: &ReportScope,
 ) -> Result<(Vec<ReportSummary>, bool), StoreError> {
-    if *scope == ReportScope::None {
-        return Ok((Vec::new(), false));
-    }
     // safe: only the constant column list and the fixed tenant predicate are
     // formatted in; values are bound (SEC-41).
     let sql = format!(
@@ -214,12 +198,11 @@ pub async fn list_live(
                   WHERE b->>'type' = 'chart')::bigint AS chart_count \
            FROM dashboard_report \
           WHERE deleted_at IS NULL AND {predicate} \
-          ORDER BY updated_at DESC, id LIMIT $3",
+          ORDER BY updated_at DESC, id LIMIT $2",
         predicate = tenant_predicate(1)
     );
     let mut rows: Vec<ReportSummary> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(scope.tenant_ids())
-        .bind(scope.includes_untenanted())
         .bind(LIST_LIMIT + 1)
         .fetch_all(pool)
         .await?;
@@ -239,18 +222,14 @@ pub async fn get_live(
     id: Uuid,
     scope: &ReportScope,
 ) -> Result<Option<Report>, StoreError> {
-    if *scope == ReportScope::None {
-        return Ok(None);
-    }
     // safe: only the constant `REPORT_COLUMNS` and the fixed tenant predicate
     // are formatted in; values are bound (SEC-41).
     let row: Option<ReportRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {REPORT_COLUMNS} FROM dashboard_report \
-          WHERE id = $3 AND deleted_at IS NULL AND {}",
+          WHERE id = $2 AND deleted_at IS NULL AND {}",
         tenant_predicate(1)
     )))
     .bind(scope.tenant_ids())
-    .bind(scope.includes_untenanted())
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -297,9 +276,6 @@ pub async fn update(
     input: ReportInput<'_>,
     scope: &ReportScope,
 ) -> Result<Option<Report>, StoreError> {
-    if *scope == ReportScope::None {
-        return Ok(None);
-    }
     // safe: only the constant `REPORT_COLUMNS` and the fixed tenant predicate
     // are formatted in; values are bound (SEC-41).
     let row: Option<ReportRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -314,7 +290,6 @@ pub async fn update(
     .bind(Json(input.blocks))
     .bind(input.by)
     .bind(scope.tenant_ids())
-    .bind(scope.includes_untenanted())
     .fetch_optional(pool)
     .await?;
     Ok(row.map(Report::from))
@@ -331,9 +306,6 @@ pub async fn trash(
     by: &str,
     scope: &ReportScope,
 ) -> Result<bool, StoreError> {
-    if *scope == ReportScope::None {
-        return Ok(false);
-    }
     // safe: only the fixed tenant predicate is formatted in; values are bound (SEC-41).
     let sql = format!(
         "UPDATE dashboard_report SET deleted_at = now(), deleted_by = $2 \
@@ -344,7 +316,6 @@ pub async fn trash(
         .bind(id)
         .bind(by)
         .bind(scope.tenant_ids())
-        .bind(scope.includes_untenanted())
         .execute(pool)
         .await?;
     Ok(done.rows_affected() == 1)
@@ -360,18 +331,14 @@ pub async fn list_trashed(
     pool: &PgPool,
     scope: &ReportScope,
 ) -> Result<Vec<TrashedReport>, StoreError> {
-    if *scope == ReportScope::None {
-        return Ok(Vec::new());
-    }
     // safe: only the fixed tenant predicate is formatted in; values are bound (SEC-41).
     let sql = format!(
         "SELECT id, folder_id, title, deleted_by, deleted_at FROM dashboard_report \
-          WHERE deleted_at IS NOT NULL AND {} ORDER BY deleted_at DESC, id LIMIT $3",
+          WHERE deleted_at IS NOT NULL AND {} ORDER BY deleted_at DESC, id LIMIT $2",
         tenant_predicate(1)
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(scope.tenant_ids())
-        .bind(scope.includes_untenanted())
         .bind(LIST_LIMIT)
         .fetch_all(pool)
         .await?)
@@ -387,18 +354,14 @@ pub async fn get_trashed(
     id: Uuid,
     scope: &ReportScope,
 ) -> Result<Option<TrashedReport>, StoreError> {
-    if *scope == ReportScope::None {
-        return Ok(None);
-    }
     // safe: only the fixed tenant predicate is formatted in; values are bound (SEC-41).
     let sql = format!(
         "SELECT id, folder_id, title, deleted_by, deleted_at FROM dashboard_report \
-          WHERE id = $3 AND deleted_at IS NOT NULL AND {}",
+          WHERE id = $2 AND deleted_at IS NOT NULL AND {}",
         tenant_predicate(1)
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(scope.tenant_ids())
-        .bind(scope.includes_untenanted())
         .bind(id)
         .fetch_optional(pool)
         .await?)
@@ -416,9 +379,6 @@ pub async fn restore(
     folder_id: &str,
     scope: &ReportScope,
 ) -> Result<bool, StoreError> {
-    if *scope == ReportScope::None {
-        return Ok(false);
-    }
     // safe: only the fixed tenant predicate is formatted in; values are bound (SEC-41).
     let sql = format!(
         "UPDATE dashboard_report SET deleted_at = NULL, deleted_by = '', folder_id = $2 \
@@ -429,7 +389,6 @@ pub async fn restore(
         .bind(id)
         .bind(folder_id)
         .bind(scope.tenant_ids())
-        .bind(scope.includes_untenanted())
         .execute(pool)
         .await?;
     Ok(done.rows_affected() == 1)
@@ -463,17 +422,13 @@ pub async fn count_in_folder(
     folder_id: &str,
     scope: &ReportScope,
 ) -> Result<i64, StoreError> {
-    if *scope == ReportScope::None {
-        return Ok(0);
-    }
     // safe: only the fixed tenant predicate is formatted in; values are bound (SEC-41).
     let sql = format!(
-        "SELECT count(*) FROM dashboard_report WHERE folder_id = $3 AND {}",
+        "SELECT count(*) FROM dashboard_report WHERE folder_id = $2 AND {}",
         tenant_predicate(1)
     );
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(scope.tenant_ids())
-        .bind(scope.includes_untenanted())
         .bind(folder_id)
         .fetch_one(pool)
         .await?)

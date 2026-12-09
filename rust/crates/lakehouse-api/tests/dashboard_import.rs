@@ -111,7 +111,7 @@ impl Respond for Store {
             );
         }
         if sql.starts_with(
-            "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by) VALUES",
+            "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, tenant_id) VALUES",
         ) && self
             .fail_chart_insert
             .load(std::sync::atomic::Ordering::SeqCst)

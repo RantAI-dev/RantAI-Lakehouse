@@ -364,12 +364,14 @@ pub(crate) async fn start_from_template(
     let task = tokio::spawn({
         let (state, principal, viewer) = (state.clone(), principal.clone(), scope.viewer.clone());
         let board_id = board.id.clone();
+        let tenant = tenant.clone();
         async move {
             let built = build(
                 &state,
                 &principal,
                 &viewer,
                 &board_id,
+                &tenant,
                 (&document, &documents),
             )
             .await;
@@ -405,6 +407,7 @@ async fn build(
     principal: &Principal,
     viewer: &Viewer,
     board: &str,
+    tenant: &str,
     (document, documents): (&DashboardFile, &Map<String, Value>),
 ) -> Result<Vec<Value>, ApiError> {
     let ch = &state.clickhouse;
@@ -438,10 +441,7 @@ async fn build(
         // Not run first (decision T2): a chart whose table is gone keeps its
         // tile, and reading it says the table is not there.
         // SEC-96: the template's tiles land in the new dashboard's tenant.
-        let chart_tenant = store::board_tenant(ch, board)
-            .await
-            .map_err(|err| classify_ch_error(&err))?;
-        store::insert_chart_unchecked(ch, &copy, &chart_tenant)
+        store::insert_chart_unchecked(ch, &copy, tenant)
             .await
             .map_err(|err| classify_ch_error(&err))?;
         ids.insert(chart.id.clone(), copy.spec.id);

@@ -742,12 +742,9 @@ pub(crate) async fn restore_version(
     // write is a store failure and the same request can be sent again.
     // A chart that was in the trash comes out of it here: the new row has the
     // defaults (`is_deleted = 0`, no `deleted_*`), and is the newest of its id.
-    // SEC-96 (QA LH-ADM-18-04): a reverted tile belongs to the tenant of the
-    // dashboard it goes back onto, never to whichever tenant the caller
-    // happens to act as.
-    let tenant = store::board_tenant(ch, id)
-        .await
-        .map_err(|err| classify_ch_error(&err))?;
+    // SEC-96 (QA LH-ADM-18-04): a reverted tile records the caller's tenant; it
+    // is still read through its dashboard's own tenant (`Viewer::chart_clause`).
+    let tenant = crate::routes::dashboard_access::first_tenant(principal);
     for chart in &plan.charts {
         store::insert_chart_unchecked(ch, chart, &tenant)
             .await

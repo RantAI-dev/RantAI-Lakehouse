@@ -775,16 +775,9 @@ async fn create_chart_inner(
             {
                 return reply;
             }
-            // SEC-96: the tile is written in its dashboard's tenant (or the
-            // acting person's when the dashboard records none).
-            let tenant = match (state, principal) {
-                (Some(state), Some(principal)) => {
-                    crate::routes::dashboard_access::chart_tenant(state, principal, &spec.board)
-                        .await
-                        .unwrap_or_default()
-                }
-                _ => String::new(),
-            };
+            // SEC-96: the tile records the acting person's tenant.
+            let tenant =
+                principal.map_or_else(String::new, crate::routes::dashboard_access::first_tenant);
             match insert_chart_checked(ch, &spec, &tenant).await {
                 Ok(()) => {
                     place_new_chart(ch, &spec.board, &spec.spec.id).await;
@@ -1100,16 +1093,9 @@ async fn update_chart_inner(
             {
                 return upstream_error::bi(&upstream_error::DATABASE, &err).to_json();
             }
-            // SEC-96: the tile is written in its dashboard's tenant (or the
-            // acting person's when the dashboard records none).
-            let tenant = match (state, principal) {
-                (Some(state), Some(principal)) => {
-                    crate::routes::dashboard_access::chart_tenant(state, principal, &spec.board)
-                        .await
-                        .unwrap_or_default()
-                }
-                _ => String::new(),
-            };
+            // SEC-96: the tile records the acting person's tenant.
+            let tenant =
+                principal.map_or_else(String::new, crate::routes::dashboard_access::first_tenant);
             match insert_chart_checked(ch, &spec, &tenant).await {
                 Ok(()) => {
                     if old_board != spec.board {
@@ -1648,13 +1634,13 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "b_draft" })],
         )
         .await;
         rows(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "someone-else" })],
         )
         .await;
@@ -1676,7 +1662,7 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             Vec::new(),
         )
         .await;
@@ -1698,7 +1684,7 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "default" })],
         )
         .await;
@@ -1721,7 +1707,7 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 2, "owner_id": "" })],
         )
         .await;
@@ -2300,7 +2286,7 @@ mod tests {
         );
         rows_first(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "default" })],
         )
         .await;
@@ -2358,7 +2344,7 @@ mod tests {
     async fn stored_chart_server_on(server: MockServer, def: Value) -> MockServer {
         rows_first(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "b_board" })],
         )
         .await;
@@ -2376,7 +2362,7 @@ mod tests {
         .await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "" })],
         )
         .await;
@@ -3207,7 +3193,7 @@ mod tests {
             if let Some(state) = row {
                 rows_first(
                     &server,
-                    "SELECT is_deleted, board FROM console.bi_chart",
+                    "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
                     vec![json!({ "is_deleted": state, "board": "b_board" })],
                 )
                 .await;
@@ -3963,7 +3949,7 @@ mod tests {
         let server = wide_mart_server().await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "someone-else" })],
         )
         .await;
@@ -4194,7 +4180,7 @@ mod tests {
         let server = mart_server().await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 2, "owner_id": "" })],
         )
         .await;
@@ -4288,7 +4274,7 @@ mod tests {
         }
         rows_first(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": board })],
         )
         .await;
@@ -4311,7 +4297,7 @@ mod tests {
         .await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "" })],
         )
         .await;
