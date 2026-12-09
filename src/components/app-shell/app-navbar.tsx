@@ -18,7 +18,7 @@ import {
 import { cn } from "@/lib/utils"
 import { formatRelativeTime } from "@/lib/format"
 import { useMentionsRead } from "@/lib/mention-events"
-import { pageTitleFor } from "./nav-config"
+import { canOpen, pageTitleFor } from "./nav-config"
 import { openCommandPalette } from "@/components/command-palette"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useBranding } from "@/hooks/use-branding"
@@ -141,6 +141,12 @@ export function AppNavbar() {
   const { user, activeTenantId, setActiveTenant, hasPermission } = useAuth()
   const copilot = useCopilot()
   const hasAssistant = hasPermission("assistant:use") || hasPermission("assistant:ask")
+  // QA LH-ADM-13-04 (ADM-22): the bell opens /alerts, and the route guard
+  // refuses that page for a caller without `alert:read`/`alert:write`. Ask the
+  // same table the guard and the sidebar ask (`canOpen`, `nav-config.ts`), so
+  // a role change cannot leave a bell that opens a refusal. No second list of
+  // permissions lives here.
+  const canOpenAlerts = canOpen("/alerts", hasPermission)
   const isCopilotPage = pathname?.startsWith("/copilot")
   // Bell dot lights only for a real, currently open/pending item — never
   // on `supported: false` (an unsupported deployment shows no dot, not a
@@ -213,7 +219,8 @@ export function AppNavbar() {
               router.refresh()
             }}
           />
-          {mentions.length > 0 || mentionsNote ? (
+          {canOpenAlerts ? (
+            mentions.length > 0 || mentionsNote ? (
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={
@@ -286,7 +293,7 @@ export function AppNavbar() {
                 </Link>
               }
             />
-          )}
+          )) : null}
           {!isCopilotPage && hasAssistant ? (
             <CopilotButton open={copilot.expanded} onToggle={() => copilot.setExpanded((prev) => !prev)} />
           ) : null}

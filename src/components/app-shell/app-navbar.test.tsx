@@ -20,7 +20,7 @@ mock.module("next/navigation", () => ({
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { notifyMentionsRead } from "@/lib/mention-events"
-import { AuthProvider } from "@/features/auth/auth-provider"
+import { AuthProvider, useAuth } from "@/features/auth/auth-provider"
 import { CopilotProvider } from "@/features/copilot/use-copilot"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { notificationsService } from "@/services"
@@ -42,7 +42,7 @@ describe("AppNavbar notification panel (BI-19 QA-2)", () => {
     spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
       const path = String(input)
       if (path.includes("/api/auth/me")) {
-        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: [], tenants: [] }))
+        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: ["alert:read"], tenants: [] }))
       }
       return Promise.resolve(json({}))
     }) as unknown as typeof fetch)
@@ -92,7 +92,7 @@ describe("AppNavbar notification panel (BI-19 QA-2)", () => {
     spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
       const path = String(input)
       if (path.includes("/api/auth/me")) {
-        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: [], tenants: [] }))
+        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: ["alert:read"], tenants: [] }))
       }
       return Promise.resolve(json({}))
     }) as unknown as typeof fetch)
@@ -236,5 +236,68 @@ describe("the navbar's page title", () => {
     // The product's own name is not the fallback any more: a workspace that
     // set a name must not be called RantAI Lakehouse.
     expect(screen.queryByText("RantAI Lakehouse")).toBeNull()
+  })
+})
+
+/**
+ * QA `LH-ADM-13-04` (ADM-22): the bell opens `/alerts`, which the route guard
+ * refuses for a caller without `alert:read`/`alert:write`. Drawing it for
+ * everyone offered a control that only led to "You don't have access", so it
+ * follows the same table (`canOpen`) the guard and the sidebar read.
+ */
+describe("the notifications bell follows /alerts' permission (ADM-22)", () => {
+  function mockMe(permissions: string[]) {
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) {
+        return Promise.resolve(
+          json({ id: "u1", name: "Analyst", email: null, roles: [], permissions, tenants: [] }),
+        )
+      }
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    const list = spyOn(notificationsService, "list").mockResolvedValue({
+      supported: true,
+      openAlerts: [],
+      pendingApprovals: [],
+      unreadMentions: [],
+      unreadMentionsUnavailable: null,
+    } as never)
+    return list
+  }
+
+  function renderNavbar() {
+    return render(
+      <AuthProvider>
+        <CopilotProvider>
+          <SidebarProvider>
+            <AppNavbar />
+            {/* Proves the principal has loaded before the bell is asserted:
+                before `/me` answers, a "no bell" check would pass because
+                nobody is signed in yet, not because of the permission. */}
+            <PermissionsProbe />
+          </SidebarProvider>
+        </CopilotProvider>
+      </AuthProvider>,
+    )
+  }
+
+  function PermissionsProbe() {
+    const { user } = useAuth()
+    return <span data-testid="principal">{user ? "loaded" : "waiting"}</span>
+  }
+
+  it("does not draw the bell for a role that cannot open /alerts", async () => {
+    mockMe(["dashboard:read"])
+    renderNavbar()
+    expect(await screen.findByText("loaded")).toBeTruthy()
+    expect(screen.queryByLabelText("Notifications")).toBeNull()
+  })
+
+  it("draws the bell for a role that may open /alerts", async () => {
+    mockMe(["alert:read"])
+    renderNavbar()
+    expect(await screen.findByText("loaded")).toBeTruthy()
+    expect(screen.getByLabelText("Notifications")).toBeTruthy()
   })
 })
