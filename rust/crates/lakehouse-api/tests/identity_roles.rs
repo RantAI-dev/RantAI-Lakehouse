@@ -233,6 +233,50 @@ mod identity {
         );
     }
 
+    /// SEC-93 / QA LH-ADM-16-04: an invite is a role grant, so it obeys
+    /// ADM-4 D5's grant rule too. Before this, a delegated identity
+    /// manager (a role with `identity:read` + `identity:write`, and no
+    /// `*:*`) could invite a user straight into Platform Admin — the
+    /// account came back active with `*:*` and its temporary password.
+    ///
+    /// The refusal is the SAME 404 the role-assignment route answers with,
+    /// and nothing is created.
+    #[tokio::test]
+    async fn a_caller_without_the_unrestricted_grant_cannot_invite_a_platform_admin() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+        let username = format!("escalated-{}", Uuid::new_v4().simple());
+
+        let (status, body) = request(
+            &app,
+            "POST",
+            "/api/identity/users",
+            Some(&caller_cookie),
+            Some(json!({
+                "name": "Escalated Invite",
+                "username": username,
+                "roles": ["Platform Admin"],
+                "tenants": ["Meridian Retail"],
+                "password": { "mode": "generate" },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body["error"], "record not found",
+            "the same refusal the role-assignment rule gives: {body}"
+        );
+
+        let created: i64 = sqlx::query_scalar("SELECT count(*) FROM app_user WHERE username = $1")
+            .bind(&username)
+            .fetch_one(&app.pool)
+            .await
+            .expect("count the refused invite");
+        assert_eq!(created, 0, "a refused invite creates no account");
+    }
+
     /// ADM-4 D5, the other side of the same rule: only an unrestricted
     /// caller may change the roles of a user who HOLDS `*:*`. The rule is
     /// about the TARGET here, not about the role being granted.

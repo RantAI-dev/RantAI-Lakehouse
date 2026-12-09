@@ -334,6 +334,18 @@ pub async fn create_user(
     // `lakehouse_auth::password::create_local_identity_in_tx`.
     let mut tx = pool.begin().await.map_err(StoreError::from)?;
     let user_id = identity::create_user_in_tx(&mut tx, &input).await?;
+
+    // SEC-93 / QA LH-ADM-16-04: an invite is a role grant, so it obeys the
+    // SAME rule `PUT /api/identity/users/{id}/roles` does (ADM-4 D5): a
+    // caller without the unrestricted grant may not hand out a role that
+    // holds it. The roles are read back from what the transaction actually
+    // attached, through the same one rule, so a role that appears between
+    // the insert and this read is judged too. A refusal drops `tx` without
+    // committing, so neither the user nor its credential is created.
+    let granted = identity::user_role_names_in_tx(&mut tx, user_id).await?;
+    let resolved = identity::resolve_roles_in_tx(&mut tx, &granted).await?;
+    refuse_unrestricted_grant(&principal, &resolved)?;
+
     password::create_local_identity_in_tx(
         &mut tx,
         user_id,
@@ -780,17 +792,11 @@ pub async fn set_user_roles(
 
     // The roles the request names, and what they grant.
     let resolved = identity::resolve_roles_in_tx(&mut tx, &requested).await?;
-    let grants_unrestricted = resolved
-        .iter()
-        .any(|role| lakehouse_auth::PermissionSet::parse(&role.permissions).grants_unrestricted());
-
     // ADM-4 D5: only an unrestricted caller may GRANT a role that holds
     // `*:*`. The refusal is the same 404 as above, and it comes BEFORE
     // the unknown-name answer below: a caller who may not grant the
     // unrestricted role learns nothing about which role names exist.
-    if grants_unrestricted && !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::NotFound("record not found".to_owned()).into());
-    }
+    let grants_unrestricted = refuse_unrestricted_grant(&principal, &resolved)?;
 
     // ADM-4 D1: an unknown role name is a 400.
     if resolved.len() != requested.len() {
@@ -876,6 +882,41 @@ fn user_roles_set_audit_event(
         })),
         ..Default::default()
     }
+}
+
+/// ADM-4 D5's grant rule, written once: a caller that does not hold the
+/// unrestricted `*:*` grant may not grant ANY role whose own permissions
+/// include it.
+///
+/// SEC-93 / QA LH-ADM-16-04: the invite path (`POST /api/identity/users`)
+/// attached roles without this check, so a delegated identity manager
+/// (a role with `identity:read` and `identity:write`) could create a
+/// Platform Admin. Invite now runs this same rule instead of a second
+/// copy of it (AGENTS.md rule 4).
+///
+/// The refusal is the SAME `404` + "record not found" an unknown user gets
+/// (ADM-3 D3), so a probe cannot tell a role it may not grant from one
+/// that does not exist.
+///
+/// Returns whether the resolved set holds an unrestricted role, so the
+/// self-lockout rule that also needs that fact reads it from here rather
+/// than from a second predicate.
+///
+/// # Errors
+///
+/// [`ApiError::NotFound`] when `resolved` holds an unrestricted role and
+/// `principal` is not unrestricted.
+fn refuse_unrestricted_grant(
+    principal: &Principal,
+    resolved: &[identity::RoleGrant],
+) -> Result<bool, ApiError> {
+    let grants_unrestricted = resolved
+        .iter()
+        .any(|role| lakehouse_auth::PermissionSet::parse(&role.permissions).grants_unrestricted());
+    if grants_unrestricted && !crate::routes::catalog::is_unrestricted(principal) {
+        return Err(ApiError::NotFound("record not found".to_owned()));
+    }
+    Ok(grants_unrestricted)
 }
 
 /// `POST /api/identity/users/{id}/deactivate` — switch a user off.
