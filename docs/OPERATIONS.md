@@ -826,9 +826,14 @@ API refuses to dial an internal address unless the operator allows it:
   address that was checked is the address that is dialled.
 - **The seeded demo connectors are refused too.** `conn-pg-lakehouse` and
   `conn-s3-warehouse` point at `postgres:5432` and `http://rustfs:9000`
-  inside the compose network, so on a fresh install their "Test" says the
-  host "resolves to a private/internal address". That is the intended
-  outcome, not a fault.
+  inside the compose network, so on a fresh install their "Test" says "This
+  address is internal and connection tests to it are blocked. Ask your
+  operator if it should be allowed." That is the intended outcome, not a
+  fault.
+- **The refusal names no address and no setting** (`SEC-99`). The two
+  settings below are written to the `lakehouse-api` log with the refused host
+  and the address it resolved to, so an operator can act on it; a connector
+  manager who cannot change them is not shown their names.
 - **To allow a network**, set `CONNECTOR_PROBE_ALLOWED_CIDRS` to the networks
   the sources live on (comma-separated, e.g. `192.168.18.0/24`; a bare address
   is one host) and restart `lakehouse-api`. This can open private ranges and

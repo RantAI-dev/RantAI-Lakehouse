@@ -154,7 +154,11 @@ async fn a_database_at_an_internal_address_creates_nothing() {
     let (status, answer) = send(&fx, "POST", "/api/connectors", Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     let error = answer["error"].as_str().expect("an error sentence");
-    assert!(error.starts_with("refusing to dial"), "{error}");
+    assert_eq!(
+        error,
+        lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED,
+        "{error}"
+    );
     assert_eq!(count(&fx, "da-internal").await, 0);
 }
 
