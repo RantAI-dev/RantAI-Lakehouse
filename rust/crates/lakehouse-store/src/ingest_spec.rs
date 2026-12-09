@@ -2503,15 +2503,26 @@ pub struct InvalidHostname {
 /// delimiter-separated text format (an ODBC connection string, a DSN)
 /// without further quoting: RFC 1123 labels (letters/digits/hyphens, no
 /// leading/trailing hyphen, 1-63 chars each) separated by `.`, total
-/// length <= 253, and — the property THIS rule exists for — no `;`, no
-/// `{`/`}`, no control character, since those are exactly the characters
-/// an ODBC/DSN-shaped consumer treats specially.
+/// length <= 253, an IPv4 or IPv6 literal, and — the property THIS rule
+/// exists for — no `;`, no `{`/`}`, no control character, since those are
+/// exactly the characters an ODBC/DSN-shaped consumer treats specially.
+///
+/// *QA `LH-SEC-15-07` (`SEC-99`).* IP literals used to be rejected here, so
+/// `::1` and `fe80::1` were refused as "not a valid hostname" before the
+/// SSRF check ever saw them, and the IPv6 half of that block was never
+/// exercised through the product. The shape rule is about the characters a
+/// DSN treats specially, and an IPv6 address has none of them, so an
+/// address literal is accepted; whether it is INTERNAL is
+/// `connector_probe::resolve_checked`'s decision, not this rule's.
+/// Bracketed IPv6 (`[::1]`) is URL syntax, not a host field: it is refused
+/// here and stripped by `connector_probe::parse_endpoint_host_port` on the
+/// URL path.
 ///
 /// This is the one canonical hostname rule this workstream cites, so that
 /// no interpolation site has to invent its own: `SqlDial`/`CdcDial`'s
 /// `host` is checked here, at `dial`-construction time, in Rust; the same
-/// rule is ported verbatim to Python by the Dagster `sql` adapter's own
-/// hostname check (`dagster/dispar_orchestrate/adapters/sql.py`), which
+/// rule is ported to Python by the Dagster `sql` adapter's own hostname
+/// check (`dagster/dispar_orchestrate/adapters/sql.py`), which
 /// interpolates `host` into an ODBC connection string for `mssql`.
 ///
 /// # Errors
@@ -2519,6 +2530,11 @@ pub struct InvalidHostname {
 /// Returns [`InvalidHostname`] if `host` does not match the shape
 /// described above.
 pub fn validate_hostname(field: &'static str, host: &str) -> Result<(), InvalidHostname> {
+    // An address literal is never interpolation-shaped: it is digits, hex
+    // digits, `.` and `:`, none of which a DSN consumer treats specially.
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
     let labels: Vec<&str> = host.split('.').collect();
     let ok = !host.is_empty()
         && host.len() <= 253
@@ -3534,6 +3550,35 @@ mod tests {
     #[test]
     fn validate_hostname_rejects_an_empty_host() {
         assert!(validate_hostname("host", "").is_err());
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): an address literal passes this shape
+    /// rule and is then the SSRF check's decision. Before the fix every IPv6
+    /// form here was refused as "not a valid hostname", so the IPv6 half of
+    /// `is_blocked_ip` was never reached through the product.
+    #[test]
+    fn validate_hostname_accepts_ip_literals_and_leaves_the_internal_check_to_the_guard() {
+        for host in [
+            "127.0.0.1",              // IPv4 loopback
+            "10.1.2.3",               // RFC1918
+            "::1",                    // IPv6 loopback
+            "fe80::1",                // IPv6 link-local
+            "fc00::1",                // IPv6 unique-local
+            "::ffff:127.0.0.1",       // IPv4-mapped IPv6
+            "::ffff:169.254.169.254", // IPv4-mapped cloud metadata
+            "2001:db8::1",            // public IPv6 literal (documentation range)
+            "2130706433",             // 127.0.0.1 in decimal: a hostname-shaped label
+        ] {
+            assert!(
+                validate_hostname("host", host).is_ok(),
+                "{host} must pass the shape rule"
+            );
+        }
+        // Brackets are URL syntax, not a host field's: the URL splitter strips
+        // them before the host reaches this rule.
+        assert!(validate_hostname("host", "[::1]").is_err());
+        // The interpolation-shaped refusals still hold for a name.
+        assert!(validate_hostname("host", "db.internal;x=1").is_err());
     }
 
     // ── Tier 2 adapter shapes ───────────────────────────────────────────

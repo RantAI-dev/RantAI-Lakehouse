@@ -1062,10 +1062,17 @@ fn token_failure_outcome(failure: &TokenFailure, elapsed: Duration) -> Outcome {
 /// with the `url` crate; a URL the two read differently could make the client
 /// dial a host the check never saw, so a mismatch is refused.
 pub(crate) fn url_names_target(url: &str, host: &str, port: u16) -> bool {
+    // A URL serializes an IPv6 host in brackets (`url::Url::host_str` returns
+    // `[::1]`), while `parse_endpoint_host_port` returns the bare address a
+    // resolver takes. Compare like with like (`SEC-99`).
+    let expected = match host.parse::<std::net::Ipv6Addr>() {
+        Ok(_) => format!("[{host}]"),
+        Err(_) => host.to_owned(),
+    };
     reqwest::Url::parse(url).is_ok_and(|parsed| {
         parsed
             .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(host))
+            .is_some_and(|h| h.eq_ignore_ascii_case(&expected))
             && parsed.port_or_known_default() == Some(port)
             && parsed.username().is_empty()
             && parsed.password().is_none()
@@ -1694,6 +1701,10 @@ fn parse_s3_host(host: &str) -> Option<(&str, &str)> {
 /// `AmazonS3Builder::with_endpoint` only ever needs `host`/`port` from
 /// this to be handed to [`resolve_checked`], not the whole URL structure.
 ///
+/// An IPv6 host is returned bare: the URL's brackets (`[::1]`) are stripped
+/// (`SEC-99`), because [`resolve_checked`] and [`url_names_target`] both
+/// work with the address text, not URL syntax.
+///
 /// `pub(crate)`, not private: `routes::connectors::ingest_spec_put` reuses
 /// this to pull `host`/`port` out of a `files` adapter's `dial.endpoint`
 /// and a `rest` adapter's `dial.baseUrl` for the same save-time SSRF check
@@ -1712,6 +1723,22 @@ pub(crate) fn parse_endpoint_host_port(endpoint: &str) -> Option<(&str, u16)> {
     let authority = authority.split(['/', '?', '#']).next()?;
     if authority.is_empty() {
         return None;
+    }
+    // QA `LH-SEC-15-07` (`SEC-99`): an IPv6 URL host is bracketed
+    // (`http://[::1]:8080/`), and no resolver accepts the brackets. Strip
+    // them and return the bare address — the same text a host field carries
+    // — so `resolve_checked` resolves the literal and the IPv6 half of its
+    // block is exercised instead of failing as "could not resolve".
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        return match after.strip_prefix(':') {
+            Some(port_str) => Some((host, port_str.parse().ok()?)),
+            None if after.is_empty() => Some((host, default_port)),
+            None => None,
+        };
     }
     match authority.rsplit_once(':') {
         Some((host, port_str)) => {
@@ -2536,6 +2563,94 @@ mod tests {
         resolve_checked("localhost", 1, &InternalHosts::ALL)
             .await
             .expect("allowing every internal host must let a loopback-resolving host through");
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): every internal literal form reaches the
+    /// address guard and is refused THERE — the one fixed sentence, not "not
+    /// a valid hostname" (the old shape rule) and not "could not resolve"
+    /// (brackets handed to a resolver). A public IPv6 literal is approved:
+    /// the guard, not the shape rule, decides what is internal.
+    #[tokio::test]
+    async fn resolve_checked_refuses_every_internal_ip_literal_form() {
+        for host in [
+            "::1",                    // IPv6 loopback
+            "fe80::1",                // IPv6 link-local
+            "fc00::1",                // IPv6 unique-local
+            "::ffff:127.0.0.1",       // IPv4-mapped IPv6 loopback
+            "::ffff:169.254.169.254", // IPv4-mapped cloud metadata
+            "2130706433",             // 127.0.0.1 written in decimal
+        ] {
+            let err = resolve_checked(host, 1, &InternalHosts::NONE)
+                .await
+                .unwrap_err();
+            assert_eq!(err, INTERNAL_ADDRESS_REFUSED, "{host}");
+        }
+        resolve_checked("2001:db8::1", 1, &InternalHosts::NONE)
+            .await
+            .expect("a public IPv6 literal must be approved by the guard");
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): a bracketed IPv6 URL host is URL syntax,
+    /// not a resolver input. The splitter returns the bare address and
+    /// `url_names_target` compares it with the URL's own bracketed form.
+    #[test]
+    fn an_ipv6_url_host_is_split_to_its_bare_address() {
+        assert_eq!(
+            parse_endpoint_host_port("http://[::1]:8080/health"),
+            Some(("::1", 8080))
+        );
+        assert_eq!(
+            parse_endpoint_host_port("https://[2001:db8::1]/"),
+            Some(("2001:db8::1", 443))
+        );
+        assert_eq!(parse_endpoint_host_port("http://[::1]"), Some(("::1", 80)));
+        assert!(url_names_target("http://[::1]:8080/", "::1", 8080));
+        assert!(!url_names_target("http://[::1]:8080/", "2001:db8::1", 8080));
+        // A bracket that never closes is not a host this splitter understands.
+        assert_eq!(parse_endpoint_host_port("http://[::1:8080/"), None);
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): the product path that produced the
+    /// finding — a REST base URL with `[::1]` — is refused by the guard with
+    /// its own sentence, not reported as an unresolvable host.
+    #[tokio::test]
+    async fn probe_rest_refuses_a_bracketed_ipv6_loopback_by_the_guard() {
+        let dial = RestDial {
+            base_url: "http://[::1]:8080/v1".to_owned(),
+            auth: RestAuth::Bearer,
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![],
+        };
+        let outcome = probe_rest(
+            &dial,
+            "env:UNUSED",
+            None,
+            &PanicIfCalledResolver,
+            &InternalHosts::NONE,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(outcome.latency_ms.is_none());
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): a bare IPv6 loopback in a `sql` dial's
+    /// `host` field used to be rejected by `validate_hostname` before the
+    /// probe ran; it now parses and is refused by the guard, before the
+    /// credential is resolved.
+    #[tokio::test]
+    async fn probe_postgres_refuses_a_bare_ipv6_loopback_by_the_guard() {
+        let outcome = probe(
+            &wizard_postgres_info("::1", 5432, "env:UNUSED"),
+            &PanicIfCalledResolver,
+            &InternalHosts::NONE,
+            None,
+        )
+        .await;
+        assert!(outcome.supported);
+        assert!(!outcome.ok);
+        assert!(outcome.latency_ms.is_none());
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     /// `CONNECTOR_PROBE_ALLOWED_CIDRS`: a listed private network is
