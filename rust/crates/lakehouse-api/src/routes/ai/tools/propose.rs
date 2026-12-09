@@ -57,6 +57,14 @@ pub(super) async fn propose_sql(
                        which has no user to run as",
         });
     };
+    // QA `LH-ADM-13-05` (`SEC-95`): the check sends `EXPLAIN PLAN` to the
+    // engine, so a proposal naming the engine's own metadata meets the SAME
+    // boundary `run_sql` applies before that call.
+    if let Some(refusal) =
+        super::data::assistant_sql_refusal(principal, &sql, crate::sql_rewrite::Engine::ClickHouse)
+    {
+        return json!({ "error": refusal });
+    }
     match crate::routes::query::check_statement_would_run(state, principal, &sql, &engine).await {
         Ok(()) => json!({ "proposed": true, "sql": sql, "reason": reason, "engine": engine }),
         Err(failure) => {

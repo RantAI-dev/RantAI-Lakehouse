@@ -5,6 +5,14 @@ export type User = {
   email: string | null
   status: "active" | "inactive"
   roles: string[]
+  /**
+   * Role names the identity provider's groups grant this account right now
+   * (SEC-93, QA LH-ADM-12-01). Read-only: an SSO-mapped role is resolved
+   * from the provider's claims and recorded on the session, never written
+   * to `app_user_role`, so it is not part of `roles` and the role editor
+   * cannot change or remove it.
+   */
+  ssoRoles?: string[]
   tenants: string[]
   // Nothing writes app_user.last_activity_at (no login, session, or token
   // use records it), so the server never serves a fabricated value here.

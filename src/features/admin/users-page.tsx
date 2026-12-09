@@ -37,7 +37,7 @@ import { identityService } from "@/services"
 import type { Role, Tenant, User } from "@/services"
 import { takeInvitePassword } from "./invite-password"
 import { SessionsPanel } from "./sessions-page"
-import { getUserColumns, PillList, UserStatusPill } from "./user-columns"
+import { getUserColumns, PillList, RolePillList, UserStatusPill } from "./user-columns"
 
 const USERS_TABS = ["people", "sessions"] as const
 type UsersTab = (typeof USERS_TABS)[number]
@@ -171,6 +171,7 @@ export function UsersPage() {
         (u) => u.username,
         (u) => u.email ?? "",
         (u) => u.roles.join(" "),
+        (u) => (u.ssoRoles ?? []).join(" "),
         (u) => u.tenants.join(" "),
       ],
       filters: tableUrlState.filters,
@@ -300,7 +301,20 @@ export function UsersPage() {
                 label: "Status",
                 value: <UserStatusPill status={selected.status} />,
               },
-              { label: "Roles", value: <PillList values={selected.roles} /> },
+              {
+                label: "Roles",
+                value: (
+                  <RolePillList
+                    roles={selected.roles}
+                    ssoRoles={selected.ssoRoles}
+                    note={
+                      selected.ssoRoles && selected.ssoRoles.length > 0
+                        ? "Roles marked via SSO come from the identity provider and cannot be edited here."
+                        : undefined
+                    }
+                  />
+                ),
+              },
               {
                 label: "Tenants",
                 value: <PillList values={selected.tenants} />,
@@ -373,6 +387,15 @@ export function UsersPage() {
               unticked is a role the user no longer holds.
             </DialogDescription>
           </DialogHeader>
+          {/* SEC-93 / QA LH-ADM-12-01: an SSO-mapped role is resolved from
+              the provider's claims on every sign-in, so it is shown here
+              but never offered as a checkbox that could remove it. */}
+          {rolesTarget?.ssoRoles && rolesTarget.ssoRoles.length > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Also granted via SSO (read-only):{" "}
+              {rolesTarget.ssoRoles.join(", ")}
+            </p>
+          ) : null}
           <div className="max-h-64 overflow-y-auto">
             {rolesState.status === "loading" ? (
               <p className="text-sm text-muted-foreground">Loading roles…</p>

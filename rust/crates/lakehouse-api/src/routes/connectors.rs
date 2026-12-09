@@ -3293,10 +3293,11 @@ pub struct IngestCredentialBody {
 /// # Errors
 ///
 /// Returns `ApiError::BadRequest` with the fixed message
-/// [`connector_probe::resolve_checked`] produces for `POST .../test` (the
-/// caller's own host, never the address it resolved to: `SEC-15`) if a
-/// checked host resolves to a private/internal address that
-/// `internal_hosts` does not permit, or does not resolve.
+/// [`connector_probe::resolve_checked`] produces for `POST .../test`
+/// ([`connector_probe::INTERNAL_ADDRESS_REFUSED`], which names no address or
+/// setting: `SEC-15`, `SEC-99`) if a checked host resolves to a
+/// private/internal address that `internal_hosts` does not permit, or does
+/// not resolve.
 async fn check_dial_ssrf(
     dial: &Dial,
     internal_hosts: &crate::internal_hosts::InternalHosts,
@@ -5166,8 +5167,12 @@ mod tests {
         let ApiError::Conflict(text) = err else {
             panic!("expected the refusal as a Conflict, got {err:?}");
         };
-        assert!(text.contains("private/internal"), "{text}");
-        assert!(text.contains("\"localhost\""), "{text}");
+        assert!(
+            text.contains(crate::connector_probe::INTERNAL_ADDRESS_REFUSED),
+            "{text}"
+        );
+        // `SEC-99`: the refusal names neither the host nor a resolved address.
+        assert!(!text.contains("localhost"), "{text}");
         for resolved in ["127.0.0.1", "::1"] {
             assert!(!text.contains(resolved), "no resolved address: {text}");
         }
