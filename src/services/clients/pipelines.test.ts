@@ -366,3 +366,90 @@ describe("dagsterPipelineService published steps and column choice (BLD-17)", ()
     expect("onColumnChange" in second).toBe(false)
   })
 })
+
+// BLD-30 (QA LH-BLD-15-04 finding 1): the version routes existed on the API
+// but had no console client, so the page could not list history or restore.
+describe("dagsterPipelineService version history (BLD-30)", () => {
+  it("reads GET /api/pipelines/{id}/versions as the metadata list", async () => {
+    const calls = stubFetch(() =>
+      json([
+        {
+          version: 3,
+          event: "restored",
+          changedBy: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          changedAt: "2026-12-04T04:30:00.000Z",
+          restoredFromVersion: 1,
+          tenantId: "11111111-1111-4111-8111-000000000001",
+        },
+        {
+          version: 2,
+          event: "updated",
+          changedBy: null,
+          changedAt: "2026-12-04T04:25:00.000Z",
+          restoredFromVersion: null,
+        },
+      ])
+    )
+
+    const versions = await dagsterPipelineService.listPipelineVersions("pl-1")
+
+    expect(calls[0]?.url).toBe("/api/pipelines/pl-1/versions")
+    expect(versions.map((v) => v.version)).toEqual([3, 2])
+    expect(versions[0]?.restoredFromVersion).toBe(1)
+    expect(versions[1]?.restoredFromVersion).toBeNull()
+  })
+
+  it("reads one version's snapshot from GET /api/pipelines/{id}/versions/{n}", async () => {
+    const calls = stubFetch(() =>
+      json({
+        kind: "incremental",
+        name: "orders",
+        status: "ready",
+        inputs: [{ name: "orders", zone: "bronze", table: "orders" }],
+        steps: [],
+        published: [],
+        onColumnChange: "replace",
+        sourceZone: "bronze",
+        sourceTable: "orders",
+        incrementalColumn: "updated_at",
+        incrementalStrategy: "append",
+        partitionGranularity: "day",
+        lookbackHours: 0,
+        transforms: [],
+        fbicEnabled: false,
+        targetZone: "silver",
+        targetTable: "orders",
+        schedule: "",
+        owner: "ops",
+        description: null,
+        maxRetries: 2,
+        dependsOn: [],
+      })
+    )
+
+    const snapshot = await dagsterPipelineService.getPipelineVersion("pl-1", 2)
+
+    expect(calls[0]?.url).toBe("/api/pipelines/pl-1/versions/2")
+    expect(snapshot.incrementalColumn).toBe("updated_at")
+    expect(snapshot.name).toBe("orders")
+  })
+
+  it("restores a version through POST /api/pipelines/{id}/versions/{n}/restore", async () => {
+    const calls = stubFetch(() => json({ id: "pl-1", name: "orders" }))
+
+    const restored = await dagsterPipelineService.restorePipelineVersion("pl-1", 1)
+
+    expect(calls[0]?.url).toBe("/api/pipelines/pl-1/versions/1/restore")
+    expect(calls[0]?.init.method).toBe("POST")
+    expect(restored.id).toBe("pl-1")
+  })
+
+  it("keeps the API's own sentence for a restore the save-time checks refuse", async () => {
+    stubFetch(() => json({ error: "incrementalColumn updated_at does not exist in the source table bronze.orders" }, 400))
+
+    const err = await rejection(dagsterPipelineService.restorePipelineVersion("pl-1", 1))
+
+    expect(err.code).toBe("invalid_request")
+    expect(err.message).toContain("does not exist in the source table")
+  })
+})

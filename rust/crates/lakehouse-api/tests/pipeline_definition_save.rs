@@ -1934,3 +1934,259 @@ async fn save_allows_unmaterialized_upstream_table_on_clickhouse_describe() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created_chained}");
 }
+
+/// BLD-30 (QA `LH-BLD-2-01` finding F4): an incremental cursor must be a
+/// column of the source table.
+///
+/// The QA pipeline stored `incrementalColumn: updated_at` on a source table
+/// whose columns are `id`, `cat`, `v` and `_ingested_at`; the save was
+/// accepted and the run silently ignored the setting. The mock's column
+/// lookup (the same `system.columns` response the gate uses) answers
+/// `email` only, so `updated_at` is missing.
+#[tokio::test]
+async fn saving_an_incremental_cursor_missing_from_the_source_table_is_400() {
+    let (router, pool, _ch) = app().await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let body = json!({
+        "name": "bld30-bad-cursor",
+        "kind": "incremental",
+        "incrementalColumn": "updated_at",
+        "inputs": [{"name": "orders", "zone": "silver", "table": "orders"}],
+        "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM orders"}],
+        "targetZone": "silver",
+        "targetTable": "bld30_bad_cursor_out",
+        "schedule": "manual",
+    });
+    let (status, answer) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(body),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let message = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("updated_at") && message.contains("silver.orders"),
+        "the refusal must name the column and its source table: {message}"
+    );
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT id FROM pipeline_definition WHERE name = 'bld30-bad-cursor'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(stored.is_none(), "a refused save must store nothing");
+}
+
+/// BLD-30 (QA `LH-BLD-2-01` finding F4), the promotion half: a draft stored
+/// before the save-time check existed (here inserted directly, the way a
+/// pre-fix row is) cannot become `ready` while its cursor is not a column of
+/// its source table.
+#[tokio::test]
+async fn marking_ready_an_incremental_cursor_missing_from_the_source_table_is_400() {
+    let (router, pool, _ch) = app().await;
+    let tenant = Uuid::parse_str(GROUP_TENANT).unwrap();
+    sqlx::query(
+        "INSERT INTO pipeline_definition \
+            (id, name, kind, status, source, target, schedule, tenant_id, \
+             incremental_column, incremental_strategy) \
+         VALUES ('pl-bld30-draft', 'bld30 draft', 'incremental', 'draft', \
+                 'silver.orders', 'silver.bld30_draft_out', 'manual', $1, \
+                 'updated_at', 'append')",
+    )
+    .bind(tenant)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let (status, answer) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines/pl-bld30-draft/status",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(json!({"status": "ready"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let message = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("updated_at") && message.contains("silver.orders"),
+        "the refusal must name the column and its source table: {message}"
+    );
+    let still: String =
+        sqlx::query_scalar("SELECT status FROM pipeline_definition WHERE id = 'pl-bld30-draft'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        still, "draft",
+        "a refused promotion must leave the row draft"
+    );
+}
+
+/// BLD-30 (QA `LH-BLD-2-01` finding F4), PR #840 review 1 SHOULD-FIX 2: a
+/// draft is allowed to name a source that has not materialized yet (a chained
+/// pipeline's first input is an upstream pipeline's output), so an
+/// incremental draft saves even when the column lookup fails. The same check
+/// runs at `draft -> ready`, where the result is not a draft and the
+/// unreadable source is refused.
+#[tokio::test]
+async fn an_incremental_draft_saves_when_its_source_cannot_be_read_and_ready_refuses_it() {
+    let ch = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.columns"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string("Code: 241. DB::Exception: Memory limit (total) exceeded"),
+        )
+        .mount(&ch)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.tables"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [], "data": [], "rows": 0,
+        })))
+        .mount(&ch)
+        .await;
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert("CH_URL".to_owned(), ch.uri());
+    overrides.insert("CATALOG_TENANT_ID".to_owned(), GROUP_TENANT.to_owned());
+    let TestApp { router, pool } = spin_up_with_env(&overrides).await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let body = json!({
+        "name": "bld30-unreadable-source",
+        "kind": "incremental",
+        "incrementalColumn": "updated_at",
+        "inputs": [{"name": "future_upstream", "zone": "silver", "table": "future_upstream"}],
+        "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM future_upstream"}],
+        "targetZone": "silver",
+        "targetTable": "bld30_unreadable_out",
+        "schedule": "manual",
+    });
+    let (status, created) = send(
+        &router,
+        request(
+            "POST",
+            "/api/pipelines",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(body),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "an incremental draft must save while its source does not exist: {created}"
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["status"], "draft");
+
+    let (status, answer) = send(
+        &router,
+        request(
+            "POST",
+            &format!("/api/pipelines/{id}/status"),
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(json!({"status": "ready"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let message = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("could not be read"),
+        "the refusal must say the source schema could not be read: {message}"
+    );
+    assert!(
+        !message.contains("DB::Exception") && !message.contains("Memory limit"),
+        "SEC-11: raw ClickHouse text must never leak: {message}"
+    );
+    let still: String = sqlx::query_scalar("SELECT status FROM pipeline_definition WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        still, "draft",
+        "a refused promotion must leave the row draft"
+    );
+}
+
+/// BLD-30, PR #840 review 1 SHOULD-FIX 2, the update half: a READY pipeline
+/// being edited is not a draft save, so an unreadable source is refused
+/// instead of leaving a runnable row whose cursor cannot be verified.
+#[tokio::test]
+async fn editing_a_ready_pipeline_whose_source_cannot_be_read_is_refused() {
+    let ch = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.columns"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string("Code: 241. DB::Exception: Memory limit (total) exceeded"),
+        )
+        .mount(&ch)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.tables"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [], "data": [], "rows": 0,
+        })))
+        .mount(&ch)
+        .await;
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert("CH_URL".to_owned(), ch.uri());
+    overrides.insert("CATALOG_TENANT_ID".to_owned(), GROUP_TENANT.to_owned());
+    let TestApp { router, pool } = spin_up_with_env(&overrides).await;
+    let tenant = Uuid::parse_str(GROUP_TENANT).unwrap();
+    sqlx::query(
+        "INSERT INTO pipeline_definition \
+            (id, name, kind, status, source, target, schedule, tenant_id, \
+             incremental_column, incremental_strategy) \
+         VALUES ('pl-bld30-ready', 'bld30 ready', 'incremental', 'ready', \
+                 'silver.future_upstream', 'silver.bld30_ready_unreadable_out', \
+                 'manual', $1, 'updated_at', 'append')",
+    )
+    .bind(tenant)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let (status, answer) = send(
+        &router,
+        request(
+            "PUT",
+            "/api/pipelines/pl-bld30-ready",
+            &cookie,
+            Some(GROUP_TENANT),
+            Some(json!({
+                "kind": "incremental",
+                "incrementalColumn": "updated_at",
+                "inputs": [{"name": "future_upstream", "zone": "silver", "table": "future_upstream"}],
+                "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM future_upstream"}],
+                "targetZone": "silver",
+                "targetTable": "bld30_ready_unreadable_out",
+                "schedule": "manual",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let message = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("could not be read"),
+        "the refusal must say the source schema could not be read: {message}"
+    );
+}

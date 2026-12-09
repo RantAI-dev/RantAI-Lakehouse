@@ -659,6 +659,97 @@ pub fn validate_materialization(
     })
 }
 
+/// BLD-30 (QA `LH-BLD-2-01` F4): the incremental cursor column must exist in
+/// the pipeline's source table.
+///
+/// [`validate_materialization`] checks the column's SHAPE only, so
+/// `updated_at` on a source table whose columns are `id, cat, v,
+/// _ingested_at` was accepted at save and the run then ignored the setting
+/// (the column never appears in the compiled SELECT, so no watermark could
+/// be read). The source is the FIRST input, the table the compiler reads and
+/// the orchestrator's per-table upstreams watch (BLD-1 / D12).
+///
+/// The column list comes from the same lookup BLD-25's save-time probe uses
+/// ([`crate::policy_engine::PolicyEngineObligations::table_columns`]:
+/// `system.columns`, then an Iceberg table through the catalog database), so
+/// the two save-time schema checks cannot disagree about a table's columns.
+///
+/// A column absent from a READABLE table is a 400 naming it on every save,
+/// drafts included: the engine answered, so the cursor is simply wrong. A
+/// source that cannot be read is different for a draft: a chained pipeline's
+/// first input is an upstream pipeline's output, and that table does not
+/// exist until the upstream has run, so refusing the draft would make the
+/// chain unauthorable. `result_is_draft` therefore lets a draft save pass and
+/// leaves the unreadable case to the next `draft -> ready`, where it is a 422
+/// (`PR #840 review 1 SHOULD-FIX 2`). A `batch` pipeline has no cursor, so
+/// there is nothing to check.
+///
+/// # Errors
+///
+/// [`ApiRejection`] 400 when the source table lacks `cursor`; 422 when the
+/// source table's columns cannot be read and the save's result is not a
+/// draft.
+pub(crate) async fn validate_cursor_in_source(
+    state: &AppState,
+    cursor: Option<&str>,
+    first: &lakehouse_store::pipelines::PipelineInput,
+    result_is_draft: bool,
+) -> Result<(), ApiRejection> {
+    let Some(cursor) = cursor else {
+        return Ok(());
+    };
+    let engine = crate::policy_engine::PolicyEngineObligations::from_state(state);
+    let Some(columns) = engine.table_columns(&first.zone, &first.table).await else {
+        // `table_columns` answers `None` both for an unknown table and for
+        // an engine it could not ask. A draft is allowed to name a source
+        // that does not exist yet (PR #840 review 1 SHOULD-FIX 2) — the same
+        // check runs again on `draft -> ready`. Any other result is refused
+        // with the one sentence true of both cases; it is a save-time
+        // refusal, not an outage report, so it is 422 like BLD-25's schema
+        // refusal.
+        if result_is_draft {
+            return Ok(());
+        }
+        return Err(ApiError::Unprocessable(format!(
+            "the source table {}.{} could not be read, so the incremental cursor column {cursor} cannot be checked",
+            first.zone, first.table
+        ))
+        .into());
+    };
+    if columns.iter().any(|column| column == cursor) {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "incrementalColumn {cursor} does not exist in the source table {}.{}",
+        first.zone, first.table
+    ))
+    .into())
+}
+
+/// BLD-30: the cursor check for a version a restore replays. A snapshot may
+/// predate the check, so its stored cursor is held to the source table's
+/// columns exactly as a save would be; a draft (the row's current status) may
+/// still name a source that has not materialized yet.
+///
+/// # Errors
+///
+/// See [`validate_cursor_in_source`]: 400 for a missing column, 422 for an
+/// unreadable source when the row is not a draft.
+async fn validate_snapshot_cursor(
+    state: &AppState,
+    snapshot: &pipelines::PipelineDefinitionSnapshot,
+    first: &lakehouse_store::pipelines::PipelineInput,
+    status: &str,
+) -> Result<(), ApiRejection> {
+    validate_cursor_in_source(
+        state,
+        snapshot.incremental_column.as_deref(),
+        first,
+        status == "draft",
+    )
+    .await
+}
+
 /// DATA-19 / D2: the one refusal a `file_ingest_job` upstream gets when the
 /// pipeline it would trigger does not read a Bronze table.
 ///
@@ -3223,6 +3314,10 @@ pub async fn update(
     )
     .await?;
     let input = update_input_from_body(&form, &first, &body, connector_change, new_run_as)?;
+    // BLD-30 F4 + PR #840 review 1 SHOULD-FIX 2: a draft may name a source
+    // that has not materialized yet; the check returns at draft -> ready.
+    let cursor = input.incremental_column.as_deref();
+    validate_cursor_in_source(&state, cursor, &first, current.status == "draft").await?;
     let updated = pipelines::update_pipeline(pool, &id, &input, Some(principal.id.uuid()))
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
@@ -3456,6 +3551,8 @@ pub async fn restore_version(
     let current = pipelines::get_pipeline(pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    // BLD-30 F4; PR #840 review 1 SHOULD-FIX 2: a draft may name an unmade source.
+    validate_snapshot_cursor(&state, &snapshot, &first, &current.status).await?;
     // PR review (BLD-7, SHOULD-FIX 1): a restore keeps the row's current
     // connector (`ConnectorChange::Keep` below) but replays the snapshot's
     // source, which may predate the connector — the same rule, through the
@@ -3559,9 +3656,10 @@ pub async fn restore_version(
         connector_id: ConnectorChange::Keep,
         run_as: new_run_as,
     };
-    let updated = pipelines::restore_pipeline(pool, &id, &input, Some(principal.id.uuid()))
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    let updated =
+        pipelines::restore_pipeline(pool, &id, &input, Some(principal.id.uuid()), version)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
     // F2.10 (PR #59 review): the audit action was `pipeline.restore.{N}`
     // — encoding the version in the action NAME. That couples the audit
     // table's action vocabulary to per-event values, which makes it

@@ -1,0 +1,32 @@
+-- BLD-30 (QA `LH-BLD-15-04`, finding 2): a `restored` version row must name
+-- the version it came from.
+--
+-- PR #840 review 1 SHOULD-FIX 1: the file is `0170`, not `0169`: `0168`
+-- belongs to ADM-23 (PR #835) and `0169` to SEC-96 (PR #838). Only the
+-- number changed; the schema and its reason are as reviewed.
+--
+-- `pipeline_definition_version` (migration `0053`) records `event`,
+-- `version`, `changed_by` and `changed_at`, so after a restore the history
+-- says "restored" but not WHICH stored definition was replayed: v3, v4 and
+-- v5 of the QA pipeline were indistinguishable without opening each
+-- snapshot and comparing them by hand. The restore route already knows the
+-- source version (it just read that snapshot), so it is recorded here.
+--
+-- # Why nullable and additive
+--
+-- Rows written before this migration cannot know their source version, and
+-- their `event` may be `created`/`updated`/`deleted`, which have no source
+-- at all. A `NULL` is the honest value: "not recorded", never a guessed
+-- "0" or the row's own number. The column is `INT` to match `version`
+-- (`pipeline_definition_version.version` is `INT`), and there is no foreign
+-- key because this table deliberately has none (see migration `0053`'s "Why
+-- no foreign key": history outlives the live row and a version row may be
+-- pruned by an operator without rewriting later history).
+--
+-- # Who writes it
+--
+-- `lakehouse_store::pipelines::restore_pipeline` binds the source version
+-- its caller read; `create`/`update`/`delete` bind `NULL`. Only a
+-- `restored` row can carry a value, which the store tests pin.
+ALTER TABLE pipeline_definition_version
+    ADD COLUMN restored_from_version INT NULL;
