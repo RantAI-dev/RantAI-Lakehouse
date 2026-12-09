@@ -67,11 +67,12 @@ describe("the console's password screen follows the session's rotation state (LH
     expect(await screen.findByLabelText("New password")).toBeTruthy()
     expect(screen.queryByLabelText("Current password")).toBeNull()
     // The reason is on the page the person was sent to, not a permission
-    // refusal on the page they asked for.
+    // refusal on the page they asked for; the consequence is the header's.
     expect(
-      screen.getByText(
-        "Your account needs a new password before you can use the console. Saving it ends every session, and you sign in again with the new one.",
-      ),
+      screen.getByText("Your account needs a new password before you continue. Choose one now."),
+    ).toBeTruthy()
+    expect(
+      screen.getByText("Changing it ends every session, and you sign in again with the new one."),
     ).toBeTruthy()
   })
 

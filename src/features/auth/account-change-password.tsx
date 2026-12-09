@@ -23,11 +23,13 @@ export function AccountChangePassword() {
     <div className="flex flex-col gap-6">
       <PageHeader
         // QA LH-ADM-11-03 (ADM-20): the screen the person was sent to says
-        // why they are here, instead of the generic voluntary-change line.
+        // what changes, rather than the generic voluntary-change line. The
+        // "why you are here" sentence is the form's own (shared with the
+        // full-page step on /login), so it is not written twice.
         title={forced ? "Set a new password" : "Change password"}
         description={
           forced
-            ? "Your account needs a new password before you can use the console. Saving it ends every session, and you sign in again with the new one."
+            ? "Changing it ends every session, and you sign in again with the new one."
             : "Update the password for your account."
         }
       />
