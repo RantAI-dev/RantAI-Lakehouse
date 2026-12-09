@@ -10,10 +10,10 @@ mock.module("next/navigation", () => ({
 mock.module("next/image", () => ({ default: () => null }))
 
 import type { ReactNode } from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { AuthProvider, useAuth } from "@/features/auth/auth-provider"
-import { SidebarProvider } from "@/components/ui/sidebar"
+import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { forgetRow, readRow, rememberRow, setRowOwner } from "@/features/dashboards/dashboards-row"
 import { readLastBoard, rememberLastBoard } from "@/features/dashboards/last-board"
@@ -67,6 +67,31 @@ function renderSidebar(open: boolean, extra?: ReactNode, userId = "u1") {
     </AuthProvider>,
   )
 }
+
+// QA LH-WEB-13-01 (WEB-20) finding 4: below 768 px the menu is a sheet drawn
+// over the page, and picking a page left it there, hiding what was just opened.
+describe("AppSidebar on a phone", () => {
+  it("closes its sheet when a page is picked", async () => {
+    const width = window.innerWidth
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 })
+    try {
+      renderSidebar(true, <SidebarTrigger />)
+      fireEvent.click(await screen.findByRole("button", { name: "Toggle Sidebar" }))
+      const sheet = await screen.findByRole("dialog")
+      expect(within(sheet).getByRole("link", { name: "Catalog" })).toBeTruthy()
+
+      fireEvent.click(within(sheet).getByRole("link", { name: "Catalog" }))
+      // The sheet element itself, not a role query over the whole sidebar: the
+      // closed dialog leaves the document.
+      await waitFor(
+        () => expect(document.querySelector('[data-mobile="true"][role="dialog"]')).toBeNull(),
+        { timeout: 1000 }
+      )
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: width })
+    }
+  })
+})
 
 // Owner 2026-11-14 ("aku kurang suka animasi saat collapse sidebar"): a section is one row in both
 // states, so nothing is swapped as the sidebar moves; its pages fold away instead of disappearing.
