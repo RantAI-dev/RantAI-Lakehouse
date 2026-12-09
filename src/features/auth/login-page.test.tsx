@@ -208,8 +208,27 @@ describe("LoginPage lockout surface (plan T5)", () => {
     const alert = await screen.findByRole("alert")
     // One generic message regardless of cause — the page must not leak
     // the server's non-enumeration constant ("invalid_or_expired").
-    expect(alert.textContent).toBe("Wrong username or password.")
+    expect(alert.textContent).toBe("Wrong username, email or password.")
     expect(alert.textContent).not.toContain("invalid_or_expired")
+  })
+
+  // QA LH-ADM-11-01 (ADM-20): the field accepts a username OR an email, so a
+  // refusal that says only "username" tells an email sign-in the box does not
+  // take what was typed. The sentence names every identifier.
+  it("names email as well as username in a refused sign-in (LH-ADM-11-01)", async () => {
+    stubLoginApi(401, { error: "invalid_or_expired" })
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>,
+    )
+    await submitCredentials("rina@meridian.example", "wrong-password")
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("email")
+    expect(screen.getByLabelText("Username or email").getAttribute("aria-describedby")).toBe(
+      "login-error",
+    )
   })
 
   // UX-4: both fields are required and there is nothing optional on the
@@ -478,7 +497,7 @@ describe("LoginPage form (WEB-15 T1)", () => {
     await submitCredentials("rina@meridian.example", "wrong-password")
 
     const alert = await screen.findByRole("alert")
-    expect(alert.textContent).toBe("Wrong username or password.")
+    expect(alert.textContent).toBe("Wrong username, email or password.")
     expect(alert.id).toBe("login-error")
 
     // WEB-15 spec: "the password is selected for retyping".
@@ -565,7 +584,7 @@ describe("LoginPage without the sample dashboard (WEB-15 T2)", () => {
       </AuthProvider>,
     )
     await submitCredentials("rina@meridian.example", "wrong-password")
-    expect((await screen.findByRole("alert")).textContent).toBe("Wrong username or password.")
+    expect((await screen.findByRole("alert")).textContent).toBe("Wrong username, email or password.")
 
     // The panel and its caption are there; the dashboard inside is not.
     const panel = screen.getByRole("region", { name: "A preview of the console (sample data)" })

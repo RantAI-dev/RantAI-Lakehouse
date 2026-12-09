@@ -115,7 +115,11 @@ fn principal_audit_event(principal: &Principal, action: &str, outcome: &str) -> 
 
 /// The fixed sentence of a refused sign-in. It never says which half was
 /// wrong, the same as the response.
-const SIGN_IN_REFUSED_DETAIL: &str = "The email or the password did not match.";
+///
+/// QA LH-ADM-11-01 (ADM-20): the sentence names every identifier the sign-in
+/// form accepts. It used to say "email" alone, while a username signs in just
+/// as well, so the trail read as if a username attempt had been an email one.
+const SIGN_IN_REFUSED_DETAIL: &str = "The username, email or the password did not match.";
 
 /// The fixed sentence of the lock row (`plan D5b`). The trail holds no
 /// identifier material on it, so the row says only what happened — never the

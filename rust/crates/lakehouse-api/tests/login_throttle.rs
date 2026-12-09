@@ -762,7 +762,13 @@ async fn a_wrong_password_writes_one_refused_auth_login_row_without_the_email_or
         );
         assert!(row["principal_id"].is_null(), "nobody signed in: {row}");
         assert!(row["principal_kind"].is_null(), "nobody signed in: {row}");
-        assert_eq!(row["detail"], "The email or the password did not match.");
+        // QA LH-ADM-11-01 (ADM-20): the trail's sentence names the identifiers
+        // the form accepts — a username signs in as well as an email, so the
+        // old "email" alone described the wrong field for half the attempts.
+        assert_eq!(
+            row["detail"],
+            "The username, email or the password did not match."
+        );
         // `GOV-1 review`: the first 48 bits of an unsalted hash of what the
         // visitor typed would let a reader of the trail test guessed emails
         // against it (and a password typed into the identifier box leaks a
