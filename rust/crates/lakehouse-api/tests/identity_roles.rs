@@ -275,6 +275,181 @@ mod identity {
             .await
             .expect("count the refused invite");
         assert_eq!(created, 0, "a refused invite creates no account");
+
+        // SEC-93 / QA LH-ADM-16-04: the refused grant is on the trail, with
+        // the role names it asked for (an invite has no target id yet).
+        let rows: Vec<(Option<String>, String, Option<Value>)> = sqlx::query_as(
+            "SELECT resource_id, outcome, args FROM audit_event \
+             WHERE action = 'identity.user.invite'",
+        )
+        .fetch_all(&app.pool)
+        .await
+        .expect("read the invite audit rows");
+        assert_eq!(rows.len(), 1, "one row for the refused invite: {rows:?}");
+        assert_eq!(rows[0].0, None);
+        assert_eq!(rows[0].1, "refused");
+        assert_eq!(
+            rows[0].2.as_ref().expect("the row names the roles")["roles"],
+            json!(["Platform Admin"])
+        );
+    }
+
+    /// SEC-93 / QA LH-EXTRA-10 and QA LH-ADM-16-06: every refused
+    /// `identity.user.*` write against a protected account leaves exactly
+    /// ONE `refused` row naming the actor, the attempted action and the
+    /// target id — and the caller's answer is byte-identical to the one an
+    /// unknown id gets.
+    #[tokio::test]
+    async fn refused_writes_against_a_protected_user_are_audited_with_the_target() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+        let target = create_principal_with_permissions(&app.pool, "*:*").await;
+        let missing = Uuid::new_v4();
+
+        let actions = [
+            "identity.user.roles.set",
+            "identity.user.deactivate",
+            "identity.user.reactivate",
+            "identity.user.password_reset",
+        ];
+        for (method, suffix, body) in [
+            ("PUT", "roles", Some(json!({ "roles": ["Analyst"] }))),
+            ("POST", "deactivate", None),
+            ("POST", "reactivate", None),
+            ("POST", "reset-password", None),
+        ] {
+            let (status, refusal) = request(
+                &app,
+                method,
+                &format!("/api/identity/users/{target}/{suffix}"),
+                Some(&caller_cookie),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} …/{suffix}: {refusal}"
+            );
+
+            let (missing_status, missing_refusal) = request(
+                &app,
+                method,
+                &format!("/api/identity/users/{missing}/{suffix}"),
+                Some(&caller_cookie),
+                body,
+            )
+            .await;
+            assert_eq!(missing_status, StatusCode::NOT_FOUND);
+            assert_eq!(
+                refusal, missing_refusal,
+                "the protected refusal stays byte-identical to an unknown id"
+            );
+        }
+
+        let rows: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT action, resource_id, principal_id, outcome FROM audit_event \
+             WHERE action = ANY($1) AND outcome = 'refused' ORDER BY action",
+        )
+        .bind(&actions[..])
+        .fetch_all(&app.pool)
+        .await
+        .expect("read the refused rows");
+        assert_eq!(rows.len(), 4, "one row per refused write: {rows:?}");
+        // The query orders by action, so compare against the sorted set.
+        let mut expected = actions;
+        expected.sort_unstable();
+        assert_eq!(
+            rows.iter()
+                .map(|(action, ..)| action.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "one row per attempted action"
+        );
+        for (action, resource_id, principal_id, outcome) in &rows {
+            assert_eq!(
+                resource_id.as_deref(),
+                Some(target.to_string().as_str()),
+                "{action} names the target as the caller gave it"
+            );
+            assert_eq!(
+                principal_id.as_deref(),
+                Some(caller.to_string().as_str()),
+                "{action} names the actor"
+            );
+            assert_eq!(outcome, "refused", "{action}");
+        }
+    }
+
+    /// SEC-93 / QA LH-ADM-16-06: an administrator's self-deactivation is
+    /// refused with the same 400 as before, and the attempt is on the trail
+    /// with the caller's own id.
+    #[tokio::test]
+    async fn an_administrator_self_deactivation_is_refused_and_audited() {
+        let app = spin_up().await;
+        let admin = create_principal_with_permissions(&app.pool, "*:*").await;
+        let admin_cookie = session_cookie_for_user(&app.pool, admin).await;
+
+        let (status, refusal) = request(
+            &app,
+            "POST",
+            &format!("/api/identity/users/{admin}/deactivate"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+
+        let rows: Vec<(Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT resource_id, principal_id, outcome FROM audit_event \
+             WHERE action = 'identity.user.deactivate'",
+        )
+        .fetch_all(&app.pool)
+        .await
+        .expect("read the refusal row");
+        assert_eq!(rows.len(), 1, "exactly one row: {rows:?}");
+        assert_eq!(rows[0].0.as_deref(), Some(admin.to_string().as_str()));
+        assert_eq!(rows[0].1.as_deref(), Some(admin.to_string().as_str()));
+        assert_eq!(rows[0].2, "refused");
+
+        let status_after: String = sqlx::query_scalar("SELECT status FROM app_user WHERE id = $1")
+            .bind(admin)
+            .fetch_one(&app.pool)
+            .await
+            .expect("re-read the administrator");
+        assert_eq!(status_after, "active", "the refused change wrote nothing");
+    }
+
+    /// SEC-93 / QA LH-EXTRA-10: a refusal the GATE makes (the caller lacks
+    /// `identity:write`) names the account the attempt was aimed at.
+    #[tokio::test]
+    async fn a_gate_refusal_of_an_identity_write_names_the_target() {
+        let app = spin_up().await;
+        let nobody = create_principal_with_permissions(&app.pool, "query:read").await;
+        let cookie = session_cookie_for_user(&app.pool, nobody).await;
+        let target = create_principal_with_permissions(&app.pool, "query:read").await;
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            &format!("/api/identity/users/{target}/deactivate"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let row: (Option<String>, String) = sqlx::query_as(
+            "SELECT resource_id, outcome FROM audit_event \
+             WHERE action = 'identity.user.deactivate'",
+        )
+        .fetch_one(&app.pool)
+        .await
+        .expect("read the gate's refusal row");
+        assert_eq!(row.0.as_deref(), Some(target.to_string().as_str()));
+        assert_eq!(row.1, "refused");
     }
 
     /// SEC-93 / QA LH-ADM-12-01 (2): an OIDC account whose `IdP` group is
