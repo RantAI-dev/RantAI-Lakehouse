@@ -72,6 +72,17 @@ pub(super) fn assistant_sql_refusal(
         Some(crate::sql_rewrite::GateTargets::ListsObjects) => {
             return Some(crate::policy_engine::LISTING_NOT_AVAILABLE.to_owned());
         }
+        // `SEC-98`: a catalog's own metadata read and an unknown `$` metadata
+        // suffix both list or read another tenant's tables, so they get the
+        // same table sentence the policy engine already uses for them
+        // (`policy_engine::hidden_read` maps both to `HiddenRead::Table`).
+        // These two arms were missing after the #826 x #832 merge, which made
+        // this `match` non-exhaustive (the compiler caught it then, not on
+        // either branch's own base).
+        Some(
+            crate::sql_rewrite::GateTargets::CatalogMetadata { table }
+            | crate::sql_rewrite::GateTargets::UnknownMetadata { table },
+        ) => return Some(crate::policy_engine::table_not_available_message(&table)),
         Some(crate::sql_rewrite::GateTargets::Tables(_)) | None => {}
     }
     // An unparseable statement has no targets; the policy rewrite refuses it
@@ -3819,6 +3830,31 @@ mod assistant_sql_boundary {
                 crate::sql_rewrite::Engine::Trino,
             ),
             Some(not_available("runtime.nodes"))
+        );
+    }
+
+    /// `SEC-98` x `SEC-95` (the #826 x #832 merge): the two `GateTargets`
+    /// variants `SEC-98` added are refused here too, naming the object the
+    /// caller wrote — a catalog's own metadata lists every tenant's tables,
+    /// and an unknown `$` suffix cannot be proven to name only the caller's
+    /// table whose access decides it.
+    #[test]
+    fn a_catalog_metadata_read_or_an_unknown_metadata_suffix_is_refused() {
+        assert_eq!(
+            assistant_sql_refusal(
+                &principal("assistant:ask, dashboard:read"),
+                "SELECT * FROM information_schema.tables",
+                crate::sql_rewrite::Engine::Trino,
+            ),
+            Some(not_available("information_schema.tables"))
+        );
+        assert_eq!(
+            assistant_sql_refusal(
+                &principal("assistant:ask, dashboard:read"),
+                "SELECT * FROM bronze.orders$weird",
+                crate::sql_rewrite::Engine::Trino,
+            ),
+            Some(not_available("bronze.orders$weird"))
         );
     }
 
