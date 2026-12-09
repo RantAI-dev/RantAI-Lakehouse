@@ -240,13 +240,21 @@ describe("the navbar's page title", () => {
 })
 
 /**
- * QA `LH-ADM-13-04` (ADM-22): the bell opens `/alerts`, which the route guard
- * refuses for a caller without `alert:read`/`alert:write`. Drawing it for
- * everyone offered a control that only led to "You don't have access", so it
- * follows the same table (`canOpen`) the guard and the sidebar read.
+ * QA `LH-ADM-13-04` (ADM-22): the bell's /alerts parts are drawn only for a
+ * caller the route guard lets into `/alerts`; it follows the same table
+ * (`canOpen`) the guard and the sidebar read. Review 1 on ADM-22: only those
+ * parts — the @mention rows open a dashboard's comments, so a role without
+ * alert access keeps them.
  */
 describe("the notifications bell follows /alerts' permission (ADM-22)", () => {
-  function mockMe(permissions: string[]) {
+  type Mention = {
+    id: string
+    board: string
+    title: string
+    at: string
+  }
+
+  function mockMe(permissions: string[], unreadMentions: Mention[] = []) {
     spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
       const path = String(input)
       if (path.includes("/api/auth/me")) {
@@ -260,7 +268,7 @@ describe("the notifications bell follows /alerts' permission (ADM-22)", () => {
       supported: true,
       openAlerts: [],
       pendingApprovals: [],
-      unreadMentions: [],
+      unreadMentions,
       unreadMentionsUnavailable: null,
     } as never)
     return list
@@ -299,5 +307,32 @@ describe("the notifications bell follows /alerts' permission (ADM-22)", () => {
     renderNavbar()
     expect(await screen.findByText("loaded")).toBeTruthy()
     expect(screen.getByLabelText("Notifications")).toBeTruthy()
+  })
+
+  it("keeps the mention panel for a role without alert access, without the Alerts item", async () => {
+    mockMe(["dashboard:read"], [
+      {
+        id: "c1",
+        board: "b_new",
+        title: "Bob mentioned you on New",
+        at: new Date().toISOString(),
+      },
+    ])
+    renderNavbar()
+    expect(await screen.findByText("loaded")).toBeTruthy()
+    // Mentions make the bell a dropdown, whoever the caller is: its rows open
+    // a dashboard's comments, not /alerts.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Notifications" }).getAttribute("aria-haspopup"),
+      ).toBe("menu"),
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Notifications" }))
+    const items = await screen.findAllByRole("menuitem")
+    expect(items).toHaveLength(1)
+    expect(items[0].textContent).toContain("Bob mentioned you on New")
+    expect(items[0].getAttribute("href")).toBe("/dashboards/b_new?comments=1")
+    // The one row that leaves for /alerts is not offered.
+    expect(screen.queryByText("Alerts and approvals")).toBeNull()
   })
 })

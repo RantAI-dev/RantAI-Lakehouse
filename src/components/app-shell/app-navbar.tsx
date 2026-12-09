@@ -141,11 +141,12 @@ export function AppNavbar() {
   const { user, activeTenantId, setActiveTenant, hasPermission } = useAuth()
   const copilot = useCopilot()
   const hasAssistant = hasPermission("assistant:use") || hasPermission("assistant:ask")
-  // QA LH-ADM-13-04 (ADM-22): the bell opens /alerts, and the route guard
-  // refuses that page for a caller without `alert:read`/`alert:write`. Ask the
-  // same table the guard and the sidebar ask (`canOpen`, `nav-config.ts`), so
-  // a role change cannot leave a bell that opens a refusal. No second list of
-  // permissions lives here.
+  // QA LH-ADM-13-04 (ADM-22): the bell's /alerts parts are drawn only for a
+  // caller the route guard lets into /alerts, asked through the same table the
+  // guard and the sidebar ask (`canOpen`, `nav-config.ts`) — no second list of
+  // permissions lives here. The mention list is NOT one of those parts: its
+  // rows open `/dashboards/<board>?comments=1`, so a Dashboard Viewer who was
+  // @mentioned keeps the bell (review 1 on ADM-22).
   const canOpenAlerts = canOpen("/alerts", hasPermission)
   const isCopilotPage = pathname?.startsWith("/copilot")
   // Bell dot lights only for a real, currently open/pending item — never
@@ -219,8 +220,7 @@ export function AppNavbar() {
               router.refresh()
             }}
           />
-          {canOpenAlerts ? (
-            mentions.length > 0 || mentionsNote ? (
+          {mentions.length > 0 || mentionsNote ? (
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={
@@ -274,11 +274,15 @@ export function AppNavbar() {
                     {mentionsNote}
                   </p>
                 ) : null}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem render={<Link href="/alerts" />}>Alerts and approvals</DropdownMenuItem>
+                {canOpenAlerts ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem render={<Link href="/alerts" />}>Alerts and approvals</DropdownMenuItem>
+                  </>
+                ) : null}
               </DropdownMenuContent>
             </DropdownMenu>
-          ) : (
+          ) : canOpenAlerts ? (
             <Button
               variant="ghost"
               size="icon"
@@ -293,7 +297,7 @@ export function AppNavbar() {
                 </Link>
               }
             />
-          )) : null}
+          ) : null}
           {!isCopilotPage && hasAssistant ? (
             <CopilotButton open={copilot.expanded} onToggle={() => copilot.setExpanded((prev) => !prev)} />
           ) : null}
