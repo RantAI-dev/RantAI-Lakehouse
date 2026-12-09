@@ -393,7 +393,15 @@ export function DashboardPage({ boardId }: { boardId: string }) {
       const res = await apiFetch(`/api/dashboard?${q.toString()}`, { cache: "no-store", headers: { [RUN_ID_HEADER]: run.runId }, signal: run.controller.signal });
       const json = (await res.json()) as Payload;
       if (seq !== loadSeq.current) return undefined;
-      if (!res.ok) throw new Error((json as { error?: string }).error ?? "Failed to load dashboard");
+      if (!res.ok) {
+        // QA LH-GOV-7-02 (WEB-20) finding 1: a board that is gone or denied —
+        // GOV-17 hides a whole board when one of its charts names a denied
+        // table — must not stay named in the sidebar's remembered row, which
+        // would keep offering it forever. Deleting a board forgets it the same
+        // way, with `forgetRow` below.
+        if (res.status === 404 || res.status === 403) forgetRow({ kind: "dashboard", id: board });
+        throw new Error((json as { error?: string }).error ?? "Failed to load dashboard");
+      }
       // BI-11: a chart's parameter slots arrive as `{ param }` objects and are held as `{name}` text.
       setData({ ...json, charts: (json.charts ?? []).map((c) => (c.def ? { ...c, def: normalizeDef(c.def) } : c)) });
       setLayout(json.layout ?? {});

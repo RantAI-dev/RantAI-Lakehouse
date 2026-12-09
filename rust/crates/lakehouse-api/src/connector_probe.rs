@@ -125,8 +125,11 @@
 //! turns verification on; the pinned address replaces only where the socket
 //! connects.
 //!
-//! Refusals are fixed sentences: they may repeat the caller's own `host`,
-//! never the address it resolved to or the resolver's own text.
+//! Refusals are fixed sentences. The internal-address refusal is
+//! [`INTERNAL_ADDRESS_REFUSED`], which names nothing from the request; an
+//! unresolved name repeats the caller's own `host`. Neither carries the
+//! address a name resolved to, the resolver's own text, or an operator
+//! setting's name (`SEC-99`).
 //!
 //! # Timeouts
 //!
@@ -853,6 +856,20 @@ async fn probe_rest_with(
         Ok(approved) => approved,
         Err(message) => return Outcome::misconfigured(message),
     };
+    // QA `LH-SEC-15-02` (`SEC-99`): the store refuses this at save time. A
+    // row stored before that check existed still reaches here, and the
+    // request builder would reject the header only when it is sent — reported
+    // as "connection failed" after no connection, the defect QA saw. Refuse
+    // it as a misconfiguration before the client is built or any credential
+    // is resolved.
+    if let RestAuth::ApiKey { header } = &dial.auth
+        && !lakehouse_store::ingest_spec::is_http_header_name(header)
+    {
+        return Outcome::misconfigured(format!(
+            "connector is misconfigured: {}",
+            lakehouse_store::ingest_spec::REST_API_KEY_HEADER_REFUSED
+        ));
+    }
     let client = match pinned_http_client(&dial.base_url, host, port, &approved) {
         Ok(client) => client,
         Err(message) => return Outcome::misconfigured(message),
@@ -1059,10 +1076,17 @@ fn token_failure_outcome(failure: &TokenFailure, elapsed: Duration) -> Outcome {
 /// with the `url` crate; a URL the two read differently could make the client
 /// dial a host the check never saw, so a mismatch is refused.
 pub(crate) fn url_names_target(url: &str, host: &str, port: u16) -> bool {
+    // A URL serializes an IPv6 host in brackets (`url::Url::host_str` returns
+    // `[::1]`), while `parse_endpoint_host_port` returns the bare address a
+    // resolver takes. Compare like with like (`SEC-99`).
+    let expected = match host.parse::<std::net::Ipv6Addr>() {
+        Ok(_) => format!("[{host}]"),
+        Err(_) => host.to_owned(),
+    };
     reqwest::Url::parse(url).is_ok_and(|parsed| {
         parsed
             .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(host))
+            .is_some_and(|h| h.eq_ignore_ascii_case(&expected))
             && parsed.port_or_known_default() == Some(port)
             && parsed.username().is_empty()
             && parsed.password().is_none()
@@ -1394,21 +1418,22 @@ pub(crate) async fn connect_pinned(approved: &Approved) -> std::io::Result<tokio
 }
 
 /// The refusal text for a host that resolves to an address
-/// [`is_blocked_ip`] covers. Names the caller's own `host` string, never the
-/// address it resolved to (`SEC-15`, feature page decision 6).
-///
-/// `SEC-25` (c): the literal used to be one long line with the line breaks
-/// (and their indentation) spelled as runs of spaces, so every user and log
-/// reader saw "which this          installation". The `\` continuations
-/// below keep the same sentence with single spaces.
-fn refused_internal_message(host: &str) -> String {
-    format!(
-        "refusing to dial {host:?}: it resolves to a private/internal address, which this \
-         installation does not allow connection tests to reach (an operator can list its \
-         network in CONNECTOR_PROBE_ALLOWED_CIDRS, or set \
-         CONNECTOR_PROBE_ALLOW_INTERNAL_HOSTS=true to allow every internal address for a \
-         trusted internal deployment)"
-    )
+/// [`is_blocked_ip`] covers. One fixed sentence: it names no address, no
+/// host and no operator setting (`SEC-15` feature page decision 6; QA
+/// `LH-SEC-15-07`, `SEC-99`). The host and resolved address go to the server
+/// log, and the two settings an operator would use go there with them and in
+/// `docs/OPERATIONS.md` — a connector manager is not the person who can
+/// change them, so naming them in the answer only told an attacker which
+/// knobs to aim at.
+pub const INTERNAL_ADDRESS_REFUSED: &str = "This address is internal and connection tests to it \
+     are blocked. Ask your operator if it should be allowed.";
+
+/// Whether `message` (a refusal from [`resolve_checked`]) is the
+/// internal-address one, as opposed to a name that did not resolve. The
+/// classifier in `connector_listing` must not match fixed text a second time.
+#[must_use]
+pub(crate) fn is_internal_address_refusal(message: &str) -> bool {
+    message == INTERNAL_ADDRESS_REFUSED
 }
 
 /// Resolve `host:port` via DNS and refuse it if any resolved address is
@@ -1421,9 +1446,11 @@ fn refused_internal_message(host: &str) -> String {
 /// # Errors
 ///
 /// Returns a fixed message safe to surface directly (`SEC-15`, feature page
-/// decision 6): it may repeat the caller's own `host` string, but never the
-/// address the name resolved to and never the resolver's error text. The
-/// detail goes to the server log. There is no upstream response data at
+/// decision 6): the internal-address refusal is [`INTERNAL_ADDRESS_REFUSED`],
+/// which names nothing from the request; an unresolved name gets its own
+/// fixed sentence with the caller's `host`. Never the address the name
+/// resolved to, the resolver's error text, or an operator setting's name.
+/// The detail goes to the server log. There is no upstream response data at
 /// this stage, only DNS resolution.
 ///
 /// `pub(crate)`, not private: `routes::connectors::ingest_spec_put` calls
@@ -1477,12 +1504,17 @@ fn check_addrs(
         return Err(format!("host {host:?} did not resolve to any address"));
     };
     if let Some(refused) = first_refused(&addrs, internal_hosts) {
+        // QA `LH-SEC-15-07` (`SEC-99`): the person-facing answer is one
+        // fixed sentence; the host, the address and the two operator
+        // settings live here, in the log.
         tracing::warn!(
             %host,
             resolved = %refused,
-            "SEC-15: refused a connector host that resolves to an internal address"
+            "SEC-15: refused a connector host that resolves to an internal address; an \
+             operator can list its network in CONNECTOR_PROBE_ALLOWED_CIDRS or set \
+             CONNECTOR_PROBE_ALLOW_INTERNAL_HOSTS=true"
         );
-        return Err(refused_internal_message(host));
+        return Err(INTERNAL_ADDRESS_REFUSED.to_owned());
     }
     Ok(Approved {
         primary,
@@ -1683,6 +1715,10 @@ fn parse_s3_host(host: &str) -> Option<(&str, &str)> {
 /// `AmazonS3Builder::with_endpoint` only ever needs `host`/`port` from
 /// this to be handed to [`resolve_checked`], not the whole URL structure.
 ///
+/// An IPv6 host is returned bare: the URL's brackets (`[::1]`) are stripped
+/// (`SEC-99`), because [`resolve_checked`] and [`url_names_target`] both
+/// work with the address text, not URL syntax.
+///
 /// `pub(crate)`, not private: `routes::connectors::ingest_spec_put` reuses
 /// this to pull `host`/`port` out of a `files` adapter's `dial.endpoint`
 /// and a `rest` adapter's `dial.baseUrl` for the same save-time SSRF check
@@ -1701,6 +1737,22 @@ pub(crate) fn parse_endpoint_host_port(endpoint: &str) -> Option<(&str, u16)> {
     let authority = authority.split(['/', '?', '#']).next()?;
     if authority.is_empty() {
         return None;
+    }
+    // QA `LH-SEC-15-07` (`SEC-99`): an IPv6 URL host is bracketed
+    // (`http://[::1]:8080/`), and no resolver accepts the brackets. Strip
+    // them and return the bare address — the same text a host field carries
+    // — so `resolve_checked` resolves the literal and the IPv6 half of its
+    // block is exercised instead of failing as "could not resolve".
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        return match after.strip_prefix(':') {
+            Some(port_str) => Some((host, port_str.parse().ok()?)),
+            None if after.is_empty() => Some((host, default_port)),
+            None => None,
+        };
     }
     match authority.rsplit_once(':') {
         Some((host, port_str)) => {
@@ -2081,11 +2133,7 @@ mod tests {
             outcome.latency_ms.is_none(),
             "a blocked host must never be dialed, so no latency exists"
         );
-        assert!(
-            outcome.message.contains("private/internal"),
-            "{}",
-            outcome.message
-        );
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     /// A private RFC1918 host (not just loopback) must also be blocked.
@@ -2262,7 +2310,7 @@ mod tests {
         assert!(outcome.supported);
         assert!(!outcome.ok);
         assert!(outcome.latency_ms.is_none());
-        assert!(outcome.message.contains("private/internal"));
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     /// A link-local address (169.254/16 — cloud metadata service range)
@@ -2374,7 +2422,7 @@ mod tests {
         .await;
         assert!(!outcome.ok);
         assert!(outcome.latency_ms.is_none());
-        assert!(outcome.message.contains("private/internal"));
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     #[tokio::test]
@@ -2431,20 +2479,31 @@ mod tests {
         assert!(outcome.message.contains("dial is invalid"));
     }
 
-    /// `SEC-25` (c): the refusal a person and a log reader see must have
-    /// single spaces. The literal used to spell its line breaks as runs of
-    /// spaces ("which this          installation"), so this asserts the
-    /// WHOLE sentence, not a `contains`.
+    /// QA `LH-SEC-15-07` (`SEC-99`): the refusal a person sees is one fixed
+    /// sentence that names no address, no host and no operator setting. It
+    /// used to name `CONNECTOR_PROBE_ALLOWED_CIDRS` / `..._INTERNAL_HOSTS`,
+    /// which only told the caller which knobs exist; the same detail is
+    /// logged for the operator instead.
+    ///
+    /// `SEC-25` (c) still holds: the sentence reads with single spaces.
     #[test]
-    fn the_private_address_refusal_reads_with_single_spaces() {
+    fn the_internal_address_refusal_is_one_fixed_sentence_with_no_address_or_setting() {
+        let err = check_addrs("db.internal", vec![sock("10.0.0.5")], &InternalHosts::NONE)
+            .expect_err("a RFC1918 address must be refused");
         assert_eq!(
-            refused_internal_message("db.internal"),
-            "refusing to dial \"db.internal\": it resolves to a private/internal address, \
-             which this installation does not allow connection tests to reach (an operator \
-             can list its network in CONNECTOR_PROBE_ALLOWED_CIDRS, or set \
-             CONNECTOR_PROBE_ALLOW_INTERNAL_HOSTS=true to allow every internal address for \
-             a trusted internal deployment)"
+            err,
+            "This address is internal and connection tests to it are blocked. Ask your operator \
+             if it should be allowed."
         );
+        assert_eq!(err, INTERNAL_ADDRESS_REFUSED);
+        for leaked in [
+            "CONNECTOR_PROBE",
+            "private/internal",
+            "10.0.0.5",
+            "db.internal",
+        ] {
+            assert!(!err.contains(leaked), "{leaked:?} leaked into {err:?}");
+        }
     }
 
     #[test]
@@ -2510,7 +2569,7 @@ mod tests {
         let err = resolve_checked("localhost", 1, &InternalHosts::NONE)
             .await
             .unwrap_err();
-        assert!(err.contains("private/internal"), "{err}");
+        assert_eq!(err, INTERNAL_ADDRESS_REFUSED);
     }
 
     #[tokio::test]
@@ -2520,9 +2579,134 @@ mod tests {
             .expect("allowing every internal host must let a loopback-resolving host through");
     }
 
+    /// QA `LH-SEC-15-07` (`SEC-99`): every internal literal form reaches the
+    /// address guard and is refused THERE — the one fixed sentence, not "not
+    /// a valid hostname" (the old shape rule) and not "could not resolve"
+    /// (brackets handed to a resolver). A public IPv6 literal is approved:
+    /// the guard, not the shape rule, decides what is internal.
+    #[tokio::test]
+    async fn resolve_checked_refuses_every_internal_ip_literal_form() {
+        for host in [
+            "::1",                    // IPv6 loopback
+            "fe80::1",                // IPv6 link-local
+            "fc00::1",                // IPv6 unique-local
+            "::ffff:127.0.0.1",       // IPv4-mapped IPv6 loopback
+            "::ffff:169.254.169.254", // IPv4-mapped cloud metadata
+            "2130706433",             // 127.0.0.1 written in decimal
+        ] {
+            let err = resolve_checked(host, 1, &InternalHosts::NONE)
+                .await
+                .unwrap_err();
+            assert_eq!(err, INTERNAL_ADDRESS_REFUSED, "{host}");
+        }
+        resolve_checked("2001:db8::1", 1, &InternalHosts::NONE)
+            .await
+            .expect("a public IPv6 literal must be approved by the guard");
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): a bracketed IPv6 URL host is URL syntax,
+    /// not a resolver input. The splitter returns the bare address and
+    /// `url_names_target` compares it with the URL's own bracketed form.
+    #[test]
+    fn an_ipv6_url_host_is_split_to_its_bare_address() {
+        assert_eq!(
+            parse_endpoint_host_port("http://[::1]:8080/health"),
+            Some(("::1", 8080))
+        );
+        assert_eq!(
+            parse_endpoint_host_port("https://[2001:db8::1]/"),
+            Some(("2001:db8::1", 443))
+        );
+        assert_eq!(parse_endpoint_host_port("http://[::1]"), Some(("::1", 80)));
+        assert!(url_names_target("http://[::1]:8080/", "::1", 8080));
+        assert!(!url_names_target("http://[::1]:8080/", "2001:db8::1", 8080));
+        // A bracket that never closes is not a host this splitter understands.
+        assert_eq!(parse_endpoint_host_port("http://[::1:8080/"), None);
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): the product path that produced the
+    /// finding — a REST base URL with `[::1]` — is refused by the guard with
+    /// its own sentence, not reported as an unresolvable host.
+    #[tokio::test]
+    async fn probe_rest_refuses_a_bracketed_ipv6_loopback_by_the_guard() {
+        let dial = RestDial {
+            base_url: "http://[::1]:8080/v1".to_owned(),
+            auth: RestAuth::Bearer,
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![],
+        };
+        let outcome = probe_rest(
+            &dial,
+            "env:UNUSED",
+            None,
+            &PanicIfCalledResolver,
+            &InternalHosts::NONE,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(outcome.latency_ms.is_none());
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): a bare IPv6 loopback in a `sql` dial's
+    /// `host` field used to be rejected by `validate_hostname` before the
+    /// probe ran; it now parses and is refused by the guard, before the
+    /// credential is resolved.
+    #[tokio::test]
+    async fn probe_postgres_refuses_a_bare_ipv6_loopback_by_the_guard() {
+        let outcome = probe(
+            &wizard_postgres_info("::1", 5432, "env:UNUSED"),
+            &PanicIfCalledResolver,
+            &InternalHosts::NONE,
+            None,
+        )
+        .await;
+        assert!(outcome.supported);
+        assert!(!outcome.ok);
+        assert!(outcome.latency_ms.is_none());
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
+    }
+
+    /// QA `LH-SEC-15-02` (`SEC-99`): an `api_key` header name that is not an
+    /// HTTP token is refused as a misconfiguration before any credential is
+    /// resolved or client built. A row stored before the save-time check
+    /// existed still took the old path and reported "connection failed" at
+    /// 0 ms with no connection made.
+    #[tokio::test]
+    async fn probe_rest_refuses_an_invalid_api_key_header_name_before_dialing() {
+        let dial = RestDial {
+            // Numeric TEST-NET-3 address: the address guard approves it with
+            // no DNS and nothing is dialled.
+            base_url: "http://203.0.113.10/v1".to_owned(),
+            auth: RestAuth::ApiKey {
+                header: "bad header".to_owned(),
+            },
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![],
+        };
+        let outcome = probe_rest(
+            &dial,
+            "env:UNUSED",
+            None,
+            &PanicIfCalledResolver,
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(outcome.latency_ms.is_none());
+        assert!(
+            outcome
+                .message
+                .contains(lakehouse_store::ingest_spec::REST_API_KEY_HEADER_REFUSED),
+            "{}",
+            outcome.message
+        );
+    }
+
     /// `CONNECTOR_PROBE_ALLOWED_CIDRS`: a listed private network is
-    /// reachable, an unlisted one is not, and the message names both
-    /// switches. IP literals, so no DNS is involved.
+    /// reachable and an unlisted one is not. The refusal itself names
+    /// neither switch (`SEC-99`); those go to the log and the docs.
+    /// IP literals, so no DNS is involved.
     #[tokio::test]
     async fn resolve_checked_allows_only_an_allowlisted_private_network() {
         let lan = InternalHosts {
@@ -2534,11 +2718,7 @@ mod tests {
             .expect("an address inside the listed network is reachable");
 
         let err = resolve_checked("10.0.0.5", 1, &lan).await.unwrap_err();
-        assert!(err.contains("CONNECTOR_PROBE_ALLOWED_CIDRS"), "{err}");
-        assert!(
-            err.contains("CONNECTOR_PROBE_ALLOW_INTERNAL_HOSTS"),
-            "{err}"
-        );
+        assert_eq!(err, INTERNAL_ADDRESS_REFUSED);
     }
 
     /// Listing loopback does not open it: only allowing every internal
@@ -2565,12 +2745,8 @@ mod tests {
             vec![sock("10.0.0.5"), sock("93.184.216.34")],
         ] {
             let err = check_addrs("db.example.com", addrs, &InternalHosts::NONE).unwrap_err();
-            assert!(err.contains("db.example.com"), "{err}");
-            assert!(!err.contains("10.0.0.5"), "no address in a refusal: {err}");
-            assert!(
-                !err.contains("93.184.216.34"),
-                "no address in a refusal: {err}"
-            );
+            // `SEC-99`: the refusal names no host and no address at all.
+            assert_eq!(err, INTERNAL_ADDRESS_REFUSED);
         }
     }
 
@@ -2986,11 +3162,7 @@ mod tests {
             outcome.latency_ms.is_none(),
             "a blocked host must never be dialed, so no latency exists"
         );
-        assert!(
-            outcome.message.contains("private/internal"),
-            "{}",
-            outcome.message
-        );
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     /// `SRC-41` D19 (QA `LH-SRC-6-19`): a failed test of a `MariaDB` connector
@@ -3108,11 +3280,7 @@ mod tests {
         assert!(outcome.supported);
         assert!(!outcome.ok);
         assert!(outcome.latency_ms.is_none());
-        assert!(
-            outcome.message.contains("private/internal"),
-            "{}",
-            outcome.message
-        );
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     /// Same property as above, for `probe_mssql` — proves the guard sits
@@ -3133,11 +3301,7 @@ mod tests {
         assert!(!outcome.ok);
         assert!(outcome.supported);
         assert!(outcome.latency_ms.is_none());
-        assert!(
-            outcome.message.contains("private/internal"),
-            "{}",
-            outcome.message
-        );
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     /// Same property for `probe_rest` — the guard runs against
@@ -3162,11 +3326,7 @@ mod tests {
         assert!(!outcome.ok);
         assert!(outcome.supported);
         assert!(outcome.latency_ms.is_none());
-        assert!(
-            outcome.message.contains("private/internal"),
-            "{}",
-            outcome.message
-        );
+        assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
     }
 
     #[tokio::test]

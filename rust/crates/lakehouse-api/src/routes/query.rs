@@ -1236,6 +1236,34 @@ fn check_listing_against_reach(reach: TenantReach) -> Result<(), ApiError> {
     }
 }
 
+/// `SEC-98` (QA `LH-ADM-18-01`): a catalog's own metadata, checked against a
+/// reach that is already resolved.
+///
+/// `information_schema` and the `system`/`jmx` catalogs hold no tenant's
+/// table but every tenant's names: schemas, tables and columns, including
+/// the partition bounds and column statistics in `information_schema.columns`
+/// that a metadata read could expose. There is nothing to filter row by row
+/// in the console, so the read is REFUSED (`fail closed`, AGENTS.md
+/// principle 3) for every caller whose reach is narrower than everybody's —
+/// the shared catalog's own tenant included, because another tenant's
+/// uploads live in the same catalog. A single-tenant deployment reaches
+/// [`TenantReach::All`] here and is unchanged.
+///
+/// The refusal is the table refusal's own 404 and sentence, so a metadata
+/// read and an absent table answer the same way and neither confirms what
+/// the deployment holds.
+///
+/// # Errors
+///
+/// 404 with the fixed sentence of [`table_not_available`] for every reach
+/// but [`TenantReach::All`].
+fn check_catalog_metadata_against_reach(reach: TenantReach, table: &str) -> Result<(), ApiError> {
+    match reach {
+        TenantReach::All => Ok(()),
+        TenantReach::Tenant { .. } | TenantReach::NoTenant => Err(table_not_available(table)),
+    }
+}
+
 /// `SEC-50` slice 2 M1: a refusal the gate keeps, so every statement of one
 /// request is refused the same way.
 ///
@@ -1357,6 +1385,23 @@ impl<'a> StatementGate<'a> {
                 let reach = self.reach().await?;
                 check_listing_against_reach(reach)
             }
+            // `SEC-98` (QA `LH-ADM-18-01`): a catalog's own metadata — an
+            // `information_schema` view, Trino's `system`/`jmx` catalogs —
+            // lists every tenant's schemas, tables and columns. Only a reach
+            // that already covers everybody (the unrestricted grant, or a
+            // deployment with one tenant) may read it; the shared catalog's
+            // own tenant may not, because another tenant's uploads live in
+            // the same catalog.
+            crate::sql_rewrite::GateTargets::CatalogMetadata { table } => {
+                let reach = self.reach().await?;
+                check_catalog_metadata_against_reach(reach, table)
+            }
+            // `SEC-98`: a `$` suffix this guard does not know is refused for
+            // every caller, without asking the deployment anything — there
+            // is no base table whose access could decide it.
+            crate::sql_rewrite::GateTargets::UnknownMetadata { table } => {
+                Err(table_not_available(table))
+            }
         }
     }
 
@@ -1447,12 +1492,12 @@ fn tables_named(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> Vec<Str
     tables
 }
 
-/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version
-/// BY TIMESTAMP is still refused on `Trino` — no engine has a timestamp
-/// form, `ClickHouse` included — while a past version by its id runs on
-/// both engines now.
-const PAST_VERSION_TRINO_MESSAGE: &str =
-    "Querying a past version of a table is available on the ClickHouse engine only.";
+/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version is
+/// selected by its version id (`FOR VERSION AS OF`), which both engines run,
+/// while no engine has a timestamp form (`ClickHouse` included). The sentence
+/// says both, so a caller who typed `FOR TIMESTAMP AS OF` learns what is
+/// missing and what to use instead (QA `LH-GOV-6-01` finding 1, `GOV-24`).
+const PAST_VERSION_TRINO_MESSAGE: &str = "A past version is selected by its version id (FOR VERSION AS OF); a timestamp is not supported on any engine.";
 
 /// Whether `sql`'s tokens contain the keyword run `TIMESTAMP AS OF` —
 /// the one past-version form no engine has (`DATA-21` D2/D4). Reads

@@ -41,8 +41,13 @@ export function QualityRuleCreatePage() {
   const [checkForm, setCheckForm] = React.useState<RuleForm>(EMPTY_FORM)
   const builtThreshold = ruleThreshold(checkForm)
   const finalThreshold = typedThreshold ? threshold.trim() : (builtThreshold ?? "")
-  const finalDimension =
-    formDimension.trim() || (typedThreshold ? "" : KINDS[checkForm.kind].dimension)
+  // QA LH-GOV-7-05 finding 3 (GOV-24): the dimension is not something the
+  // person has to supply — a picked check carries its own — so it is shown as
+  // the field's default, not a starred required input. The typed threshold
+  // has no check to take it from, so there it stays empty and the form's
+  // canSubmit still asks for one.
+  const defaultDimension = typedThreshold ? "" : KINDS[checkForm.kind].dimension
+  const finalDimension = formDimension.trim() || defaultDimension
   const [severity, setSeverity] = React.useState<Severity>("medium")
   // BLD-17 P11: off by default, so no new rule starts blocking a pipeline.
   const [blocksPublish, setBlocksPublish] = React.useState(false)
@@ -50,7 +55,7 @@ export function QualityRuleCreatePage() {
   // from that table's own schema — so the check's column field is a list
   // too, instead of the free text it had while the table was typed.
   const catalog = useTableCatalog()
-  const ruleColumns = useTableColumns(catalog.idOf(asset))
+  const ruleColumns = useTableColumns(catalog.idOf(asset), asset)
 
   const create = useServiceAction(
     withNotify(
@@ -129,7 +134,12 @@ export function QualityRuleCreatePage() {
           <CheckFields
             form={checkForm}
             onChange={(patch) => setCheckForm((f) => ({ ...f, ...patch }))}
-            columns={ruleColumns}
+            columns={ruleColumns.state === "ready" ? ruleColumns.columns : null}
+            // QA LH-WEB-13-01 (WEB-20) finding 3: a picked Asset keeps the
+            // Column field a picker while its columns are read, and says why
+            // when they cannot be, instead of silently becoming free text.
+            columnsLoading={ruleColumns.state === "loading"}
+            columnsNote={ruleColumns.state === "unavailable" ? ruleColumns.note : null}
             idPrefix="qr"
           />
           <p className="text-xs text-muted-foreground">
@@ -153,13 +163,12 @@ export function QualityRuleCreatePage() {
         {typedThreshold ? "Pick a check instead" : "Write the threshold myself"}
       </Button>
       <div className="space-y-1.5">
-        <Label htmlFor="qr-dim" required>Dimension</Label>
+        <Label htmlFor="qr-dim">Dimension</Label>
         <Input
           id="qr-dim"
-          aria-required
-          value={formDimension}
+          value={finalDimension}
           onChange={(e) => setFormDimension(e.target.value)}
-          placeholder={typedThreshold ? "completeness" : KINDS[checkForm.kind].dimension}
+          placeholder="completeness"
         />
       </div>
       <div className="space-y-1.5">

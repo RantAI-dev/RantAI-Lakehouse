@@ -26,6 +26,18 @@ export function publicationLabel(pub: GoldPublication): string {
 }
 
 /**
+ * `DATA-70`: whether the person looking may publish now, in the one place
+ * the mart's card and the publish overview both read it. The card has
+ * always needed publishing on and `gold:export` to offer "Publish now" (a
+ * publisher who cannot toggle cannot publish either); the overview offered
+ * "Export now" whatever the mart's state, including for a table switched
+ * off — a button that could only fail.
+ */
+export function canPublishNow(pub: GoldPublication): boolean {
+  return pub.enabled && pub.canEdit
+}
+
+/**
  * `DATA-66` D2: the three sync modes, in the one place the card and the
  * All published marts page both read. The API's values are the keys; a
  * value this console does not know is shown as it came, never as a
