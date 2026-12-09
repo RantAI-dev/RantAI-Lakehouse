@@ -155,6 +155,48 @@ describe("ChartBuilder keeps a saved chart as it was (BI-58, spec T5)", () => {
   }
 })
 
+// QA LH-GOV-7-02 (WEB-20) finding 2: the real title is an inline input that
+// did not look editable (no field chrome), and "Title is required." was said
+// only in the page-level alert, naming no field.
+describe("the chart title field (GOV-7)", () => {
+  const UNTITLED: ChartDef = { title: "", kind: "text", text: "hello", span: 1, board: "default" } as ChartDef
+
+  it("looks like a field, not part of the page", async () => {
+    renderBuilder(UNTITLED)
+    const field = (await screen.findByLabelText("Title")) as HTMLInputElement
+    // The input's own border and surface, as every other field has, so the
+    // title reads as something to type in.
+    expect(field.className).toContain("border-input")
+    expect(field.className).toContain("bg-card")
+  })
+
+  it("says its own required-title error on the field, marked and focused", async () => {
+    const save = spyOn(dashboardService, "saveChart").mockResolvedValue({ id: "c_1" })
+    try {
+      renderBuilder(UNTITLED)
+      const field = (await screen.findByLabelText("Title")) as HTMLInputElement
+
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }))
+
+      // The refusal belongs to the field: it is named by it, marked invalid,
+      // and takes the focus — and nothing was written.
+      const note = await screen.findByRole("alert")
+      expect(note.textContent).toBe("Title is required.")
+      expect(field.getAttribute("aria-invalid")).toBe("true")
+      expect(field.getAttribute("aria-describedby")).toBe(note.id)
+      expect(document.activeElement).toBe(field)
+      expect(save).not.toHaveBeenCalled()
+
+      // Typing the title clears the mark: the field is no longer what stops it.
+      fireEvent.change(field, { target: { value: "Visitors" } })
+      expect(field.getAttribute("aria-invalid")).toBeNull()
+      expect(screen.queryByRole("alert")).toBeNull()
+    } finally {
+      save.mockRestore()
+    }
+  })
+})
+
 /** A bar-like preview answer over the stub's rows: the X column and the first value, as the preview route returns them. */
 function drawRows(body: Record<string, unknown>) {
   const x = String(body.dimension)
