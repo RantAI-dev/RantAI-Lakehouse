@@ -13,10 +13,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { useService, useServiceAction } from "@/hooks/use-service"
+import { useService, useServiceAction, type ServiceState } from "@/hooks/use-service"
 import { formatCompactNumber, formatDateTime } from "@/lib/format"
 import { consumerState, consumerTooltip } from "@/lib/gold-consumers"
-import { publicationLabel, syncModeLabel } from "@/lib/gold-freshness"
+import { canPublishNow, publicationLabel, syncModeLabel } from "@/lib/gold-freshness"
 import { fmtMeasured } from "@/lib/measured"
 import { goldService } from "@/services"
 import type {
@@ -28,16 +28,17 @@ import type {
 } from "@/services/contracts/gold"
 
 /**
- * The "Enabled" and "Sync" cells of one row, from ONE publication read
- * (`DATA-66` D2: the same three labels the card shows). The sync mode
- * here is read-only — the card is where it changes — so a reader who
- * cannot edit still sees how the table follows ClickHouse.
+ * The "Enabled" and "Sync" cells of one row, from the row's ONE
+ * publication read (`DATA-66` D2: the same three labels the card shows).
+ * The sync mode here is read-only — the card is where it changes — so a
+ * reader who cannot edit still sees how the table follows `ClickHouse`.
+ *
+ * QA `LH-DATA-1-03` (`DATA-70`): the read lives in the row, not in this
+ * component, because the "Publish now" cell must offer the button under
+ * the same condition the mart's card does (publishing on and
+ * `gold:export`), and two reads could disagree while one is reloading.
  */
-function MartPublication({ mart, reloadKey }: { mart: { name: string }; reloadKey: number }) {
-  const state = useService<GoldPublication>(
-    (signal) => goldService.getPublication(mart.name, signal),
-    [mart.name, reloadKey]
-  )
+function MartPublicationCells({ state }: { state: ServiceState<GoldPublication> }) {
   if (state.status === "loading") {
     return (
       <>
@@ -131,14 +132,25 @@ function MartRow({ mart }: { mart: GoldMart }) {
   )
   const exportNow = useServiceAction((signal) => goldService.triggerExport(mart.name, signal))
   // Bumped after a publish so the label reads again (`DATA-49`, review round 1 R1):
-  // `MartPublication`'s `useService` is keyed on the mart's name alone.
+  // the publication `useService` is keyed on the mart's name alone.
   const [publicationKey, setPublicationKey] = React.useState(0)
+  // QA `LH-DATA-1-03` (`DATA-70`): one publication read for the row, so the
+  // "Enabled" label and the "Publish now" button can never disagree.
+  const publication = useService<GoldPublication>(
+    (signal) => goldService.getPublication(mart.name, signal),
+    [mart.name, publicationKey]
+  )
+  // The mart's card (open-format card) offers "Publish now" only when
+  // publishing is on and the person holds `gold:export`; the overview used to
+  // offer "Export now" whatever the mart's state, including a switched-off one.
+  const mayPublish =
+    publication.status === "success" && canPublishNow(publication.data)
 
   return (
     <TableRow>
       <TableCell className="font-medium">{mart.name}</TableCell>
       <TableCell>{formatCompactNumber(mart.rows)}</TableCell>
-      <MartPublication mart={mart} reloadKey={publicationKey} />
+      <MartPublicationCells state={publication} />
       <TableCell>
         {lastExport.status === "loading" ? (
           <span className="text-muted-foreground">…</span>
@@ -175,24 +187,26 @@ function MartRow({ mart }: { mart: GoldMart }) {
       </TableCell>
       <TableCell>
         <div className="flex flex-col items-end gap-1">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={exportNow.status === "pending"}
-            onClick={() => {
-              // QA LH-DATA-1-01 (DATA-49), review round 1 R1: a failed publish answers
-              // `lastFailure` and records a run, so the label and the count are read
-              // again whatever the result. Only a success can change the read-back.
-              void exportNow.run().then((result) => {
-                setPublicationKey((key) => key + 1)
-                runs.reload()
-                if (result) lastExport.reload()
-              })
-            }}
-          >
-            <RefreshCwIcon data-icon="inline-start" />
-            {exportNow.status === "pending" ? "Publishing…" : "Publish now"}
-          </Button>
+          {mayPublish ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={exportNow.status === "pending"}
+              onClick={() => {
+                // QA LH-DATA-1-01 (DATA-49), review round 1 R1: a failed publish answers
+                // `lastFailure` and records a run, so the label and the count are read
+                // again whatever the result. Only a success can change the read-back.
+                void exportNow.run().then((result) => {
+                  setPublicationKey((key) => key + 1)
+                  runs.reload()
+                  if (result) lastExport.reload()
+                })
+              }}
+            >
+              <RefreshCwIcon data-icon="inline-start" />
+              {exportNow.status === "pending" ? "Publishing…" : "Publish now"}
+            </Button>
+          ) : null}
           {exportNow.status === "error" ? (
             <p role="alert" className="text-xs text-destructive">
               {exportNow.error.message}

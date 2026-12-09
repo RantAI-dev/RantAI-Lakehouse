@@ -26,7 +26,7 @@ import {
 } from "@/components/ui/table"
 import { useService, useServiceAction, type ServiceState } from "@/hooks/use-service"
 import { formatDateTime } from "@/lib/format"
-import { freshnessLine, SYNC_MODE_LABELS } from "@/lib/gold-freshness"
+import { freshnessLine, canPublishNow, SYNC_MODE_LABELS } from "@/lib/gold-freshness"
 import { READERS_SHOWN, consumerLine, consumerState } from "@/lib/gold-consumers"
 import { fmtMeasured } from "@/lib/measured"
 import { goldService } from "@/services"
@@ -476,6 +476,9 @@ export function OpenFormatCard({ assetId }: { assetId: string }) {
   const p = pub.data
   const enabled = p.enabled
   const canEdit = p.canEdit
+  // QA `LH-DATA-1-03` (`DATA-70`): the overview reads this same condition,
+  // so "Publish now" is offered on both screens for the same rows.
+  const mayPublish = canPublishNow(p)
   const line = freshnessLine(p)
   const hasHistory = p.lastExportedAt !== null
   // PR slice D review D-B3: always show the freshness line and,
@@ -654,7 +657,7 @@ export function OpenFormatCard({ assetId }: { assetId: string }) {
               {/* PR slice D review D-S3: "Publish now" when canEdit is
                   false is confusing — a user who cannot toggle also
                   cannot export. Show it only when they can. */}
-              {canEdit && (
+              {mayPublish && (
                 <Button
                   size="sm"
                   variant="outline"

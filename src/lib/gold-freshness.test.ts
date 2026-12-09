@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { freshnessLine, publicationLabel, syncModeLabel } from "./gold-freshness"
+import { canPublishNow, freshnessLine, publicationLabel, syncModeLabel } from "./gold-freshness"
 import type { GoldExportResult, GoldPublication } from "@/services/contracts/gold"
 
 // DATA-6 review R6: these three fields ship with the console. An optional
@@ -99,6 +99,15 @@ describe("gold-freshness", () => {
       changedSinceExport: false,
     }
     expect(publicationLabel(pub)).toBe("Off")
+  })
+
+  // QA LH-DATA-1-03 (DATA-70): one condition for "Publish now" on both the
+  // mart's card and the publish overview — publishing on, and `gold:export`.
+  // The overview used to offer the button whatever the mart's state.
+  it("offers Publish now only when publishing is on and the person may edit", () => {
+    expect(canPublishNow(basePublication)).toBe(true)
+    expect(canPublishNow({ ...basePublication, enabled: false })).toBe(false)
+    expect(canPublishNow({ ...basePublication, canEdit: false })).toBe(false)
   })
 })
 

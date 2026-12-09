@@ -36,30 +36,37 @@ function hoursAgo(h: number): string {
 }
 
 /**
+ * The publication body of a mart nobody published, as the API sends it: the
+ * switch off, no successful run, and a person who may edit. Tests that need
+ * another state spread this and change the fields they mean.
+ */
+const offPublication = {
+  mart: "sales",
+  enabled: false,
+  updatedAt: null,
+  lastChangedAt: "2026-10-02T03:30:00Z",
+  lastExportedAt: null,
+  changedSinceExport: null,
+  lastFailure: null,
+  canEdit: true,
+  syncMode: "on_update",
+  schedule: null,
+  timeZone: null,
+  nextSyncAt: null,
+}
+
+/**
  * Installs the fetch mock for one test: the mart list, its publication,
  * its export history, and the outside-reader count (DATA-5).
  */
-function mockApi(consumers?: unknown): void {
+function mockApi(consumers?: unknown, publication: unknown = offPublication): void {
   global.fetch = mock(async (input: RequestInfo | URL) => {
     const url = typeof input === "string" ? input : input.toString()
     if (url.includes("/api/dashboard/fields")) {
       return jsonResponse({ marts: [{ name: "sales", rows: 42 }] })
     }
     if (url.includes("/publication")) {
-      return jsonResponse({
-        mart: "sales",
-        enabled: false,
-        updatedAt: null,
-        lastChangedAt: "2026-10-02T03:30:00Z",
-        lastExportedAt: null,
-        changedSinceExport: null,
-        lastFailure: null,
-        canEdit: true,
-        syncMode: "on_update",
-        schedule: null,
-        timeZone: null,
-        nextSyncAt: null,
-      })
+      return jsonResponse(publication)
     }
     if (url.includes("/consumers")) {
       return jsonResponse(consumers ?? consumersRefusalBody)
@@ -106,6 +113,38 @@ describe("GoldExportsPage", () => {
       "Outside reading is not set up: OUTSIDE_S3_ENDPOINT is not set.",
     )
     expect(refusal.textContent).toBe("Not measured")
+  })
+
+  // QA LH-DATA-1-03 (DATA-70) finding (c): "Export now" was offered whatever
+  // the mart's publish state — for a table switched off, a publish the API
+  // refuses. The mart's card offers "Publish now" only with publishing on and
+  // `gold:export`, so the overview offers it on exactly those rows.
+  it("offers no publish button for a mart that is switched off", async () => {
+    mockApi()
+
+    render(<GoldExportsPage />)
+
+    await waitFor(() => expect(screen.getByText("Off")).toBeDefined())
+    await waitFor(() => expect(screen.getByText("Never published")).toBeDefined())
+    // Publishing is off: the card shows no "Publish now" there, so no button
+    // here either. On origin/main this row carried "Export now".
+    expect(screen.queryByRole("button")).toBeNull()
+  })
+
+  it("offers no publish button to a reader without gold:export", async () => {
+    mockApi(undefined, {
+      ...offPublication,
+      enabled: true,
+      lastExportedAt: "2026-10-02T04:00:00Z",
+      changedSinceExport: false,
+      canEdit: false,
+    })
+
+    render(<GoldExportsPage />)
+
+    await waitFor(() => expect(screen.getByText("On · Up to date")).toBeDefined())
+    // A reader who cannot toggle cannot publish either (the card's own rule).
+    expect(screen.queryByRole("button")).toBeNull()
   })
 
   // QA LH-DATA-1-01 (DATA-49): the route answers 200 with `published: false` for
