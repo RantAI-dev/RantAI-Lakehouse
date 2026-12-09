@@ -3979,13 +3979,58 @@ mod tests {
         Ok(())
     }
 
+    /// A log writer that keeps what it is given, for the one test whose
+    /// subject is the operator's line (same shape as `audit_coverage`'s
+    /// capture).
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn text(&self) -> String {
+            let bytes = self
+                .0
+                .lock()
+                .expect("the log buffer is not poisoned")
+                .clone();
+            String::from_utf8(bytes).expect("the log was utf-8")
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("the log buffer is not poisoned")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
     // ── `ADM-21`: a callback the sign-in may not complete ─────────────────
     //
     // QA LH-ADM-12-03 / LH-ADM-16-03 / LH-ADM-12-05: a failed exchange, a
     // token whose nonce does not match, a deactivated account and an unknown
     // subject with JIT off all used to answer `{"error":"unauthorized"}` at
-    // the callback address. Each now lands on the sign-in page with the one
-    // fixed code and creates nothing.
+    // the callback address — or, for the deactivated account, nothing a
+    // person could act on at all. Each now lands on the sign-in page with the
+    // one fixed code, creates nothing, and (for the JIT refusal) leaves the
+    // operator a line naming the setting that refused.
 
     /// A well-formed but unreachable `DATABASE_URL`: `lakehouse_store`'s
     /// `connect_lazy` performs no I/O, so a deployment gets a pool handle —
@@ -4150,13 +4195,22 @@ mod tests {
     }
 
     /// QA LH-ADM-12-05 (`ADM-21`): with JIT provisioning off, a subject this
-    /// deployment has never seen is refused with the same redirect and
-    /// nothing is created.
+    /// deployment has never seen is refused with the same redirect, nothing is
+    /// created, and the log names the setting — never the subject or the
+    /// email, which are the token's own data.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn oidc_callback_with_jit_off_refuses_an_unknown_subject(
+    async fn oidc_callback_with_jit_off_refuses_an_unknown_subject_and_says_so(
         pool: sqlx::PgPool,
     ) -> sqlx::Result<()> {
         use lakehouse_test_support as _;
+
+        let captured = Captured::new();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(captured.clone())
+                .with_ansi(false)
+                .finish(),
+        );
 
         let server = wiremock::MockServer::start().await;
         let key = TestKey::generate("kid-1");
@@ -4211,6 +4265,17 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(accounts, 0, "no account was created");
+
+        let log = captured.text();
+        assert!(
+            log.contains("just-in-time provisioning is off"),
+            "the log names the JIT refusal: {log}"
+        );
+        assert!(
+            !log.contains("never-provisioned-subject")
+                && !log.contains("never-provisioned@meridian.example"),
+            "the log carries no subject and no email: {log}"
+        );
         Ok(())
     }
 
