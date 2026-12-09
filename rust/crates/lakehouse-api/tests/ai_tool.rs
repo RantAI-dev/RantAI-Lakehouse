@@ -1111,13 +1111,18 @@ async fn an_assistant_only_user_cannot_read_the_system_catalog_from_run_sql() {
 
 /// A `query:read` principal that is not `*:*` meets the same boundary; the
 /// permission alone does not make the engine's own catalog a user surface.
+///
+/// PR #826 review 1: the principal also carries `assistant:ask`, because that
+/// is the permission `POST /api/ai/tool` itself requires — without it the
+/// route answers 403 before any tool runs, and the test would never reach the
+/// boundary it is about.
 #[tokio::test]
 async fn a_query_read_user_without_the_wildcard_cannot_read_the_system_catalog() {
     let ch = MockServer::start().await;
     let mut env = std::collections::HashMap::new();
     env.insert("CH_URL".to_owned(), ch.uri());
     let TestApp { router, pool } = spin_up_with_env(&env).await;
-    let user = common::create_principal_with_permissions(&pool, "query:read").await;
+    let user = common::create_principal_with_permissions(&pool, "assistant:ask, query:read").await;
     let cookie = common::session_cookie_for_user(&pool, user).await;
 
     let resp = post_tool(
