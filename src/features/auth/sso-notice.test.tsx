@@ -40,6 +40,16 @@ describe("SsoNotice (SEC-39)", () => {
     );
   });
 
+  it("shows the fixed sso-refused notice (ADM-21)", () => {
+    currentParams = new URLSearchParams({
+      [SSO_NOTICE_PARAM]: "sso_refused",
+    });
+    render(<SsoNotice />);
+    expect(screen.getByRole("status").textContent).toContain(
+      "Signing in with single sign-on did not complete. Try again from this page, and ask an administrator if it keeps happening.",
+    );
+  });
+
   it("shows nothing on an ordinary sign-in", () => {
     render(<SsoNotice />);
     expect(screen.queryByRole("status")).toBeNull();

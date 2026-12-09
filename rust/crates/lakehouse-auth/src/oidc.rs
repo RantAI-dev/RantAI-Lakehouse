@@ -1003,6 +1003,17 @@ impl OidcAuthenticator {
                 // "valid signature, unknown subject" from "invalid
                 // signature" would let a caller enumerate which
                 // subjects are (not yet) provisioned.
+                //
+                // QA LH-ADM-12-05 (`ADM-21`): the refusal is the one
+                // thing an operator cannot see anywhere else — nothing is
+                // written, and the callback's own line says only
+                // "verification failed", which points at the token rather
+                // than at the setting. This line names the setting, and
+                // carries no subject, email or token.
+                tracing::warn!(
+                    provider = %self.provider_label,
+                    "OIDC sign-in refused: no account is linked to this subject and just-in-time provisioning is off"
+                );
                 return Err(AuthError::InvalidCredentials);
             }
             self.provision_user(claims).await?
