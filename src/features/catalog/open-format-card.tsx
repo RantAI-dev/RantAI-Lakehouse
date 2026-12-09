@@ -168,7 +168,7 @@ const stateLabelClass = (label: string): string => {
  * The "Readers (7 days)" value: who read the published table through the
  * API's Iceberg door, and how often (DATA-5 D10).
  *
- * The same three states as the Gold Exports table: the tools that read
+ * The same three states as the publish overview: the tools that read
  * it (each with its reads and its last read, five at most, then "and N
  * more"), "No reads in 7 days" for a measured zero, and "Not measured"
  * with the route's reason when outside reading is not set up.

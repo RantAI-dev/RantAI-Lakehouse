@@ -102,14 +102,19 @@ function ConsumersCell({ data }: { data: GoldConsumers }) {
 }
 
 /**
- * One mart's row: publish state, last export (read straight back from
- * Iceberg), export history count, the count of outside tools that read
- * it, and an "Export now" trigger. Each sub-fetch is independent.
+ * One mart's row: publish state, last published time (read straight back
+ * from Iceberg), publish history count, the count of outside tools that
+ * read it, and a "Publish now" trigger. Each sub-fetch is independent.
+ *
+ * QA `LH-DATA-1-03` (`DATA-70`): this page and the mart's own card name the
+ * same act, so the overview says "publish" everywhere the card does —
+ * "Last published", "Never published", "Publish now". It used to say
+ * "export", which read as a different feature on the same data.
  *
  * A mart never published answers 200 with `published: false` (`DATA-49`,
- * D11), so that is read from the answer and shown as "Never exported". A
+ * D11), so that is read from the answer and shown as "Never published". A
  * failed request is a failure: the cell shows a dash like its neighbours,
- * never "Never exported" (`QA LH-DATA-1-01`).
+ * never "Never published" (`QA LH-DATA-1-01`).
  */
 function MartRow({ mart }: { mart: GoldMart }) {
   const lastExport = useService<GoldReadBack>(
@@ -140,7 +145,7 @@ function MartRow({ mart }: { mart: GoldMart }) {
         ) : lastExport.status === "error" ? (
           <span className="text-destructive">—</span>
         ) : !lastExport.data.published || !lastExport.data.exportedAt ? (
-          <span className="text-muted-foreground">Never exported</span>
+          <span className="text-muted-foreground">Never published</span>
         ) : (
           formatDateTime(lastExport.data.exportedAt)
         )}
@@ -186,7 +191,7 @@ function MartRow({ mart }: { mart: GoldMart }) {
             }}
           >
             <RefreshCwIcon data-icon="inline-start" />
-            {exportNow.status === "pending" ? "Exporting…" : "Export now"}
+            {exportNow.status === "pending" ? "Publishing…" : "Publish now"}
           </Button>
           {exportNow.status === "error" ? (
             <p role="alert" className="text-xs text-destructive">
@@ -200,11 +205,11 @@ function MartRow({ mart }: { mart: GoldMart }) {
 }
 
 /**
- * Gold Exports console page (WS6 item 10) — every `serving.*` mart
- * (`GET /api/dashboard/fields`), each with its last export (read back
- * from Iceberg, independent of what the export claimed), export history
- * count, the count of outside tools that read it (DATA-5), and a manual
- * "Export now" action.
+ * Publish overview (WS6 item 10; QA `LH-DATA-1-03`, `DATA-70`) — every
+ * `serving.*` mart (`GET /api/dashboard/fields`), each with its last
+ * publish (read back from Iceberg, independent of what the publish
+ * claimed), publish history count, the count of outside tools that read it
+ * (DATA-5), and a manual "Publish now" action.
  */
 export function GoldExportsPage() {
   const marts = useService<GoldMart[]>((signal) => goldService.listMarts(signal), [])
@@ -212,8 +217,8 @@ export function GoldExportsPage() {
   return (
     <div className="flex flex-col gap-4">
       <PageHeader
-        title="Gold Exports"
-        description="Publishing is set per mart. Switch it on from the mart's page in Data. Each row's snapshot and export time come from reading Iceberg back, not from what the last export claimed."
+        title="Publish overview"
+        description="Every Gold table and its publish state. Publishing is set per mart; switch it on from the mart's page in Data. Each row's snapshot and published time come from reading Iceberg back, not from what the last publish claimed."
       />
       {marts.status === "loading" ? <LoadingSkeleton /> : null}
       {marts.status === "error" ? (
@@ -227,7 +232,7 @@ export function GoldExportsPage() {
               <TableHead>Rows</TableHead>
               <TableHead>Enabled</TableHead>
               <TableHead>Sync</TableHead>
-              <TableHead>Last export</TableHead>
+              <TableHead>Last published</TableHead>
               <TableHead>Snapshot</TableHead>
               <TableHead>History (runs)</TableHead>
               <TableHead>Consumers (7d)</TableHead>

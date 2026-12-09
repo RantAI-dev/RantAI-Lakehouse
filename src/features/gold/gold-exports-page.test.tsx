@@ -91,9 +91,13 @@ describe("GoldExportsPage", () => {
 
     render(<GoldExportsPage />)
 
+    // QA LH-DATA-1-03 (DATA-70): the page is the publish overview, not an
+    // "exports" screen; the title and the column headers say "publish".
+    await waitFor(() => expect(screen.getByText("Publish overview")).toBeDefined())
+    await waitFor(() => expect(screen.getByText("Last published")).toBeDefined())
     await waitFor(() => expect(screen.getByText("sales")).toBeDefined())
     await waitFor(() => expect(screen.getByText("Off")).toBeDefined())
-    await waitFor(() => expect(screen.getByText("Never exported")).toBeDefined())
+    await waitFor(() => expect(screen.getByText("Never published")).toBeDefined())
     // A mart with no measured consumer count renders the honest refusal
     // text, never "0" (which would read as a real, measured zero).
     await waitFor(() => expect(screen.getByText("Not measured")).toBeDefined())
@@ -110,7 +114,7 @@ describe("GoldExportsPage", () => {
   // Review round 1 R5: the body carries a stray `snapshotId`, so the snapshot cell
   // is the assertion — with `published` dropped from its condition, the stray value
   // is printed and this test fails.
-  it("says Never exported, and no snapshot, for a mart the API reports as not published", async () => {
+  it("says Never published, and no snapshot, for a mart the API reports as not published", async () => {
     global.fetch = mock(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString()
       if (url.includes("/api/dashboard/fields")) {
@@ -151,14 +155,14 @@ describe("GoldExportsPage", () => {
     render(<GoldExportsPage />)
     const row = (await screen.findByText("sales")).closest("tr") as HTMLTableRowElement
     const cells = row.querySelectorAll("td")
-    // Column order: mart, rows, enabled, sync, last export, snapshot, history, consumers, actions.
+    // Column order: mart, rows, enabled, sync, last published, snapshot, history, consumers, actions.
     // DATA-66: a switched-off publication has no sync mode to show.
     await waitFor(() => expect(cells[3]?.textContent).toBe("—"))
-    await waitFor(() => expect(cells[4]?.textContent).toBe("Never exported"))
+    await waitFor(() => expect(cells[4]?.textContent).toBe("Never published"))
     expect(cells[5]?.textContent).toBe("—")
   })
 
-  it("shows a dash, not Never exported, when the read-back fails", async () => {
+  it("shows a dash, not Never published, when the read-back fails", async () => {
     const original = global.fetch
     global.fetch = mock(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString()
@@ -192,7 +196,7 @@ describe("GoldExportsPage", () => {
 
     render(<GoldExportsPage />)
     await waitFor(() => expect(screen.getByText("sales")).toBeDefined())
-    await waitFor(() => expect(screen.queryByText("Never exported")).toBeNull())
+    await waitFor(() => expect(screen.queryByText("Never published")).toBeNull())
     const dashes = screen.getAllByText("—")
     expect(dashes.some((dash) => dash.className.includes("text-destructive"))).toBe(true)
   })
@@ -284,16 +288,16 @@ describe("GoldExportsPage", () => {
     // row's own history column does show a "0" — that one is a count.)
     const row = screen.getByText("sales").closest("tr")
     const cells = row?.querySelectorAll("td") ?? []
-    // Column order: mart, rows, enabled, sync, last export, snapshot,
+    // Column order: mart, rows, enabled, sync, last published, snapshot,
     // history, consumers, actions (the Sync column joined in DATA-66).
     expect(cells[3]?.textContent).toBe("—")
     expect(cells[7]?.textContent).toBe("No reads in 7 days")
   })
 
-  // QA LH-DATA-1-01 (DATA-49), review round 1 R1: the page's own "Export now" left
-  // the label and the run count where they were after a failed publish, so the row
-  // read "On · Up to date" and 0 runs until the page was loaded again.
-  it("reads the publication and the run count again after a failed Export now", async () => {
+  // QA LH-DATA-1-01 (DATA-49), review round 1 R1: the page's own "Publish now"
+  // left the label and the run count where they were after a failed publish, so
+  // the row read "On · Up to date" and 0 runs until the page was loaded again.
+  it("reads the publication and the run count again after a failed Publish now", async () => {
     const reason = "This mart has 12000000 rows, exceeding GOLD_EXPORT_MAX_ROWS."
     let publications = 0
     let histories = 0
@@ -364,11 +368,11 @@ describe("GoldExportsPage", () => {
     render(<GoldExportsPage />)
     const row = (await screen.findByText("sales")).closest("tr") as HTMLTableRowElement
     const cells = () => row.querySelectorAll("td")
-    // Column order: mart, rows, enabled, sync, last export, snapshot, history, consumers, actions.
+    // Column order: mart, rows, enabled, sync, last published, snapshot, history, consumers, actions.
     await waitFor(() => expect(cells()[2]?.textContent).toBe("On · Up to date"))
     expect(cells()[6]?.textContent).toBe("0")
 
-    fireEvent.click(screen.getByRole("button", { name: "Export now" }))
+    fireEvent.click(screen.getByRole("button", { name: "Publish now" }))
     await waitFor(() => expect(posts).toBe(1))
     await waitFor(() => expect(cells()[2]?.textContent).toBe("On · Last publish failed"))
     expect(cells()[6]?.textContent).toBe("1")
