@@ -96,6 +96,14 @@ pub use lakehouse_store::PgPool;
 /// into the role-permissions query and losing the ability to reason about
 /// each source independently.
 ///
+/// # Last activity (ADM-23, QA `LH-EXTRA-04`)
+///
+/// A principal that loads successfully is a principal that just proved who
+/// it is: this is the one point every sign-in path (password, OIDC) and
+/// every session request passes through, so it is also where
+/// `app_user.last_activity_at` is moved. See [`record_last_activity`] for
+/// why that write is throttled and why a failure is swallowed.
+///
 /// # Errors
 ///
 /// Returns [`AuthError::NotFound`] if `user_id` does not name an
@@ -145,6 +153,12 @@ pub async fn load_principal_for_user(
     .fetch_all(pool)
     .await?;
 
+    // ADM-23 / QA LH-EXTRA-04: an account that may act is an account that
+    // is active now — locally from a sign-in, remotely from a request that
+    // carries its session. Both go through here, so both record it, and
+    // only a principal that actually built records anything.
+    record_last_activity(pool, user_id).await;
+
     Ok(Principal {
         id: PrincipalId::User(user_id),
         tenant_ids: tenant_ids.into_iter().map(|(id,)| id).collect(),
@@ -154,6 +168,46 @@ pub async fn load_principal_for_user(
         must_change_password,
         role_names,
     })
+}
+
+/// How stale `app_user.last_activity_at` must be before a request moves it.
+///
+/// ADM-23 / QA `LH-EXTRA-04`: this function is called on the hottest auth
+/// path — every authenticated request, not only a sign-in — so the column
+/// must not cost a row update per request. One update per user per window
+/// still tells the Users list "this person was here a moment ago", which is
+/// all a relative "Last activity" label needs.
+const LAST_ACTIVITY_WRITE_INTERVAL: &str = "5 minutes";
+
+/// Move `app_user.last_activity_at` to now, at most once per
+/// [`LAST_ACTIVITY_WRITE_INTERVAL`] per user (ADM-23, QA `LH-EXTRA-04`).
+///
+/// The throttle is in the `WHERE`, not in this process's memory: the
+/// statement is atomic and identical on every API instance, so two
+/// instances cannot both move the column inside one window (an in-memory
+/// clock would let each instance write once, which is the same "a write
+/// per request" the throttle exists to avoid), and it needs no state
+/// table or background sweep. When the predicate is false the row is not
+/// touched, so nothing is written and no WAL record is produced.
+///
+/// A failure is logged and swallowed: the caller has already proved who it
+/// is and must not be refused because a timestamp could not be written.
+/// The honest consequence is that the column stays stale until the next
+/// successful write — never that it claims a time nobody wrote.
+async fn record_last_activity(pool: &PgPool, user_id: Uuid) {
+    let result = sqlx::query(
+        "UPDATE app_user SET last_activity_at = now() \
+         WHERE id = $1 \
+           AND (last_activity_at IS NULL \
+                OR last_activity_at < now() - $2::text::interval)",
+    )
+    .bind(user_id)
+    .bind(LAST_ACTIVITY_WRITE_INTERVAL)
+    .execute(pool)
+    .await;
+    if let Err(err) = result {
+        tracing::warn!(%err, "failed to record the user's last activity");
+    }
 }
 
 /// The effective permissions of `user_id` — every role it holds, merged

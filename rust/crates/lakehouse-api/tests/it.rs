@@ -141,6 +141,7 @@ mod home_layout;
 mod iceberg_door;
 mod iceberg_sync;
 mod identity_deactivate;
+mod identity_last_activity;
 mod identity_roles;
 mod identity_table_access;
 mod identity_user_tenants;

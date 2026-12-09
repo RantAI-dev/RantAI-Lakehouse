@@ -143,21 +143,22 @@ pub struct User {
     /// contract's `tenants: string[]` and the mock fixtures, which use
     /// `"Meridian Group"` rather than `"meridian-group"`.
     pub tenants: Vec<String>,
-    /// `app_user.last_activity_at`. Always `None`: the column defaults to
-    /// `now()` at insert time (`0001_init.sql:68`) but nothing in this
-    /// workspace — no login, session, or token use — ever updates it (J18),
-    /// so serving the stored value would report a seeded user as "active"
-    /// forever and a brand-new user as active at the moment of creation.
+    /// `app_user.last_activity_at`: the last successful sign-in (ADM-23,
+    /// QA `LH-EXTRA-04`).
+    ///
+    /// `lakehouse-auth`'s `repository::load_principal_for_user` moves the
+    /// column once a sign-in (or a request carrying a live session) proves
+    /// who the caller is, at most once per five minutes per user. `None`
+    /// means no sign-in has been recorded yet — a freshly invited account
+    /// is not "active now", and before `0168_app_user_last_activity_on_sign_in.sql`
+    /// the column only ever held its insert-time default, which was a
+    /// creation time wearing an activity label.
     /// Serializes as `lastActivity`.
     pub last_activity: Option<String>,
 }
 
 /// The raw row shape [`list_users`]/[`get_user`] select, before
 /// ids are rendered as strings.
-///
-/// `last_activity_at` is deliberately not selected (see
-/// [`User::last_activity`]'s doc comment), so there is no column here to
-/// decode it into.
 #[derive(Debug, FromRow)]
 struct UserRow {
     id: Uuid,
@@ -168,6 +169,10 @@ struct UserRow {
     roles: Vec<String>,
     sso_roles: Vec<String>,
     tenants: Vec<String>,
+    /// `app_user.last_activity_at`, `NULL` until a sign-in records one
+    /// (`0168_app_user_last_activity_on_sign_in.sql`). Rendered through
+    /// [`iso_millis`] in [`User::last_activity`].
+    last_activity: Option<OffsetDateTime>,
 }
 
 impl From<UserRow> for User {
@@ -181,7 +186,7 @@ impl From<UserRow> for User {
             roles: row.roles,
             sso_roles: row.sso_roles,
             tenants: row.tenants,
-            last_activity: None,
+            last_activity: row.last_activity.map(iso_millis),
         }
     }
 }
@@ -204,6 +209,7 @@ pub struct UserFilter {
 /// independent many-to-many relationships cannot multiply each other's row
 /// counts the way two joins in one query would.
 const USER_SELECT: &str = "SELECT u.id, u.name, u.username, u.email, u.status, \
+     u.last_activity_at, \
      ARRAY(SELECT r.name FROM app_user_role ur JOIN role r ON r.id = ur.role_id \
            WHERE ur.user_id = u.id ORDER BY r.name) AS roles, \
      ARRAY(SELECT DISTINCT r.name FROM session s \
