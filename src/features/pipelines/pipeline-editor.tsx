@@ -1474,9 +1474,32 @@ function catalogColumn(field: unknown): Column | null {
 }
 
 /**
+ * The value once it has stopped changing for `delay` ms. QA LH-WEB-13-01
+ * (WEB-20) finding 2: a table name typed into the input pane was a read per
+ * keystroke, so `g9_lo` asked the API for `bronze/g9_lo` and got a 404 for
+ * every letter. The field may still hold any name (`UX-7`, `DATA-19` D4), so
+ * what is read is the name the person stopped on, not each prefix of it.
+ * The first value is used as given, so a saved pipeline's columns load at
+ * once instead of after a pause.
+ */
+function useQuietValue(value: string, delay: number): string {
+  const [quiet, setQuiet] = React.useState(value)
+  React.useEffect(() => {
+    if (value === quiet) return
+    const timer = window.setTimeout(() => setQuiet(value), delay)
+    return () => window.clearTimeout(timer)
+  }, [value, quiet, delay])
+  return quiet
+}
+
+/** How long a typed table name must rest before its columns are read (`useQuietValue`). */
+const TABLE_READ_DELAY_MS = 350
+
+/**
  * Reads one input's columns with their types and hands them to the editor; it
  * renders nothing. One per input, so an input's columns are read again only
- * when its own zone or table changes (R1-S6).
+ * when its own zone or table changes (R1-S6), and a table name being typed is
+ * read once it rests rather than on every keystroke (QA LH-WEB-13-01).
  *
  * Bronze is an Iceberg table (`getTableDetail`). Silver and Gold (`serving`)
  * are ClickHouse tables in the catalog, read by asset id the way Query Studio
@@ -1497,12 +1520,13 @@ function InputColumnsReader({
   table: string
   onColumns: (id: string, columns: Column[] | null, inaccessible: string | null) => void
 }) {
+  const quietTable = useQuietValue(table, TABLE_READ_DELAY_MS)
   const catalogNamespace = catalogNamespaceForZone(zone)
   const columns = useService<{ columns: Column[] | null; inaccessible: string | null }>(
     (signal) => {
-      if (table === "") return Promise.resolve({ columns: null, inaccessible: null })
+      if (quietTable === "") return Promise.resolve({ columns: null, inaccessible: null })
       if (catalogNamespace !== null) {
-        return assetService.getAsset(catalogAssetId(catalogNamespace, table), signal).then((detail) => {
+        return assetService.getAsset(catalogAssetId(catalogNamespace, quietTable), signal).then((detail) => {
           // The tenant gate answers `200` with `{ supported: false }` and no
           // `schema`; read the refusal first so nothing throws in this handler.
           const refusal = catalogRefusal(detail)
@@ -1519,7 +1543,7 @@ function InputColumnsReader({
         })
       }
       if (zone === BRONZE_ZONE) {
-        return lakehouseService.getTableDetail(zone, table, signal).then((detail) => {
+        return lakehouseService.getTableDetail(zone, quietTable, signal).then((detail) => {
           if (!Array.isArray(detail.schema)) return { columns: null, inaccessible: null }
           const read = detail.schema.map((field) => ({ name: field.name, type: field.type }))
           return { columns: read.length > 0 ? read : null, inaccessible: null }
@@ -1527,7 +1551,7 @@ function InputColumnsReader({
       }
       return Promise.resolve({ columns: null, inaccessible: null })
     },
-    [catalogNamespace, zone, table]
+    [catalogNamespace, zone, quietTable]
   )
   const ready = columns.status === "success" ? columns.data.columns : null
   const inaccessible =

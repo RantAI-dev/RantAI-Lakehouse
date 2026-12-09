@@ -55,7 +55,7 @@ export function QualityRuleCreatePage() {
   // from that table's own schema — so the check's column field is a list
   // too, instead of the free text it had while the table was typed.
   const catalog = useTableCatalog()
-  const ruleColumns = useTableColumns(catalog.idOf(asset))
+  const ruleColumns = useTableColumns(catalog.idOf(asset), asset)
 
   const create = useServiceAction(
     withNotify(
@@ -134,7 +134,12 @@ export function QualityRuleCreatePage() {
           <CheckFields
             form={checkForm}
             onChange={(patch) => setCheckForm((f) => ({ ...f, ...patch }))}
-            columns={ruleColumns}
+            columns={ruleColumns.state === "ready" ? ruleColumns.columns : null}
+            // QA LH-WEB-13-01 (WEB-20) finding 3: a picked Asset keeps the
+            // Column field a picker while its columns are read, and says why
+            // when they cannot be, instead of silently becoming free text.
+            columnsLoading={ruleColumns.state === "loading"}
+            columnsNote={ruleColumns.state === "unavailable" ? ruleColumns.note : null}
             idPrefix="qr"
           />
           <p className="text-xs text-muted-foreground">
