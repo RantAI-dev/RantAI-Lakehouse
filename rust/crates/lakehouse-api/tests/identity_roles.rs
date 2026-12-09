@@ -557,6 +557,64 @@ mod identity {
         );
     }
 
+    /// `PR #825 review 1`: a recorded mapping that grants no `*:*` is a
+    /// known answer, so an SSO Analyst stays manageable by a delegated
+    /// identity manager. Before the review fix, the fail-closed rule
+    /// protected every external account, so these two ordinary writes were
+    /// refused with the protected-user 404.
+    #[tokio::test]
+    async fn a_delegated_identity_manager_can_manage_an_sso_analyst() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+
+        let target = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO app_user (id, name, username, email) VALUES ($1, 'SSO Analyst', $2, $3)",
+        )
+        .bind(target)
+        .bind(format!("sso-analyst-{}", target.simple()))
+        .bind(format!("sso-analyst-{target}@meridian.example"))
+        .execute(&app.pool)
+        .await
+        .expect("insert the SSO-linked target");
+        sqlx::query(
+            "INSERT INTO auth_identity (provider, external_subject, app_user_id) \
+             VALUES ('oidc:test', $1, $2)",
+        )
+        .bind(format!("subject-{target}"))
+        .bind(target)
+        .execute(&app.pool)
+        .await
+        .expect("link the external identity");
+        let _session = lakehouse_auth::session::create_session(
+            &app.pool,
+            target,
+            lakehouse_auth::session::DEFAULT_SESSION_TTL,
+            None,
+            None,
+            &["Analyst".to_owned()],
+        )
+        .await
+        .expect("record the ordinary mapped role on a session");
+
+        let (status, body) = set_roles(&app, &caller_cookie, target, &["Approver"]).await;
+        assert_eq!(status, StatusCode::OK, "the role change: {body}");
+        assert_eq!(body["roles"], json!(["Approver"]));
+
+        let (status, body) = request(
+            &app,
+            "POST",
+            &format!("/api/identity/users/{target}/deactivate"),
+            Some(&caller_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the status change: {body}");
+        assert_eq!(body["status"], "inactive");
+    }
+
     /// ADM-4 D5, the other side of the same rule: only an unrestricted
     /// caller may change the roles of a user who HOLDS `*:*`. The rule is
     /// about the TARGET here, not about the role being granted.

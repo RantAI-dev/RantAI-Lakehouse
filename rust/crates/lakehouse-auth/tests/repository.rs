@@ -342,9 +342,10 @@ async fn an_sso_mapped_platform_admin_holds_the_unrestricted_grant(
     Ok(())
 }
 
-/// SEC-93 / QA LH-ADM-12-01 (2), fail closed: with no recorded mapping the
-/// server cannot determine an SSO account's `IdP`-derived grants, so the
-/// account is protected rather than left open to a delegated manager.
+/// SEC-93 / QA LH-ADM-12-01 (2), fail closed: with no session row to read
+/// a mapping from, the server cannot determine an SSO account's
+/// `IdP`-derived grants, so the account is protected rather than left open
+/// to a delegated manager.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_sso_account_with_no_recorded_mapping_is_protected(pool: PgPool) -> sqlx::Result<()> {
     let user_id = insert_sso_user(&pool, "sso-no-session").await;
@@ -354,6 +355,65 @@ async fn an_sso_account_with_no_recorded_mapping_is_protected(pool: PgPool) -> s
     assert!(
         holds,
         "an SSO account whose grants cannot be determined is protected"
+    );
+    Ok(())
+}
+
+/// `PR #825 review 1`: a recorded mapping that grants no `*:*` is a KNOWN
+/// answer, not an unknown one. An SSO Analyst must stay manageable by a
+/// delegated identity manager.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_sso_account_mapped_to_an_ordinary_role_is_not_protected(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let user_id = insert_sso_user(&pool, "sso-analyst").await;
+    let _session = create_session(
+        &pool,
+        user_id,
+        DEFAULT_SESSION_TTL,
+        None,
+        None,
+        &["Analyst".to_owned()],
+    )
+    .await
+    .expect("mint a session mapped to an ordinary role");
+
+    let holds = user_holds_unrestricted(&pool, user_id)
+        .await
+        .expect("read the account's effective grants");
+    assert!(
+        !holds,
+        "a recorded non-unrestricted mapping is known and is not protected"
+    );
+    Ok(())
+}
+
+/// The same decision for a sign-in that mapped no group at all:
+/// `0045_session_oidc_mapped_roles.sql` stores that as an empty array
+/// (`NOT NULL DEFAULT '{}'`), which is a recorded mapping too, not an
+/// unknown one (`PR #825 review 1`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_sso_account_whose_session_mapped_no_roles_is_not_protected(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let user_id = insert_sso_user(&pool, "sso-empty-mapping").await;
+    let _session = create_session(
+        &pool,
+        user_id,
+        DEFAULT_SESSION_TTL,
+        None,
+        None,
+        &[] as &[String],
+    )
+    .await
+    .expect("mint a session with no mapped roles");
+
+    let holds = user_holds_unrestricted(&pool, user_id)
+        .await
+        .expect("read the account's effective grants");
+    assert!(
+        !holds,
+        "a recorded empty mapping is known and is not protected"
     );
     Ok(())
 }

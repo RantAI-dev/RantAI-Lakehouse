@@ -241,12 +241,17 @@ async fn load_user_permissions(
 /// membership, and a role that applied at an earlier sign-in can apply
 /// again at the next one.
 ///
-/// One more fail-closed step: an account that can sign in through a
-/// non-`local` provider is protected even when no session recorded a
-/// mapped role, because its `IdP`-derived grants cannot be determined from
-/// this database at all. Under-protecting such an account is the
-/// escalation this check exists to stop; over-protecting it only means
-/// that an unrestricted caller must make the change.
+/// Fail closed only when the mapping is UNKNOWN (`PR #825 review 1`): an
+/// account that can sign in through a non-`local` provider is protected
+/// when it has NO session row to read a mapping from, because its
+/// `IdP`-derived grants cannot be determined from this database at all.
+/// Once a session exists, `session.oidc_mapped_roles` is the record we
+/// have — `'{}'` (`0045_session_oidc_mapped_roles.sql` makes it `NOT NULL
+/// DEFAULT '{}'`) when the sign-in mapped no group. A recorded mapping
+/// that grants no `*:*` is a KNOWN answer, so an SSO Analyst stays
+/// manageable by a delegated identity manager; protecting every external
+/// account regardless of its mapping would take every SSO user away from
+/// them for no security gain.
 ///
 /// # Errors
 ///
@@ -279,8 +284,10 @@ pub async fn user_holds_unrestricted(pool: &PgPool, user_id: Uuid) -> Result<boo
         return Ok(true);
     }
 
-    // Fail closed: an SSO account's effective grants are not determinable
-    // here, so it is treated as protected.
+    // `PR #825 review 1`: an external account is protected only when its
+    // mapping is UNKNOWN. A recorded mapping that grants no `*:*` (above)
+    // is a known answer, so fail closed on the absence of a session row to
+    // read, not on the account merely being external.
     let external: Option<(bool,)> = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM auth_identity \
          WHERE app_user_id = $1 AND provider <> 'local')",
@@ -288,7 +295,15 @@ pub async fn user_holds_unrestricted(pool: &PgPool, user_id: Uuid) -> Result<boo
     .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    Ok(external.is_some_and(|(present,)| present))
+    if !external.is_some_and(|(present,)| present) {
+        return Ok(false);
+    }
+    let has_session: Option<(bool,)> =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM session WHERE app_user_id = $1)")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(!has_session.is_some_and(|(present,)| present))
 }
 
 /// The ids of every ACTIVE user who holds the unrestricted `"*:*"` grant
