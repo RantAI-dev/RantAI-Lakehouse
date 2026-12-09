@@ -11,13 +11,18 @@ import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
 // `SEC-65` D2: `LoginPage` also renders `SsoNotice`, which reads
 // `useSearchParams()`; each test sets `search` before rendering.
 let search = new URLSearchParams()
+// QA LH-ADM-11-03 (ADM-20): where a live session is sent. Recorded, because
+// "already signed in" must not always land on the page the form would go to.
+let replaced: string[] = []
 
 mock.module("next/navigation", () => ({
   usePathname: () => "/login",
   useSearchParams: () => search,
   useRouter: () => ({
     push: () => {},
-    replace: () => {},
+    replace: (href: string) => {
+      replaced.push(href)
+    },
     refresh: () => {},
     back: () => {},
     forward: () => {},
@@ -71,6 +76,7 @@ afterEach(() => {
   cleanup()
   global.fetch = originalFetch
   search = new URLSearchParams()
+  replaced = []
 })
 
 /**
@@ -250,6 +256,54 @@ describe("LoginPage lockout surface (plan T5)", () => {
     // Every input is required, so no label opts in to a star.
     expect(container.querySelectorAll("label[data-required]").length).toBe(0)
     expect(screen.queryByText(/Required/)).toBeNull()
+  })
+})
+
+// QA LH-ADM-11-03 (ADM-20): /login is public, so the provider's rotation
+// redirect deliberately skips it and this page decides. A live session that
+// still owes a password change must land on the password screen, not on the
+// page it asked for — every other page refuses its requests mid-rotation.
+describe("a live session with a password rotation pending (LH-ADM-11-03)", () => {
+  it("sends the visitor to the password screen instead of into the console", async () => {
+    global.fetch = mock(
+      async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url
+        if (url.includes("/api/auth/me")) {
+          return new Response(
+            JSON.stringify({
+              id: "u1",
+              name: "Rina",
+              email: "rina@meridian.example",
+              roles: [],
+              permissions: [],
+              mustChangePassword: true,
+              tenants: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )
+        }
+        if (url.includes("/api/branding")) {
+          return new Response(
+            JSON.stringify({ workspaceName: null, logo: null, logoDark: null, icon: null }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )
+        }
+        return new Response("{}", { status: 200 })
+      },
+    ) as unknown as typeof fetch
+
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>,
+    )
+
+    await waitFor(() => expect(replaced).toContain("/account/change-password"))
   })
 })
 

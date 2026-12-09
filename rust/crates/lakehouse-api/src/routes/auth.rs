@@ -760,6 +760,17 @@ struct MeResponse {
     /// Every granted `"resource:action"` permission token (see
     /// [`lakehouse_auth::PermissionSet::as_strings`]).
     permissions: Vec<String>,
+    /// Whether this session still has to rotate its password before any
+    /// other route answers (`auth_gate`'s `must_change_password` rule).
+    ///
+    /// QA LH-ADM-11-03 (ADM-20): the console needs to know this BEFORE it
+    /// mounts a page. Without it, a person who reloaded a protected address
+    /// mid-rotation had every page's request refused with
+    /// `password rotation required`, which the page then showed as a
+    /// permission problem ("Ask a workspace admin") the person could not fix
+    /// from there. This route stays reachable while the flag is set for
+    /// exactly this answer (see `policy`'s `ALLOWED_WHILE_MUST_CHANGE_PASSWORD`).
+    must_change_password: bool,
     /// Structured `{id, name, slug}` view of every tenant the caller
     /// belongs to — slim subset of `lakehouse_store::identity::Tenant`,
     /// just enough for a tenant-switcher to render a label without
@@ -829,6 +840,7 @@ pub async fn me(
         email,
         roles,
         permissions: principal.permissions.as_strings(),
+        must_change_password: principal.must_change_password,
         tenants,
     };
     Ok((StatusCode::OK, ApiJson(body)).into_response())

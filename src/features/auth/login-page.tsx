@@ -28,7 +28,7 @@ import {
 import { cn } from "@/lib/utils";
 import * as authClient from "@/services/clients/auth";
 import { toServiceError } from "@/services/errors";
-import { useAuth } from "./auth-provider";
+import { PASSWORD_CHANGE_PATH, useAuth } from "./auth-provider";
 import { ChangePasswordStep } from "./change-password-step";
 import { LoginContours } from "./login-contours";
 import { LOGIN_DISPLAY, loginDisplay } from "./login-fonts";
@@ -282,10 +282,13 @@ export function LoginPage() {
   if (error !== null && error !== shownError) setShownError(error);
 
   // Already signed in (e.g. opened /login in a second tab) — bounce home
-  // instead of showing the form again.
+  // instead of showing the form again. A session that still owes a password
+  // change goes to the password screen (`ADM-20`, QA LH-ADM-11-03): the
+  // sign-in page is public, so the provider's own rotation redirect leaves it
+  // alone and this is the branch that decides.
   React.useEffect(() => {
     if (status === "authenticated" && user && !pendingPasswordChange) {
-      router.replace(nextPathFromQuery());
+      router.replace(user.mustChangePassword ? PASSWORD_CHANGE_PATH : nextPathFromQuery());
     }
   }, [status, user, pendingPasswordChange, router]);
 
