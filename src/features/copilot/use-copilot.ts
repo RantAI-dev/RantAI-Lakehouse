@@ -884,6 +884,7 @@ function useCopilotState(canBuild: boolean) {
   const main = React.useMemo(
     () => ({
       sessionTitle,
+      canBuild,
       mode, setMode, chooseMode, messages, busy, error, askNotice, sessionId, sessions, sessionsRead,
       enabledCaps, toggleCap, pageContext, setPageContext,
       send, newChat, loadSession, removeSession, renameSession, refreshSessions,
@@ -893,7 +894,7 @@ function useCopilotState(canBuild: boolean) {
       sidebarWidth, setSidebarWidth,
     }),
     [
-      sessionTitle, mode, messages, busy, error, askNotice, sessionId, sessions, sessionsRead,
+      sessionTitle, canBuild, mode, messages, busy, error, askNotice, sessionId, sessions, sessionsRead,
       enabledCaps, toggleCap, pageContext, setPageContext,
       send, newChat, loadSession, removeSession, renameSession, refreshSessions,
       stop, retry, editAndResend, deleteMessage, clearError, answerAskOption,
@@ -957,6 +958,7 @@ const NOOP_COPILOT: CopilotValue = {
   mode: "ask",
   setMode: () => {},
   chooseMode: () => {},
+  canBuild: true,
   messages: [],
   busy: false,
   error: null,

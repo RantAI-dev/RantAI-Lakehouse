@@ -5137,6 +5137,17 @@ const SENSITIVE_SYSTEM_TABLES: &[&str] = &[
     "system.text_log",
 ];
 
+/// Whether `canonical` is one of [`SENSITIVE_SYSTEM_TABLES`].
+///
+/// The assistant's SQL boundary (`routes::ai::tools::data`, QA
+/// `LH-ADM-13-05`, `SEC-95`) reads this instead of copying the list: a
+/// sensitive table already has its own refusal ("Use the Audit page"), and
+/// that sentence must win over the boundary's generic one.
+#[must_use]
+pub(crate) fn is_sensitive_system_table(canonical: &str) -> bool {
+    SENSITIVE_SYSTEM_TABLES.contains(&canonical)
+}
+
 /// Internal console objects are NEVER readable through user SQL, for ANY
 /// principal — not even one holding `audit:read` or `*:*`. They carry
 /// other users' chat transcripts, dashboard definitions and the source
@@ -5148,6 +5159,17 @@ const SENSITIVE_SYSTEM_TABLES: &[&str] = &[
 /// name (including a three-part name canonicalised to its last two
 /// segments) and can never swallow an ordinary `bronze.<t>` table.
 const INTERNAL_CONSOLE_TABLE_PREFIXES: &[&str] = &["console.", "bronze_meta.", "bronze_meta_sec."];
+
+/// Whether `canonical` names an internal console object — the ONE reading of
+/// [`INTERNAL_CONSOLE_TABLE_PREFIXES`], shared by the governed rewrite below
+/// and the assistant's own SQL boundary (`routes::ai::tools::data`, QA
+/// `LH-ADM-13-05`, `SEC-95`) so the two refuse the same tables.
+#[must_use]
+pub(crate) fn is_internal_console_table(canonical: &str) -> bool {
+    INTERNAL_CONSOLE_TABLE_PREFIXES
+        .iter()
+        .any(|prefix| canonical.starts_with(*prefix))
+}
 
 /// `ClickHouse` table functions this module allows in a governed
 /// query — empty, deliberately. A table-function call reads data by a
@@ -5466,17 +5488,14 @@ impl Visitor for Classifier<'_> {
             return ControlFlow::Continue(());
         }
         let canonical = canonical_object_name(name);
-        if SENSITIVE_SYSTEM_TABLES.contains(&canonical.as_str())
+        if is_sensitive_system_table(&canonical)
             && !self.permissions.iter().any(|p| p == "audit:read")
         {
             return ControlFlow::Break(RewriteError::SensitiveSystemTable { table: canonical });
         }
         // No permissions exception here, unlike the system tables above:
         // an internal console object is refused for every principal.
-        if INTERNAL_CONSOLE_TABLE_PREFIXES
-            .iter()
-            .any(|prefix| canonical.starts_with(*prefix))
-        {
+        if is_internal_console_table(&canonical) {
             return ControlFlow::Break(RewriteError::ConsoleInternalTable { table: canonical });
         }
         ControlFlow::Continue(())
