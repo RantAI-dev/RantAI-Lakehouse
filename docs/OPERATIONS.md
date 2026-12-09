@@ -1297,6 +1297,50 @@ acted and the user affected. Neither carries the password.
   old password first. A self-reset is refused with a 400 naming that
   route.
 
+## QA on staging: one administrator per tester
+
+QA shares one staging stack, so two testers sharing one account share one
+identity in the audit log and one set of changes in the catalog. On 30 Nov two
+sessions signed in as the **Bootstrap Admin** at the same time (back-to-back
+logins, `pl-bld1-masked-*` pipelines, `connector.update`, `bronze_ingest_job`
+and `bronze_maintenance_job` recorded as running with no completion, upload
+create and delete in a row, `catalog.drop` then `catalog.restore`). Every admin
+query against the bronze tables failed afterwards (ClickHouse and Trino both
+answered 422 "does not exist"), the bronze picker dropped from 32 to 23 tables,
+and a fixture that had just been ingested was listed as "Not in the catalog".
+Nothing in the log said which session had done which part, so the
+`catalog.drop`/`catalog.restore` could not be traced to one tester or one case
+(`QA LH-EXTRA-13`). The catalog half
+of that finding was a product defect, fixed by `DATA-67`, `DATA-68` and
+`OPS-41`; this section is the process half.
+
+**Each tester gets their own account.** The Bootstrap Admin is the
+break-glass account, not a shared login:
+
+- an operator invites one account per tester — Administration → Users →
+  **Invite User** — with the roles the cases need (Platform Admin only for the
+  cases that require it) and "Must change password at first sign-in" left on.
+  The full flow, the password rules and the API equivalent are in "Adding a
+  user without SSO" above;
+- the tester signs in with their own account and the case's evidence names it,
+  so the audit log can be read one tester at a time;
+- nobody signs in as the Bootstrap Admin for a case that is not about the
+  Bootstrap Admin itself. A case that is (first boot, the seed, a lost
+  password) is run by one tester, alone, and the others are told;
+- passwords are never written in a case, a chat or a ticket: see "Bootstrap
+  admin: there is no default credential" above, and reset a lost one from
+  the Users page.
+
+**Each tester gets their own stack for a case that changes catalog state.**
+Upload, drop, restore, connector edits and runs are not read-only: a second
+session on the same stack observes them. The automated gates do not share
+staging at all — every acceptance job in `ci.yml` starts its own compose
+project (`-p g1ci`, `-p g2ci`, …) on a GitHub-hosted runner, and the only
+workflows that run on the staging host are the deploy and the daily cache
+prune. A manual case that needs an undisturbed stack waits for the running one
+to finish, or runs on the tester's own machine (`scripts/compose.sh up
+--build`), rather than assuming nobody else is looking.
+
 ## Changing what a user may do, and switching a user off
 
 `app_user.status` has been in the schema since `0001_init.sql`, but
