@@ -1945,9 +1945,23 @@ pub(super) async fn get_quality(state: &AppState, principal: Option<&Principal>)
     }
 }
 
+/// `GOV-23` (`QA LH-GOV-7-04`): the one answer for a mart the assistant
+/// cannot describe — absent from `serving`, or present but hidden by the
+/// person's roles. The two cases MUST read the same, so the sentence has a
+/// single owner: a different wording for the hidden case would confirm the
+/// mart exists.
+fn no_gold_mart(mart: &str) -> Value {
+    json!({ "error": format!("no Gold mart named '{mart}' in serving; call describe_mart with no argument for the list") })
+}
+
 /// `DATA-12` task 10: the assistant's mart description carries each
 /// mart's certification fields, so it can tell a user that a mart it is
 /// about to build a chart on is deprecated, and name the replacement.
+///
+/// `GOV-23` (`QA LH-GOV-7-04`): the marts a person's roles hide are hidden
+/// here too. The columns of a hidden `serving.<mart>` are never read, and a
+/// hidden mart answers exactly as a mart that does not exist — the same
+/// sentence, so the tool is not an oracle for which marts are there.
 pub(super) async fn describe_mart(
     state: &AppState,
     principal: Option<&Principal>,
@@ -1955,14 +1969,36 @@ pub(super) async fn describe_mart(
 ) -> Value {
     // SEC-76: a headless run has no person whose reach narrows the
     // marts, so it reads none of them, not the whole list.
-    let allowed = match principal {
-        Some(p) => matches!(
-            crate::routes::catalog::catalog_tenant_refusal(state, p, &axum::http::HeaderMap::new())
-                .await,
-            Ok(None)
-        ),
-        None => return json!({ "error": DATASETS_NEED_A_USER }),
+    let Some(principal) = principal else {
+        return json!({ "error": DATASETS_NEED_A_USER });
     };
+    let allowed = matches!(
+        crate::routes::catalog::catalog_tenant_refusal(
+            state,
+            principal,
+            &axum::http::HeaderMap::new()
+        )
+        .await,
+        Ok(None)
+    );
+    // `GOV-7` D6: the same read rule the catalog and `run_sql` apply. A
+    // failure is a refusal, never "every mart" (`AGENTS.md` principle 3).
+    let access = match table_access(state, principal).await {
+        Ok(access) => access,
+        Err(sentence) => return json!({ "error": sentence }),
+    };
+    describe_mart_with(state, &access, allowed, args).await
+}
+
+/// [`describe_mart`] over an already resolved access rule — the body the
+/// unit tests drive without Postgres role rows (`describe_dataset_with` is
+/// the sibling shape).
+async fn describe_mart_with(
+    state: &AppState,
+    access: &crate::table_access::TableAccess,
+    allowed: bool,
+    args: &Map<String, Value>,
+) -> Value {
     let ch = &state.clickhouse;
     let mart = strip_non_ident(&arg_str(args, "mart"));
     if mart.is_empty() {
@@ -1978,6 +2014,14 @@ pub(super) async fn describe_mart(
         };
         let mut marts: Vec<Value> = rows
             .iter()
+            .filter(|r| {
+                // A row with no readable name proves no grant covers it
+                // (fail closed); a hidden mart is not named in the list
+                // either (`GOV-23`).
+                r.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| access.allows("serving", name))
+            })
             .map(|r| {
                 // A view has no stored row count: report it as unknown,
                 // never as an empty table.
@@ -1993,6 +2037,11 @@ pub(super) async fn describe_mart(
         }
         return json!({ "marts": marts });
     }
+    // Checked before the column query: a hidden mart costs no read, and a
+    // missing one and a hidden one give the same answer (`GOV-23`).
+    if !access.allows("serving", &mart) {
+        return no_gold_mart(&mart);
+    }
     let Ok(cols) = ch
         .rows(
             &format!("SELECT name, type FROM system.columns WHERE database='serving' AND table='{mart}' ORDER BY position"),
@@ -2003,7 +2052,7 @@ pub(super) async fn describe_mart(
         return json!({ "error": "the mart's columns could not be read from ClickHouse" });
     };
     if cols.is_empty() {
-        return json!({ "error": format!("no Gold mart named '{mart}' in serving; call describe_mart with no argument for the list") });
+        return no_gold_mart(&mart);
     }
     let dimensions: Vec<&str> = cols
         .iter()
@@ -2976,6 +3025,141 @@ mod describe_mart_marks {
         );
         assert_eq!(result["replacementAssetId"], json!("serving.mart_new"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mart_access {
+    //! `GOV-23` (`QA LH-GOV-7-04`): a mart a person's roles hide answers
+    //! exactly as an unknown mart, with no column read at all, while an
+    //! allowed mart still describes and the list names only what the roles
+    //! grant. The access rule is passed in and `ClickHouse` is a wiremock,
+    //! so these need no Postgres role rows.
+
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::{HashMap, HashSet};
+
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::config::Config;
+    use crate::table_access::TableAccess;
+
+    /// A config whose Postgres URL is never dialed: the access rule is an
+    /// argument here, not a role lookup. `DATABASE_URL` is required by
+    /// [`Config`], so it carries a value no pool would accept.
+    fn state_for(server: &MockServer) -> AppState {
+        let mut env = HashMap::new();
+        env.insert("DATABASE_URL".to_owned(), "not a postgres url".to_owned());
+        env.insert("CH_URL".to_owned(), server.uri());
+        AppState::new(Config::from_map(&env).expect("valid config from a map"))
+    }
+
+    /// The QA role: `serving.mart_wisman` only.
+    fn only_mart_wisman() -> TableAccess {
+        TableAccess::Listed(
+            HashSet::from([("serving".to_owned(), "mart_wisman".to_owned())]),
+            HashSet::new(),
+        )
+    }
+
+    fn columns_response() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [
+                {"name": "name", "type": "String"},
+                {"name": "type", "type": "String"},
+            ],
+            "data": [
+                {"name": "wilayah", "type": "String"},
+                {"name": "jumlah_usaha", "type": "UInt64"},
+            ],
+            "rows": 2,
+        }))
+    }
+
+    #[tokio::test]
+    async fn describe_mart_still_describes_a_mart_the_roles_grant() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("system.columns"))
+            .and(body_string_contains("table='mart_wisman'"))
+            .respond_with(columns_response())
+            .mount(&server)
+            .await;
+        let state = state_for(&server);
+        let mut args = Map::new();
+        args.insert("mart".to_owned(), json!("mart_wisman"));
+        let result = describe_mart_with(&state, &only_mart_wisman(), false, &args).await;
+        assert_eq!(result["mart"], json!("mart_wisman"));
+        assert_eq!(result["dimensions"], json!(["wilayah"]));
+        assert_eq!(result["measures"], json!(["jumlah_usaha"]));
+    }
+
+    #[tokio::test]
+    async fn describe_mart_hides_a_mart_the_roles_do_not_grant_like_a_missing_one() {
+        let server = MockServer::start().await;
+        // The columns ARE there — a real hidden mart. `.expect(0)` is the
+        // point: the denied call must not ask for them.
+        Mock::given(method("POST"))
+            .and(body_string_contains("system.columns"))
+            .respond_with(columns_response())
+            .expect(0)
+            .mount(&server)
+            .await;
+        let state = state_for(&server);
+        let access = only_mart_wisman();
+        let mut hidden_args = Map::new();
+        hidden_args.insert("mart".to_owned(), json!("mart_kuliner"));
+        let hidden = describe_mart_with(&state, &access, false, &hidden_args).await;
+        let mut unknown_args = Map::new();
+        unknown_args.insert("mart".to_owned(), json!("mart_tidak_ada"));
+        let unknown = describe_mart_with(&state, &access, false, &unknown_args).await;
+        // Same sentence shape for both, the requested name echoed: nothing
+        // tells a hidden mart from one that does not exist.
+        assert_eq!(
+            hidden,
+            json!({ "error": "no Gold mart named 'mart_kuliner' in serving; call describe_mart with no argument for the list" })
+        );
+        assert_eq!(
+            unknown,
+            json!({ "error": "no Gold mart named 'mart_tidak_ada' in serving; call describe_mart with no argument for the list" })
+        );
+        for answer in [&hidden, &unknown] {
+            assert_eq!(
+                answer.as_object().map(serde_json::Map::len),
+                Some(1),
+                "expected only the error key, got {answer}"
+            );
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn describe_mart_lists_only_the_marts_the_roles_grant() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("system.tables"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "meta": [
+                    {"name": "name", "type": "String"},
+                    {"name": "total_rows", "type": "String"},
+                ],
+                "data": [
+                    {"name": "mart_kuliner", "total_rows": "5"},
+                    {"name": "mart_wisman", "total_rows": "7"},
+                ],
+                "rows": 2,
+            })))
+            .mount(&server)
+            .await;
+        let state = state_for(&server);
+        let result = describe_mart_with(&state, &only_mart_wisman(), false, &Map::new()).await;
+        assert_eq!(
+            result,
+            json!({ "marts": [{ "mart": "mart_wisman", "rows": 7 }] })
+        );
     }
 }
 
