@@ -2637,6 +2637,7 @@ fn folder_named(id: &str) -> lakehouse_bi::folders::Folder {
         created_by: String::new(),
         updated_at: None,
         owner_id: String::new(),
+        tenant_id: String::new(),
     }
 }
 
@@ -2854,7 +2855,7 @@ mod engine {
         )
         .await
         .expect("a chart on a real mart");
-        store::insert_chart(ch, &spec).await.expect("stored");
+        store::insert_chart(ch, &spec, "").await.expect("stored");
         spec.spec.id
     }
 
@@ -2908,20 +2909,20 @@ mod engine {
         );
 
         // ── Setup: a shared dashboard with a chart, a draft in Me's space ──
-        let shared = store::create_board(&ch, "Shared overview", "", "Me")
+        let shared = store::create_board(&ch, "Shared overview", "", "Me", "")
             .await
             .unwrap();
         let c_shared = add_chart(&ch, &shared.id, "Hotels in the shared board").await;
-        let mine = folders::ensure_personal_folder(&ch, "u_me", "Me")
+        let mine = folders::ensure_personal_folder(&ch, "u_me", "Me", "")
             .await
             .unwrap();
         assert_eq!(mine.id, folders::personal_folder_id("u_me"));
         // A second first use is the same folder, not a second one.
-        let again = folders::ensure_personal_folder(&ch, "u_me", "Me")
+        let again = folders::ensure_personal_folder(&ch, "u_me", "Me", "")
             .await
             .unwrap();
         assert_eq!(again.id, mine.id);
-        let draft = store::create_board(&ch, "Secret draft", "", "Me")
+        let draft = store::create_board(&ch, "Secret draft", "", "Me", "")
             .await
             .unwrap();
         store::move_board(&ch, &draft.id, &mine.id, false)
@@ -3123,7 +3124,7 @@ mod engine {
         );
 
         // ── The sweep ────────────────────────────────────────────────────
-        let old = store::create_board(&ch, "Old and gone", "", "Me")
+        let old = store::create_board(&ch, "Old and gone", "", "Me", "")
             .await
             .unwrap();
         let c_old = add_chart(&ch, &old.id, "Old chart").await;
@@ -3177,7 +3178,9 @@ mod engine {
         trash::restore_board(&ch, &draft.id, &me).await.unwrap();
 
         // ── Version history ──────────────────────────────────────────────
-        let hist = store::create_board(&ch, "History", "", "Me").await.unwrap();
+        let hist = store::create_board(&ch, "History", "", "Me", "")
+            .await
+            .unwrap();
         assert_eq!(
             versions::record(&ch, &hist.id, &author("Ann"), None)
                 .await

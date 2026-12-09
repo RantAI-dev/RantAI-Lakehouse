@@ -602,7 +602,11 @@ pub(super) async fn move_chart(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the move stores the chart through
     // the checked save. Its engine failure keeps this tool's own
     // `upstream_error_json`; a limit or a refusal is the shared reply.
-    if let Err(failure) = crate::routes::support::insert_chart_checked(ch, &spec).await {
+    // SEC-96: the moved tile keeps its dashboard's tenant.
+    let tenant = crate::routes::dashboard_access::chart_tenant(state, principal, &spec.board)
+        .await
+        .unwrap_or_default();
+    if let Err(failure) = crate::routes::support::insert_chart_checked(ch, &spec, &tenant).await {
         return match failure {
             crate::routes::support::SpecRunFailure::Clickhouse(err) => {
                 json!(upstream_error_json(&err))

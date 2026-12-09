@@ -341,6 +341,9 @@ pub async fn import(
         .collect();
 
     let author = principal.display_name.clone();
+    // SEC-96 (QA LH-ADM-18-04): an imported dashboard belongs to the importing
+    // caller's tenant from its first row.
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
     let board = store::create_board_in(
         ch,
         &document.board.name,
@@ -348,6 +351,7 @@ pub async fn import(
         &author,
         &folder_id,
         &folder_owner,
+        &tenant,
     )
     .await
     .map_err(|err| classify_bi_error(&err))?;
@@ -493,7 +497,11 @@ async fn make_chart(
         let _logged = upstream_error::report_ch(&upstream_error::DATABASE, &err);
         return Ok(Outcome::LeftOut(QUERY_FAILED));
     }
-    store::insert_chart_unchecked(ch, &spec)
+    // SEC-96: the tiles land in the dashboard's own tenant.
+    let tenant = store::board_tenant(ch, board)
+        .await
+        .map_err(|err| classify_ch_error(&err))?;
+    store::insert_chart_unchecked(ch, &spec, &tenant)
         .await
         .map_err(|err| classify_ch_error(&err))?;
     Ok(Outcome::Made(spec.spec.id))

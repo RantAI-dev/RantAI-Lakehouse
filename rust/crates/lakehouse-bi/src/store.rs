@@ -609,6 +609,11 @@ pub struct Board {
     /// ([`crate::access::Viewer`]).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub owner_id: Option<String>,
+    /// The tenant that owns this board (`SEC-96`, QA `LH-ADM-18-04`). Read
+    /// only by the server-side tenant clauses, never serialised: which tenant
+    /// a dashboard belongs to is not part of a dashboard listing.
+    #[serde(skip)]
+    pub tenant_id: String,
     /// Signed-embed access state (`SEC-12`): what has been withdrawn and
     /// which sites may frame the embed. Never serialised: the list of
     /// withdrawn token ids is not for a dashboard listing, and it is read
@@ -1088,6 +1093,13 @@ async fn ensure_bi_table_uncached(ch: &ChClient) -> Result<(), ChError> {
         None,
     )
     .await?;
+    // `SEC-96` (QA `LH-ADM-18-04`): the tenant that owns a dashboard, a chart,
+    // a folder or a SQL source. `''` is a row written before the column
+    // existed: nobody recorded which tenant wrote it, so it is read as the
+    // shared catalog's own (the tenant `CATALOG_TENANT_ID` names) and by
+    // nobody else. The constant default is stable for old rows, as for the
+    // other `ADD COLUMN IF NOT EXISTS` statements here.
+    ensure_tenant_columns(ch).await?;
     ensure_board_state_columns(ch).await?;
     // SEC-12 (PR #105 review SHOULD-FIX 1): embed access state is stored in
     // an append-only event table instead of the `bi_board` row. Because
@@ -1140,6 +1152,28 @@ async fn ensure_bi_table_uncached(ch: &ChClient) -> Result<(), ChError> {
     // so the copy sees the row as it is. The legacy columns are never read
     // again and never written again (PR #199 review N).
     copy_legacy_embed_state(ch).await?;
+    Ok(())
+}
+
+/// The tenant-ownership columns (`SEC-96`, QA `LH-ADM-18-04`). Split out of
+/// [`ensure_bi_table_uncached`] for the line limit.
+///
+/// WHY a column on each object and not a join to Postgres: the dashboards,
+/// their charts, their folders and their SQL sources live in `ClickHouse`,
+/// and every read already filters there (the [`crate::access::Viewer`]
+/// clauses). A tenant column on the row is the one place the filter can be,
+/// and it is the same shape `saved_query.tenant_id` (`0099`) uses on the
+/// Postgres side. `''` is a row written before the column existed.
+async fn ensure_tenant_columns(ch: &ChClient) -> Result<(), ChError> {
+    for table in ["bi_board", "bi_chart", "bi_folder"] {
+        ch.exec(
+            &format!(
+                "ALTER TABLE console.{table} ADD COLUMN IF NOT EXISTS tenant_id String DEFAULT ''"
+            ),
+            None,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -1241,7 +1275,7 @@ pub const DEFAULT_BOARD_ID: &str = "default";
 /// `console.bi_board_embed_event` and is read by aggregation
 /// ([`get_board_embed_access`]), so the board row is never asked for it
 /// (`PR #105 review SHOULD-FIX 1`, kept by `PR #199 review N`).
-const BOARD_COLS: &str = "id, name, description, created_by, layout_json, filters_json, public_token, embed_enabled, folder_id, refresh_seconds, grain, params_json, tabs_json, phone_layout_json, theme, font, cache_json, owner_id, toString(created_at) AS created_at";
+const BOARD_COLS: &str = "id, name, description, created_by, layout_json, filters_json, public_token, embed_enabled, folder_id, refresh_seconds, grain, params_json, tabs_json, phone_layout_json, theme, font, cache_json, owner_id, tenant_id, toString(created_at) AS created_at";
 
 /// The `bi_board` columns a row keeps through the trash: everything but
 /// `created_at` (the version, set by the insert) and the trash columns.
@@ -1250,7 +1284,7 @@ const BOARD_COLS: &str = "id, name, description, created_by, layout_json, filter
 /// The legacy embed columns are not among them: the embed access state is in
 /// the event table, which the trash never touches, so a board that comes
 /// back from the trash keeps the withdrawals it had (`PR #199 review N`).
-pub(crate) const BOARD_KEEP_COLS: &str = "id, name, description, created_by, layout_json, filters_json, public_token, embed_enabled, folder_id, refresh_seconds, grain, params_json, tabs_json, phone_layout_json, theme, font, cache_json, owner_id";
+pub(crate) const BOARD_KEEP_COLS: &str = "id, name, description, created_by, layout_json, filters_json, public_token, embed_enabled, folder_id, refresh_seconds, grain, params_json, tabs_json, phone_layout_json, theme, font, cache_json, owner_id, tenant_id";
 
 /// A board in the personal space cannot be shared. Move it to a folder first.
 pub const PERSONAL_NOT_SHAREABLE: &str =
@@ -1338,6 +1372,7 @@ fn row_to_board(row: &serde_json::Map<String, Value>) -> Board {
         embed_enabled: Some(embed_enabled == 1),
         folder_id: Some(row_str(row, "folder_id").to_owned()),
         owner_id: Some(row_str(row, "owner_id").to_owned()).filter(|o| !o.is_empty()),
+        tenant_id: row_str(row, "tenant_id").to_owned(),
         // SEC-12 (PR #105 review SHOULD-FIX 1): the embed access state is not
         // on the board row any more. It is aggregated from
         // `console.bi_board_embed_event` by [`get_board_embed_access`], which
@@ -1371,8 +1406,35 @@ pub async fn list_boards(ch: &ChClient, viewer: &Viewer) -> Result<Vec<Board>, C
     Ok(rows.iter().map(row_to_board).collect())
 }
 
+/// The tenant of board `id`, `""` when it records none (a row written before
+/// the column existed, or the built-in board, which has no row) — `SEC-96`.
+/// The chart and revert writers read it so a page of tiles always lands in the
+/// tenant the dashboard belongs to, whatever tenant the writer acts as.
+///
+/// # Errors
+///
+/// Returns [`ChError`] on a `ClickHouse` failure.
+pub async fn board_tenant(ch: &ChClient, id: &str) -> Result<String, ChError> {
+    ensure_bi_table(ch).await?;
+    let rows = ch
+        .rows(
+            &format!(
+                "SELECT tenant_id FROM console.bi_board FINAL WHERE id = {} LIMIT 1",
+                SqlLiteral::from(id)
+            ),
+            None,
+        )
+        .await?;
+    Ok(rows
+        .first()
+        .map(|r| row_str(r, "tenant_id").to_owned())
+        .unwrap_or_default())
+}
+
 /// What the store holds for a board id, whatever its state: the latest row's
-/// `is_deleted` and `owner_id`. `None` when the id never had a row.
+/// `is_deleted`, `owner_id` and `tenant_id` (the tenant is `SEC-96`'s
+/// ownership; a write check compares it with the caller's reach, or a foreign
+/// board looks like an unknown one). `None` when the id never had a row.
 ///
 /// For the checks that decide whether a WRITE may touch a board (the personal
 /// space and the trash both change that answer), which need to tell "does not
@@ -1382,12 +1444,15 @@ pub async fn list_boards(ch: &ChClient, viewer: &Viewer) -> Result<Vec<Board>, C
 /// # Errors
 ///
 /// Returns [`ChError`] on a `ClickHouse` failure.
-pub async fn board_row_state(ch: &ChClient, id: &str) -> Result<Option<(u8, String)>, ChError> {
+pub async fn board_row_state(
+    ch: &ChClient,
+    id: &str,
+) -> Result<Option<(u8, String, String)>, ChError> {
     ensure_bi_table(ch).await?;
     let rows = ch
         .rows(
             &format!(
-                "SELECT is_deleted, owner_id FROM console.bi_board FINAL WHERE id = {} LIMIT 1",
+                "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board FINAL WHERE id = {} LIMIT 1",
                 SqlLiteral::from(id)
             ),
             None,
@@ -1397,6 +1462,7 @@ pub async fn board_row_state(ch: &ChClient, id: &str) -> Result<Option<(u8, Stri
         (
             u8::try_from(row_u64(r, "is_deleted")).unwrap_or(0),
             row_str(r, "owner_id").to_owned(),
+            row_str(r, "tenant_id").to_owned(),
         )
     }))
 }
@@ -1433,18 +1499,21 @@ pub async fn board_placements(
         .collect())
 }
 
-/// The same for a chart id: its latest row's `is_deleted` and the board it is
-/// on. `None` when the id never had a row.
+/// The same for a chart id: its latest row's `is_deleted`, the board it is on
+/// and its own tenant (`SEC-96`). `None` when the id never had a row.
 ///
 /// # Errors
 ///
 /// Returns [`ChError`] on a `ClickHouse` failure.
-pub async fn chart_row_state(ch: &ChClient, id: &str) -> Result<Option<(u8, String)>, ChError> {
+pub async fn chart_row_state(
+    ch: &ChClient,
+    id: &str,
+) -> Result<Option<(u8, String, String)>, ChError> {
     ensure_bi_table(ch).await?;
     let rows = ch
         .rows(
             &format!(
-                "SELECT is_deleted, board FROM console.bi_chart FINAL WHERE id = {} LIMIT 1",
+                "SELECT is_deleted, board, tenant_id FROM console.bi_chart FINAL WHERE id = {} LIMIT 1",
                 SqlLiteral::from(id)
             ),
             None,
@@ -1454,6 +1523,7 @@ pub async fn chart_row_state(ch: &ChClient, id: &str) -> Result<Option<(u8, Stri
         (
             u8::try_from(row_u64(r, "is_deleted")).unwrap_or(0),
             row_str(r, "board").to_owned(),
+            row_str(r, "tenant_id").to_owned(),
         )
     }))
 }
@@ -1491,8 +1561,9 @@ pub async fn create_board(
     name: &str,
     description: &str,
     created_by: &str,
+    tenant_id: &str,
 ) -> Result<Board, BiError> {
-    create_board_in(ch, name, description, created_by, "", "").await
+    create_board_in(ch, name, description, created_by, "", "", tenant_id).await
 }
 
 /// Create a new board in `folder_id`, owned by `owner_id` when it is not
@@ -1508,6 +1579,12 @@ pub async fn create_board(
 ///
 /// Returns [`BiError::Validation`] when `name` is blank after trimming, or
 /// [`BiError::Clickhouse`] on a `ClickHouse` failure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the row a board is INSERTed with (name, description, author, folder, \
+              owner, tenant) is one atomic write; splitting it would let a board \
+              exist without its tenant for a moment (SEC-96)"
+)]
 pub async fn create_board_in(
     ch: &ChClient,
     name: &str,
@@ -1515,6 +1592,7 @@ pub async fn create_board_in(
     created_by: &str,
     folder_id: &str,
     owner_id: &str,
+    tenant_id: &str,
 ) -> Result<Board, BiError> {
     ensure_bi_table(ch).await?;
     let clean = name.trim();
@@ -1527,13 +1605,17 @@ pub async fn create_board_in(
     let author = created_by.trim();
     let id = new_board_id();
     let sql = format!(
-        "INSERT INTO console.bi_board (id, name, description, created_by, folder_id, owner_id) VALUES ({}, {}, {}, {}, {}, {})",
+        "INSERT INTO console.bi_board (id, name, description, created_by, folder_id, owner_id, tenant_id) VALUES ({}, {}, {}, {}, {}, {}, {})",
         SqlLiteral::from(id.as_str()),
         SqlLiteral::from(clean),
         SqlLiteral::from(desc),
         SqlLiteral::from(author),
         SqlLiteral::from(folder_id),
-        SqlLiteral::from(owner_id)
+        SqlLiteral::from(owner_id),
+        // SEC-96 (QA LH-ADM-18-04): the tenant travels in the FIRST insert,
+        // for the same reason the owner does: a board written without one is
+        // readable as the shared catalog's own.
+        SqlLiteral::from(tenant_id)
     );
     ch.exec(&sql, None).await?;
     Ok(Board {
@@ -1557,6 +1639,7 @@ pub async fn create_board_in(
         embed_enabled: None,
         folder_id: Some(folder_id.to_owned()).filter(|f| !f.is_empty()),
         owner_id: Some(owner_id.to_owned()).filter(|o| !o.is_empty()),
+        tenant_id: tenant_id.to_owned(),
         embed_access: EmbedAccess::default(),
     })
 }
@@ -1578,6 +1661,7 @@ async fn upsert_board(
     (grain, params): (&str, &[crate::params::BoardParam]),
     (tabs, phone_layout): (&[crate::layout::Tab], &[crate::layout::PhoneTile]),
     (theme, font, cache): (&str, &str, &str),
+    tenant_id: &str,
 ) -> Result<(), ChError> {
     let layout_json = serde_json::to_string(layout).unwrap_or_else(|_| "{}".to_owned());
     let filters_json = serde_json::to_string(filters).unwrap_or_else(|_| "[]".to_owned());
@@ -1585,8 +1669,8 @@ async fn upsert_board(
         // SEC-12 (PR #105 review SHOULD-FIX 1): the embed access state is NOT
         // a column of this INSERT. The row therefore never carries it, and a
         // save can never write back a withdrawn token (`PR #199 review N`).
-        "INSERT INTO console.bi_board (id, name, description, created_by, layout_json, filters_json, public_token, embed_enabled, folder_id, refresh_seconds, grain, params_json, tabs_json, phone_layout_json, theme, font, cache_json, owner_id) VALUES \
-         ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+        "INSERT INTO console.bi_board (id, name, description, created_by, layout_json, filters_json, public_token, embed_enabled, folder_id, refresh_seconds, grain, params_json, tabs_json, phone_layout_json, theme, font, cache_json, owner_id, tenant_id) VALUES \
+         ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
         SqlLiteral::from(id),
         SqlLiteral::from(name),
         SqlLiteral::from(description),
@@ -1614,6 +1698,8 @@ async fn upsert_board(
         // The personal space: carried on every save like the rest, or an
         // unrelated edit would make a private draft public.
         SqlLiteral::from(owner_id),
+        // SEC-96: the owning tenant, carried on every save for the same reason.
+        SqlLiteral::from(tenant_id),
     );
     ch.exec(&sql, None).await
 }
@@ -1737,6 +1823,9 @@ async fn save_board_patch(
         (grain, params),
         (tabs, phone_layout),
         (theme, font, &cache),
+        // SEC-96: carried on every save like the owner, or an unrelated edit
+        // would hand the board to nobody (readable as the catalog's own).
+        &board.tenant_id,
     )
     .await
 }
@@ -1885,6 +1974,7 @@ fn shell_board(id: &str) -> Board {
         embed_enabled: None,
         folder_id: None,
         owner_id: None,
+        tenant_id: String::new(),
         embed_access: EmbedAccess::default(),
     }
 }
@@ -2722,8 +2812,8 @@ pub async fn delete_board(ch: &ChClient, id: &str, deleted_by: &str) -> Result<(
     // live and a retry trashes it; the other order could leave live charts on
     // a deleted board.
     let charts = format!(
-        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, is_deleted, deleted_at, deleted_by, deleted_with) \
-         SELECT id, title, spec_json, board, created_by, 2, now(), {by}, {board} \
+        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, tenant_id, is_deleted, deleted_at, deleted_by, deleted_with) \
+         SELECT id, title, spec_json, board, created_by, tenant_id, 2, now(), {by}, {board} \
          FROM console.bi_chart FINAL WHERE is_deleted = 0 AND board = {board}",
         by = SqlLiteral::from(deleted_by),
         board = SqlLiteral::from(id),
@@ -2975,6 +3065,10 @@ pub async fn duplicate_board(
         created_by,
         &folder_id,
         &owner_id,
+        // SEC-96: the copy belongs to the tenant the original belongs to. The
+        // caller can only see a board of its own tenants, so this is one of
+        // them; the built-in board has no tenant of its own and takes none.
+        &src.tenant_id,
     )
     .await?;
     let builtin = if id == DEFAULT_BOARD_ID {
@@ -2984,7 +3078,7 @@ pub async fn duplicate_board(
     };
     let plan = plan_duplicate(&src, charts, builtin, &new_board.id, new_chart_id);
     for chart in &plan.charts {
-        if let Err(err) = insert_chart(ch, chart).await {
+        if let Err(err) = insert_chart(ch, chart, &new_board.tenant_id).await {
             // A copy that could not be finished is taken back, so no
             // half-built dashboard is left behind. A cleanup that fails as
             // well is not dropped: it is carried out with the copy's own
@@ -5802,10 +5896,14 @@ fn spec_from_pivot_input(
 /// # Errors
 ///
 /// Returns [`ChError`] if the SQL smoke test or the `INSERT` fails.
-pub async fn insert_chart(ch: &ChClient, spec: &StoredChartSpec) -> Result<(), ChError> {
+pub async fn insert_chart(
+    ch: &ChClient,
+    spec: &StoredChartSpec,
+    tenant_id: &str,
+) -> Result<(), ChError> {
     ensure_bi_table(ch).await?;
     smoke_test_chart(ch, spec).await?;
-    insert_chart_unchecked(ch, spec).await
+    insert_chart_unchecked(ch, spec, tenant_id).await
 }
 
 /// The smoke test of [`insert_chart`] on its own: runs the chart's statement
@@ -5829,7 +5927,11 @@ pub async fn smoke_test_chart(ch: &ChClient, spec: &StoredChartSpec) -> Result<(
 /// # Errors
 ///
 /// Returns [`ChError`] if the `INSERT` fails.
-pub async fn insert_chart_unchecked(ch: &ChClient, spec: &StoredChartSpec) -> Result<(), ChError> {
+pub async fn insert_chart_unchecked(
+    ch: &ChClient,
+    spec: &StoredChartSpec,
+    tenant_id: &str,
+) -> Result<(), ChError> {
     ensure_bi_table(ch).await?;
     let payload = StoredPayload {
         spec: &spec.spec,
@@ -5846,13 +5948,16 @@ pub async fn insert_chart_unchecked(ch: &ChClient, spec: &StoredChartSpec) -> Re
             ChartSource::Builtin => "builtin".to_owned(),
         });
     let sql = format!(
-        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by) VALUES \
-         ({}, {}, {}, {}, {})",
+        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, tenant_id) VALUES \
+         ({}, {}, {}, {}, {}, {})",
         SqlLiteral::from(spec.spec.id.as_str()),
         SqlLiteral::from(spec.spec.title.as_str()),
         SqlLiteral::from(payload_json),
         SqlLiteral::from(spec.board.as_str()),
         SqlLiteral::from(created_by),
+        // SEC-96 (QA LH-ADM-18-04): the chart's own tenant, so it is read (and
+        // its export refused) only in the tenant that wrote it.
+        SqlLiteral::from(tenant_id),
     );
     ch.exec(&sql, None).await
 }
@@ -5869,8 +5974,8 @@ pub async fn insert_chart_unchecked(ch: &ChClient, spec: &StoredChartSpec) -> Re
 pub async fn delete_chart(ch: &ChClient, id: &str, deleted_by: &str) -> Result<(), ChError> {
     ensure_bi_table(ch).await?;
     let sql = format!(
-        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, is_deleted, deleted_at, deleted_by, deleted_with) \
-         SELECT id, title, spec_json, board, created_by, 2, now(), {by}, '' \
+        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, tenant_id, is_deleted, deleted_at, deleted_by, deleted_with) \
+         SELECT id, title, spec_json, board, created_by, tenant_id, 2, now(), {by}, '' \
          FROM console.bi_chart FINAL WHERE is_deleted = 0 AND id = {id}",
         by = SqlLiteral::from(deleted_by),
         id = SqlLiteral::from(id),
@@ -6107,9 +6212,11 @@ mod tests {
         // `bi_board_version.label` column and the BI-17 part A `theme` and
         // `font` columns. 37 = those 36 plus the one `system.columns` query.
         // 38 = those 37 plus the BI-4 part B `bi_board.cache_json` column.
+        // 41 = those 38 plus the `SEC-96` `tenant_id` columns on `bi_board`,
+        // `bi_chart` and `bi_folder`.
         assert_eq!(
-            first_call_requests, 38,
-            "first call should issue the 37 DDL statements and the one legacy-column check"
+            first_call_requests, 41,
+            "first call should issue the 40 DDL statements and the one legacy-column check"
         );
 
         ensure_bi_table(&ch).await.unwrap();
@@ -6691,6 +6798,7 @@ mod tests {
             ("day", &[]),
             (&[], &[]),
             ("", "", ""),
+            "",
         )
         .await
         .unwrap();
@@ -7089,6 +7197,7 @@ mod tests {
             embed_enabled: Some(true),
             folder_id: Some("f_1".to_owned()),
             owner_id: None,
+            tenant_id: "t_1".to_owned(),
             embed_access: EmbedAccess::default(),
         };
         let json = serde_json::to_value(&board).unwrap();

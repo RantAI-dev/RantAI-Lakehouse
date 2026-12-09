@@ -343,6 +343,9 @@ pub(crate) async fn start_from_template(
             .await
             .map_err(|err| classify_ch_error(&err))?
     };
+    // SEC-96 (QA LH-ADM-18-04): a dashboard started from a template belongs to
+    // the caller's tenant from its first row.
+    let tenant = crate::routes::dashboard_access::first_tenant(principal);
     let board = store::create_board_in(
         ch,
         &name,
@@ -350,6 +353,7 @@ pub(crate) async fn start_from_template(
         &principal.display_name,
         &folder_id,
         &folder_owner,
+        &tenant,
     )
     .await
     .map_err(|err| classify_bi_error(&err))?;
@@ -433,7 +437,11 @@ async fn build(
         copy.spec.id = store::new_chart_id();
         // Not run first (decision T2): a chart whose table is gone keeps its
         // tile, and reading it says the table is not there.
-        store::insert_chart_unchecked(ch, &copy)
+        // SEC-96: the template's tiles land in the new dashboard's tenant.
+        let chart_tenant = store::board_tenant(ch, board)
+            .await
+            .map_err(|err| classify_ch_error(&err))?;
+        store::insert_chart_unchecked(ch, &copy, &chart_tenant)
             .await
             .map_err(|err| classify_ch_error(&err))?;
         ids.insert(chart.id.clone(), copy.spec.id);

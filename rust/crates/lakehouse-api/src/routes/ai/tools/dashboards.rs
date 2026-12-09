@@ -775,7 +775,17 @@ async fn create_chart_inner(
             {
                 return reply;
             }
-            match insert_chart_checked(ch, &spec).await {
+            // SEC-96: the tile is written in its dashboard's tenant (or the
+            // acting person's when the dashboard records none).
+            let tenant = match (state, principal) {
+                (Some(state), Some(principal)) => {
+                    crate::routes::dashboard_access::chart_tenant(state, principal, &spec.board)
+                        .await
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            match insert_chart_checked(ch, &spec, &tenant).await {
                 Ok(()) => {
                     place_new_chart(ch, &spec.board, &spec.spec.id).await;
                     snapshot_as(ch, &spec.board, principal).await;
@@ -1090,7 +1100,17 @@ async fn update_chart_inner(
             {
                 return upstream_error::bi(&upstream_error::DATABASE, &err).to_json();
             }
-            match insert_chart_checked(ch, &spec).await {
+            // SEC-96: the tile is written in its dashboard's tenant (or the
+            // acting person's when the dashboard records none).
+            let tenant = match (state, principal) {
+                (Some(state), Some(principal)) => {
+                    crate::routes::dashboard_access::chart_tenant(state, principal, &spec.board)
+                        .await
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            match insert_chart_checked(ch, &spec, &tenant).await {
                 Ok(()) => {
                     if old_board != spec.board {
                         snapshot_as(ch, &old_board, principal).await;
@@ -1140,11 +1160,15 @@ pub(super) async fn create_board(
     // `created_by` is left empty: the assistant is not a person, and naming
     // it as the author would put a non-account into a column the UI shows
     // as an owner.
+    // SEC-96 (QA LH-ADM-18-04): a board the assistant makes belongs to the
+    // tenant the person it acts for belongs to.
+    let tenant = principal.map_or_else(String::new, crate::routes::dashboard_access::first_tenant);
     match store::create_board(
         ch,
         &arg_str(args, "name"),
         &arg_str(args, "description"),
         "",
+        &tenant,
     )
     .await
     {
@@ -4038,6 +4062,7 @@ mod tests {
             created_by: String::new(),
             updated_at: None,
             owner_id: String::new(),
+            tenant_id: String::new(),
         }];
         AccessMap::new(
             "u7",

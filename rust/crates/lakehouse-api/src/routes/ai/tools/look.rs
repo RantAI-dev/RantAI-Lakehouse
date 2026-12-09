@@ -455,7 +455,16 @@ async fn save_edited_chart(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the reformat saves the chart through
     // the checked save, so a limit that ends its statement is the tile's
     // answer and nothing is stored.
-    crate::routes::support::insert_chart_checked(ch, &spec)
+    // SEC-96: the rewritten tile keeps its dashboard's tenant.
+    let tenant = match principal {
+        Some(principal) => {
+            crate::routes::dashboard_access::chart_tenant(state, principal, &spec.board)
+                .await
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    crate::routes::support::insert_chart_checked(ch, &spec, &tenant)
         .await
         .map_err(crate::routes::support::failure_as_tool_reply)?;
     snapshot_as(ch, &spec.board, principal).await;

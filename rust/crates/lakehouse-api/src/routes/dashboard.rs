@@ -467,6 +467,9 @@ async fn get_body(
         && !viewer.sees_board(
             &board,
             board_obj.map_or("", |b| b.owner_id.as_deref().unwrap_or("")),
+            // SEC-96 (QA LH-ADM-18-04): the in-memory check agrees with the
+            // tenant clause the store read used; a foreign board is 404.
+            board_obj.map_or("", |b| b.tenant_id.as_str()),
         )
     {
         return Err(BodyError::NotFound);
@@ -1093,7 +1096,10 @@ pub async fn specs_create(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the statement is checked under the
     // caller's limit, and a limit that ends it is a 422 with the sentence
     // instead of a stored chart.
-    crate::routes::support::insert_chart_checked(&state.clickhouse, &spec)
+    // SEC-96 (QA LH-ADM-18-04): the tile is written in its dashboard's tenant.
+    let tenant =
+        crate::routes::dashboard_access::chart_tenant(&state, &principal, &spec.board).await?;
+    crate::routes::support::insert_chart_checked(&state.clickhouse, &spec, &tenant)
         .await
         .map_err(|failure| {
             crate::routes::support::failure_as_api_error(failure, |err| {
@@ -1391,7 +1397,10 @@ pub async fn specs_update(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): as a create, the statement runs once
     // under the caller's limit first; a limit that ends it is a 422 with the
     // sentence and the old chart stays as it was.
-    crate::routes::support::insert_chart_checked(ch, &spec)
+    // SEC-96 (QA LH-ADM-18-04): the tile keeps its dashboard's tenant.
+    let tenant =
+        crate::routes::dashboard_access::chart_tenant(&state, &principal, &spec.board).await?;
+    crate::routes::support::insert_chart_checked(ch, &spec, &tenant)
         .await
         .map_err(|failure| {
             crate::routes::support::failure_as_api_error(failure, |err| {
@@ -1552,6 +1561,16 @@ pub async fn boards_list(
     (StatusCode::OK, ApiJson(json!({ "boards": out }))).into_response()
 }
 
+/// `SEC-96`: the tenant a board (or the personal space that holds one) is
+/// written in. Empty when nobody is attached — the AI tool surface creates
+/// boards with no principal, and a row with no tenant is read as the shared
+/// catalog's own rather than guessed into somebody else's.
+fn board_writing_tenant(principal: Option<&Extension<Principal>>) -> String {
+    principal.map_or_else(String::new, |Extension(p)| {
+        crate::routes::dashboard_access::first_tenant(p)
+    })
+}
+
 /// `{name?, description?, duplicate?}` — the `POST /api/dashboard/boards`
 /// body shape.
 #[derive(Debug, Deserialize, Default)]
@@ -1667,6 +1686,9 @@ pub async fn boards_create(
                 }
             })?
     } else {
+        // SEC-96 (QA LH-ADM-18-04): a new dashboard belongs to the tenant that
+        // made it, so it is invisible to every other tenant from its first row.
+        let tenant = board_writing_tenant(principal.as_ref());
         store::create_board_in(
             &state.clickhouse,
             &parsed.name.unwrap_or_default(),
@@ -1674,6 +1696,7 @@ pub async fn boards_create(
             &author,
             &folder_id,
             &folder_owner,
+            &tenant,
         )
         .await
         .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?
@@ -1691,10 +1714,14 @@ pub async fn boards_create(
             // An administrator duplicating somebody else's draft: the copy is the
             // administrator's own draft, not a second one in the other user's
             // space.
+            // SEC-96: the personal space is the tenant's too, so it stays
+            // visible to its owner.
+            let tenant = board_writing_tenant(principal.as_ref());
             let mine = lakehouse_bi::folders::ensure_personal_folder(
                 &state.clickhouse,
                 viewer.id(),
                 &author,
+                &tenant,
             )
             .await
             .map_err(|err| crate::routes::dashboard_folders::classify_ch_error(&err))?;
