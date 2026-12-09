@@ -1,17 +1,24 @@
 //! Per-account login throttling (SEC-2, login-protection-and-session-cleanup
-//! plan). Keyed by a SHA-256 hash of the submitted email — no email is ever
-//! stored for accounts that do not exist.
+//! plan). A sign-in try counts against [`key_for_account`] of the account its
+//! identifier resolved to, so every alias of one account — the username, the
+//! email, either one in any letter case — shares ONE lock (`SEC-94`,
+//! `QA LH-ADM-11-06`); an identifier that names no account counts against
+//! [`key_for`] of the text that was typed. No identifier is ever stored: both
+//! forms are SHA-256 hashes.
 //!
 //! # Non-enumeration
 //!
-//! [`key_for`] always produces a hash, whether or not the account exists,
-//! and the caller is responsible for computing it the same way in both
-//! branches. A locked key never reaches password verification, so the
-//! Argon2id cost is saved on a locked attempt.
+//! Both key functions always produce a key, whether or not the account
+//! exists, and the caller resolves the identifier once and uses that one
+//! answer for the key and the password check, so neither the answers nor
+//! their order differ between a known and an unknown identifier. A locked
+//! key never reaches password verification, so the Argon2id cost is saved on
+//! a locked attempt.
 
 use sha2::Digest as _;
 use time::Duration;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::{AuthError, PgPool};
 
@@ -36,9 +43,11 @@ pub struct ThrottlePolicy {
     pub lockout: Duration,
 }
 
-/// SHA-256 hex of the trimmed, lower-cased email. Always produces a
-/// 64-character hex string whether or not the account exists, so a locked
-/// key never reveals which branch the caller is on.
+/// SHA-256 hex of the trimmed, lower-cased text — the throttle key for an
+/// identifier that resolves to NO account (see [`key_for_account`] for the
+/// other case). Always produces a 64-character hex string whether or not an
+/// account exists, so a locked key never reveals which branch the caller is
+/// on.
 ///
 /// Does not reuse `crate::token::hash_token` — `hash_token` takes
 /// `&Secret` (a wrapper with `Debug`-redaction guarantees) and is designed
@@ -53,6 +62,32 @@ pub fn key_for(email: &str) -> String {
         let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
     }
     out
+}
+
+/// The throttle key of the ACCOUNT an identifier resolved to (`SEC-94`,
+/// `QA LH-ADM-11-06`): one lock for every alias of that account.
+///
+/// `QA LH-ADM-11-06` found that `SEC-2`'s lock counted per typed identifier.
+/// Five wrong passwords spread over the username, the email and their
+/// letter-case variants never reached the limit, and the correct password
+/// then signed in. Keying by the account id is what makes those five
+/// attempts one count, and it is why the sign-in route resolves the
+/// identifier before it touches the throttle.
+///
+/// The result is disjoint from every [`key_for`] result by construction: the
+/// `account:` prefix sits OUTSIDE the hash, and `key_for` returns exactly 64
+/// hex characters, so a typed identifier can never produce a key that starts
+/// with `account:`. `public_links::lock_key` uses the same shape for the
+/// same reason.
+///
+/// A row an older release wrote under [`key_for`] for an identifier of an
+/// account that exists is not consulted any more: the hashes hold no way
+/// back to the account they belonged to, so the row lapses with the lockout
+/// window and the cleanup sweep instead of being migrated. That is the only
+/// lock this fix drops, and it lapses by itself.
+#[must_use]
+pub fn key_for_account(user_id: Uuid) -> String {
+    format!("account:{}", key_for(&user_id.to_string()))
 }
 
 /// `Some(t)` while `locked_until > now()`, otherwise `None` — including
@@ -352,6 +387,34 @@ mod tests {
         let key = key_for("test@example.com");
         assert_eq!(key.len(), 64);
         assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// `SEC-94` (`QA LH-ADM-11-06`): the account key is not the key of any
+    /// typed identifier, so no alias and no attacker-chosen text can be
+    /// counted into — or read out of — an account's lock.
+    #[test]
+    fn an_account_key_is_never_the_key_of_a_typed_identifier() {
+        let account = Uuid::parse_str("33333333-3333-4333-8333-000000000006").unwrap();
+        assert_eq!(key_for_account(account), key_for_account(account));
+        // The `account:` prefix sits outside the hash, so the identifier
+        // forms an attacker controls — the plain uuid, its upper case, and
+        // the prefixed text itself — all hash to a different key than the
+        // account's.
+        let upper = "33333333-3333-4333-8333-000000000006".to_uppercase();
+        for typed in [
+            "33333333-3333-4333-8333-000000000006",
+            upper.as_str(),
+            "account:33333333-3333-4333-8333-000000000006",
+        ] {
+            assert_ne!(key_for(typed), key_for_account(account), "{typed}");
+        }
+    }
+
+    #[test]
+    fn two_accounts_have_two_keys() {
+        let first = Uuid::parse_str("33333333-3333-4333-8333-000000000006").unwrap();
+        let second = Uuid::parse_str("33333333-3333-4333-8333-000000000007").unwrap();
+        assert_ne!(key_for_account(first), key_for_account(second));
     }
 
     #[test]

@@ -187,8 +187,18 @@ async fn source_counts(pool: &sqlx::PgPool) -> Vec<(String, i32)> {
 }
 
 /// How many rows the account throttle holds for `email`.
+///
+/// `SEC-94`: the sign-in route keys its throttle by the ACCOUNT the
+/// identifier resolved to, so a refused sign-in is looked for under the
+/// account's key — looking under the email's would find no row and pass
+/// whatever the route did.
 async fn account_throttle_rows(pool: &sqlx::PgPool, email: &str) -> i64 {
-    let key = lakehouse_auth::throttle::key_for(email);
+    let (user_id,): (uuid::Uuid,) = sqlx::query_as("SELECT id FROM app_user WHERE email = $1")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .expect("seeded user");
+    let key = lakehouse_auth::throttle::key_for_account(user_id);
     let (count,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM login_throttle WHERE key_hash = $1")
             .bind(&key)

@@ -20,7 +20,10 @@
 //!   a spike) without this becoming a user-enumeration or credential-leak
 //!   oracle in the logs.
 //! * Per-account throttle (SEC-2): `N` wrong passwords within a window lock
-//!   the key for the lockout duration. A locked key returns `429` with a
+//!   the account for the lockout duration. All the aliases of one account —
+//!   its username, its email, either in any letter case — count into ONE
+//!   lock (SEC-94, QA LH-ADM-11-06); an identifier that names no account is
+//!   counted by its own text. A locked key returns `429` with a
 //!   `Retry-After` header and never reaches password verification — the
 //!   lockout response is identical whether the account exists or not.
 //!   The defaults (5 failures / 900 s → 300 s lock) are env settings
@@ -36,9 +39,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use lakehouse_auth::source_throttle;
 use lakehouse_auth::throttle;
-use lakehouse_auth::{
-    AuthError, Authenticator, Credential, Principal, PrincipalId, Secret, password, session,
-};
+use lakehouse_auth::{AuthError, Principal, PrincipalId, Secret, password, session};
 use lakehouse_core::ApiError;
 use lakehouse_store::PgPool;
 use lakehouse_store::StoreError;
@@ -301,17 +302,35 @@ fn session_user_agent(headers: &HeaderMap) -> Option<String> {
     Some(raw.chars().take(SESSION_USER_AGENT_MAX_CHARS).collect())
 }
 
+/// The `login_throttle` key one sign-in try counts against (`SEC-94`,
+/// `QA LH-ADM-11-06`): the account's key when the identifier resolved to
+/// exactly one account, otherwise the key of the normalised text that was
+/// typed.
+///
+/// The decision is a function of its own — no database — so the property
+/// that matters can be asserted directly: every alias of one account lands
+/// on one key, and an unresolved identifier keeps the per-text key it had
+/// before this fix.
+fn throttle_key(identifier: &str, account: Option<Uuid>) -> String {
+    match account {
+        Some(user_id) => throttle::key_for_account(user_id),
+        None => throttle::key_for(identifier),
+    }
+}
+
 /// `POST /api/auth/login` — verify `{ email, password }`, and on success,
 /// create a server-side session and set its cookie.
 ///
-/// # Throttle (SEC-2)
+/// # Throttle (SEC-2, SEC-94)
 ///
-/// Before any password verification, the email is hashed and checked
-/// against `login_throttle`. If the key is locked, the route returns `429`
+/// Before any password verification, the identifier is resolved once and
+/// its throttle key is checked against `login_throttle`: the account's key
+/// when it names one account, so every alias of that account shares one
+/// lock (`SEC-94`, `QA LH-ADM-11-06`), otherwise the key of the normalised
+/// text. If the key is locked, the route returns `429`
 /// with a `Retry-After` header and the same fixed message for an existing
-/// and a non-existing account — the hash is computed identically regardless
-/// of whether an account with that email exists, and a locked key never
-/// reaches password verification.
+/// and a non-existing account — the resolution runs for both alike and a
+/// locked key never reaches password verification.
 ///
 /// Each try is counted by `record_attempt` before the password is checked
 /// (SEC-49), so concurrent tries cannot exceed the limit; a try over the
@@ -377,7 +396,23 @@ pub async fn login(
     } = serde_json::from_slice(&body)
         .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))?;
 
-    let key = throttle::key_for(&identifier);
+    // SEC-94 (QA LH-ADM-11-06): the throttle must count per ACCOUNT, not per
+    // typed identifier. Five wrong passwords spread over the username, the
+    // email and their letter-case variants used to be five keys of one
+    // failure each, so the lock never fired and the correct password signed
+    // in. The identifier is therefore resolved once, BEFORE the lock check,
+    // and the same answer is handed to the password check below: a second
+    // lookup for a known account only would make the elapsed time an
+    // account-existence oracle, and the lock answer now costs the same one
+    // extra query for both kinds of identifier.
+    //
+    // An identifier that names no account — or more than one (`ADM-11` D6
+    // refuses an ambiguous one) — keeps `key_for` of the normalised text,
+    // exactly what main did, so an unknown identifier is counted, locked and
+    // answered as before. The two name spaces are disjoint: `key_for` is 64
+    // hex characters, `key_for_account` is `account:` + 64.
+    let resolved = password::resolve_identifier(pool, &identifier).await?;
+    let key = throttle_key(&identifier, resolved.account_id());
 
     if let Some(locked_until) = throttle::locked_until(pool, &key).await? {
         return Err(locked_response(Some(locked_until)).into());
@@ -400,11 +435,8 @@ pub async fn login(
         return Err(locked_response(attempt_lock).into());
     }
 
-    let credential = Credential::Password {
-        identifier,
-        password: Secret::new(password),
-    };
-    match auth.local.authenticate(&credential).await {
+    let password = Secret::new(password);
+    match auth.local.authenticate_resolved(resolved, &password).await {
         Ok(principal) => complete_sign_in(&state, pool, &source, &headers, principal, &key).await,
         // Only a rejected password counts toward the lock, and only it
         // renders as the non-enumerated 401: a storage error mid-login
@@ -2152,6 +2184,47 @@ mod tests {
         }
         let config = Config::from_map(&env).expect("a valid test Config");
         AppState::new(config)
+    }
+
+    /// `SEC-94` (`QA LH-ADM-11-06`): the throttle key of a sign-in try is the
+    /// ACCOUNT's when the identifier resolved to one, so the username, the
+    /// email and their letter-case variants all count into one lock. Pure —
+    /// this is the route's decision, not the lookup's.
+    #[test]
+    fn every_alias_of_one_account_shares_one_throttle_key() {
+        let account = Uuid::parse_str("33333333-3333-4333-8333-000000000006").unwrap();
+        let aliases = [
+            "qa-adm11-01",
+            "QA-ADM11-01",
+            "qa-adm11-01@meridian.example",
+            "QA-ADM11-01@MERIDIAN.EXAMPLE",
+            "qa-adm11-01",
+        ];
+        let keys: Vec<String> = aliases
+            .iter()
+            .map(|alias| throttle_key(alias, Some(account)))
+            .collect();
+        assert!(
+            keys.iter().all(|key| *key == keys[0]),
+            "every alias of one account must share one key: {keys:?}"
+        );
+        assert_eq!(keys[0], throttle::key_for_account(account));
+    }
+
+    /// `SEC-94`: an identifier that names no account keeps exactly the key it
+    /// had before the fix — one per normalised text — and never the shape of
+    /// an account's, so it cannot be counted into someone's lock.
+    #[test]
+    fn an_unresolved_identifier_keeps_one_key_per_normalised_text() {
+        assert_eq!(
+            throttle_key("ghost@meridian.example", None),
+            throttle_key("  GHOST@Meridian.Example  ", None)
+        );
+        assert_ne!(
+            throttle_key("ghost@meridian.example", None),
+            throttle_key("other@meridian.example", None)
+        );
+        assert!(!throttle_key("ghost@meridian.example", None).starts_with("account:"));
     }
 
     /// Base64url-decode + JSON-parse a `Set-Cookie: lh_oidc_flow=...`
