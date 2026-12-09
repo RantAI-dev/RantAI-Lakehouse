@@ -246,6 +246,16 @@ pub(super) async fn run_saved_query(
     } else {
         "clickhouse"
     };
+    // QA `LH-ADM-13-05` (`SEC-95`): a shared saved query can name the engine's
+    // own metadata too, so it meets the SAME boundary `run_sql` applies before
+    // anything reaches the engine.
+    if let Some(refusal) = super::data::assistant_sql_refusal(
+        principal,
+        &statement,
+        crate::sql_rewrite::Engine::from_name(engine),
+    ) {
+        return json!({ "error": refusal });
+    }
     // This internal call never goes through axum's auth middleware, so it
     // forwards the caller's own `Principal` itself: the copilot dispatcher
     // (`routes::ai::tools::run_tool`) is handed the SAME principal axum

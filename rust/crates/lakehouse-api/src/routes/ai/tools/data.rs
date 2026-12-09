@@ -26,6 +26,102 @@ use crate::state::AppState;
 pub(in crate::routes) const CATALOG_UNION: &str = "(SELECT slug,title,description,tier,table_name FROM lake.`bronze_meta.dataset_catalog` \
      UNION ALL SELECT slug,title,description,tier,table_name FROM lake.`bronze_meta_sec.dataset_catalog`)";
 
+/// QA `LH-ADM-13-05` (`SEC-95`): the assistant's own fail-closed boundary for
+/// a caller who is not `*:*`, whose SQL the model wrote.
+///
+/// The QA case (build v0.2.1, 2026-11-26) found that an Assistant-only user
+/// could ask the copilot about a table and make the assistant run SQL against
+/// the engine's own metadata — `system.databases`, `system.tables`,
+/// `system.columns`, `lake`'s catalog tables, `console.*` — which no console
+/// page offers that person. The governed rewrite already covers masking, table
+/// access (GOV-7) and the internal console objects (`#755`); this is the
+/// remaining engine-metadata surface, checked before anything is sent to the
+/// engine (the `EXPLAIN AST` dry run included).
+///
+/// The rules are the SQL route's own, reused rather than copied:
+/// - a statement that lists objects (`SHOW DATABASES`, `SHOW TABLES`) names no
+///   table to check and would answer every database's name: refused with the
+///   gate's own [`crate::policy_engine::LISTING_NOT_AVAILABLE`];
+/// - a table in a [`crate::sql_guard::is_reserved_metadata_schema`] schema
+///   (`system`, `information_schema`, …) or an internal console object
+///   ([`crate::sql_rewrite::is_internal_console_table`]) is answered with the
+///   table-access sentence the SQL route already uses;
+/// - a bare table name, or one in `default` (the connection's own database,
+///   where no lakehouse table lives), names no lakehouse database at all, so
+///   it is refused the same way (fail closed).
+///
+/// A `*:*` caller keeps everything it had, and lakehouse/`DataLakeCatalog`/
+/// federated tables are untouched: their schema is not reserved. `None` means
+/// "not refused here" — the read-only guard, the tenant gate, the policy
+/// rewrite and the engine still run behind this.
+pub(super) fn assistant_sql_refusal(
+    principal: &Principal,
+    sql: &str,
+    engine: crate::sql_rewrite::Engine,
+) -> Option<String> {
+    if crate::routes::catalog::is_unrestricted(principal) {
+        return None;
+    }
+    let trino = crate::sql_rewrite::TrinoDialect::default();
+    let clickhouse = sqlparser::dialect::ClickHouseDialect {};
+    let dialect: &dyn sqlparser::dialect::Dialect = match engine {
+        crate::sql_rewrite::Engine::Trino => &trino,
+        crate::sql_rewrite::Engine::ClickHouse => &clickhouse,
+    };
+    match crate::sql_rewrite::gate_targets(sql, dialect) {
+        Some(crate::sql_rewrite::GateTargets::ListsObjects) => {
+            return Some(crate::policy_engine::LISTING_NOT_AVAILABLE.to_owned());
+        }
+        Some(crate::sql_rewrite::GateTargets::Tables(_)) | None => {}
+    }
+    // An unparseable statement has no targets; the policy rewrite refuses it
+    // with its own sentence, so nothing here would add an honest answer.
+    let keys = crate::sql_rewrite::referenced_table_keys(sql, dialect)?;
+    for key in keys {
+        if crate::sql_rewrite::is_internal_console_table(&key.short) {
+            return Some(
+                crate::policy_engine::refusal_message(
+                    &crate::sql_rewrite::RewriteError::ConsoleInternalTable { table: key.short },
+                )
+                .to_owned(),
+            );
+        }
+        // A sensitive system table has its own, more specific refusal
+        // ("Use the Audit page") from the rewrite, which runs before the
+        // engine; leave that sentence in charge.
+        if crate::sql_rewrite::is_sensitive_system_table(&key.short) {
+            continue;
+        }
+        let parts: Vec<&str> = key.full.split('.').collect();
+        if parts.len() < 2
+            || parts.iter().take(2).any(|part| {
+                // `default` is the connection's own database; no lakehouse table
+                // lives there, so an explicit `default.*` read is refused like a
+                // bare name (fail closed) — this is the assistant's own rule, not
+                // a second copy of the in-place external-source one.
+                crate::sql_guard::is_reserved_metadata_schema(part)
+                    || part.eq_ignore_ascii_case("default")
+            })
+        {
+            return Some(crate::policy_engine::table_not_available_message(
+                &key.short,
+            ));
+        }
+    }
+    None
+}
+
+/// The engine `run_sql` reads the model's statement with: `Trino` only for a
+/// `bi-only` install that runs it, `ClickHouse` everywhere else — the same
+/// branch the run itself takes below (`BI-44` slice 3).
+fn assistant_engine(state: &AppState) -> crate::sql_rewrite::Engine {
+    if state.config.is_bi_only() && state.config.query_engine == crate::config::QueryEngine::Trino {
+        crate::sql_rewrite::Engine::Trino
+    } else {
+        crate::sql_rewrite::Engine::ClickHouse
+    }
+}
+
 /// WS7 item C3: delegates to the SAME run (`routes::query::run_statement`,
 /// the end of `routes::query::run`) Query Studio and saved queries already
 /// call — closing the divergent-guard gap this task's own name cites
@@ -79,6 +175,13 @@ pub(super) async fn run_sql(
                        which has no user to run as",
         });
     };
+    // QA `LH-ADM-13-05` (`SEC-95`): the engine's own metadata and the internal
+    // console objects are not reachable through the assistant for anybody but
+    // a `*:*` caller, before the dry run asks the engine anything.
+    let engine = assistant_engine(state);
+    if let Some(refusal) = assistant_sql_refusal(principal, &sql, engine) {
+        return json!({ "error": refusal });
+    }
     // `BI-44` slice 3: a `bi-only` install that runs `Trino` must never dial
     // `ClickHouse` — it was not deployed. Skip the `EXPLAIN AST` dry run below
     // (a `ClickHouse` round trip) and use the SAME engine-aware choke point
@@ -86,7 +189,7 @@ pub(super) async fn run_sql(
     // and the `Engine::Trino` governance rewrite before it dials `Trino`.
     // The full stack, and a `bi-only` install on `ClickHouse`, keep the
     // byte-for-byte path below.
-    if state.config.is_bi_only() && state.config.query_engine == crate::config::QueryEngine::Trino {
+    if engine == crate::sql_rewrite::Engine::Trino {
         match crate::sql_rewrite::classify_statement(
             &sql,
             &crate::sql_rewrite::TrinoDialect::default(),
@@ -3361,6 +3464,204 @@ mod gov16_quality_summary {
                 {"verdict": "pass", "n": "1"},
                 {"verdict": "warn", "n": "1"},
             ]})
+        );
+    }
+}
+
+#[cfg(test)]
+mod assistant_sql_boundary {
+    //! QA `LH-ADM-13-05` (`SEC-95`): an Assistant-only caller must not reach
+    //! the engine's own metadata through the copilot. Before this boundary,
+    //! `SELECT name FROM system.databases` (and the follow-up
+    //! `SELECT count(), any(name) FROM console.alert_rule`) ran and answered;
+    //! the tests below refuse the first BEFORE the engine is asked anything
+    //! (the mock records no request), and keep a `*:*` caller and every
+    //! lakehouse/external table exactly as they were.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::HashMap;
+
+    use lakehouse_auth::{PermissionSet, PrincipalId};
+    use uuid::Uuid;
+    use wiremock::MockServer;
+
+    use super::*;
+    use crate::config::Config;
+
+    fn principal(permissions: &str) -> Principal {
+        Principal {
+            id: PrincipalId::User(Uuid::nil()),
+            tenant_ids: Vec::new(),
+            display_name: "qa".to_owned(),
+            permissions: PermissionSet::parse(permissions),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: vec!["Assistant only".to_owned()],
+        }
+    }
+
+    fn refusal(sql: &str, permissions: &str) -> Option<String> {
+        assistant_sql_refusal(
+            &principal(permissions),
+            sql,
+            crate::sql_rewrite::Engine::ClickHouse,
+        )
+    }
+
+    /// The sentence the SQL route's own table-access gate uses, so the
+    /// assistant answers a hidden table the same way Query Studio does.
+    fn not_available(table: &str) -> String {
+        crate::policy_engine::table_not_available_message(table)
+    }
+
+    const CONSOLE_INTERNAL: &str = "this table is internal to the console and cannot be queried";
+
+    #[test]
+    fn an_assistant_only_caller_cannot_read_the_system_catalog() {
+        for (sql, table) in [
+            ("SELECT name FROM system.databases", "system.databases"),
+            ("SELECT database, name FROM system.tables", "system.tables"),
+            ("SELECT * FROM system.columns", "system.columns"),
+            (
+                "SELECT (SELECT count() FROM system.tables) AS n FROM serving.mart_a",
+                "system.tables",
+            ),
+            (
+                "SELECT name FROM information_schema.tables",
+                "information_schema.tables",
+            ),
+        ] {
+            assert_eq!(
+                refusal(sql, "assistant:ask, dashboard:read"),
+                Some(not_available(table)),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_assistant_only_caller_cannot_read_the_internal_console_or_catalog_tables() {
+        for (sql, key) in [
+            (
+                "SELECT count(), any(name) FROM console.alert_rule",
+                "console.alert_rule",
+            ),
+            (
+                "SELECT * FROM lake.`bronze_meta.dataset_catalog`",
+                "bronze_meta.dataset_catalog",
+            ),
+        ] {
+            assert_eq!(
+                refusal(sql, "assistant:ask, dashboard:read"),
+                Some(CONSOLE_INTERNAL.to_owned()),
+                "{sql} ({key})"
+            );
+        }
+    }
+
+    /// A sensitive system table already has its own refusal ("Use the Audit
+    /// page") from the governed rewrite, which runs before the engine; this
+    /// boundary must not replace that sentence with its generic one.
+    #[test]
+    fn a_sensitive_system_table_keeps_the_rewrites_own_refusal() {
+        assert_eq!(
+            refusal(
+                "SELECT query FROM system.query_log",
+                "assistant:ask, dashboard:read"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_listing_or_a_bare_table_is_refused_because_it_cannot_be_checked() {
+        assert_eq!(
+            refusal("SHOW DATABASES", "assistant:ask, dashboard:read"),
+            Some(crate::policy_engine::LISTING_NOT_AVAILABLE.to_owned())
+        );
+        assert_eq!(
+            refusal("SELECT * FROM orders", "assistant:ask, dashboard:read"),
+            Some(not_available("orders"))
+        );
+        assert_eq!(
+            refusal(
+                "SELECT * FROM default.orders",
+                "assistant:ask, dashboard:read"
+            ),
+            Some(not_available("default.orders")),
+            "the connection's own database holds no lakehouse table"
+        );
+    }
+
+    #[test]
+    fn lakehouse_and_federated_tables_are_not_refused_by_this_boundary() {
+        for sql in [
+            "SELECT * FROM serving.mart_a",
+            "SELECT * FROM silver.orders",
+            "SELECT * FROM gold.revenue",
+            "SELECT * FROM hot.customers",
+            "SELECT * FROM lake.orders_history",
+            "SELECT * FROM icecat_api.`serving.mart_a`",
+            "SELECT * FROM erp_pg.public.customers",
+            "SELECT 1",
+        ] {
+            assert_eq!(refusal(sql, "query:read"), None, "{sql}");
+            assert_eq!(refusal(sql, "assistant:ask"), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_unrestricted_caller_keeps_the_access_it_had() {
+        assert_eq!(
+            refusal("SELECT name FROM system.databases", "*:*"),
+            None,
+            "a *:* principal keeps the engine metadata it could read before"
+        );
+        assert_eq!(refusal("SELECT * FROM console.alert_rule", "*:*"), None);
+    }
+
+    #[test]
+    fn trino_metadata_is_refused_by_its_catalog() {
+        assert_eq!(
+            assistant_sql_refusal(
+                &principal("assistant:ask"),
+                "SELECT node_id FROM system.runtime.nodes",
+                crate::sql_rewrite::Engine::Trino,
+            ),
+            Some(not_available("runtime.nodes"))
+        );
+    }
+
+    /// The QA reproduction, at the tool: an Assistant-only caller's `run_sql`
+    /// answers the refusal and the mock engine records ZERO requests (the
+    /// `EXPLAIN AST` dry run included).
+    #[tokio::test]
+    async fn an_assistant_only_run_sql_never_asks_the_engine_about_system_databases() {
+        let server = MockServer::start().await;
+        let mut env = HashMap::new();
+        env.insert("CH_URL".to_owned(), server.uri());
+        let state = AppState::new(Config::from_map(&env).expect("valid config from a map"));
+
+        let mut args = Map::new();
+        args.insert("sql".to_owned(), json!("SELECT name FROM system.databases"));
+        let result = run_sql(
+            &state,
+            Some(&principal("assistant:ask, dashboard:read")),
+            &args,
+        )
+        .await;
+
+        assert_eq!(
+            result,
+            json!({ "error": "Table not found or not available to your organisation: system.databases" })
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("the mock server records its requests")
+                .is_empty(),
+            "nothing may reach the engine for a refused metadata read"
         );
     }
 }

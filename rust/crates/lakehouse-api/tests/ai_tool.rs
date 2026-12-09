@@ -16,7 +16,7 @@ use axum::http::{Request, StatusCode};
 use lakehouse_store::audit::{AuditFilter, AuditScope, list};
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use wiremock::ResponseTemplate;
+use wiremock::{MockServer, ResponseTemplate};
 
 use common::{
     CLICKHOUSE_UNKNOWN_IDENTIFIER, COLUMN_DOES_NOT_EXIST, TestApp, mock_clickhouse_refusing,
@@ -1049,6 +1049,128 @@ async fn a_successful_run_sql_answers_its_rows() {
     assert_eq!(body["outcome"], json!("executed"));
     assert_eq!(body["result"]["rowCount"], json!(1), "{body}");
     assert!(body["result"].get("error").is_none(), "{body}");
+}
+
+// ── QA LH-ADM-13-05 (SEC-95): the assistant is not a metadata bypass ─────
+//
+// The QA case (build v0.2.1) signed in with ONLY the "Assistant only" role
+// (`assistant:ask, dashboard:read`; no `query:read`, no `*:*`) and asked the
+// copilot about a table. The assistant ran `SELECT name FROM system.databases`,
+// `system.tables`, `system.columns` and then `console.alert_rule`, none of
+// which the console's own SQL route offers that person. The governed rewrite
+// already covers masking, table access and the internal console objects
+// (`#755`); the tests below pin the engine-metadata boundary, at the tool,
+// BEFORE the engine is asked anything (`received_requests` stays empty).
+
+/// An Assistant-only principal asking for the engine's own catalog: refused,
+/// and the mock `ClickHouse` records ZERO requests (the `EXPLAIN AST` dry run
+/// included).
+#[tokio::test]
+async fn an_assistant_only_user_cannot_read_the_system_catalog_from_run_sql() {
+    let ch = MockServer::start().await;
+    let mut env = std::collections::HashMap::new();
+    env.insert("CH_URL".to_owned(), ch.uri());
+    let TestApp { router, pool } = spin_up_with_env(&env).await;
+    let user =
+        common::create_principal_with_permissions(&pool, "assistant:ask, dashboard:read").await;
+    let cookie = common::session_cookie_for_user(&pool, user).await;
+
+    for (sql, refusal) in [
+        (
+            "SELECT name FROM system.databases",
+            "Table not found or not available to your organisation: system.databases",
+        ),
+        (
+            "SELECT database, name FROM system.tables",
+            "Table not found or not available to your organisation: system.tables",
+        ),
+        (
+            "SELECT count(), any(name) FROM console.alert_rule",
+            "this table is internal to the console and cannot be queried",
+        ),
+    ] {
+        let resp = post_tool(
+            &router,
+            Some(&cookie),
+            json!({ "tool": "run_sql", "args": { "sql": sql } }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{sql}");
+        let body = json_body(resp).await;
+        assert_eq!(body["outcome"], json!("failed"), "{sql}: {body}");
+        assert_eq!(body["result"]["error"], json!(refusal), "{sql}: {body}");
+    }
+    assert!(
+        ch.received_requests()
+            .await
+            .expect("the mock server records its requests")
+            .is_empty(),
+        "a refused metadata read must send ZERO statements to ClickHouse"
+    );
+}
+
+/// A `query:read` principal that is not `*:*` meets the same boundary; the
+/// permission alone does not make the engine's own catalog a user surface.
+#[tokio::test]
+async fn a_query_read_user_without_the_wildcard_cannot_read_the_system_catalog() {
+    let ch = MockServer::start().await;
+    let mut env = std::collections::HashMap::new();
+    env.insert("CH_URL".to_owned(), ch.uri());
+    let TestApp { router, pool } = spin_up_with_env(&env).await;
+    let user = common::create_principal_with_permissions(&pool, "query:read").await;
+    let cookie = common::session_cookie_for_user(&pool, user).await;
+
+    let resp = post_tool(
+        &router,
+        Some(&cookie),
+        json!({ "tool": "run_sql", "args": { "sql": "SELECT database, name FROM system.tables" } }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body["result"]["error"],
+        json!("Table not found or not available to your organisation: system.tables"),
+        "{body}"
+    );
+    assert!(
+        ch.received_requests()
+            .await
+            .expect("the mock server records its requests")
+            .is_empty(),
+        "a refused metadata read must send ZERO statements to ClickHouse"
+    );
+}
+
+/// The `*:*` principal keeps the engine metadata access it had (the boundary
+/// is for non-`*:*` callers only): the statement reaches the engine.
+#[tokio::test]
+async fn a_platform_admin_still_reaches_the_engine_for_system_databases() {
+    let ch = MockServer::start().await;
+    let mut env = std::collections::HashMap::new();
+    env.insert("CH_URL".to_owned(), ch.uri());
+    let TestApp { router, pool } = spin_up_with_env(&env).await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+
+    let resp = post_tool(
+        &router,
+        Some(&cookie),
+        json!({ "tool": "run_sql", "args": { "sql": "SELECT name FROM system.databases" } }),
+    )
+    .await;
+    let body = json_body(resp).await;
+    assert_ne!(
+        body["result"]["error"],
+        json!("Table not found or not available to your organisation: system.databases"),
+        "a *:* principal must not meet the metadata boundary: {body}"
+    );
+    assert!(
+        !ch.received_requests()
+            .await
+            .expect("the mock server records its requests")
+            .is_empty(),
+        "a *:* principal's statement must still reach the engine"
+    );
 }
 
 // ── GOV-1: the audit history tool needs `audit:read` ──────────────────────
