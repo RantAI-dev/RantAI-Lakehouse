@@ -856,6 +856,20 @@ async fn probe_rest_with(
         Ok(approved) => approved,
         Err(message) => return Outcome::misconfigured(message),
     };
+    // QA `LH-SEC-15-02` (`SEC-99`): the store refuses this at save time. A
+    // row stored before that check existed still reaches here, and the
+    // request builder would reject the header only when it is sent — reported
+    // as "connection failed" after no connection, the defect QA saw. Refuse
+    // it as a misconfiguration before the client is built or any credential
+    // is resolved.
+    if let RestAuth::ApiKey { header } = &dial.auth
+        && !lakehouse_store::ingest_spec::is_http_header_name(header)
+    {
+        return Outcome::misconfigured(format!(
+            "connector is misconfigured: {}",
+            lakehouse_store::ingest_spec::REST_API_KEY_HEADER_REFUSED
+        ));
+    }
     let client = match pinned_http_client(&dial.base_url, host, port, &approved) {
         Ok(client) => client,
         Err(message) => return Outcome::misconfigured(message),
@@ -2651,6 +2665,42 @@ mod tests {
         assert!(!outcome.ok);
         assert!(outcome.latency_ms.is_none());
         assert_eq!(outcome.message, INTERNAL_ADDRESS_REFUSED);
+    }
+
+    /// QA `LH-SEC-15-02` (`SEC-99`): an `api_key` header name that is not an
+    /// HTTP token is refused as a misconfiguration before any credential is
+    /// resolved or client built. A row stored before the save-time check
+    /// existed still took the old path and reported "connection failed" at
+    /// 0 ms with no connection made.
+    #[tokio::test]
+    async fn probe_rest_refuses_an_invalid_api_key_header_name_before_dialing() {
+        let dial = RestDial {
+            // Numeric TEST-NET-3 address: the address guard approves it with
+            // no DNS and nothing is dialled.
+            base_url: "http://203.0.113.10/v1".to_owned(),
+            auth: RestAuth::ApiKey {
+                header: "bad header".to_owned(),
+            },
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![],
+        };
+        let outcome = probe_rest(
+            &dial,
+            "env:UNUSED",
+            None,
+            &PanicIfCalledResolver,
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(outcome.latency_ms.is_none());
+        assert!(
+            outcome
+                .message
+                .contains(lakehouse_store::ingest_spec::REST_API_KEY_HEADER_REFUSED),
+            "{}",
+            outcome.message
+        );
     }
 
     /// `CONNECTOR_PROBE_ALLOWED_CIDRS`: a listed private network is

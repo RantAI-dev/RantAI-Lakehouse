@@ -1519,9 +1519,62 @@ fn validate_rest_dial_post_parse(adapter: &str, dial: &RestDial) -> Result<(), I
                 ));
             }
         }
-        RestAuth::ApiKey { .. } | RestAuth::Bearer | RestAuth::Basic => {}
+        RestAuth::ApiKey { header } => {
+            // QA `LH-SEC-15-02` (`SEC-99`): an empty or non-token header name
+            // used to be stored and then failed at request-build time, which
+            // the API reported as "connection failed" with no connection made.
+            // Refuse it where every other dial field is refused, so the save
+            // answers 400 naming the field.
+            if !is_http_header_name(header) {
+                return Err(refuse(REST_API_KEY_HEADER_REFUSED));
+            }
+        }
+        RestAuth::Bearer | RestAuth::Basic => {}
     }
     Ok(())
+}
+
+/// The sentence a `rest` dial's `api_key` header name is refused with, at
+/// save time (`validate_rest_dial_post_parse`) and again in the connection
+/// test for a row stored before this check existed
+/// (`connector_probe::probe_rest_with`). One constant so the two agree.
+pub const REST_API_KEY_HEADER_REFUSED: &str = "auth.header must be a non-empty HTTP header \
+     name: 1 to 256 letters, digits or !#$%&'*+-.^_`|~";
+
+/// The longest HTTP header name this product accepts. The HTTP grammar has
+/// no limit; this is the same "short field" bound the OAuth fields use, and
+/// a header name longer than it is not a real header.
+const MAX_HTTP_HEADER_NAME_LEN: usize = 256;
+
+/// Whether `value` is an RFC 9110 `token`, the shape an HTTP field name must
+/// have (`http::HeaderName`'s own rule), in 1 to 256 bytes.
+///
+/// A token is letters, digits and ``!#$%&'*+-.^_`|~``; no space, colon,
+/// quote or non-ASCII byte. `reqwest`/`http` would reject anything else only
+/// when the request is built, which is why the dial refuses it first.
+#[must_use]
+pub fn is_http_header_name(value: &str) -> bool {
+    (1..=MAX_HTTP_HEADER_NAME_LEN).contains(&value.len())
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 /// The most objects a `saas` dial may name.
@@ -3579,6 +3632,48 @@ mod tests {
         assert!(validate_hostname("host", "[::1]").is_err());
         // The interpolation-shaped refusals still hold for a name.
         assert!(validate_hostname("host", "db.internal;x=1").is_err());
+    }
+
+    /// QA `LH-SEC-15-02` (`SEC-99`): an empty or non-token `api_key` header
+    /// name is refused at save time with a 400 whose sentence names the
+    /// field, instead of being stored and failing later as "connection
+    /// failed" with no connection made.
+    #[test]
+    fn a_rest_api_key_header_name_must_be_an_http_token() {
+        let dial = |header: &str| {
+            serde_json::json!({
+                "baseUrl": "https://api.example.com",
+                "auth": { "type": "api_key", "header": header },
+                "pagination": { "type": "none" },
+                "endpoints": [{ "path": "/v1/items" }]
+            })
+        };
+        for header in [
+            "X-API-Key",
+            "authorization",
+            "x.api-key_1",
+            "!#$%&'*+-.^_`|~",
+        ] {
+            assert!(
+                Dial::parse("rest", &dial(header)).is_ok(),
+                "{header:?} is an HTTP token and must be accepted"
+            );
+        }
+        for header in [
+            "",
+            " ",
+            "bad header",
+            "X-API-Key:",
+            "X-API-Key\r\n",
+            "héader",
+        ] {
+            let err = Dial::parse("rest", &dial(header))
+                .expect_err("a non-token header name must be refused at save time");
+            assert!(
+                err.to_string().contains(REST_API_KEY_HEADER_REFUSED),
+                "{header:?}: {err}"
+            );
+        }
     }
 
     // ── Tier 2 adapter shapes ───────────────────────────────────────────

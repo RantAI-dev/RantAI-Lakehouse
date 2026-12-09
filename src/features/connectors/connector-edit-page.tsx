@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useService } from "@/hooks/use-service"
 import { ingestModeFor } from "@/lib/connectors/ingest-mode"
+import { apiKeyHeaderProblem } from "@/lib/connectors/rest-auth"
 import { runConnectionTest } from "@/lib/connectors/run-connection-test"
 import { targetChanged } from "@/lib/connectors/target-identity"
 import { connectorService } from "@/services"
@@ -187,9 +188,18 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
   const tenantNameOf = (id: string | null) => user?.tenants.find((t) => t.id === id)?.name ?? (id ? "Other tenant" : "Unassigned")
   const typeShown: ConnectorType = type ?? { name: detail.type, adapter, supported: true, docsUrl: null, unsupportedReason: null }
 
+  // QA `LH-SEC-15-02` (`SEC-99`): the edit wizard holds Next for the same
+  // empty/invalid REST api_key header name the create wizard does.
+  const restHeaderIssue = apiKeyHeaderProblem(adapter, dial)
+  const restAuthHeader = (dial?.auth as { header?: unknown } | undefined)?.header
+  const restHeader = typeof restAuthHeader === "string" ? restAuthHeader : ""
+
   const canProceed =
     (step === 0 && Boolean(name.trim())) ||
-    (step === 1 && problems.primary === null && problems.secondary === null) ||
+    (step === 1 &&
+      problems.primary === null &&
+      problems.secondary === null &&
+      restHeaderIssue === null) ||
     (step === 2 && Boolean(environment.trim() && residency.trim())) ||
     (step === 3 && anyChange)
 
@@ -463,6 +473,11 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
                 onChange={setDial}
                 oauthCallbackUrl={settings.oauthCallbackUrl}
               />
+              {restHeaderIssue !== null && restHeader !== "" ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {restHeaderIssue}
+                </p>
+              ) : null}
             </section>
             <section className="space-y-3 border-t border-border pt-5">
               <StepSectionHeading
