@@ -213,11 +213,18 @@ estimate (S, M, L), which the base has no field for.
 | `BLD-25` | Task | Validate SQL output columns on save and `draft -> ready` (`LH-BLD-15-06`), sanitize `POST /generate`, compute authored `nextRunAt` (`LH-BLD-15-02`), and tighten `PUT /target-lag` + 405 handling (`LH-BLD-2-03`) | Build | P1 | Done | #805 | QA `LH-BLD-15-02`, `LH-BLD-15-06`, `LH-BLD-2-03` |
 | `BLD-26` | Task | Surface redacted Dagster ClickHouse SQL error details + `context.log.error` (`LH-BLD-15-03`), report honest `rows` on full/partition rewrites (`LH-BLD-15-03`/`-05`), preserve real `pipelineId` on `POST /retry` & `/cancel`, and include downstream `targetLag` pipelines in Silver->Gold re-upload chains (`LH-BLD-15-07`; amends `BLD-14 P1`, while Bronze starters keep `targetLag is None`) | Build | P1 | Done | #815 | QA `LH-BLD-15-03`, `LH-BLD-15-05`, `LH-BLD-15-07` |
 | `BLD-27` | Task | Console Pipelines UX fixes: 4 s active-run polling, Freshness refresh after Copilot changes, `formatColumnType`, SQL alias hint, and `pipeline:write` action gating | Build | P1 | Done | #801 | QA `BLD-1` / `BLD-15` console UX |
+| `SEC-93` | Task | Identity writes cannot escalate: a delegated `identity:write` manager without `*:*` could invite a user straight into Platform Admin (`LH-ADM-16-04`, Critical); refused identity writes leave no audit event and Denied events lack the target (`LH-EXTRA-10`, `LH-ADM-16-06`); the protected-user check reads local roles only, so an SSO-mapped `*:*` account is not protected and shows no role (`LH-ADM-12-01`) | Administration & Security | P1 | In Progress |  | QA round 2026-11-25 to 11-30 |
+| `SEC-94` | Task | Login lock is counted per typed identifier, not per account: switching between username, email and case variants gets past the lock (`LH-ADM-11-06`) | Administration & Security | P1 | Todo |  | QA round 2026-11-25 to 11-30 |
+| `SEC-95` | Task | The assistant runs SQL the user may not: an Assistant-only user (no `query:read`) got Copilot Ask to query `system.*` and the internal `console` database (`LH-ADM-13-05`, Critical); assistant SQL must pass the SQL route's permission and table-access guard | Administration & Security | P1 | In Progress |  | QA round 2026-11-25 to 11-30 |
+| `SEC-96` | Task | Dashboards, charts and reports are not tenant-scoped: a non-`*:*` user of another tenant can read, export and change them by id (`LH-ADM-18-04`, Critical) | Administration & Security | P1 | In Progress |  | QA round 2026-11-25 to 11-30 |
+| `SEC-97` | Task | Catalog annotations can be read and changed across tenants; assistant dataset tools, data map, lineage, used-by and audit history answer for another tenant's objects (`LH-ADM-18-02`, `LH-ADM-18-03`) | Administration & Security | P1 | In Progress |  | QA round 2026-11-25 to 11-30 |
+| `SEC-98` | Task | Through Trino, Iceberg metadata tables (`$files`, `$partitions`, `$snapshots`, …) and `information_schema` of another tenant are readable, including value fragments (`LH-ADM-18-01`, Critical) | Administration & Security | P1 | In Progress |  | QA round 2026-11-25 to 11-30 |
 
 ## Next (P2)
 
 | ID | Kind | Item | Module | Priority | Status | PR | Source |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ADM-20` | Task | Sign-in and account UX findings: login messages, the forced password-change redirect, the 409 in the edit-user dialog, inline password-rule errors, the reset screen copy (`LH-ADM-11-01`, `-03`, `-04`, `-05`, `LH-ADM-16-01`) | Administration & Security | P2 | In Progress |  | QA round 2026-11-25 to 11-30 |
 | `GOV-6` | Feature | Column masking and row filters: a mask or row filter for a role applies to every read: ClickHouse and Trino queries, time travel, dashboards, embeds, alerts, reports, Gold export, pipelines (read as their author) and the assistant. Gate G8 proves masking on both engines, and masking plus a row filter at a past version; row filters at the current version are not gate-tested yet (`VER-1`). Masking through pipelines (`GOV-4`) is done | Governance | P2 | In Acceptance |  | Feature-row audit against the product, 2026-11-13; `ops/g8` |
 | `DATA-58` | Feature | Time travel: query a table at an earlier version, with masking kept. Built as `DATA-16` | Data | P2 | In Acceptance | #100 | Feature-row audit against the product, 2026-11-13; `features/time-travel.md` |
 | `DATA-59` | Feature | Outside tools read published Gold tables through `/api/iceberg`, counted per tool. Built as `DATA-5` | Build | P2 | In Acceptance | #292, #293 | Feature-row audit against the product, 2026-11-13; `features/outside-readers.md` |
@@ -621,6 +628,12 @@ set by the product owner and are left empty until they are.
 
 | ID | Started | Shipped | Due |
 | --- | --- | --- | --- |
+| `SEC-93` | 2026-12-09 | | |
+| `SEC-95` | 2026-12-09 | | |
+| `SEC-96` | 2026-12-09 | | |
+| `SEC-97` | 2026-12-09 | | |
+| `SEC-98` | 2026-12-09 | | |
+| `ADM-20` | 2026-12-09 | | |
 | `BLD-17` | 2026-11-20 | 2026-11-29 (#764, #759) | |
 | `DATA-4` | 2026-11-29 | 2026-11-29 (#761) | |
 | `WEB-5` | 2026-11-04 | 2026-11-27 (#379) | |
