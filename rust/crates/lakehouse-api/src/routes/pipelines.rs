@@ -3431,6 +3431,9 @@ pub async fn create(
     // The first input is the one the per-table upstreams and the connector
     // watch (D12); the compiler has already refused a definition with none.
     let first = crate::routes::authored_pipelines::first_input(&form)?;
+    // BLD-30 (QA LH-BLD-2-01 F4): the cursor must be a source-table column.
+    let cursor = materialization.incremental_column.as_deref();
+    authored_pipelines::validate_cursor_in_source(&state, cursor, &first).await?;
     // DATA-19 / D2 + BLD-4 / D2: `file_ingest_job` and `ingest_job` are only
     // upstreams of a pipeline that reads a Bronze table, so the create route
     // applies the same guard `update` and `restore_version` run. D12: the
@@ -4145,6 +4148,16 @@ pub async fn set_status_route(
             .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
         crate::routes::authored_pipelines::validate_target_zone(&stored.target_zone)?;
         let first = crate::routes::authored_pipelines::first_of(&stored.inputs)?;
+        // BLD-30 (QA LH-BLD-2-01 F4): promoting a draft must not make a
+        // cursor the source table lacks runnable. The stored row was saved
+        // before this check existed (or by a path that does not know it), so
+        // `draft -> ready` re-runs it here.
+        crate::routes::authored_pipelines::validate_cursor_in_source(
+            &state,
+            stored.incremental_column.as_deref(),
+            &first,
+        )
+        .await?;
         crate::routes::authored_pipelines::validate_per_table_upstream(
             &first.zone,
             Some(&current.depends_on),
