@@ -122,6 +122,7 @@ mod dashboard_access_routes;
 mod dashboard_comments_routes;
 mod dashboard_export;
 mod dashboard_import;
+mod dashboard_object_tenant_scope;
 mod dashboard_reports;
 mod dashboard_templates;
 mod dashboard_tenant_scope;

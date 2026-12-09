@@ -662,8 +662,17 @@ impl Viewer {
                 } else {
                     format!("tenant_id IN ({list})")
                 };
+                // A chart written before the column existed on the built-in
+                // dashboard (`board = ''`/`default`) has no board row to read a
+                // tenant from and no tenant of its own: it is the starting
+                // point's tile, as the compiled-in built-in tiles are. Every
+                // chart a request writes from now on carries a tenant, so this
+                // keeps legacy Main tiles visible without reopening named
+                // dashboards.
                 format!(
-                    " AND (tenant_id IN ({list}) OR board IN (SELECT id FROM console.bi_board FINAL WHERE {board_own}))"
+                    " AND (tenant_id IN ({list}) \
+                       OR (tenant_id = '' AND (board = '' OR board = 'default')) \
+                       OR board IN (SELECT id FROM console.bi_board FINAL WHERE {board_own}))"
                 )
             }
         }
