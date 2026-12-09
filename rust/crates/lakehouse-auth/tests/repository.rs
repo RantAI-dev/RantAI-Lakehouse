@@ -25,7 +25,7 @@ use lakehouse_test_support as _;
 
 use lakehouse_auth::AuthError;
 use lakehouse_auth::repository::{load_principal_for_user, user_holds_unrestricted};
-use lakehouse_auth::session::{DEFAULT_SESSION_TTL, create_session};
+use lakehouse_auth::session::{DEFAULT_SESSION_TTL, create_session, validate_session};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -73,6 +73,70 @@ async fn an_unknown_user_id_is_not_found(pool: PgPool) -> sqlx::Result<()> {
         .await
         .unwrap_err();
     assert!(matches!(err, AuthError::NotFound));
+    Ok(())
+}
+
+/// `app_user.last_activity_at`, or `None` when no sign-in has been recorded.
+async fn last_activity(pool: &PgPool, user_id: Uuid) -> Option<time::OffsetDateTime> {
+    sqlx::query_scalar("SELECT last_activity_at FROM app_user WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("read app_user.last_activity_at")
+}
+
+/// ADM-23 review 1 / QA `LH-EXTRA-04`: building a principal is NOT a
+/// sign-in. `routes::render` loads a public board owner, a pipeline loads
+/// its run-as account, `routes::catalog_grants` checks another user's
+/// grants, and the assistant's tools list candidate users — none of those
+/// people did anything, so none of them may be stamped "active now".
+#[sqlx::test(migrations = "../../migrations")]
+async fn loading_another_users_principal_records_no_activity(pool: PgPool) -> sqlx::Result<()> {
+    let rina_id = Uuid::parse_str("33333333-3333-4333-8333-000000000001").unwrap();
+    assert_eq!(
+        last_activity(&pool, rina_id).await,
+        None,
+        "0168 clears values that were never a sign-in"
+    );
+
+    let principal = load_principal_for_user(&pool, rina_id, "render".to_owned(), false)
+        .await
+        .unwrap();
+    assert_eq!(principal.display_name, "Rina Wijaya");
+
+    assert_eq!(
+        last_activity(&pool, rina_id).await,
+        None,
+        "a board owner whose principal is loaded for a render did not sign in"
+    );
+    Ok(())
+}
+
+/// The positive half of the same rule: a request that carries the user's own
+/// live session IS activity. A freshly inserted account is used so the
+/// process-local gate cannot have been primed by another test in the same
+/// binary (plain `cargo test` runs them in one process).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_session_request_records_activity(pool: PgPool) -> sqlx::Result<()> {
+    let user_id = insert_local_user(&pool, "session-activity").await;
+    let token = create_session(
+        &pool,
+        user_id,
+        DEFAULT_SESSION_TTL,
+        None,
+        None,
+        &[] as &[String],
+    )
+    .await
+    .unwrap();
+    assert_eq!(last_activity(&pool, user_id).await, None);
+
+    validate_session(&pool, &token).await.unwrap();
+
+    assert!(
+        last_activity(&pool, user_id).await.is_some(),
+        "a request with a live session records the user's activity"
+    );
     Ok(())
 }
 

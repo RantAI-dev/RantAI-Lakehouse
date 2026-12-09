@@ -146,9 +146,11 @@ pub struct User {
     /// `app_user.last_activity_at`: the last successful sign-in (ADM-23,
     /// QA `LH-EXTRA-04`).
     ///
-    /// `lakehouse-auth`'s `repository::load_principal_for_user` moves the
-    /// column once a sign-in (or a request carrying a live session) proves
-    /// who the caller is, at most once per five minutes per user. `None`
+    /// `lakehouse-auth` records it when a verified password or `OIDC` login
+    /// proves who the user is, and — throttled to once per five minutes per
+    /// user — when a request carries their live session. Loading a user's
+    /// principal on someone else's behalf (a render, a pipeline's run-as
+    /// account) records nothing (ADM-23 review 1). `None`
     /// means no sign-in has been recorded yet — a freshly invited account
     /// is not "active now", and before `0168_app_user_last_activity_on_sign_in.sql`
     /// the column only ever held its insert-time default, which was a

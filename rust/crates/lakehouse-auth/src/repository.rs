@@ -25,6 +25,10 @@
 //! `AppState` (Task 3.2) can hand this crate the exact same pool
 //! `lakehouse-store` uses without a wrapping/unwrapping dance.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use uuid::Uuid;
 
 use crate::error::AuthError;
@@ -96,13 +100,16 @@ pub use lakehouse_store::PgPool;
 /// into the role-permissions query and losing the ability to reason about
 /// each source independently.
 ///
-/// # Last activity (ADM-23, QA `LH-EXTRA-04`)
+/// # It never records activity (ADM-23 review 1)
 ///
-/// A principal that loads successfully is a principal that just proved who
-/// it is: this is the one point every sign-in path (password, OIDC) and
-/// every session request passes through, so it is also where
-/// `app_user.last_activity_at` is moved. See [`record_last_activity`] for
-/// why that write is throttled and why a failure is swallowed.
+/// This function loads principals for callers who are NOT that person:
+/// `routes::render` reads a public board owner, `routes::authored_pipelines`
+/// loads a pipeline's run-as account, `routes::catalog_grants` checks
+/// another user's grants, and the assistant's tools list candidate users.
+/// A write here would report a sign-in nobody made, so
+/// `app_user.last_activity_at` is moved only by the paths where the caller
+/// proves who it is — [`record_last_activity`] (a verified password or
+/// `OIDC` login) and [`record_session_activity`] (a live session).
 ///
 /// # Errors
 ///
@@ -153,12 +160,6 @@ pub async fn load_principal_for_user(
     .fetch_all(pool)
     .await?;
 
-    // ADM-23 / QA LH-EXTRA-04: an account that may act is an account that
-    // is active now — locally from a sign-in, remotely from a request that
-    // carries its session. Both go through here, so both record it, and
-    // only a principal that actually built records anything.
-    record_last_activity(pool, user_id).await;
-
     Ok(Principal {
         id: PrincipalId::User(user_id),
         tenant_ids: tenant_ids.into_iter().map(|(id,)| id).collect(),
@@ -170,44 +171,111 @@ pub async fn load_principal_for_user(
     })
 }
 
-/// How stale `app_user.last_activity_at` must be before a request moves it.
+/// How stale `app_user.last_activity_at` must be before it is moved again.
 ///
-/// ADM-23 / QA `LH-EXTRA-04`: this function is called on the hottest auth
-/// path — every authenticated request, not only a sign-in — so the column
-/// must not cost a row update per request. One update per user per window
-/// still tells the Users list "this person was here a moment ago", which is
-/// all a relative "Last activity" label needs.
-const LAST_ACTIVITY_WRITE_INTERVAL: &str = "5 minutes";
+/// ADM-23 / QA `LH-EXTRA-04`: the session path runs on every authenticated
+/// request, not only a sign-in, so the column must not cost a row update
+/// per request. One update per user per window still tells the Users list
+/// "this person was here a moment ago", which is all a relative "Last
+/// activity" label needs.
+const LAST_ACTIVITY_WRITE_INTERVAL: Duration = Duration::from_mins(5);
+
+/// The users this process has already moved inside the current window.
+///
+/// The session path (ADM-23 review 1, `SHOULD-FIX` 2) would otherwise send
+/// one `UPDATE` statement per authenticated request — a round trip even
+/// when the SQL predicate matches nothing. This gate answers "did THIS
+/// instance write recently?" without touching the database; the statement's
+/// own `WHERE` remains the cross-instance guard, because two API instances
+/// share the database, not this map.
+static RECENT_ACTIVITY_WRITES: LazyLock<Mutex<HashMap<Uuid, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How many users the gate remembers before it drops the entries whose
+/// window has already passed. Bound so a long-lived process cannot grow it
+/// without limit; an identity directory is small, but it is not fixed.
+const RECENT_ACTIVITY_WRITES_CAP: usize = 4096;
+
+/// Whether this instance may send the activity statement for `user_id`
+/// now, claiming the slot when it may (ADM-23 review 1, `SHOULD-FIX` 2).
+///
+/// The slot is claimed BEFORE the statement is sent, so concurrent requests
+/// for the same user cannot stampede one another; a statement that then
+/// fails keeps the slot, which means the column stays stale until the next
+/// window rather than being retried by every request. That is the same
+/// outcome [`record_last_activity`] documents for a failed write.
+fn activity_write_is_due(user_id: Uuid) -> bool {
+    let now = Instant::now();
+    // A poisoned lock only means another thread panicked while holding it;
+    // the map is a cache of timestamps, so the data is still usable.
+    let mut writes = match RECENT_ACTIVITY_WRITES.lock() {
+        Ok(writes) => writes,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if writes
+        .get(&user_id)
+        .is_some_and(|written_at| now.duration_since(*written_at) < LAST_ACTIVITY_WRITE_INTERVAL)
+    {
+        return false;
+    }
+    if writes.len() >= RECENT_ACTIVITY_WRITES_CAP {
+        writes
+            .retain(|_, written_at| now.duration_since(*written_at) < LAST_ACTIVITY_WRITE_INTERVAL);
+    }
+    writes.insert(user_id, now);
+    true
+}
 
 /// Move `app_user.last_activity_at` to now, at most once per
-/// [`LAST_ACTIVITY_WRITE_INTERVAL`] per user (ADM-23, QA `LH-EXTRA-04`).
+/// [`LAST_ACTIVITY_WRITE_INTERVAL`] per user.
+///
+/// Call this ONLY where `user_id` — the caller themselves — just proved who
+/// they are: a verified password ([`crate::password::verify`]), a verified
+/// `OIDC` login ([`crate::oidc`]), or a live session
+/// ([`crate::session::validate_session`]). Loading someone else's principal
+/// does not earn a write (ADM-23 review 1).
 ///
 /// The throttle is in the `WHERE`, not in this process's memory: the
 /// statement is atomic and identical on every API instance, so two
-/// instances cannot both move the column inside one window (an in-memory
-/// clock would let each instance write once, which is the same "a write
-/// per request" the throttle exists to avoid), and it needs no state
-/// table or background sweep. When the predicate is false the row is not
-/// touched, so nothing is written and no WAL record is produced.
+/// instances cannot both move the column inside one window, and it needs no
+/// state table or background sweep. When the predicate is false the row is
+/// not touched, so nothing is written and no WAL record is produced.
 ///
 /// A failure is logged and swallowed: the caller has already proved who it
 /// is and must not be refused because a timestamp could not be written.
 /// The honest consequence is that the column stays stale until the next
 /// successful write — never that it claims a time nobody wrote.
-async fn record_last_activity(pool: &PgPool, user_id: Uuid) {
+pub(crate) async fn record_last_activity(pool: &PgPool, user_id: Uuid) {
     let result = sqlx::query(
         "UPDATE app_user SET last_activity_at = now() \
          WHERE id = $1 \
            AND (last_activity_at IS NULL \
-                OR last_activity_at < now() - $2::text::interval)",
+                OR last_activity_at < now() - make_interval(secs => $2))",
     )
     .bind(user_id)
-    .bind(LAST_ACTIVITY_WRITE_INTERVAL)
+    // One constant owns the window: the local gate and the SQL predicate
+    // cannot drift apart (the value is bound, never formatted into the SQL).
+    .bind(LAST_ACTIVITY_WRITE_INTERVAL.as_secs_f64())
     .execute(pool)
     .await;
     if let Err(err) = result {
         tracing::warn!(%err, "failed to record the user's last activity");
     }
+}
+
+/// Record that a request carrying `user_id`'s live session proved who it is
+/// (ADM-23, QA `LH-EXTRA-04`).
+///
+/// In front of [`record_last_activity`] this checks the process-local gate
+/// first (ADM-23 review 1, `SHOULD-FIX` 2): an authenticated request is the
+/// common case and must not cost a statement each. The SQL predicate still
+/// decides across instances, and still decides here once the window passes
+/// (or when this instance restarted and forgot the map).
+pub(crate) async fn record_session_activity(pool: &PgPool, user_id: Uuid) {
+    if !activity_write_is_due(user_id) {
+        return;
+    }
+    record_last_activity(pool, user_id).await;
 }
 
 /// The effective permissions of `user_id` — every role it holds, merged

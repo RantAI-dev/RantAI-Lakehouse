@@ -4,11 +4,11 @@
 //! Before this, `app_user.last_activity_at` only ever held its insert-time
 //! default (`0001_init.sql`) and nothing wrote it — no login, no session —
 //! so `lakehouse-store` could not serve it honestly and serialised
-//! `lastActivity: null` for every row. `lakehouse-auth`'s
-//! `repository::load_principal_for_user` now moves the column when a
-//! principal is built, which every sign-in path goes through; the
-//! migration `0168_app_user_last_activity_on_sign_in.sql` makes it
-//! nullable with no default.
+//! `lastActivity: null` for every row. `lakehouse-auth` now records it on a
+//! verified password or `OIDC` sign-in and, throttled, on a request that
+//! carries the user's live session; the migration
+//! `0168_app_user_last_activity_on_sign_in.sql` makes it nullable with no
+//! default.
 //!
 //! These tests run against Postgres via `lakehouse-test-support`'s
 //! testcontainer, like every other file in this directory.
