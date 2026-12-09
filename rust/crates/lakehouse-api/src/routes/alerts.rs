@@ -414,9 +414,67 @@ pub(crate) async fn visible_rules(
 /// and normalizes the `error` field for them in the parity harness. This
 /// produces a sensible equivalent — a 400 naming the parse failure — rather
 /// than contorting the parser to chase Bun's exact wording.
-fn parse_body(body: &Bytes) -> Result<AlertRuleInput, ApiError> {
-    serde_json::from_slice(body)
-        .map_err(|err| ApiError::BadRequest(format!("JSON is invalid: {err}")))
+///
+/// `may_write` is the caller's `alert:write`: without it the answer names no
+/// field, because serde's message for this struct lists the whole write
+/// schema (`QA LH-ADM-13-03`, ADM-22; see
+/// [`refuse_unless_may_write_alerts`]).
+fn parse_body(body: &Bytes, may_write: bool) -> Result<AlertRuleInput, ApiError> {
+    serde_json::from_slice(body).map_err(|err| {
+        if may_write {
+            ApiError::BadRequest(format!("JSON is invalid: {err}"))
+        } else {
+            // `QA LH-ADM-13-03` (ADM-22): serde's message for a `deny_unknown_fields`
+            // struct lists every field of the write schema, and "name is
+            // required" reads the same way. A caller without `alert:write`
+            // may still fix their own chart alert (the only body this path
+            // can carry, see `refuse_unless_may_write_alerts`), so the
+            // answer says the body could not be read and names no field.
+            ApiError::BadRequest("The alert rule could not be read.".to_owned())
+        }
+    })
+}
+
+/// `QA LH-ADM-13-03` (ADM-22): the permission is settled on the RAW body,
+/// before [`AlertRuleInput`]'s `deny_unknown_fields` parse.
+///
+/// `POST`/`PUT /api/alerts` are `Policy::RequiresAuth` because any viewer may
+/// alert themselves on a chart (`BI-19` C3) and the handler decides the rest.
+/// Deserialising first made that decision arrive too late: a caller without
+/// `alert:write` got serde's answer instead — an empty object read "name is
+/// required", and an unknown field read a 400 listing every field of the
+/// write schema. That is a map of the API handed to somebody who may not use
+/// it.
+///
+/// So the one write such a caller may make is recognised without the schema:
+/// a body that names a chart goes on to the checks that decide ownership and
+/// target ([`crate::routes::chart_alerts::authorise_save`]); anything else —
+/// empty, malformed, a field of some other rule — is the permission refusal,
+/// with no body text at all. A caller holding `alert:write` skips this and
+/// keeps the schema's own messages, which are useful to somebody who may
+/// write rules.
+///
+/// # Errors
+///
+/// 403 [`ApiError::PermissionDenied`] for a caller without `alert:write`
+/// whose body does not name a chart.
+fn refuse_unless_may_write_alerts(may_write: bool, body: &Bytes) -> Result<(), ApiError> {
+    if may_write {
+        return Ok(());
+    }
+    let names_a_chart = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| {
+            body.get("chart")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+        .is_some_and(|chart| !chart.is_empty());
+    if names_a_chart {
+        return Ok(());
+    }
+    Err(ApiError::PermissionDenied("alert:write".to_owned()))
 }
 
 /// The refusal for a rule scoped to every connector or to uploads, by
@@ -951,20 +1009,29 @@ async fn check_digest_schedule(
 
 /// `POST /api/alerts` — create a rule.
 ///
+/// `QA LH-ADM-13-03` (ADM-22): a caller without `alert:write` is refused
+/// before the body is parsed ([`refuse_unless_may_write_alerts`]), so an
+/// empty, malformed or unknown-field body never answers with the schema's
+/// own text. The one exception is their own chart alert (`BI-19` C3), which
+/// still reaches the checks below.
+///
 /// # Errors
 ///
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body or a
 /// validation failure (see `lakehouse_alerts::save_rule`) — matching the
 /// `TypeScript`'s single `catch` around both. For the `SRC-7` rule kinds, a
-/// 401, 403 or 404 from [`authorise_rule_scope`].
+/// 401, 403 or 404 from [`authorise_rule_scope`]; 403 for a caller without
+/// `alert:write` whose body is not their own chart alert.
 pub async fn create(
     State(state): State<AppState>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut input = parse_body(&body)?;
     let caller = principal.as_ref().map(|Extension(p)| p);
+    let may_write = caller.is_some_and(|p| p.has("alert:write"));
+    refuse_unless_may_write_alerts(may_write, &body)?;
+    let mut input = parse_body(&body, may_write)?;
     let rule = save_rule_with_checks(&state, caller, &headers, None, &mut input).await?;
     Ok(ApiJson(json!({ "ok": true, "rule": rule })))
 }
@@ -979,18 +1046,23 @@ pub async fn create(
 ///
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body, a missing
 /// `id`, or a validation failure — matching the `TypeScript`. For the
-/// `SRC-7` rule kinds, a 401, 403 or 404 from [`authorise_rule_update`].
+/// `SRC-7` rule kinds, a 401, 403 or 404 from [`authorise_rule_update`];
+/// 403 for a caller without `alert:write` whose body is not their own chart
+/// alert, decided before the body is parsed
+/// ([`refuse_unless_may_write_alerts`], `QA LH-ADM-13-03`, ADM-22).
 pub async fn update(
     State(state): State<AppState>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut input = parse_body(&body)?;
+    let caller = principal.as_ref().map(|Extension(p)| p);
+    let may_write = caller.is_some_and(|p| p.has("alert:write"));
+    refuse_unless_may_write_alerts(may_write, &body)?;
+    let mut input = parse_body(&body, may_write)?;
     let Some(id) = input.id.clone() else {
         return Err(ApiError::BadRequest("id is required".to_owned()).into());
     };
-    let caller = principal.as_ref().map(|Extension(p)| p);
     let rule = save_rule_with_checks(&state, caller, &headers, Some(&id), &mut input).await?;
     let rule = rule_json_for(caller, &rule).map_err(|err| {
         tracing::warn!(%err, rule_id = %rule.id, "an alert rule could not be serialized");
