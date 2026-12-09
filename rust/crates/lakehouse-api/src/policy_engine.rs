@@ -298,6 +298,15 @@ fn hidden_read<D: Dialect>(
             .find(|table| !access.allows_key(table))
             .map(HiddenRead::Table),
         Some(sql_rewrite::GateTargets::ListsObjects) => Some(HiddenRead::Listing),
+        // `SEC-98`: a catalog's own metadata and an unknown metadata
+        // suffix are answered with the table refusal — a role that may read
+        // only some tables has no grant that covers either, and the answer
+        // says nothing about which of the two it was beyond the name the
+        // caller wrote.
+        Some(
+            sql_rewrite::GateTargets::CatalogMetadata { table }
+            | sql_rewrite::GateTargets::UnknownMetadata { table },
+        ) => Some(HiddenRead::Table(table)),
         None => None,
     }
 }
