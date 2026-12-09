@@ -225,7 +225,7 @@ impl FakeCh {
 
     fn query_boards(&self, sql: &str) -> Vec<Value> {
         let boards = self.boards.lock().unwrap();
-        if sql.contains("SELECT is_deleted, owner_id FROM console.bi_board") {
+        if sql.contains("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board") {
             let wanted = extract_id(sql);
             return boards
                 .iter()

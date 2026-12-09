@@ -477,14 +477,19 @@ pub async fn verify_resolved(
         return Err(AuthError::InvalidCredentials);
     }
 
-    repository::load_principal_for_user(
+    let principal = repository::load_principal_for_user(
         pool,
         *app_user_id,
         "local".to_owned(),
         *must_change_password,
     )
     .await
-    .map_err(|_| AuthError::InvalidCredentials)
+    .map_err(|_| AuthError::InvalidCredentials)?;
+    // ADM-23 / QA LH-EXTRA-04: the password verified, so this person just
+    // proved who they are. Sign-in is one of the two places allowed to
+    // record last activity (review 1) — loading a principal alone is not.
+    repository::record_last_activity(pool, *app_user_id).await;
+    Ok(principal)
 }
 
 /// Verify `password` for `user_id` without an identifier lookup.

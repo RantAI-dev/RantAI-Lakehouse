@@ -266,6 +266,17 @@ fn clause_hides_board(sql: &str, board_id: &str) -> bool {
         let after = &rest[at + 5..];
         let Some(end) = after.find(')') else { break };
         let list = &after[..end];
+        // SEC-96 / `PR #838 review 2 BLOCKER`: a `tenant_id IN (...)` list is
+        // the tenant clause, not a board or permission list. Its ids are never
+        // a board id, so reading it here hid every fixture board from its own
+        // owner. The engine judges it by the row's own tenant; the fixture
+        // boards record none (they are pre-column rows), which the product
+        // reads as every tenant's.
+        if before.ends_with("tenant_id") {
+            consumed += at + 5 + end;
+            rest = &sql[consumed..];
+            continue;
+        }
         if !list.starts_with("SELECT") {
             let negated = before.ends_with(" NOT");
             if list.contains(&quoted) == negated {

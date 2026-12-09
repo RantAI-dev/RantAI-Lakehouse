@@ -593,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_nineteen_public_entries_exist() {
+    fn exactly_twenty_public_entries_exist() {
         // Pre-existing drift found while landing the `/api/auth/providers`
         // route: this assertion was still pinned at 4 even though the two
         // earlier OIDC public routes (`/api/auth/oidc/start`,
@@ -624,7 +624,8 @@ mod tests {
         // for the sign-in page: 15 -> 17.
         // BI-36 and BI-42 added the print view's map and image routes, each
         // authenticated by the render token: 17 -> 19.
-        assert_eq!(public_count, 19);
+        // ADM-22 (QA LH-EXTRA-09) made `POST /api/auth/logout` public, so a session that has already expired can still clear its cookie: 19 -> 20.
+        assert_eq!(public_count, 20);
     }
 
     /// SEC-23 (F1), ADM-13 (D5): adding a governance rule needs `governance:write`;

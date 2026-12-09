@@ -6,7 +6,14 @@ use super::Policy;
 #[rustfmt::skip]
 pub(crate) const AUTH_ENTRIES: [(&str, &str, Policy); 5] = [
     // ── Auth domain (this task) ──────────────────────────────────────────
-    ("POST", "/api/auth/logout",                  Policy::RequiresAuth),
+    // QA LH-EXTRA-09 (ADM-22): Public, not RequiresAuth. A browser whose
+    // session already expired or was revoked must still receive the
+    // `Set-Cookie` that clears it; requiring a live principal answered 401
+    // and left the dead cookie in place forever. The route revokes when the
+    // credential is live and answers the clearing cookie either way — see
+    // `routes::auth::logout`. Asserted both ways in
+    // `tests/route_auth/auth.rs`.
+    ("POST", "/api/auth/logout",                  Policy::Public),
     ("GET",  "/api/auth/me",                      Policy::RequiresAuth),
     ("POST", "/api/auth/change-password",         Policy::RequiresAuth),
     // Route-level `Policy::RequiresAuth` is coarse —

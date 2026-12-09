@@ -56,7 +56,7 @@ impl Respond for Store {
         if sql.starts_with("INSERT") || sql.starts_with("ALTER") || sql.starts_with("CREATE") {
             return ResponseTemplate::new(200).set_body_string("");
         }
-        if sql.contains("SELECT is_deleted, owner_id FROM console.bi_board") {
+        if sql.contains("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board") {
             return rows(vec![json!({ "is_deleted": 0, "owner_id": "" })]);
         }
         // The full row the level check and the restore read: `b1`, live and unowned.

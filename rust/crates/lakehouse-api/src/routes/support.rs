@@ -756,13 +756,14 @@ pub(crate) fn failure_as_api_error(
 pub(crate) async fn insert_chart_checked(
     ch: &ChClient,
     spec: &store::StoredChartSpec,
+    tenant_id: &str,
 ) -> Result<(), SpecRunFailure> {
     if !spec.spec.sql.is_empty() {
         // The rows are dropped: a save asks whether the statement executes
         // under the limit, not what it returns.
         run_statement_limited(ch, &spec.spec.sql).await?;
     }
-    store::insert_chart_unchecked(ch, spec)
+    store::insert_chart_unchecked(ch, spec, tenant_id)
         .await
         .map_err(SpecRunFailure::Clickhouse)
 }
@@ -1757,7 +1758,7 @@ mod limited_run {
             .await;
         let ch = clickhouse(&server);
 
-        let Err(err) = insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n")).await else {
+        let Err(err) = insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n"), "").await else {
             panic!("a statement the limit ended must not be saved");
         };
 
@@ -1792,7 +1793,7 @@ mod limited_run {
             .await;
         let ch = clickhouse(&server);
 
-        insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n"))
+        insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n"), "")
             .await
             .expect("a statement that runs is saved");
 

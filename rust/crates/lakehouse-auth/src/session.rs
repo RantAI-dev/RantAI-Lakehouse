@@ -147,6 +147,12 @@ pub async fn validate_session(pool: &PgPool, token: &Secret) -> Result<Principal
         let mapped = repository::permissions_for_role_names(pool, &oidc_mapped_roles).await?;
         principal.permissions = PermissionSet::merge([principal.permissions, mapped]);
     }
+    // ADM-23 / QA LH-EXTRA-04: a live session is a proved identity, so a
+    // request that uses one is activity. The gated writer keeps this off
+    // the database on all but the first request of each window per user
+    // (review 1, `SHOULD-FIX` 2); it is deliberately here and not in
+    // `load_principal_for_user`, which also loads OTHER people's principals.
+    repository::record_session_activity(pool, app_user_id).await;
     Ok(principal)
 }
 

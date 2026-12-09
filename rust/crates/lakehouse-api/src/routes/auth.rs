@@ -649,6 +649,18 @@ async fn refuse_sign_in(
 /// replayed copy of the old cookie value is rejected, not just the
 /// browser's copy cleared) and clear the cookie.
 ///
+/// # Best effort: the clearing answer never depends on the session
+///
+/// `QA LH-EXTRA-09` (ADM-22): this route used to require
+/// [`AuthenticatedPrincipal`], so an expired or already-revoked cookie was a
+/// 401 and the `Set-Cookie` that clears it never ran — the browser kept a
+/// dead cookie forever, and every later request was a 401 that "Sign out"
+/// could not fix. The route is `Policy::Public` and the principal is
+/// optional: the server-side revoke happens when the credential is live, and
+/// **every** answer carries the clearing cookie, whatever the session's
+/// state. A revoke that fails (the database is down, say) is logged and the
+/// browser still gets the answer it asked for; the row expires on its own.
+///
 /// The answer also carries the provider's own logout address, when the
 /// deployment has one (`OIDC_POST_LOGOUT_REDIRECT_URI`) and the provider
 /// publishes an `end_session_endpoint`: the browser is sent there as well,
@@ -659,25 +671,37 @@ async fn refuse_sign_in(
 ///
 /// # Errors
 ///
-/// Returns a 503 if no Postgres pool is configured, or the underlying
-/// [`lakehouse_auth::AuthError`] on a storage failure.
+/// Returns a 503 if no Postgres pool is configured at all: such a deployment
+/// cannot hold a session (every authenticated route answers the same 503),
+/// so there is nothing to sign out of and the answer says why.
 pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    principal: Option<AuthenticatedPrincipal>,
 ) -> ApiResult<Response> {
     let pool = pool(&state)?;
     if let Some(token) = session_cookie_from_headers(&headers) {
-        session::revoke_session(pool, &Secret::new(token)).await?;
-        // `GOV-1`: only a session that was revoked is a sign-out; a bearer
-        // call has nothing to end. The row names the person, never the
-        // cookie. (`auth.session.revoke` is the row of ending another
-        // session by id, `DELETE /api/auth/sessions/{id}`.)
-        audit_coverage::record_best_effort(
-            &state,
-            principal_audit_event(&principal, "auth.logout", "executed"),
-        )
-        .await;
+        match session::revoke_session(pool, &Secret::new(token)).await {
+            Ok(()) => {
+                // `GOV-1`: only a session that was revoked is a sign-out; a
+                // bearer call has nothing to end. The row names the person,
+                // never the cookie. (`auth.session.revoke` is the row of
+                // ending another session by id, `DELETE
+                // /api/auth/sessions/{id}`.) A dead cookie extracts no
+                // principal, so it writes no row — nobody was signed in.
+                if let Some(AuthenticatedPrincipal(principal)) = principal {
+                    audit_coverage::record_best_effort(
+                        &state,
+                        principal_audit_event(&principal, "auth.logout", "executed"),
+                    )
+                    .await;
+                }
+            }
+            // The browser's copy is still cleared below: a sign-out that
+            // answered an error here would leave that cookie in place, which
+            // is the failure this route exists to end.
+            Err(err) => tracing::warn!(%err, "a session could not be revoked at sign-out"),
+        }
     }
     let mut response = (
         StatusCode::OK,
@@ -887,6 +911,23 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
     }
 }
 
+/// One row of `GET /api/auth/sessions`: [`SessionRow`]'s own wire shape plus
+/// whether this row is the session the request itself is using.
+///
+/// `QA LH-ADM-19-02` (ADM-22): the list did not mark the browser in use, so
+/// an administrator could revoke their own session by accident. Additive by
+/// design — `#[serde(flatten)]` keeps every field `SessionRow` already
+/// exposed, and the only new key is `current`. No token and no token hash is
+/// on the wire (see [`SessionRow`]'s doc comment); the comparison happens
+/// server-side by session id.
+#[derive(Debug, Serialize)]
+pub struct SessionView {
+    #[serde(flatten)]
+    session: SessionRow,
+    /// `true` for the one row the caller's own cookie belongs to.
+    current: bool,
+}
+
 /// `GET /api/auth/sessions` — list the caller's own live browser sessions,
 /// or every live session in the deployment if the caller holds
 /// `identity:sessions:manage`. Route-level policy is `Policy::RequiresAuth`
@@ -902,6 +943,12 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
 /// wrong one (`ADM-14` D10; `SEC-82` may change this); see
 /// `lakehouse_store::sessions::SessionRow`'s own doc comment.
 ///
+/// `current` is `true` on the row the presented cookie belongs to
+/// (`QA LH-ADM-19-02`, ADM-22) and `false` on every other row — including
+/// every row of a caller that authenticates with a bearer token, which has
+/// no browser session. The look-up hashes the cookie and compares the hash in
+/// Postgres; nothing derived from the token reaches the response.
+///
 /// # Errors
 ///
 /// Returns 503 [`ApiError::Unavailable`] when no Postgres pool is
@@ -909,9 +956,21 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
 /// [`lakehouse_store::StoreError`] on any storage failure.
 pub async fn sessions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
-) -> ApiResult<ApiJson<Vec<SessionRow>>> {
+) -> ApiResult<ApiJson<Vec<SessionView>>> {
     let pool = pool(&state)?;
+    // Which row is this browser? Resolved before the rows are read, from the
+    // same cookie `AuthenticatedPrincipal` just validated. A failure here is
+    // a storage failure (the classified store error), not "no session": the
+    // principal proved the session is live, so the answer exists.
+    let current_id = match session_cookie_from_headers(&headers) {
+        Some(token) => {
+            let token_hash = lakehouse_auth::hash_token(&Secret::new(token));
+            lakehouse_store::sessions::live_session_id_for_token_hash(pool, &token_hash).await?
+        }
+        None => None,
+    };
     let rows = match sessions_decision_for(&principal) {
         SessionsDecision::Empty => Vec::new(),
         SessionsDecision::Own(user_id) => {
@@ -921,7 +980,14 @@ pub async fn sessions(
             lakehouse_store::sessions::list_sessions_for_caller(pool, user_id, true).await?
         }
     };
-    Ok(ApiJson(rows))
+    Ok(ApiJson(
+        rows.into_iter()
+            .map(|row| SessionView {
+                current: current_id.as_deref() == Some(row.id.as_str()),
+                session: row,
+            })
+            .collect(),
+    ))
 }
 
 /// `DELETE /api/auth/sessions/{id}` — revoke one live browser session. An
@@ -1342,10 +1408,11 @@ pub async fn providers(State(state): State<AppState>) -> ApiResult<ApiJson<Provi
 }
 
 /// `GET /api/auth/oidc/callback?code=&state=` query parameters. Both
-/// `Option` — a missing one is a 401 (see [`oidc_callback`]), not a 400:
-/// an `IdP` calling back with neither is indistinguishable from a bare
-/// probe/replay of this URL, and the existing flow-cookie-driven 401 path
-/// already covers it without a second error shape.
+/// `Option` — a missing one is refused the same way any other bad callback
+/// is (see [`oidc_callback`]), not answered 400: an `IdP` calling back with
+/// neither is indistinguishable from a bare probe/replay of this URL, and a
+/// second error shape for it would only say which part of the request was
+/// wrong.
 #[derive(Debug, Deserialize)]
 pub struct OidcCallbackQuery {
     #[serde(default)]
@@ -1365,6 +1432,20 @@ const OIDC_NOTICE_PARAM: &str = "ssoNotice";
 /// in the console (`src/features/auth/sso-notice.tsx` `NOTICES`); neither
 /// the email nor the subject ever appears in this address.
 const EMAIL_NOT_VERIFIED_LOCATION: &str = "/login?ssoNotice=email_not_verified";
+
+/// Where every other refused callback sends the person (`ADM-21`;
+/// `LH-ADM-12-03`, `LH-ADM-16-03`): the sign-in page, with one fixed code the
+/// console turns into one fixed sentence.
+///
+/// One code for all of them — a missing, unreadable or already-used flow
+/// cookie, a missing or mismatched `state`, a refused code exchange, a failed
+/// id-token verification, a deactivated account, an unknown subject with JIT
+/// provisioning off — because telling whoever replays a callback *which*
+/// check refused it is exactly the enumeration the checks exist to prevent.
+/// This replaces the bare `{"error":"unauthorized"}` body those refusals used
+/// to render: a person who cancels at the provider, or comes back with a stale
+/// tab, saw JSON at the callback URL and no way forward.
+const SSO_REFUSED_LOCATION: &str = "/login?ssoNotice=sso_refused";
 
 /// `next` with `ssoNotice=<code>` appended, keeping any query `next`
 /// already carried. `next` has already passed `is_safe_relative_path`
@@ -1451,29 +1532,35 @@ impl ExchangeFailure {
 ///
 /// `SEC-65` D2: when the provider did not confirm the token's email and an
 /// account already holds it, the answer is a redirect to the sign-in page
-/// with `ssoNotice=email_not_verified`, not the generic 401 body — this is
+/// with `ssoNotice=email_not_verified`, not a bare error body — this is
 /// the one refusal a person can act on. Nothing is created, no session is
 /// minted, and the refusal was audited where it was decided
 /// (`lakehouse_auth::oidc`'s `provision_user`). The code, like every other
 /// notice, is fixed; the email and the subject never appear in the address.
 ///
+/// `ADM-21` (`LH-ADM-12-03`, `LH-ADM-16-03`): every other refusal in this
+/// handler redirects to the sign-in page with `ssoNotice=sso_refused`
+/// ([`SSO_REFUSED_LOCATION`]), for the same reasons — the person gets a page
+/// with a sentence and a way to try again instead of JSON at the callback
+/// address, nothing is created, and one code for all of them says nothing
+/// about which check refused the request.
+///
 /// # Errors
 ///
-/// Returns 401 on a missing/undecodable/unparseable flow cookie, a
-/// missing `code`/`state`, a `state` mismatch (compared in constant time
-/// via [`lakehouse_auth::Secret::constant_time_eq`] — never `==`, which
-/// would leak how many leading bytes matched through response timing), a
-/// token-exchange HTTP failure, or a verification failure from
-/// [`lakehouse_auth::OidcAuthenticator::authenticate_with_nonce`]. The one
-/// exception is `AuthError::EmailNotVerified` (`SEC-65` D2), which redirects
-/// to the sign-in page with a notice rather than answering 401 (see above).
-/// Every other one of those renders the same generic 401 body: per AGENTS.md
-/// principle 4 ("upstream error text never reaches a response"), this
-/// handler never puts the `IdP`'s own error body, or which specific check
-/// failed, into anything sent back to the browser — only a `tracing::warn!`
-/// line records which branch fired, and even that carries no token/secret
-/// value. Returns 503 if OIDC or its token endpoint is not configured, or
-/// no Postgres pool is configured.
+/// Returns 302 to the sign-in page with a fixed notice code on a
+/// missing/undecodable/unparseable flow cookie, a missing `code`/`state`, a
+/// `state` mismatch (compared in constant time via
+/// [`lakehouse_auth::Secret::constant_time_eq`] — never `==`, which would
+/// leak how many leading bytes matched through response timing), a
+/// token-exchange HTTP failure, a verification failure from
+/// [`lakehouse_auth::OidcAuthenticator::authenticate_with_nonce`], or an
+/// account the sign-in may not join (deactivated, or unknown with JIT
+/// provisioning off). Per AGENTS.md principle 4 ("upstream error text never
+/// reaches a response"), this handler never puts the `IdP`'s own error body,
+/// or which specific check failed, into anything sent back to the browser —
+/// only a `tracing::warn!` line records which branch fired, and even that
+/// carries no token/secret value. Returns 503 if OIDC or its token endpoint
+/// is not configured, or no Postgres pool is configured.
 #[allow(
     clippy::too_many_lines,
     reason = "0045_session_oidc_mapped_roles.sql's fix threads mapped_role_names \
@@ -1494,16 +1581,27 @@ pub async fn oidc_callback(
     // above on why the cookie must be cleared unconditionally) rather than
     // being repeated at each return site, which could drift.
     let clear_cookie = || oidc_flow_cookie_header(state.config.is_dev, None);
-    let unauthorized_and_clear = |mut resp: Response| {
-        resp.headers_mut()
+    // `ADM-21`: the shape of every refusal — a redirect to the sign-in page
+    // with a fixed code, and the flow cookie cleared. `location` is always a
+    // `&'static str` this file chose, never anything from the request or the
+    // token.
+    let to_sign_in_page = |location: &'static str| {
+        let mut response = (StatusCode::FOUND, ()).into_response();
+        response
+            .headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static(location));
+        response
+            .headers_mut()
             .append(header::SET_COOKIE, clear_cookie());
-        resp
+        response
     };
-    let unauthorized =
-        || unauthorized_and_clear(ApiRejection(ApiError::unauthorized()).into_response());
+    let refused = || to_sign_in_page(SSO_REFUSED_LOCATION);
     let unavailable =
         |msg: &str| ApiRejection(ApiError::Unavailable(msg.to_owned())).into_response();
-    let unavailable_and_clear = |msg: &str| unauthorized_and_clear(unavailable(msg));
+    let unavailable_and_clear = |mut msg: Response| {
+        msg.headers_mut().append(header::SET_COOKIE, clear_cookie());
+        msg
+    };
 
     // `ADM-12` plan D8: if this request carries an SSO test flow cookie,
     // route directly to the draft verification handler BEFORE checking whether
@@ -1549,16 +1647,17 @@ pub async fn oidc_callback(
     };
 
     // From here on, every failure is a caller-supplied-value problem (bad
-    // cookie, bad state, failed exchange, failed verification), so it
-    // fails closed to 401 with the flow cookie cleared — see this
+    // cookie, bad state, failed exchange, failed verification, an account
+    // that may not be joined), so it fails closed to the sign-in page with
+    // one fixed code and the flow cookie cleared (`ADM-21`) — see this
     // function's doc comment.
     let Some(flow) = decode_flow_cookie(&headers) else {
-        return Ok(unauthorized());
+        return Ok(refused());
     };
 
     let (Some(code), Some(returned_state)) = (query.code, query.state) else {
         tracing::warn!("oidc callback: missing code or state");
-        return Ok(unauthorized());
+        return Ok(refused());
     };
     // Constant-time: `state` is the CSRF token binding this response to
     // the request `oidc_start` issued, and a variable-time `==` would leak
@@ -1568,7 +1667,7 @@ pub async fn oidc_callback(
         Secret::new(returned_state).constant_time_eq(&Secret::new(flow.state.clone()));
     if !state_matches {
         tracing::warn!("oidc callback: state mismatch");
-        return Ok(unauthorized());
+        return Ok(refused());
     }
 
     let client_secret = if sso.client_secret_set {
@@ -1587,7 +1686,7 @@ pub async fn oidc_callback(
     )
     .await
     else {
-        return Ok(unauthorized());
+        return Ok(refused());
     };
 
     let login = match auth
@@ -1597,26 +1696,16 @@ pub async fn oidc_callback(
         Ok(login) => login,
         // `SEC-65` D2: the provider did not confirm the email and an
         // account holds it, so the sign-in is refused. The person is sent
-        // back to the sign-in page with a fixed code instead of the
-        // generic 401 body, because this refusal is something they can
-        // act on ("ask an administrator"); nothing is created, no session
-        // cookie is set, and the refusal itself was already audited where
-        // it was decided (`provision_user`). The flow cookie is cleared
-        // like every other answer from this handler.
+        // back to the sign-in page with a fixed code, because this refusal
+        // is something they can act on ("ask an administrator"); nothing is
+        // created, no session cookie is set, and the refusal itself was
+        // already audited where it was decided (`provision_user`).
         Err(AuthError::EmailNotVerified) => {
-            let mut response = (StatusCode::FOUND, ()).into_response();
-            response.headers_mut().insert(
-                header::LOCATION,
-                HeaderValue::from_static(EMAIL_NOT_VERIFIED_LOCATION),
-            );
-            response
-                .headers_mut()
-                .append(header::SET_COOKIE, clear_cookie());
-            return Ok(response);
+            return Ok(to_sign_in_page(EMAIL_NOT_VERIFIED_LOCATION));
         }
         Err(_) => {
             tracing::warn!("oidc callback: id token verification failed");
-            return Ok(unauthorized());
+            return Ok(refused());
         }
     };
     let PrincipalId::User(user_id) = login.principal.id else {
@@ -1626,12 +1715,12 @@ pub async fn oidc_callback(
         // not because it is reachable in practice (same shape as
         // [`login`]'s identical branch).
         tracing::warn!("oidc callback: resolved principal was not a user");
-        return Ok(unauthorized());
+        return Ok(refused());
     };
     let Some(pool) = state.pg.as_deref() else {
-        return Ok(unavailable_and_clear(
+        return Ok(unavailable_and_clear(unavailable(
             "authentication unavailable: no Postgres pool is configured (set DATABASE_URL)",
-        ));
+        )));
     };
 
     // A fresh session — never an upgrade of any session the caller's
@@ -2663,11 +2752,16 @@ mod tests {
     // ── `GET /api/auth/oidc/callback` tests, written test-first
     // (before `oidc_callback` exists at all). ──────────────────────
 
+    /// QA LH-ADM-12-03 / LH-ADM-16-03 (`ADM-21`): a callback the deployment
+    /// refuses sends the person back to the sign-in page with ONE fixed code
+    /// — never raw JSON at the callback address, and never a code that says
+    /// which check refused it. The flow cookie is cleared and no session is
+    /// minted, so a stale tab, a cancelled sign-in and a tampered `state` all
+    /// end the same way.
     #[tokio::test]
-    async fn oidc_callback_rejects_a_state_mismatch_and_clears_the_flow_cookie() {
+    async fn oidc_callback_answers_every_refusal_with_the_one_fixed_code() {
         let state = state_with_oidc_flow_config();
-        let app = crate::routes::router(state);
-        let cookie = oidc_flow_cookie_header(
+        let flow_cookie = oidc_flow_cookie_header(
             true,
             Some(&OidcFlow {
                 state: "state-from-start".to_owned(),
@@ -2677,40 +2771,77 @@ mod tests {
                 test_run_id: None,
             }),
         );
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/auth/oidc/callback?code=abc&state=state-does-not-match")
-                    .header(header::COOKIE, cookie.to_str().unwrap())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let cleared = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(cleared.contains("Max-Age=0"));
-    }
+        let flow_cookie = flow_cookie.to_str().unwrap();
 
-    #[tokio::test]
-    async fn oidc_callback_rejects_a_missing_flow_cookie() {
-        let state = state_with_oidc_flow_config();
-        let app = crate::routes::router(state);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/auth/oidc/callback?code=abc&state=whatever")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Each row is (what the request is, the query string, the cookie).
+        // A callback that was already answered arrives with no flow cookie
+        // (the browser dropped it on the first answer); one that is
+        // tampered with carries a `state` that does not match; one that
+        // lost the code or state had no usable answer at all.
+        let cases: [(&str, &str, Option<&str>); 4] = [
+            (
+                "state mismatch",
+                "/api/auth/oidc/callback?code=abc&state=state-does-not-match",
+                Some(flow_cookie),
+            ),
+            (
+                "missing flow cookie (a replay)",
+                "/api/auth/oidc/callback?code=abc&state=x",
+                None,
+            ),
+            (
+                "missing code",
+                "/api/auth/oidc/callback?state=state-from-start",
+                Some(flow_cookie),
+            ),
+            (
+                "no query at all (a probe)",
+                "/api/auth/oidc/callback",
+                Some(flow_cookie),
+            ),
+        ];
+
+        for (what, uri, cookie) in cases {
+            let app = crate::routes::router(state.clone());
+            let mut request = Request::builder().uri(uri);
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let response = app
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                response.status(),
+                StatusCode::FOUND,
+                "{what}: a refusal is a redirect to the sign-in page"
+            );
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                "/login?ssoNotice=sso_refused",
+                "{what}: one fixed non-enumerating code for every refusal"
+            );
+            let set_cookies: Vec<&str> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            assert!(
+                set_cookies
+                    .iter()
+                    .any(|c| c.starts_with(&format!("{OIDC_FLOW_COOKIE_NAME}="))
+                        && c.contains("Max-Age=0")),
+                "{what}: the flow cookie is cleared: {set_cookies:?}"
+            );
+            assert!(
+                !set_cookies
+                    .iter()
+                    .any(|c| c.starts_with(&format!("{SESSION_COOKIE_NAME}="))),
+                "{what}: a refusal mints no session: {set_cookies:?}"
+            );
+        }
     }
 
     // ── The one wiremock-backed round trip: matching state/nonce all the
@@ -4000,6 +4131,382 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(with_email, 0, "the audit row never carries the email");
+        Ok(())
+    }
+
+    /// A log writer that keeps what it is given, for the one test whose
+    /// subject is the operator's line (same shape as `audit_coverage`'s
+    /// capture).
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Captured {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn text(&self) -> String {
+            let bytes = self
+                .0
+                .lock()
+                .expect("the log buffer is not poisoned")
+                .clone();
+            String::from_utf8(bytes).expect("the log was utf-8")
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("the log buffer is not poisoned")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    // ── `ADM-21`: a callback the sign-in may not complete ─────────────────
+    //
+    // QA LH-ADM-12-03 / LH-ADM-16-03 / LH-ADM-12-05: a failed exchange, a
+    // token whose nonce does not match, a deactivated account and an unknown
+    // subject with JIT off all used to answer `{"error":"unauthorized"}` at
+    // the callback address — or, for the deactivated account, nothing a
+    // person could act on at all. Each now lands on the sign-in page with the
+    // one fixed code, creates nothing, and (for the JIT refusal) leaves the
+    // operator a line naming the setting that refused.
+
+    /// A well-formed but unreachable `DATABASE_URL`: `lakehouse_store`'s
+    /// `connect_lazy` performs no I/O, so a deployment gets a pool handle —
+    /// enough for the callback to build its authenticator and refuse a
+    /// callback before anything is read from the database.
+    const LAZY_POOL_URL: &str = "postgres://user:pass@127.0.0.1:1/nonexistent_db_xyz";
+
+    /// The deployment for one callback request against a `wiremock`
+    /// provider: this test's `env` (JIT, role map, `DATABASE_URL`, …) plus
+    /// the four `OIDC_*` settings the callback needs.
+    fn state_against_provider(env: &[(&str, &str)], issuer: &str) -> AppState {
+        let mut map = HashMap::new();
+        for (key, value) in env {
+            map.insert((*key).to_owned(), (*value).to_owned());
+        }
+        map.insert("OIDC_ISSUER".to_owned(), issuer.to_owned());
+        map.insert("OIDC_CLIENT_ID".to_owned(), "lakehouse-console".to_owned());
+        map.insert(
+            "OIDC_AUTHORIZE_URL".to_owned(),
+            format!("{issuer}/authorize"),
+        );
+        map.insert("OIDC_TOKEN_URL".to_owned(), format!("{issuer}/token"));
+        map.insert(
+            "OIDC_REDIRECT_URI".to_owned(),
+            "https://lake.invalid/api/auth/oidc/callback".to_owned(),
+        );
+        let config = Config::from_map(&map).expect("a valid test Config");
+        AppState::new(config)
+    }
+
+    /// One callback request carrying `flow`'s cookie, answered.
+    async fn callback_with_flow(
+        state: AppState,
+        flow: &OidcFlow,
+    ) -> (StatusCode, axum::http::HeaderMap) {
+        let app = crate::routes::router(state);
+        let cookie = oidc_flow_cookie_header(true, Some(flow));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/auth/oidc/callback?code=auth-code-1&state={}",
+                        flow.state
+                    ))
+                    .header(header::COOKIE, cookie.to_str().unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (response.status(), response.headers().clone())
+    }
+
+    /// The one refusal shape every `ADM-21` case must have: a redirect to the
+    /// sign-in page with the fixed code, the flow cookie cleared, and no
+    /// session.
+    fn assert_refused_to_the_sign_in_page(
+        what: &str,
+        status: StatusCode,
+        headers: &axum::http::HeaderMap,
+    ) {
+        assert_eq!(status, StatusCode::FOUND, "{what}: redirect, not raw JSON");
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            "/login?ssoNotice=sso_refused",
+            "{what}: one fixed non-enumerating code"
+        );
+        let set_cookies: Vec<&str> = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert!(
+            set_cookies
+                .iter()
+                .any(|c| c.starts_with(&format!("{OIDC_FLOW_COOKIE_NAME}="))
+                    && c.contains("Max-Age=0")),
+            "{what}: the flow cookie is cleared: {set_cookies:?}"
+        );
+        assert!(
+            !set_cookies
+                .iter()
+                .any(|c| c.starts_with(&format!("{SESSION_COOKIE_NAME}="))),
+            "{what}: a refusal mints no session: {set_cookies:?}"
+        );
+    }
+
+    /// The provider refuses the code, and the token it hands back does not
+    /// answer this flow's nonce: both are refusals with the one fixed code,
+    /// and neither the provider's own text nor the reason appears anywhere in
+    /// the answer.
+    #[tokio::test]
+    async fn oidc_callback_refuses_a_failed_exchange_or_verification_with_the_one_fixed_code() {
+        let flow = OidcFlow {
+            state: "state-from-start".to_owned(),
+            nonce: "nonce-from-start".to_owned(),
+            code_verifier: "verifier-1".to_owned(),
+            next: "/dashboards".to_owned(),
+            test_run_id: None,
+        };
+
+        // (1) The token endpoint refuses the code. Its body is the provider's
+        // own text and must not reach the person.
+        let server = wiremock::MockServer::start().await;
+        let key = TestKey::generate("kid-1");
+        mount_jwks(&server, &key).await;
+        mount_discovery(&server, &server.uri()).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_string("invalid_grant: provider-internal-detail"),
+            )
+            .mount(&server)
+            .await;
+        let issuer = server.uri();
+        let (status, headers) = callback_with_flow(
+            state_against_provider(&[("DATABASE_URL", LAZY_POOL_URL)], &issuer),
+            &flow,
+        )
+        .await;
+        assert_refused_to_the_sign_in_page("a refused exchange", status, &headers);
+        let location = headers
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            !location.contains("provider-internal-detail") && !location.contains("invalid_grant"),
+            "the provider's text never reaches the address: {location}"
+        );
+
+        // (2) The exchange succeeds but the id token was minted for another
+        // authorization request (a wrong `nonce`).
+        let server = wiremock::MockServer::start().await;
+        let key = TestKey::generate("kid-1");
+        mount_jwks(&server, &key).await;
+        mount_discovery(&server, &server.uri()).await;
+        let issuer = server.uri();
+        let id_token = sign_id_token(
+            &IdTokenClaims {
+                sub: "user-with-a-wrong-nonce",
+                iss: &issuer,
+                aud: "lakehouse-console",
+                exp: time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                nonce: "another-flows-nonce",
+                email: None,
+                email_verified: None,
+                groups: None,
+                claim_names: None,
+            },
+            &key,
+        );
+        mount_token_endpoint(&server, &id_token).await;
+        let (status, headers) = callback_with_flow(
+            state_against_provider(&[("DATABASE_URL", LAZY_POOL_URL)], &issuer),
+            &flow,
+        )
+        .await;
+        assert_refused_to_the_sign_in_page("a token for another flow", status, &headers);
+    }
+
+    /// QA LH-ADM-12-05 (`ADM-21`): with JIT provisioning off, a subject this
+    /// deployment has never seen is refused with the same redirect, nothing is
+    /// created, and the log names the setting — never the subject or the
+    /// email, which are the token's own data.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn oidc_callback_with_jit_off_refuses_an_unknown_subject_and_says_so(
+        pool: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use lakehouse_test_support as _;
+
+        let captured = Captured::new();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(captured.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+
+        let server = wiremock::MockServer::start().await;
+        let key = TestKey::generate("kid-1");
+        mount_jwks(&server, &key).await;
+        mount_discovery(&server, &server.uri()).await;
+
+        let issuer = server.uri();
+        let flow = OidcFlow {
+            state: "state-from-start".to_owned(),
+            nonce: "nonce-from-start".to_owned(),
+            code_verifier: "verifier-1".to_owned(),
+            next: "/dashboards".to_owned(),
+            test_run_id: None,
+        };
+        let id_token = sign_id_token(
+            &IdTokenClaims {
+                sub: "never-provisioned-subject",
+                iss: &issuer,
+                aud: "lakehouse-console",
+                exp: time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                nonce: &flow.nonce,
+                email: Some("never-provisioned@meridian.example"),
+                email_verified: Some(true),
+                groups: Some(vec!["analysts"]),
+                claim_names: None,
+            },
+            &key,
+        );
+        mount_token_endpoint(&server, &id_token).await;
+
+        let database_url = database_url_for(&pool);
+        let state = state_against_provider(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("OIDC_JIT_PROVISIONING", "false"),
+            ],
+            &issuer,
+        );
+        let (status, headers) = callback_with_flow(state, &flow).await;
+
+        assert_refused_to_the_sign_in_page("JIT off, unknown subject", status, &headers);
+
+        let identities: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM auth_identity WHERE external_subject = 'never-provisioned-subject'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(identities, 0, "nothing was linked");
+        let accounts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app_user WHERE lower(email) = 'never-provisioned@meridian.example'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(accounts, 0, "no account was created");
+
+        let log = captured.text();
+        assert!(
+            log.contains("just-in-time provisioning is off"),
+            "the log names the JIT refusal: {log}"
+        );
+        assert!(
+            !log.contains("never-provisioned-subject")
+                && !log.contains("never-provisioned@meridian.example"),
+            "the log carries no subject and no email: {log}"
+        );
+        Ok(())
+    }
+
+    /// QA LH-ADM-16-03 (`ADM-21`): a deactivated account is refused through
+    /// single sign-on the same way — the sign-in page with the fixed code, no
+    /// replacement account, and the refusal is not a different answer from
+    /// any other failed callback.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn oidc_callback_refuses_a_deactivated_account_without_creating_one(
+        pool: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use lakehouse_test_support as _;
+
+        sqlx::query("UPDATE app_user SET status = 'inactive' WHERE email = $1")
+            .bind("rina@meridian.example")
+            .execute(&pool)
+            .await?;
+
+        let server = wiremock::MockServer::start().await;
+        let key = TestKey::generate("kid-1");
+        mount_jwks(&server, &key).await;
+        mount_discovery(&server, &server.uri()).await;
+
+        let issuer = server.uri();
+        let flow = OidcFlow {
+            state: "state-from-start".to_owned(),
+            nonce: "nonce-from-start".to_owned(),
+            code_verifier: "verifier-1".to_owned(),
+            next: "/dashboards".to_owned(),
+            test_run_id: None,
+        };
+        let id_token = sign_id_token(
+            &IdTokenClaims {
+                sub: "deactivated-users-subject",
+                iss: &issuer,
+                aud: "lakehouse-console",
+                exp: time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                nonce: &flow.nonce,
+                email: Some("rina@meridian.example"),
+                email_verified: Some(true),
+                groups: None,
+                claim_names: None,
+            },
+            &key,
+        );
+        mount_token_endpoint(&server, &id_token).await;
+
+        // JIT on: the deactivation check is the one that must refuse, not the
+        // provisioning setting.
+        let database_url = database_url_for(&pool);
+        let state = state_against_provider(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("OIDC_JIT_PROVISIONING", "true"),
+            ],
+            &issuer,
+        );
+        let (status, headers) = callback_with_flow(state, &flow).await;
+
+        assert_refused_to_the_sign_in_page("a deactivated account", status, &headers);
+
+        let with_that_email: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app_user WHERE lower(email) = 'rina@meridian.example'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            with_that_email, 1,
+            "the deactivated account is left exactly as it was — no replacement"
+        );
+        let identities: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM auth_identity WHERE external_subject = 'deactivated-users-subject'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(identities, 0, "nothing was linked");
         Ok(())
     }
 

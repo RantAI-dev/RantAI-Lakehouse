@@ -59,7 +59,7 @@ impl Respond for Store {
         // The chart's own row and the state of the dashboards, which the chart
         // tools read before they change or move a chart: `c1` is on `b1`, `c2`
         // on `b2`, and both dashboards are live and unowned.
-        if sql.contains("SELECT is_deleted, board FROM console.bi_chart") {
+        if sql.contains("SELECT is_deleted, board, tenant_id FROM console.bi_chart") {
             let board = if sql.contains("id = 'c2'") {
                 "b2"
             } else {
@@ -67,7 +67,7 @@ impl Respond for Store {
             };
             return rows(vec![json!({ "is_deleted": 0, "board": board })]);
         }
-        if sql.contains("SELECT is_deleted, owner_id FROM console.bi_board") {
+        if sql.contains("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board") {
             return rows(vec![json!({ "is_deleted": 0, "owner_id": "" })]);
         }
         if sql.contains("SELECT id, spec_json, board") {

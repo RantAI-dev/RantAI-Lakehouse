@@ -202,6 +202,24 @@ describe("LoginPage lockout surface (plan T5)", () => {
     )
   })
 
+  it("shows the ADM-21 refusal sentence on the page a failed callback lands on", async () => {
+    // `ADM-21` (`LH-ADM-12-03`, `LH-ADM-16-03`): a state mismatch, a replayed
+    // callback, a cancelled provider sign-in and an account that may not be
+    // joined all land here with `ssoNotice=sso_refused`.
+    search = new URLSearchParams("ssoNotice=sso_refused")
+    stubLoginApi(401, { error: "invalid_or_expired" })
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>,
+    )
+
+    const notice = await screen.findByRole("status")
+    expect(notice.textContent).toContain(
+      "Signing in with single sign-on did not complete. Try again from this page, and ask an administrator if it keeps happening.",
+    )
+  })
+
   it("still shows the credentials message on a 401", async () => {
     stubLoginApi(401, { error: "invalid_or_expired" })
     render(

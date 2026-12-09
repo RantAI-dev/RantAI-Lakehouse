@@ -996,7 +996,7 @@ pub(crate) async fn saved_query_scope(
 /// 503 when the count cannot be read: the store's own fixed message and a
 /// reference id, through [`upstream_error`] (the raw error text never
 /// reaches the response, `AGENTS.md` principle 4).
-async fn deployment_tenant_count(state: &AppState) -> Result<Option<i64>, ApiError> {
+pub(crate) async fn deployment_tenant_count(state: &AppState) -> Result<Option<i64>, ApiError> {
     let Some(pool) = state.pg.as_deref() else {
         return Ok(None);
     };

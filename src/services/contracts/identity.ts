@@ -14,8 +14,15 @@ export type User = {
    */
   ssoRoles?: string[]
   tenants: string[]
-  // Nothing writes app_user.last_activity_at (no login, session, or token
-  // use records it), so the server never serves a fabricated value here.
+  /**
+   * When this account last proved who it was (ADM-23, QA `LH-EXTRA-04`).
+   *
+   * The server moves `app_user.last_activity_at` on a successful sign-in —
+   * at most once per five minutes per user, so a request never costs a row
+   * update — and serves it here; `null` means no sign-in has been recorded
+   * yet (a freshly invited account, or one that has never signed in since
+   * `0168_app_user_last_activity_on_sign_in.sql`).
+   */
   lastActivity: string | null
 }
 
@@ -281,6 +288,20 @@ export interface IdentityService {
   setUserRoles(
     id: string,
     roles: string[],
+    signal?: AbortSignal
+  ): Promise<User>
+  /**
+   * Give an existing user a tenant (ADM-23, QA `LH-EXTRA-06`) — the
+   * counterpart of {@link removeUserFromTenant}, and the existing
+   * `PUT /api/identity/users/{id}/tenants/{tenantId}` route.
+   *
+   * The caller must hold `*:*` or already be a member of the tenant;
+   * anyone else gets the same 404 an unknown tenant gets. Adding a user
+   * who is already a member is the same 200 and changes nothing.
+   */
+  addUserToTenant(
+    id: string,
+    tenantId: string,
     signal?: AbortSignal
   ): Promise<User>
   /**

@@ -13,6 +13,7 @@ import {
   Shield,
   User as UserIcon,
   UserCheck,
+  UserPlus,
   UserX,
 } from "lucide-react"
 
@@ -112,6 +113,7 @@ export function getUserColumns({
   canWrite = false,
   onResetPassword,
   onEditRoles,
+  onAddToTenant,
   onRemoveFromTenant,
   onToggleStatus,
   onEditIdentity,
@@ -134,8 +136,15 @@ export function getUserColumns({
    */
   onEditRoles?: (user: User) => void
   /**
+   * ADM-23 / QA `LH-EXTRA-06`: give this user a tenant. Omitted when the
+   * caller may not, which hides the action entirely.
+   */
+  onAddToTenant?: (user: User) => void
+  /**
    * ADM-4 D2: take this user out of a tenant. Omitted when the caller
-   * may not, which hides the action entirely.
+   * may not, which hides the action entirely — and, since there is
+   * nothing to take away from a user in no tenant, the row only offers it
+   * when the user carries at least one (ADM-23 / QA `LH-EXTRA-06`).
    */
   onRemoveFromTenant?: (user: User) => void
   /**
@@ -397,7 +406,28 @@ export function getUserColumns({
                     </DropdownMenuItem>
                   </>
                 ) : null}
-                {onRemoveFromTenant ? (
+                {/* ADM-23 / QA LH-EXTRA-06: membership could only be
+                    REMOVED from the console; adding or changing a user's
+                    tenant was API-only. The PUT behind it is the one the
+                    invite form uses at creation. */}
+                {onAddToTenant ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      disabled={!canWrite}
+                      onClick={() => {
+                        onAddToTenant(user)
+                      }}
+                    >
+                      <UserPlus className="size-4" />
+                      <span>Add to tenant…</span>
+                    </DropdownMenuItem>
+                  </>
+                ) : null}
+                {/* ADM-23 / QA LH-EXTRA-06: a user in no tenant has
+                    nothing to remove, so the item is hidden rather than
+                    opening a dialog that says so. */}
+                {onRemoveFromTenant && user.tenants.length > 0 ? (
                   <DropdownMenuItem
                     disabled={!canWrite}
                     onClick={() => {
