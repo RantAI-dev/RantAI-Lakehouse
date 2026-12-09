@@ -505,7 +505,7 @@ fn state_row(is_deleted: u8, owner: &str) -> Value {
 #[tokio::test]
 async fn a_board_in_the_trash_cannot_be_edited_and_nothing_is_written() {
     let server = engine(vec![(
-        &["SELECT is_deleted, owner_id FROM console.bi_board"],
+        &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
         vec![state_row(2, "")],
     )])
     .await;
@@ -532,7 +532,7 @@ async fn a_board_in_the_trash_cannot_be_edited_and_nothing_is_written() {
 #[tokio::test]
 async fn another_users_private_board_cannot_be_edited_or_deleted() {
     let server = engine(vec![(
-        &["SELECT is_deleted, owner_id FROM console.bi_board"],
+        &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
         vec![state_row(0, &id_of(OTHER))],
     )])
     .await;
@@ -571,7 +571,7 @@ async fn deleting_a_board_copies_its_charts_and_then_the_board_to_the_trash() {
             vec![board_row("b_old", "")],
         ),
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
     ])
@@ -604,7 +604,7 @@ async fn deleting_a_board_copies_its_charts_and_then_the_board_to_the_trash() {
 #[tokio::test]
 async fn a_chart_in_the_trash_cannot_be_edited_back_to_life_by_an_edit() {
     let server = engine(vec![(
-        &["SELECT is_deleted, board FROM console.bi_chart"],
+        &["SELECT is_deleted, board, tenant_id FROM console.bi_chart"],
         vec![json!({ "is_deleted": 2, "board": "b_public" })],
     )])
     .await;
@@ -625,7 +625,7 @@ async fn a_chart_in_the_trash_cannot_be_edited_back_to_life_by_an_edit() {
 async fn a_chart_cannot_be_put_on_a_deleted_or_private_board() {
     for (is_deleted, owner) in [(2_u8, String::new()), (0, id_of(OTHER))] {
         let server = engine(vec![(
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(is_deleted, &owner)],
         )])
         .await;
@@ -663,7 +663,7 @@ async fn a_dashboard_that_does_not_exist_is_refused_like_a_private_one() {
     assert!(refused.is_err(), "{refused:?}");
     // A dashboard in somebody else's personal space: the same refusal.
     let server = engine(vec![(
-        &["SELECT is_deleted, owner_id FROM console.bi_board"],
+        &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
         vec![state_row(0, &id_of(OTHER))],
     )])
     .await;
@@ -691,11 +691,11 @@ async fn an_edit_of_a_chart_that_does_not_exist_is_refused() {
     // answer does not say that a chart of somebody else exists.
     let server = engine(vec![
         (
-            &["SELECT is_deleted, board FROM console.bi_chart"],
+            &["SELECT is_deleted, board, tenant_id FROM console.bi_chart"],
             vec![json!({ "is_deleted": 0, "board": "b_draft" })],
         ),
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, &id_of(OTHER))],
         ),
     ])
@@ -719,7 +719,7 @@ async fn an_edit_of_a_chart_that_does_not_exist_is_refused() {
 async fn a_chart_cannot_be_created_on_a_dashboard_that_was_purged_for_good() {
     let me = Viewer::user(id_of(ME), false);
     let server = engine(vec![(
-        &["SELECT is_deleted, owner_id FROM console.bi_board"],
+        &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
         vec![state_row(1, "")],
     )])
     .await;
@@ -742,7 +742,7 @@ async fn a_chart_cannot_be_created_on_a_dashboard_that_was_purged_for_good() {
 async fn an_edit_of_a_chart_that_was_purged_for_good_is_refused() {
     let me = Viewer::user(id_of(ME), false);
     let server = engine(vec![(
-        &["SELECT is_deleted, board FROM console.bi_chart"],
+        &["SELECT is_deleted, board, tenant_id FROM console.bi_chart"],
         vec![json!({ "is_deleted": 1, "board": "b_draft" })],
     )])
     .await;
@@ -759,11 +759,11 @@ async fn an_edit_of_a_chart_that_was_purged_for_good_is_refused() {
 async fn deleting_a_hidden_chart_deletes_nothing_and_says_nothing() {
     let server = engine(vec![
         (
-            &["SELECT is_deleted, board FROM console.bi_chart"],
+            &["SELECT is_deleted, board, tenant_id FROM console.bi_chart"],
             vec![json!({ "is_deleted": 0, "board": "b_draft" })],
         ),
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, &id_of(OTHER))],
         ),
     ])
@@ -786,7 +786,7 @@ async fn deleting_a_hidden_chart_deletes_nothing_and_says_nothing() {
 #[tokio::test]
 async fn a_visible_chart_goes_to_the_trash_with_the_name_of_who_deleted_it() {
     let server = engine(vec![(
-        &["SELECT is_deleted, board FROM console.bi_chart"],
+        &["SELECT is_deleted, board, tenant_id FROM console.bi_chart"],
         vec![json!({ "is_deleted": 0, "board": "default" })],
     )])
     .await;
@@ -1068,7 +1068,7 @@ fn history_rules(
 ) -> Vec<(Vec<&'static str>, Vec<Value>)> {
     vec![
         (
-            vec!["SELECT is_deleted, owner_id FROM console.bi_board"],
+            vec!["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
         (
@@ -1258,7 +1258,7 @@ async fn edit_board(server: &MockServer, body: Value) -> Result<Value, axum::res
 fn board_edit_rules() -> Vec<(&'static [&'static str], Vec<Value>)> {
     vec![
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
         (
@@ -1330,7 +1330,7 @@ async fn a_board_edit_saves_the_theme_and_the_font_in_one_full_row_and_snapshots
 #[tokio::test]
 async fn a_version_that_was_pruned_or_never_existed_is_not_found() {
     let server = engine(vec![(
-        &["SELECT is_deleted, owner_id FROM console.bi_board"],
+        &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
         vec![state_row(0, "")],
     )])
     .await;
@@ -1891,7 +1891,7 @@ fn tile_of(insert: &str, id: &str, tab: &str) -> bool {
 async fn board_server() -> MockServer {
     engine(vec![
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
         (
@@ -1946,7 +1946,7 @@ async fn the_console_save_that_reorders_tabs_stamps_untagged_tiles_with_the_stor
 async fn creating_the_first_tab_stamps_every_tile() {
     let server = engine(vec![
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
         (
@@ -2294,7 +2294,7 @@ async fn going_back_to_an_unstamped_version_keeps_every_tile_on_the_tab_it_showe
 async fn a_board_write_gives_every_live_chart_a_box_on_the_first_tab() {
     let server = engine(vec![
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
         (
@@ -2482,7 +2482,7 @@ async fn going_back_says_a_chart_that_moved_to_another_dashboard() {
 async fn a_layout_save_by_dragging_records_a_version() {
     let server = engine(vec![
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
         (
@@ -2522,11 +2522,11 @@ async fn deleting_a_chart_closes_the_space_its_tile_leaves() {
         json!(r#"{"map":{"x":0,"y":0,"w":12,"h":6},"kpi":{"x":0,"y":6,"w":6,"h":4}}"#);
     let server = engine(vec![
         (
-            &["SELECT is_deleted, board FROM console.bi_chart"],
+            &["SELECT is_deleted, board, tenant_id FROM console.bi_chart"],
             vec![json!({ "is_deleted": 0, "board": "b1" })],
         ),
         (
-            &["SELECT is_deleted, owner_id FROM console.bi_board"],
+            &["SELECT is_deleted, owner_id, tenant_id FROM console.bi_board"],
             vec![state_row(0, "")],
         ),
         (
@@ -2637,6 +2637,7 @@ fn folder_named(id: &str) -> lakehouse_bi::folders::Folder {
         created_by: String::new(),
         updated_at: None,
         owner_id: String::new(),
+        tenant_id: String::new(),
     }
 }
 
@@ -2854,7 +2855,7 @@ mod engine {
         )
         .await
         .expect("a chart on a real mart");
-        store::insert_chart(ch, &spec).await.expect("stored");
+        store::insert_chart(ch, &spec, "").await.expect("stored");
         spec.spec.id
     }
 
@@ -2908,20 +2909,20 @@ mod engine {
         );
 
         // ── Setup: a shared dashboard with a chart, a draft in Me's space ──
-        let shared = store::create_board(&ch, "Shared overview", "", "Me")
+        let shared = store::create_board(&ch, "Shared overview", "", "Me", "")
             .await
             .unwrap();
         let c_shared = add_chart(&ch, &shared.id, "Hotels in the shared board").await;
-        let mine = folders::ensure_personal_folder(&ch, "u_me", "Me")
+        let mine = folders::ensure_personal_folder(&ch, "u_me", "Me", "")
             .await
             .unwrap();
         assert_eq!(mine.id, folders::personal_folder_id("u_me"));
         // A second first use is the same folder, not a second one.
-        let again = folders::ensure_personal_folder(&ch, "u_me", "Me")
+        let again = folders::ensure_personal_folder(&ch, "u_me", "Me", "")
             .await
             .unwrap();
         assert_eq!(again.id, mine.id);
-        let draft = store::create_board(&ch, "Secret draft", "", "Me")
+        let draft = store::create_board(&ch, "Secret draft", "", "Me", "")
             .await
             .unwrap();
         store::move_board(&ch, &draft.id, &mine.id, false)
@@ -3123,7 +3124,7 @@ mod engine {
         );
 
         // ── The sweep ────────────────────────────────────────────────────
-        let old = store::create_board(&ch, "Old and gone", "", "Me")
+        let old = store::create_board(&ch, "Old and gone", "", "Me", "")
             .await
             .unwrap();
         let c_old = add_chart(&ch, &old.id, "Old chart").await;
@@ -3177,7 +3178,9 @@ mod engine {
         trash::restore_board(&ch, &draft.id, &me).await.unwrap();
 
         // ── Version history ──────────────────────────────────────────────
-        let hist = store::create_board(&ch, "History", "", "Me").await.unwrap();
+        let hist = store::create_board(&ch, "History", "", "Me", "")
+            .await
+            .unwrap();
         assert_eq!(
             versions::record(&ch, &hist.id, &author("Ann"), None)
                 .await

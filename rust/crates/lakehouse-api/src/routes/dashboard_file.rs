@@ -341,6 +341,9 @@ pub async fn import(
         .collect();
 
     let author = principal.display_name.clone();
+    // SEC-96 (QA LH-ADM-18-04): an imported dashboard belongs to the importing
+    // caller's tenant from its first row.
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
     let board = store::create_board_in(
         ch,
         &document.board.name,
@@ -348,6 +351,7 @@ pub async fn import(
         &author,
         &folder_id,
         &folder_owner,
+        &tenant,
     )
     .await
     .map_err(|err| classify_bi_error(&err))?;
@@ -359,12 +363,14 @@ pub async fn import(
     let task = tokio::spawn({
         let (state, principal, viewer) = (state.clone(), principal.clone(), scope.viewer.clone());
         let board_id = board.id.clone();
+        let tenant = tenant.clone();
         async move {
             let built = build(
                 &state,
                 &principal,
                 &viewer,
                 &board_id,
+                &tenant,
                 (&document, &mapping),
             )
             .await;
@@ -410,6 +416,7 @@ async fn build(
     principal: &Principal,
     viewer: &lakehouse_bi::access::Viewer,
     board: &str,
+    tenant: &str,
     (document, mapping): (&DashboardFile, &BTreeMap<String, String>),
 ) -> Result<Built, ApiError> {
     let ch = &state.clickhouse;
@@ -419,7 +426,16 @@ async fn build(
     let mut made = Vec::new();
     let mut left_out = Vec::new();
     for chart in &document.charts {
-        let outcome = make_chart(state, viewer, board, chart, (mapping, may_sql), &time).await?;
+        let outcome = make_chart(
+            state,
+            viewer,
+            board,
+            tenant,
+            chart,
+            (mapping, may_sql),
+            &time,
+        )
+        .await?;
         match outcome {
             Outcome::Made(new_id) => {
                 made.push(json!({ "id": new_id, "title": chart.def.title }));
@@ -461,6 +477,7 @@ async fn make_chart(
     state: &AppState,
     viewer: &lakehouse_bi::access::Viewer,
     board: &str,
+    tenant: &str,
     chart: &file::FileChart,
     (mapping, may_sql): (&BTreeMap<String, String>, bool),
     time: &lakehouse_bi::grain::TimeContext,
@@ -493,7 +510,8 @@ async fn make_chart(
         let _logged = upstream_error::report_ch(&upstream_error::DATABASE, &err);
         return Ok(Outcome::LeftOut(QUERY_FAILED));
     }
-    store::insert_chart_unchecked(ch, &spec)
+    // SEC-96: the tiles land in the dashboard's own tenant.
+    store::insert_chart_unchecked(ch, &spec, tenant)
         .await
         .map_err(|err| classify_ch_error(&err))?;
     Ok(Outcome::Made(spec.spec.id))

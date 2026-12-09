@@ -194,6 +194,84 @@ impl Scope {
     }
 }
 
+/// The tenants a [`Viewer`] reads dashboards, charts and folders in
+/// (`SEC-96`, QA `LH-ADM-18-04`).
+///
+/// WHY this is on the viewer and not decided per route: every dashboard read
+/// already takes a [`Viewer`], so the tenant reach and the personal-space and
+/// permission rules are answered in one place. A route that forgets to ask
+/// about the tenant cannot compile a second, different answer — it either
+/// gets the viewer the resolver built (narrowed) or the server's own
+/// ([`Viewer::system`], which is not reachable from a request).
+///
+/// The states mirror the saved-query scope (`SEC-20`,
+/// `lakehouse_store::queries::SavedQueryScope`), the tenant rule the rest of
+/// the console already uses:
+///
+/// - [`Self::All`]: the server, a public link or signed embed (each judges its
+///   own tenant separately), a principal holding `*:*`, and a deployment that
+///   holds a single tenant — there is no other tenant's dashboard to hide.
+/// - [`Self::Tenants`]: the caller's own tenants, plus the rows that record no
+///   tenant at all. Those are the rows written before the column existed, and
+///   the rows whose tenant was deleted: nobody recorded which tenant wrote
+///   them, so there is no honest way to attribute them. They keep the reach
+///   they had before the column existed (every dashboard reader) rather than
+///   being hidden from the tenant that made them; every row written from now
+///   on records its tenant.
+/// - [`Self::None`]: a caller in no tenant cannot be placed in one, so it reads
+///   only the rows that record no tenant — never another tenant's, fail
+///   closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenantScope {
+    /// Every tenant (the default the constructors set; see the enum docs).
+    All,
+    /// The caller's own tenants, and the rows that record none.
+    Tenants {
+        /// The tenant ids the caller belongs to.
+        ids: Vec<String>,
+    },
+    /// No tenant at all: only the rows that record none.
+    None,
+}
+
+impl TenantScope {
+    /// Whether a row belonging to `tenant` (`""` = no tenant recorded) is
+    /// inside this reach.
+    #[must_use]
+    pub fn allows(&self, tenant: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => tenant.is_empty(),
+            Self::Tenants { ids } => tenant.is_empty() || ids.iter().any(|id| id == tenant),
+        }
+    }
+
+    /// The `AND (...)` fragment for a `tenant_id` column, empty for
+    /// [`Self::All`]. The ids are `SqlLiteral`-quoted, never interpolated raw.
+    /// A caller in no tenant (or with an empty list) reads only the rows that
+    /// record none: never an invalid `IN ()`, and never an attributed row.
+    #[must_use]
+    pub fn clause(&self, column: &str) -> String {
+        match self {
+            Self::All => String::new(),
+            Self::None => format!(" AND {column} = ''"),
+            Self::Tenants { ids } if ids.is_empty() => format!(" AND {column} = ''"),
+            Self::Tenants { ids } => {
+                let list = tenant_list(ids);
+                format!(" AND ({column} IN ({list}) OR {column} = '')")
+            }
+        }
+    }
+}
+
+/// The comma list of `ids` as `SqlLiteral`s, for an `IN (...)` fragment.
+fn tenant_list(ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| SqlLiteral::from(id.as_str()).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// An `AND <column> NOT IN (...)` fragment for the GOV-17 dependency deny-list.
 /// Empty for no hidden boards. Ids are `SqlLiteral`-quoted, never interpolated
 /// raw, and the fragment is appended AFTER the ACL predicate, never instead of
@@ -233,11 +311,21 @@ pub struct Viewer {
     /// Empty for a caller no role narrowed. This only ever REMOVES sources;
     /// the source's folder ACL is still decided by the fields above.
     hidden_sources: Vec<String>,
+    /// `SEC-96` (QA `LH-ADM-18-04`): the tenants this viewer reads dashboards,
+    /// charts and folders in. See [`TenantScope`] for why it rides on
+    /// the viewer; every constructor sets it, and the API resolver narrows a
+    /// request's viewer before any read.
+    tenants: TenantScope,
 }
 
 impl Viewer {
     /// A signed-in principal: sees the boards nobody owns, and its own.
     /// `all` is true for a principal with `identity:write`.
+    ///
+    /// The tenant reach starts at [`TenantScope::All`] because this constructor
+    /// is also the server's and a test's. The ONE place a request becomes a
+    /// viewer (`lakehouse-api`'s `routes::dashboard_access`) narrows it with
+    /// [`Self::with_tenants`] from the caller's own tenants.
     #[must_use]
     pub fn user(id: impl Into<String>, all: bool) -> Self {
         Self {
@@ -248,6 +336,7 @@ impl Viewer {
             hidden_boards: Vec::new(),
             builtin_visible: true,
             hidden_sources: Vec::new(),
+            tenants: TenantScope::All,
         }
     }
 
@@ -263,6 +352,10 @@ impl Viewer {
             hidden_boards: Vec::new(),
             builtin_visible: true,
             hidden_sources: Vec::new(),
+            // A public link and a signed embed are judged by their own tenant
+            // rule (`SEC-50` D4, `SEC-88`), not by the viewer's: the anonymous
+            // reader has no tenant to scope it with.
+            tenants: TenantScope::All,
         }
     }
 
@@ -280,6 +373,7 @@ impl Viewer {
             hidden_boards: Vec::new(),
             builtin_visible: true,
             hidden_sources: Vec::new(),
+            tenants: TenantScope::None,
         }
     }
 
@@ -298,7 +392,31 @@ impl Viewer {
             hidden_boards: Vec::new(),
             builtin_visible: true,
             hidden_sources: Vec::new(),
+            tenants: TenantScope::All,
         }
+    }
+
+    /// `SEC-96` (QA `LH-ADM-18-04`): narrow a REQUEST viewer to the tenants its
+    /// caller belongs to. This only ever removes rows; it cannot add a board,
+    /// a chart, a folder or a source. The API resolver calls it once per
+    /// request, on every viewer it hands to a read or a write.
+    #[must_use]
+    pub fn with_tenants(mut self, tenants: TenantScope) -> Self {
+        self.tenants = tenants;
+        self
+    }
+
+    /// The tenant reach this viewer reads in (`SEC-96`).
+    #[must_use]
+    pub fn tenants(&self) -> &TenantScope {
+        &self.tenants
+    }
+
+    /// `SEC-96`: whether a row belonging to `tenant` (`""` = no tenant
+    /// recorded) is inside this viewer's tenant reach.
+    #[must_use]
+    pub fn sees_tenant(&self, tenant: &str) -> bool {
+        self.tenants.allows(tenant)
     }
 
     /// GOV-17: narrow a REQUEST viewer by the boards whose data dependencies
@@ -371,12 +489,15 @@ impl Viewer {
         owner.is_empty() || self.all || (!self.id.is_empty() && owner == self.id)
     }
 
-    /// Whether the dashboard `id`, owned by `owner` (`""` = nobody), is
-    /// visible: its owner rule ([`Self::sees`]) and the permission lists. The
-    /// check every by-id read makes; [`Self::sees`] alone ignores the lists.
+    /// Whether the dashboard `id`, owned by `owner` (`""` = nobody) and
+    /// belonging to `tenant` (`""` = no tenant recorded), is visible: its
+    /// owner rule ([`Self::sees`]), the caller's tenant reach (`SEC-96`) and
+    /// the permission lists. The check every by-id read makes; [`Self::sees`]
+    /// alone ignores the lists and the tenant.
     #[must_use]
-    pub fn sees_board(&self, id: &str, owner: &str) -> bool {
+    pub fn sees_board(&self, id: &str, owner: &str, tenant: &str) -> bool {
         self.sees(owner)
+            && self.sees_tenant(tenant)
             && (self.all || self.boards.allows(id))
             // GOV-17: an unreadable dependency hides the whole board, not just
             // its values. The check is independent of `all`, so an
@@ -402,26 +523,46 @@ impl Viewer {
         self.sees_builtin() && self.builtin_visible
     }
 
-    /// Whether the folder `id`, owned by `owner` (`""` = nobody), is visible.
+    /// Whether the folder `id`, owned by `owner` (`""` = nobody), is visible by
+    /// the personal-space and permission rules ONLY.
+    ///
+    /// The tenant is not checked here because this predicate is used where the
+    /// id already came from [`list_folders`](crate::folders::list_folders),
+    /// which is tenant-scoped (`SEC-96`): the match that produced the id
+    /// already answered the tenant. A caller probing an untrusted id must use
+    /// [`Self::sees_folder_in_tenant`] instead.
     #[must_use]
     pub fn sees_folder(&self, id: &str, owner: &str) -> bool {
         self.sees(owner) && (self.all || self.folders.allows(id))
     }
 
+    /// Whether the folder `id`, owned by `owner` (`""` = nobody) and belonging
+    /// to `tenant` (`""` = no tenant recorded), is visible: the ACL and the
+    /// caller's tenant reach (`SEC-96`).
+    #[must_use]
+    pub fn sees_folder_in_tenant(&self, id: &str, owner: &str, tenant: &str) -> bool {
+        self.sees_folder(id, owner) && self.sees_tenant(tenant)
+    }
+
     /// The `AND ...` fragment that keeps `bi_board` rows this viewer may see:
-    /// the personal space, then the permission list. Empty for a viewer who
-    /// sees all.
+    /// the caller's tenants (`SEC-96`), the personal space, then the permission
+    /// list. Empty for a viewer who sees all.
     #[must_use]
     pub fn owner_clause(&self) -> String {
         // GOV-17: the dependency deny-list applies even to an `all` viewer
         // (identity:write with narrowed table grants), so it is appended on
         // both branches. The ACL predicate is still the one that grants reach.
         let hidden = sql_id_list(&self.hidden_boards, "id");
+        // SEC-96: the tenant reach is independent of the ACL shortcut, as the
+        // GOV-17 deny-list is: `all` here is `identity:write`, which is not
+        // `*:*` and is still limited to its own tenants.
+        let tenants = self.tenants.clause("tenant_id");
         if self.all {
-            return hidden;
+            return format!("{tenants}{hidden}");
         }
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
+            tenants,
             self.personal_clause(),
             self.boards.clause("id"),
             hidden
@@ -432,10 +573,16 @@ impl Viewer {
     /// one).
     #[must_use]
     pub fn folder_clause(&self) -> String {
+        let tenants = self.tenants.clause("tenant_id");
         if self.all {
-            return String::new();
+            return tenants;
         }
-        format!("{}{}", self.personal_clause(), self.folders.clause("id"))
+        format!(
+            "{}{}{}",
+            tenants,
+            self.personal_clause(),
+            self.folders.clause("id")
+        )
     }
 
     fn personal_clause(&self) -> String {
@@ -459,15 +606,42 @@ impl Viewer {
         // GOV-17: a chart on a board hidden by table dependency must not be
         // visible by id either, whatever the board's ACL branch says.
         let hidden = sql_id_list(&self.hidden_boards, "board");
+        // SEC-96: a chart is read in its OWN tenant (stamped when it was
+        // written), or it is a row written before the column existed.
+        let tenants = self.chart_tenant_clause();
         if self.all {
-            return hidden;
+            return format!("{tenants}{hidden}");
         }
         format!(
-            " AND board NOT IN (SELECT id FROM console.bi_board FINAL WHERE owner_id != '' AND owner_id != {}){}{}",
+            " AND board NOT IN (SELECT id FROM console.bi_board FINAL WHERE owner_id != '' AND owner_id != {}){}{}{}",
             SqlLiteral::from(self.id.as_str()),
             self.boards.clause("board"),
+            tenants,
             hidden
         )
+    }
+
+    /// The `AND ...` fragment that keeps a `bi_chart` row in the caller's
+    /// tenants (`SEC-96`): its own stamped tenant, or a row that records no
+    /// tenant at all. NEVER the tenant of the board it sits on — that branch
+    /// read a chart stamped with ANOTHER tenant (one placed on the built-in
+    /// board, or on a board written before the column existed) in every
+    /// tenant, because such a board records no tenant and was therefore
+    /// admitted (`PR #838 review 1 BLOCKER 1`). A legacy chart (`tenant_id =
+    /// ''`) is the one case with no tenant to compare, and it keeps its
+    /// pre-fix reach.
+    fn chart_tenant_clause(&self) -> String {
+        match &self.tenants {
+            TenantScope::All => String::new(),
+            TenantScope::None => " AND tenant_id = ''".to_owned(),
+            TenantScope::Tenants { ids } => {
+                if ids.is_empty() {
+                    return " AND tenant_id = ''".to_owned();
+                }
+                let list = tenant_list(ids);
+                format!(" AND (tenant_id IN ({list}) OR tenant_id = '')")
+            }
+        }
     }
 
     /// The `AND ...` fragment that keeps the `bi_chart` rows of a live read:
@@ -758,6 +932,7 @@ mod tests {
             created_by: String::new(),
             updated_at: None,
             owner_id: String::new(),
+            tenant_id: String::new(),
         }
     }
 
@@ -912,8 +1087,8 @@ mod tests {
     #[test]
     fn the_nothing_viewer_sees_no_dashboard_and_no_folder() {
         let v = Viewer::nothing();
-        assert!(!v.sees_board("b1", ""));
-        assert!(!v.sees_folder("f1", ""));
+        assert!(!v.sees_board("b1", "", ""));
+        assert!(!v.sees_folder_in_tenant("f1", "", ""));
         assert!(!v.sees_builtin());
         assert!(v.owner_clause().contains("1 = 0"), "{}", v.owner_clause());
         assert!(v.chart_clause().contains("1 = 0"), "{}", v.chart_clause());
@@ -1045,11 +1220,11 @@ mod tests {
         assert!(!boards.contains("b2"), "{boards}");
         let charts = viewer.chart_clause();
         assert!(charts.contains("AND board IN ('b1')"), "{charts}");
-        assert!(viewer.sees_board("b1", ""));
-        assert!(!viewer.sees_board("b2", ""));
-        assert!(!viewer.sees_board("never-existed", ""));
+        assert!(viewer.sees_board("b1", "", ""));
+        assert!(!viewer.sees_board("b2", "", ""));
+        assert!(!viewer.sees_board("never-existed", "", ""));
         // The built-in board has no rule, so it is not theirs either.
-        assert!(!viewer.sees_board("main", ""));
+        assert!(!viewer.sees_board("main", "", ""));
     }
 
     #[test]
@@ -1097,9 +1272,9 @@ mod tests {
             !boards.contains("'open'") && !boards.contains("granted"),
             "{boards}"
         );
-        assert!(viewer.sees_board("open", ""));
-        assert!(!viewer.sees_board("hidden", ""));
-        assert!(viewer.sees_board("granted", ""));
+        assert!(viewer.sees_board("open", "", ""));
+        assert!(!viewer.sees_board("hidden", "", ""));
+        assert!(viewer.sees_board("granted", "", ""));
         let folders = viewer.folder_clause();
         assert!(
             folders.contains("AND id NOT IN ('f2', 'f3', 'f4')"),
@@ -1119,7 +1294,7 @@ mod tests {
             .unwrap();
         assert_eq!(admin.owner_clause(), "");
         assert_eq!(admin.folder_clause(), "");
-        assert!(admin.sees_board("b", "somebody-else"));
+        assert!(admin.sees_board("b", "somebody-else", ""));
         assert_eq!(Viewer::system().folder_clause(), "");
     }
 
@@ -1192,8 +1367,8 @@ mod tests {
     fn a_table_dependency_deny_list_hides_the_whole_board_even_for_an_all_viewer() {
         let hidden = vec!["b_denied".to_owned()];
         let viewer = Viewer::user("u1", false).narrowed_by_tables(hidden.clone(), true);
-        assert!(!viewer.sees_board("b_denied", ""));
-        assert!(viewer.sees_board("b_allowed", ""));
+        assert!(!viewer.sees_board("b_denied", "", ""));
+        assert!(viewer.sees_board("b_allowed", "", ""));
         assert!(viewer.owner_clause().contains("AND id NOT IN ('b_denied')"));
         assert!(
             viewer
@@ -1206,7 +1381,7 @@ mod tests {
 
         let admin = Viewer::user("u9", true).narrowed_by_tables(hidden, true);
         assert!(
-            !admin.sees_board("b_denied", ""),
+            !admin.sees_board("b_denied", "", ""),
             "identity:write is not a bypass"
         );
         assert_eq!(admin.owner_clause(), " AND id NOT IN ('b_denied')");
@@ -1243,11 +1418,11 @@ mod tests {
         let clause = viewer.chart_owner_clause();
         assert!(clause.contains("board NOT IN ('', 'default')"), "{clause}");
         assert!(
-            !viewer.sees_board("", ""),
+            !viewer.sees_board("", "", ""),
             "legacy empty Main hidden in memory"
         );
         assert!(
-            !viewer.sees_board("default", ""),
+            !viewer.sees_board("default", "", ""),
             "default Main hidden in memory"
         );
     }
@@ -1271,6 +1446,88 @@ mod tests {
             Viewer::user("u1", false).chart_owner_clause()
         );
         // The server's own reader is never narrowed by a request.
-        assert!(Viewer::system().sees_board("b_denied", "someone"));
+        assert!(Viewer::system().sees_board("b_denied", "someone", ""));
     }
+
+    /// `SEC-96` (QA `LH-ADM-18-04`): a request viewer reads only its own
+    /// tenants. A dashboard of another tenant is invisible in memory and in
+    /// the SQL, and the two agree.
+    #[test]
+    fn a_foreign_tenants_board_is_invisible_in_memory_and_in_the_clause() {
+        let viewer = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
+            ids: vec![TENANT_A.to_owned()],
+        });
+        assert!(viewer.sees_board("b_mine", "", TENANT_A));
+        assert!(
+            !viewer.sees_board("b_theirs", "", TENANT_B),
+            "tenant B's board is not tenant A's"
+        );
+        let clause = viewer.owner_clause();
+        assert!(clause.contains("tenant_id IN ('tenant-a')"), "{clause}");
+        assert!(!clause.contains("tenant-b"), "{clause}");
+    }
+
+    /// The rows written before the column existed (`tenant_id = ''`) cannot be
+    /// attributed to any tenant: nobody recorded which one wrote them. They keep
+    /// the reach they had (every dashboard reader) instead of disappearing from
+    /// the tenant that made them; every row written from now on records one.
+    #[test]
+    fn unattributed_rows_keep_the_reach_they_had() {
+        let viewer = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
+            ids: vec![TENANT_A.to_owned()],
+        });
+        assert!(viewer.sees_board("legacy", "", ""));
+        assert!(
+            viewer.owner_clause().contains("OR tenant_id = '')"),
+            "{}",
+            viewer.owner_clause()
+        );
+        assert!(!viewer.sees_board("b_theirs", "", TENANT_B));
+    }
+
+    /// A caller in no tenant reads only the rows that record none: never an
+    /// attributed row of anybody, and never an invalid `IN ()`.
+    #[test]
+    fn a_caller_in_no_tenant_reads_only_unattributed_rows() {
+        let none = Viewer::user("u1", false).with_tenants(TenantScope::None);
+        assert!(!none.sees_board("b", "", TENANT_A));
+        assert!(none.sees_board("legacy", "", ""));
+        assert!(none.owner_clause().contains("AND tenant_id = ''"));
+        assert!(none.folder_clause().contains("AND tenant_id = ''"));
+        assert!(none.chart_clause().contains("AND tenant_id = ''"));
+
+        let empty =
+            Viewer::user("u1", false).with_tenants(TenantScope::Tenants { ids: Vec::new() });
+        assert!(empty.owner_clause().contains("AND tenant_id = ''"));
+    }
+
+    /// `PR #838 review 1 BLOCKER 1`: a chart is read in its own tenant, never
+    /// through the tenant of the board it sits on. A stamped chart on a board
+    /// that records no tenant (the built-in Main board, or one written before
+    /// the column) is not tenant A's.
+    #[test]
+    fn a_chart_is_read_in_its_own_tenant_and_never_through_its_board() {
+        let viewer = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
+            ids: vec![TENANT_A.to_owned()],
+        });
+        let clause = viewer.chart_owner_clause();
+        assert!(clause.contains("tenant_id IN ('tenant-a')"), "{clause}");
+        assert!(
+            !clause.contains("board IN (SELECT id FROM console.bi_board FINAL WHERE tenant_id"),
+            "the board's tenant must not admit a chart stamped with another: {clause}"
+        );
+        assert!(!viewer.sees_tenant(TENANT_B));
+    }
+
+    /// The server's own reader, the public link and the embed keep every
+    /// tenant: their tenant rule is their own (`SEC-50` D4, `SEC-88`).
+    #[test]
+    fn the_server_and_the_anonymous_reader_are_not_tenant_scoped() {
+        assert_eq!(Viewer::system().tenants(), &TenantScope::All);
+        assert_eq!(Viewer::anonymous().tenants(), &TenantScope::All);
+        assert!(Viewer::system().sees_board("b", "", TENANT_B));
+    }
+
+    const TENANT_A: &str = "tenant-a";
+    const TENANT_B: &str = "tenant-b";
 }

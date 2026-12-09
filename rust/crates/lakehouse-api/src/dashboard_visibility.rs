@@ -1533,7 +1533,7 @@ mod tests {
             hidden_sources: Vec::new(),
         };
         let viewer = narrow(Viewer::user("u", true), &visibility).unwrap();
-        assert!(!viewer.sees_board("b", ""));
+        assert!(!viewer.sees_board("b", "", ""));
         assert!(!viewer.builtin_visible());
     }
 

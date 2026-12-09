@@ -84,7 +84,7 @@ impl Respond for FakeCh {
                 || sql.contains(&format!("owner_id = '{owner}'"))
                 || !sql.contains("owner_id = ''")
         };
-        if sql.starts_with("SELECT is_deleted, owner_id FROM console.bi_board") {
+        if sql.starts_with("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board") {
             return rows(
                 boards
                     .iter()

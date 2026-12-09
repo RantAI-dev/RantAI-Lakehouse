@@ -180,7 +180,7 @@ impl Respond for FakeCh {
         // `store::chart_row_state` and `store::board_row_state`: one row by
         // id, read as the server (no viewer fragment).
         if let Some(id) = sql
-            .split("SELECT is_deleted, board FROM console.bi_chart FINAL WHERE id = '")
+            .split("SELECT is_deleted, board, tenant_id FROM console.bi_chart FINAL WHERE id = '")
             .nth(1)
             .and_then(|rest| rest.split('\'').next())
         {
@@ -189,20 +189,26 @@ impl Respond for FakeCh {
                 .filter(|(chart, _, _, _)| chart.as_str() == id)
                 .map(|(chart, board, _, _)| {
                     let gone = trashed.iter().any(|t| t == chart);
-                    json!({ "is_deleted": if gone { 2 } else { 0 }, "board": board })
+                    json!({
+                        "is_deleted": if gone { 2 } else { 0 },
+                        "board": board,
+                        "tenant_id": "",
+                    })
                 })
                 .collect();
             return Self::json_rows(&rows);
         }
         if let Some(id) = sql
-            .split("SELECT is_deleted, owner_id FROM console.bi_board FINAL WHERE id = '")
+            .split(
+                "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board FINAL WHERE id = '",
+            )
             .nth(1)
             .and_then(|rest| rest.split('\'').next())
         {
             let rows: Vec<Value> = boards
                 .iter()
                 .filter(|(board, _, _)| *board == id)
-                .map(|(_, _, owner)| json!({ "is_deleted": 0, "owner_id": owner }))
+                .map(|(_, _, owner)| json!({ "is_deleted": 0, "owner_id": owner, "tenant_id": "" }))
                 .collect();
             return Self::json_rows(&rows);
         }

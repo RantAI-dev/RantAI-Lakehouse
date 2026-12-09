@@ -59,6 +59,10 @@ pub struct Folder {
     /// folder, which is left off the wire.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub owner_id: String,
+    /// The tenant that owns this folder (`SEC-96`, QA `LH-ADM-18-04`). Read
+    /// only by the tenant clauses, never serialised.
+    #[serde(skip)]
+    pub tenant_id: String,
 }
 
 /// Why a folder cannot be created, renamed or moved as asked. Every message
@@ -209,7 +213,7 @@ pub fn new_folder_id() -> String {
 }
 
 const FOLDER_COLS: &str =
-    "id, name, parent_id, created_by, owner_id, toString(created_at) AS updated_at";
+    "id, name, parent_id, created_by, owner_id, tenant_id, toString(created_at) AS updated_at";
 
 fn row_str<'a>(row: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
     row.get(key).and_then(Value::as_str).unwrap_or("")
@@ -223,6 +227,7 @@ fn row_to_folder(r: &serde_json::Map<String, Value>) -> Folder {
         created_by: row_str(r, "created_by").to_owned(),
         updated_at: Some(row_str(r, "updated_at").to_owned()),
         owner_id: row_str(r, "owner_id").to_owned(),
+        tenant_id: row_str(r, "tenant_id").to_owned(),
     }
 }
 
@@ -296,6 +301,7 @@ pub async fn ensure_personal_folder(
     ch: &ChClient,
     owner: &str,
     display_name: &str,
+    tenant_id: &str,
 ) -> Result<Folder, ChError> {
     let id = personal_folder_id(owner);
     let mine = list_folders(ch, &Viewer::user(owner, false)).await?;
@@ -313,6 +319,7 @@ pub async fn ensure_personal_folder(
         created_by: owner.to_owned(),
         updated_at: None,
         owner_id: owner.to_owned(),
+        tenant_id: tenant_id.to_owned(),
     };
     save_folder(ch, &folder).await?;
     Ok(folder)
@@ -327,12 +334,15 @@ pub async fn ensure_personal_folder(
 pub async fn save_folder(ch: &ChClient, folder: &Folder) -> Result<(), ChError> {
     ensure_bi_table(ch).await?;
     let sql = format!(
-        "INSERT INTO console.bi_folder (id, name, parent_id, created_by, owner_id) VALUES ({}, {}, {}, {}, {})",
+        "INSERT INTO console.bi_folder (id, name, parent_id, created_by, owner_id, tenant_id) VALUES ({}, {}, {}, {}, {}, {})",
         SqlLiteral::from(folder.id.as_str()),
         SqlLiteral::from(folder.name.as_str()),
         SqlLiteral::from(folder.parent_id.as_str()),
         SqlLiteral::from(folder.created_by.as_str()),
         SqlLiteral::from(folder.owner_id.as_str()),
+        // SEC-96: the tenant travels with the row, so a folder is read only in
+        // the tenant that made it.
+        SqlLiteral::from(folder.tenant_id.as_str()),
     );
     ch.exec(&sql, None).await
 }
@@ -365,6 +375,7 @@ mod tests {
             created_by: String::new(),
             updated_at: None,
             owner_id: String::new(),
+            tenant_id: String::new(),
         }
     }
 

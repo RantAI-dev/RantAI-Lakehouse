@@ -1877,6 +1877,7 @@ mod typed_filters {
             embed_enabled: None,
             folder_id: None,
             owner_id: None,
+            tenant_id: String::new(),
             embed_access: lakehouse_bi::embed_access::EmbedAccess::default(),
         };
 
@@ -2034,6 +2035,7 @@ mod typed_filters {
             embed_enabled: None,
             folder_id: None,
             owner_id: None,
+            tenant_id: String::new(),
             embed_access: lakehouse_bi::embed_access::EmbedAccess::default(),
         };
         let state = crate::state::AppState::without_a_database();
@@ -2148,6 +2150,7 @@ mod typed_filters {
             embed_enabled: None,
             folder_id: None,
             owner_id: None,
+            tenant_id: String::new(),
             embed_access: lakehouse_bi::embed_access::EmbedAccess::default(),
         };
         let locked: Vec<FilterDef> =
@@ -2195,6 +2198,11 @@ mod typed_filters {
     /// BI-9: an embed or public link has no grain switch; it uses the grain
     /// the board saved, in the deployment's time zone, and a grained chart is
     /// rebuilt rather than served from its stored SQL.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one fixture-and-assert test; the `SEC-96` `tenant_id` field it must \
+                  spell out took it one line past the limit"
+    )]
     #[tokio::test]
     async fn an_embed_uses_the_boards_saved_grain_and_never_the_stored_sql() {
         let server = MockServer::start().await;
@@ -2255,6 +2263,7 @@ mod typed_filters {
             embed_enabled: None,
             folder_id: None,
             owner_id: None,
+            tenant_id: String::new(),
             embed_access: lakehouse_bi::embed_access::EmbedAccess::default(),
         };
         let time = lakehouse_bi::grain::TimeContext::new(
