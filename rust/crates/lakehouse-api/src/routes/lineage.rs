@@ -526,6 +526,71 @@ fn matches_focus(g: &Graph, focus: &str) -> Vec<String> {
         .collect()
 }
 
+/// `GOV-23` (`QA LH-GOV-7-04`): remove the tables `access` hides from `g`,
+/// and every node and edge that the hidden tables alone put in the graph,
+/// BEFORE the focus is matched and the graph is walked.
+///
+/// The `GOV-7` D6 shape this replaces deleted the hidden table nodes from
+/// the walk's result after walking it, which left their dataset, publisher,
+/// upload and connector nodes in the answer: focusing on a denied table
+/// printed the dataset title and publisher the table was registered under,
+/// an answer a fictional table does not get. A hidden table must answer like
+/// an unknown id (the catalog's 404), so the graph is narrowed first and the
+/// focus is looked up only in what remains.
+fn hide_unreadable(g: &mut Graph, access: &crate::table_access::TableAccess) {
+    if access.is_all() {
+        return;
+    }
+    let mut hidden: BTreeSet<String> = g
+        .nodes
+        .keys()
+        .filter(|id| node_table_key(id).is_some_and(|key| !access.allows_key(&key)))
+        .cloned()
+        .collect();
+    // A dataset node is the registry's title and publisher record for the
+    // Gold table its catalog edge names (`add_catalog`); when that table is
+    // hidden, the dataset answers the same question with its metadata.
+    for (from, to, kind, _) in &g.edges {
+        if *kind == "catalog" && hidden.contains(to) {
+            hidden.insert(from.clone());
+        }
+    }
+    // A node drawn ONLY through a hidden table — the upload that claimed a
+    // hidden Bronze table, the connector that ingests it, the publisher of a
+    // hidden dataset — goes with it, in rounds, because dropping one can
+    // leave the next with no edge at all. `drawn` keeps a node that never
+    // had an edge (a dataset the registry records without a table) where it
+    // was: this rule follows removed edges, it does not hide what they never
+    // described.
+    let mut drawn: BTreeSet<String> = BTreeSet::new();
+    for (from, to, _, _) in &g.edges {
+        drawn.insert(from.clone());
+        drawn.insert(to.clone());
+    }
+    loop {
+        g.nodes.retain(|id, _| !hidden.contains(id));
+        g.edges
+            .retain(|(from, to, _, _)| !hidden.contains(from) && !hidden.contains(to));
+        let mut attached: BTreeSet<String> = BTreeSet::new();
+        for (from, to, _, _) in &g.edges {
+            attached.insert(from.clone());
+            attached.insert(to.clone());
+        }
+        let orphans: Vec<String> = g
+            .nodes
+            .keys()
+            .filter(|id| {
+                node_table_key(id).is_none() && drawn.contains(*id) && !attached.contains(*id)
+            })
+            .cloned()
+            .collect();
+        if orphans.is_empty() {
+            break;
+        }
+        hidden.extend(orphans);
+    }
+}
+
 /// Everything upstream and downstream of `start`: incoming edges walked
 /// back, outgoing edges walked forward, never sideways (a sibling that
 /// shares a parent is not in the focus's lineage).
@@ -691,27 +756,19 @@ pub(crate) async fn build(
             "pass ?focus= with a dataset slug or a table name (e.g. serving.<table>)".to_owned(),
         ));
     }
+    // `GOV-7` D6, `GOV-23` (`QA LH-GOV-7-04`): narrow the graph BEFORE the
+    // focus is matched and the walk begins. A hidden table is then not a
+    // focus any more than an id nobody recorded is, and nothing is drawn
+    // merely because a hidden table reached it. Only table-shaped node ids
+    // (`table:`, `iceberg:`, `bronze:`) name a table; a dataset, chart,
+    // metric, source or pipeline node is not a table read.
+    let access = crate::routes::catalog::table_access_for(state, principal).await?;
+    hide_unreadable(&mut g, &access);
     let start = matches_focus(&g, focus);
     if start.is_empty() {
         return Ok(empty(format!("no recorded lineage mentions {focus}")));
     }
     let mut keep = reachable(&g, &start);
-    // `GOV-7` D6: a node for a table the caller's roles hide is not drawn,
-    // and neither are the edges that touch it. Only table-shaped node ids
-    // (`table:`, `iceberg:`, `bronze:`) name a table; a dataset, chart,
-    // metric, source or pipeline node is not a table read.
-    let access = crate::routes::catalog::table_access_for(state, principal).await?;
-    if !access.is_all() {
-        let hidden: Vec<String> = g
-            .nodes
-            .iter()
-            .filter(|(id, _)| node_table_key(id).is_some_and(|key| !access.allows_key(&key)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in hidden {
-            keep.remove(&id);
-        }
-    }
     // SEC-20, plan 95: a Bronze node for an upload table another tenant holds
     // is not drawn either, and neither are the edges that touch it, even for
     // the tenant that owns the shared catalog. A tenant's own records name
@@ -772,7 +829,7 @@ pub(crate) async fn build(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use lakehouse_auth::{PermissionSet, PrincipalId};
     use lakehouse_store::uploads::ClaimedTable;
@@ -835,6 +892,96 @@ mod tests {
             vec!["iceberg:gold.mart_visits".to_owned()]
         );
         assert_eq!(matches_focus(&g, "nothing"), [] as [std::string::String; 0]);
+    }
+
+    /// The QA role: `serving.mart_visits` only.
+    fn only_mart_visits() -> crate::table_access::TableAccess {
+        crate::table_access::TableAccess::Listed(
+            HashSet::from([("serving".to_owned(), "mart_visits".to_owned())]),
+            HashSet::new(),
+        )
+    }
+
+    fn touches(g: &Graph, id: &str) -> bool {
+        g.edges
+            .iter()
+            .any(|(from, to, _, _)| from == id || to == id)
+    }
+
+    /// `GOV-23` (`QA LH-GOV-7-04`): a table the caller's roles hide is not a
+    /// focus any more than an id nobody recorded is. Its dataset and
+    /// publisher must not answer in its place, while the visible side keeps
+    /// the publisher it shares with the hidden dataset.
+    #[test]
+    fn a_hidden_table_is_focused_like_an_unknown_id() {
+        let mut g = graph();
+        hide_unreadable(&mut g, &only_mart_visits());
+
+        // Same answer as an unknown id: no node matches, so the response is
+        // the "no recorded lineage mentions …" note.
+        assert_eq!(
+            matches_focus(&g, "serving.mart_events"),
+            matches_focus(&g, "serving.mart_tidak_ada")
+        );
+        assert_eq!(
+            matches_focus(&g, "serving.mart_events"),
+            [] as [std::string::String; 0]
+        );
+        assert!(!g.nodes.contains_key("table:serving.mart_events"));
+        // The dataset title and publisher are the leak the QA case found:
+        // they describe the denied table, so they go with it.
+        assert!(
+            !g.nodes.contains_key("dataset:events"),
+            "the dataset of a hidden table must not stay: {:?}",
+            g.nodes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !touches(&g, "dataset:events") && !touches(&g, "table:serving.mart_events"),
+            "no edge may touch what the roles hide: {:?}",
+            g.edges
+        );
+
+        // An allowed focus still walks its own lineage, including the
+        // publisher it shares with the hidden dataset.
+        assert!(g.nodes.contains_key("table:serving.mart_visits"));
+        assert!(g.nodes.contains_key("dataset:visits"));
+        assert!(g.nodes.contains_key("source:Pub"));
+        let keep = reachable(&g, &matches_focus(&g, "serving.mart_visits"));
+        assert!(keep.contains("dataset:visits"));
+        assert!(keep.contains("source:Pub"));
+        assert!(!keep.contains("dataset:events"));
+    }
+
+    /// `GOV-23`: a node drawn only through a hidden table — the upload that
+    /// claimed it, the connector that ingests it — is not left behind as an
+    /// orphan after its table is removed.
+    #[test]
+    fn a_node_drawn_only_through_a_hidden_table_is_dropped() {
+        let mut g = graph();
+        g.node("bronze:qa_deny", "bronze.qa_deny", "bronze");
+        g.node("upload:u1", "deny.csv", "upload");
+        g.node("connector:c1", "Connector", "connector");
+        g.edge("upload:u1", "bronze:qa_deny", "upload", "x");
+        g.edge("connector:c1", "bronze:qa_deny", "ingest", "x");
+        let access = crate::table_access::TableAccess::Listed(
+            HashSet::from([
+                ("serving".to_owned(), "mart_visits".to_owned()),
+                ("bronze".to_owned(), "qa_allow".to_owned()),
+            ]),
+            HashSet::new(),
+        );
+
+        hide_unreadable(&mut g, &access);
+
+        for hidden in ["bronze:qa_deny", "upload:u1", "connector:c1"] {
+            assert!(
+                !g.nodes.contains_key(hidden),
+                "{hidden} was drawn only through the hidden table: {:?}",
+                g.nodes.keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(g.nodes.contains_key("table:serving.mart_visits"));
+        assert!(g.nodes.contains_key("dataset:visits"));
     }
 
     #[test]
