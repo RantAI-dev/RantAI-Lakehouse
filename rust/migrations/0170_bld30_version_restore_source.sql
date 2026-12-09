@@ -1,6 +1,10 @@
 -- BLD-30 (QA `LH-BLD-15-04`, finding 2): a `restored` version row must name
 -- the version it came from.
 --
+-- PR #840 review 1 SHOULD-FIX 1: the file is `0170`, not `0169`: `0168`
+-- belongs to ADM-23 (PR #835) and `0169` to SEC-96 (PR #838). Only the
+-- number changed; the schema and its reason are as reviewed.
+--
 -- `pipeline_definition_version` (migration `0053`) records `event`,
 -- `version`, `changed_by` and `changed_at`, so after a restore the history
 -- says "restored" but not WHICH stored definition was replayed: v3, v4 and

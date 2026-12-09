@@ -1071,7 +1071,7 @@ pub struct PipelineVersionMeta {
     pub changed_at: String,
     /// BLD-30 (QA `LH-BLD-15-04` finding 2): for a `restored` row, the
     /// version whose snapshot was replayed. `None` for every other event
-    /// and for a `restored` row written before migration `0169` — the
+    /// and for a `restored` row written before migration `0170` — the
     /// source version of those is not knowable, and inventing one would
     /// be a fabricated history.
     pub restored_from_version: Option<i32>,
@@ -1128,7 +1128,7 @@ impl From<VersionRow> for PipelineVersionMeta {
 /// guard, this caller's contract. `changed_by` is bound verbatim and
 /// may be `None`. `restored_from_version` is the source version of a
 /// `"restored"` row (BLD-30) and `None` for every other event — a
-/// `"restored"` row without one is history from before migration `0169`,
+/// `"restored"` row without one is history from before migration `0170`,
 /// whose source is not knowable. `tenant_id` is the live
 /// `pipeline_definition.tenant_id` at the moment of the write, copied
 /// verbatim so a per-version scope check does not have to re-join

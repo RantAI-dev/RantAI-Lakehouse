@@ -359,7 +359,7 @@ export type PipelineVersion = {
   /**
    * BLD-30 (QA `LH-BLD-15-04` finding 2): for a `restored` row, the version
    * whose definition was replayed. `null` for every other event and for a
-   * restore written before migration `0169` (not knowable).
+   * restore written before migration `0170` (not knowable).
    */
   restoredFromVersion: number | null
   /** The tenant that owned the pipeline when the row was written. */

@@ -1382,7 +1382,7 @@ async fn create_pipeline_writes_one_created_version_in_the_same_transaction(
 /// BLD-30 (QA `LH-BLD-15-04` finding 2): a `restored` version row names the
 /// version it replayed, and no other event does.
 ///
-/// Before migration `0169` the history said only "restored", so v3, v4 and
+/// Before migration `0170` the history said only "restored", so v3, v4 and
 /// v5 of a QA pipeline could not be told apart without opening each
 /// snapshot. The value is read back through the list API's own shape
 /// (`restoredFromVersion`), both from the typed row and from its JSON, so
