@@ -224,6 +224,74 @@ async fn logout_revokes_a_live_session_and_clears_the_cookie() {
     );
 }
 
+/// `QA LH-ADM-19-02` (ADM-22): the Sessions list marks the one row the
+/// caller's own cookie belongs to with the additive `current` flag, so the
+/// console can say "This session" and an admin does not revoke their own
+/// browser by accident. Only that row is marked, the row keeps every field it
+/// had, and no token or token hash ever reaches the wire.
+#[tokio::test]
+async fn sessions_list_marks_the_callers_own_row_current() {
+    let TestApp { router, pool } = spin_up().await;
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO app_user (name, username, email) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind("caller")
+    .bind("caller-current")
+    .bind("caller-current@x.invalid")
+    .fetch_one(&pool)
+    .await
+    .expect("insert a caller");
+
+    // Two live sessions for the same person: the one doing the reading, and
+    // one other browser that must stay unmarked.
+    let cookie = session_cookie_for_user(&pool, user_id).await;
+    let _other = session_cookie_for_user(&pool, user_id).await;
+    let token = cookie
+        .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+        .expect("the helper returns a lh_session cookie")
+        .to_owned();
+    let own_session_id: Uuid = sqlx::query_scalar("SELECT id FROM session WHERE token_hash = $1")
+        .bind(lakehouse_auth::hash_token(&lakehouse_auth::Secret::new(
+            token,
+        )))
+        .fetch_one(&pool)
+        .await
+        .expect("the session row the cookie belongs to");
+
+    let resp = request_with_cookie(&router, "GET", "/api/auth/sessions", &cookie).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&bytes).expect("the list is a JSON array");
+    assert_eq!(rows.len(), 2, "both live sessions are listed");
+
+    let current: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|row| row["current"].as_bool() == Some(true))
+        .collect();
+    assert_eq!(
+        current.len(),
+        1,
+        "exactly the caller's own session says `current`"
+    );
+    assert_eq!(
+        current[0]["id"].as_str(),
+        Some(own_session_id.to_string().as_str()),
+        "the marked row is the session the request is using"
+    );
+    assert!(
+        current[0]["userName"].is_string(),
+        "the additive flag keeps the row's own fields"
+    );
+    for row in &rows {
+        assert!(row.get("token").is_none(), "never the raw token");
+        assert!(row.get("tokenHash").is_none(), "never the token hash");
+        assert!(row.get("token_hash").is_none(), "never the token hash");
+    }
+}
+
 /// `DELETE /api/auth/sessions/{id}` writes a `audit_event` row on
 /// success with `action = 'auth.session.revoke'`, `resource_id` =
 /// the session's UUID, and `outcome = 'executed'`.

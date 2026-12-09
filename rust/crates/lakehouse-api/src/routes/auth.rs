@@ -863,6 +863,23 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
     }
 }
 
+/// One row of `GET /api/auth/sessions`: [`SessionRow`]'s own wire shape plus
+/// whether this row is the session the request itself is using.
+///
+/// `QA LH-ADM-19-02` (ADM-22): the list did not mark the browser in use, so
+/// an administrator could revoke their own session by accident. Additive by
+/// design — `#[serde(flatten)]` keeps every field `SessionRow` already
+/// exposed, and the only new key is `current`. No token and no token hash is
+/// on the wire (see [`SessionRow`]'s doc comment); the comparison happens
+/// server-side by session id.
+#[derive(Debug, Serialize)]
+pub struct SessionView {
+    #[serde(flatten)]
+    session: SessionRow,
+    /// `true` for the one row the caller's own cookie belongs to.
+    current: bool,
+}
+
 /// `GET /api/auth/sessions` — list the caller's own live browser sessions,
 /// or every live session in the deployment if the caller holds
 /// `identity:sessions:manage`. Route-level policy is `Policy::RequiresAuth`
@@ -878,6 +895,12 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
 /// wrong one (`ADM-14` D10; `SEC-82` may change this); see
 /// `lakehouse_store::sessions::SessionRow`'s own doc comment.
 ///
+/// `current` is `true` on the row the presented cookie belongs to
+/// (`QA LH-ADM-19-02`, ADM-22) and `false` on every other row — including
+/// every row of a caller that authenticates with a bearer token, which has
+/// no browser session. The look-up hashes the cookie and compares the hash in
+/// Postgres; nothing derived from the token reaches the response.
+///
 /// # Errors
 ///
 /// Returns 503 [`ApiError::Unavailable`] when no Postgres pool is
@@ -885,9 +908,21 @@ fn sessions_decision_for(principal: &Principal) -> SessionsDecision {
 /// [`lakehouse_store::StoreError`] on any storage failure.
 pub async fn sessions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
-) -> ApiResult<ApiJson<Vec<SessionRow>>> {
+) -> ApiResult<ApiJson<Vec<SessionView>>> {
     let pool = pool(&state)?;
+    // Which row is this browser? Resolved before the rows are read, from the
+    // same cookie `AuthenticatedPrincipal` just validated. A failure here is
+    // a storage failure (the classified store error), not "no session": the
+    // principal proved the session is live, so the answer exists.
+    let current_id = match session_cookie_from_headers(&headers) {
+        Some(token) => {
+            let token_hash = lakehouse_auth::hash_token(&Secret::new(token));
+            lakehouse_store::sessions::live_session_id_for_token_hash(pool, &token_hash).await?
+        }
+        None => None,
+    };
     let rows = match sessions_decision_for(&principal) {
         SessionsDecision::Empty => Vec::new(),
         SessionsDecision::Own(user_id) => {
@@ -897,7 +932,14 @@ pub async fn sessions(
             lakehouse_store::sessions::list_sessions_for_caller(pool, user_id, true).await?
         }
     };
-    Ok(ApiJson(rows))
+    Ok(ApiJson(
+        rows.into_iter()
+            .map(|row| SessionView {
+                current: current_id.as_deref() == Some(row.id.as_str()),
+                session: row,
+            })
+            .collect(),
+    ))
 }
 
 /// `DELETE /api/auth/sessions/{id}` — revoke one live browser session. An
