@@ -24,6 +24,17 @@ export type AuthUser = {
   email: string | null;
   roles: string[];
   permissions: string[];
+  /**
+   * True while the session still owes a password change: it was minted from a
+   * temporary credential (an invite, or an administrator's reset) and the API
+   * refuses every other route until the rotation completes
+   * (`auth_gate`'s `must_change_password` rule).
+   *
+   * QA LH-ADM-11-03 (ADM-20): the console reads this before it mounts a page,
+   * so the person is sent to the password screen rather than meeting a
+   * "password rotation required" 403 on every page they open.
+   */
+  mustChangePassword: boolean;
   // Slim {id, name, slug} view of every tenant the caller belongs to —
   // matches `lakehouse_store::identity::TenantSummary` exactly, so a
   // tenant-switcher can render a label without a second round trip.

@@ -197,6 +197,8 @@ function setupFetch(opts: {
   setRolesStatus?: number
   addTenantStatus?: number
   deactivateStatus?: number
+  /** QA LH-ADM-11-04 (ADM-20): the identity edit's answer (409 duplicates). */
+  updateStatus?: number
   row?: typeof ROW
   /** The caller's permissions (`GET /api/auth/me`); `*:*` by default. */
   permissions?: string[]
@@ -296,11 +298,17 @@ function setupFetch(opts: {
       }
 
       if (method === "PATCH" && url.includes("/api/identity/users/")) {
+        const status = opts.updateStatus ?? 200
+        if (status >= 400) {
+          // The server's own sentence for a duplicate identifier
+          // (`lakehouse_store::identity::update_user_identity_in_tx`).
+          return jsonResponse({ error: "Username already in use" }, status)
+        }
         const body = JSON.parse(String(init?.body ?? "{}")) as {
           username?: string
           email?: string | null
         }
-        return jsonResponse({ ...row, ...body }, 200)
+        return jsonResponse({ ...row, ...body }, status)
       }
 
       if (method === "POST" && url.endsWith("/reset-password")) {
@@ -766,6 +774,29 @@ describe("UsersPage edit username and email (ADM-11 D8/D11)", () => {
         email: "rinanew@meridian.example",
       })
     })
+  })
+
+  // QA LH-ADM-11-04 (ADM-20) TEMUAN 1: a 409 from the server used to leave the
+  // dialog open and silent, unlike the invite form which names the taken
+  // identifier. The dialog now says what the server said, keeps the entered
+  // values for fixing, and drops the sentence once they are edited.
+  it("says why the server refused an edit, keeps the dialog, and clears on the next edit (LH-ADM-11-04)", async () => {
+    setupFetch({ updateStatus: 409 })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    await openRowAction(/edit username and email/i)
+
+    const usernameInput = await screen.findByLabelText("Username")
+    fireEvent.change(usernameInput, { target: { value: "taken" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toBe("Username already in use")
+    // Still the same dialog, the value still there to correct.
+    expect(screen.getByLabelText("Username").getAttribute("value")).toBe("taken")
+
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "taken2" } })
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
   })
 })
 

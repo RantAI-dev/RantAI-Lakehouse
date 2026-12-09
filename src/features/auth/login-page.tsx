@@ -28,7 +28,7 @@ import {
 import { cn } from "@/lib/utils";
 import * as authClient from "@/services/clients/auth";
 import { toServiceError } from "@/services/errors";
-import { useAuth } from "./auth-provider";
+import { PASSWORD_CHANGE_PATH, useAuth } from "./auth-provider";
 import { ChangePasswordStep } from "./change-password-step";
 import { LoginContours } from "./login-contours";
 import { LOGIN_DISPLAY, loginDisplay } from "./login-fonts";
@@ -282,10 +282,13 @@ export function LoginPage() {
   if (error !== null && error !== shownError) setShownError(error);
 
   // Already signed in (e.g. opened /login in a second tab) — bounce home
-  // instead of showing the form again.
+  // instead of showing the form again. A session that still owes a password
+  // change goes to the password screen (`ADM-20`, QA LH-ADM-11-03): the
+  // sign-in page is public, so the provider's own rotation redirect leaves it
+  // alone and this is the branch that decides.
   React.useEffect(() => {
     if (status === "authenticated" && user && !pendingPasswordChange) {
-      router.replace(nextPathFromQuery());
+      router.replace(user.mustChangePassword ? PASSWORD_CHANGE_PATH : nextPathFromQuery());
     }
   }, [status, user, pendingPasswordChange, router]);
 
@@ -351,9 +354,14 @@ export function LoginPage() {
         // WEB-15 review SHOULD-FIX 1: the owner's short sentence from mockup
         // A (DESIGN.md: help and status text is one short line). Still one
         // sentence for every refusal, so it does not say which part was wrong.
+        //
+        // QA LH-ADM-11-01 (ADM-20): the sentence names every identifier the
+        // field above accepts ("Username or email"), because the old one said
+        // "username or password" while an email works there too — a person who
+        // typed their email read it as "that box did not take my email".
         setError(
           serviceError.code === "permission_denied"
-            ? "Wrong username or password."
+            ? "Wrong username, email or password."
             : serviceError.message || "Could not sign in. Try again."
         );
       }

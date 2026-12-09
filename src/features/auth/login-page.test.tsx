@@ -11,13 +11,18 @@ import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
 // `SEC-65` D2: `LoginPage` also renders `SsoNotice`, which reads
 // `useSearchParams()`; each test sets `search` before rendering.
 let search = new URLSearchParams()
+// QA LH-ADM-11-03 (ADM-20): where a live session is sent. Recorded, because
+// "already signed in" must not always land on the page the form would go to.
+let replaced: string[] = []
 
 mock.module("next/navigation", () => ({
   usePathname: () => "/login",
   useSearchParams: () => search,
   useRouter: () => ({
     push: () => {},
-    replace: () => {},
+    replace: (href: string) => {
+      replaced.push(href)
+    },
     refresh: () => {},
     back: () => {},
     forward: () => {},
@@ -71,6 +76,7 @@ afterEach(() => {
   cleanup()
   global.fetch = originalFetch
   search = new URLSearchParams()
+  replaced = []
 })
 
 /**
@@ -226,8 +232,27 @@ describe("LoginPage lockout surface (plan T5)", () => {
     const alert = await screen.findByRole("alert")
     // One generic message regardless of cause — the page must not leak
     // the server's non-enumeration constant ("invalid_or_expired").
-    expect(alert.textContent).toBe("Wrong username or password.")
+    expect(alert.textContent).toBe("Wrong username, email or password.")
     expect(alert.textContent).not.toContain("invalid_or_expired")
+  })
+
+  // QA LH-ADM-11-01 (ADM-20): the field accepts a username OR an email, so a
+  // refusal that says only "username" tells an email sign-in the box does not
+  // take what was typed. The sentence names every identifier.
+  it("names email as well as username in a refused sign-in (LH-ADM-11-01)", async () => {
+    stubLoginApi(401, { error: "invalid_or_expired" })
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>,
+    )
+    await submitCredentials("rina@meridian.example", "wrong-password")
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("email")
+    expect(screen.getByLabelText("Username or email").getAttribute("aria-describedby")).toBe(
+      "login-error",
+    )
   })
 
   // UX-4: both fields are required and there is nothing optional on the
@@ -249,6 +274,54 @@ describe("LoginPage lockout surface (plan T5)", () => {
     // Every input is required, so no label opts in to a star.
     expect(container.querySelectorAll("label[data-required]").length).toBe(0)
     expect(screen.queryByText(/Required/)).toBeNull()
+  })
+})
+
+// QA LH-ADM-11-03 (ADM-20): /login is public, so the provider's rotation
+// redirect deliberately skips it and this page decides. A live session that
+// still owes a password change must land on the password screen, not on the
+// page it asked for — every other page refuses its requests mid-rotation.
+describe("a live session with a password rotation pending (LH-ADM-11-03)", () => {
+  it("sends the visitor to the password screen instead of into the console", async () => {
+    global.fetch = mock(
+      async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url
+        if (url.includes("/api/auth/me")) {
+          return new Response(
+            JSON.stringify({
+              id: "u1",
+              name: "Rina",
+              email: "rina@meridian.example",
+              roles: [],
+              permissions: [],
+              mustChangePassword: true,
+              tenants: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )
+        }
+        if (url.includes("/api/branding")) {
+          return new Response(
+            JSON.stringify({ workspaceName: null, logo: null, logoDark: null, icon: null }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )
+        }
+        return new Response("{}", { status: 200 })
+      },
+    ) as unknown as typeof fetch
+
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>,
+    )
+
+    await waitFor(() => expect(replaced).toContain("/account/change-password"))
   })
 })
 
@@ -496,7 +569,7 @@ describe("LoginPage form (WEB-15 T1)", () => {
     await submitCredentials("rina@meridian.example", "wrong-password")
 
     const alert = await screen.findByRole("alert")
-    expect(alert.textContent).toBe("Wrong username or password.")
+    expect(alert.textContent).toBe("Wrong username, email or password.")
     expect(alert.id).toBe("login-error")
 
     // WEB-15 spec: "the password is selected for retyping".
@@ -583,7 +656,7 @@ describe("LoginPage without the sample dashboard (WEB-15 T2)", () => {
       </AuthProvider>,
     )
     await submitCredentials("rina@meridian.example", "wrong-password")
-    expect((await screen.findByRole("alert")).textContent).toBe("Wrong username or password.")
+    expect((await screen.findByRole("alert")).textContent).toBe("Wrong username, email or password.")
 
     // The panel and its caption are there; the dashboard inside is not.
     const panel = screen.getByRole("region", { name: "A preview of the console (sample data)" })

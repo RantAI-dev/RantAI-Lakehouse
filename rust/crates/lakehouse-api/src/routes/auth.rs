@@ -115,7 +115,11 @@ fn principal_audit_event(principal: &Principal, action: &str, outcome: &str) -> 
 
 /// The fixed sentence of a refused sign-in. It never says which half was
 /// wrong, the same as the response.
-const SIGN_IN_REFUSED_DETAIL: &str = "The email or the password did not match.";
+///
+/// QA LH-ADM-11-01 (ADM-20): the sentence names every identifier the sign-in
+/// form accepts. It used to say "email" alone, while a username signs in just
+/// as well, so the trail read as if a username attempt had been an email one.
+const SIGN_IN_REFUSED_DETAIL: &str = "The username, email or the password did not match.";
 
 /// The fixed sentence of the lock row (`plan D5b`). The trail holds no
 /// identifier material on it, so the row says only what happened — never the
@@ -780,6 +784,17 @@ struct MeResponse {
     /// Every granted `"resource:action"` permission token (see
     /// [`lakehouse_auth::PermissionSet::as_strings`]).
     permissions: Vec<String>,
+    /// Whether this session still has to rotate its password before any
+    /// other route answers (`auth_gate`'s `must_change_password` rule).
+    ///
+    /// QA LH-ADM-11-03 (ADM-20): the console needs to know this BEFORE it
+    /// mounts a page. Without it, a person who reloaded a protected address
+    /// mid-rotation had every page's request refused with
+    /// `password rotation required`, which the page then showed as a
+    /// permission problem ("Ask a workspace admin") the person could not fix
+    /// from there. This route stays reachable while the flag is set for
+    /// exactly this answer (see `policy`'s `ALLOWED_WHILE_MUST_CHANGE_PASSWORD`).
+    must_change_password: bool,
     /// Structured `{id, name, slug}` view of every tenant the caller
     /// belongs to — slim subset of `lakehouse_store::identity::Tenant`,
     /// just enough for a tenant-switcher to render a label without
@@ -849,6 +864,7 @@ pub async fn me(
         email,
         roles,
         permissions: principal.permissions.as_strings(),
+        must_change_password: principal.must_change_password,
         tenants,
     };
     Ok((StatusCode::OK, ApiJson(body)).into_response())
