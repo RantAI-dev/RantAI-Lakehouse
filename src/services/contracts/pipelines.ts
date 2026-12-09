@@ -340,6 +340,63 @@ export type AuthoredDefinition = {
   onColumnChange?: OnColumnChange
 }
 
+/**
+ * One version row of an authored pipeline
+ * (`GET /api/pipelines/{id}/versions`, newest first). Mirrors
+ * `lakehouse_store::pipelines::PipelineVersionMeta`'s serde `camelCase`
+ * shape. No snapshot: the list stays small, and `getPipelineVersion`
+ * reads one version's definition.
+ */
+export type PipelineVersion = {
+  /** 1-based, gap-free per pipeline (`pipeline_definition_version.version`). */
+  version: number
+  /** `created`, `updated`, `restored`, `deleted`, or the `0071` backfill's `baseline`. Widened per `CODE-STANDARD.md` 4.2. */
+  event: string
+  /** The principal that wrote the row, `null` for rows with no recorded principal. */
+  changedBy: string | null
+  /** `pipeline_definition_version.changed_at`, ISO 8601 milliseconds. */
+  changedAt: string
+  /**
+   * BLD-30 (QA `LH-BLD-15-04` finding 2): for a `restored` row, the version
+   * whose definition was replayed. `null` for every other event and for a
+   * restore written before migration `0169` (not knowable).
+   */
+  restoredFromVersion: number | null
+  /** The tenant that owned the pipeline when the row was written. */
+  tenantId?: string
+}
+
+/**
+ * The editable state captured at one version
+ * (`GET /api/pipelines/{id}/versions/{version}`). Mirrors
+ * `lakehouse_store::pipelines::PipelineDefinitionSnapshot`; `name` and
+ * `status` are the post-write row's, and a restore does not replay them.
+ */
+export type PipelineDefinitionSnapshot = {
+  kind: PipelineKind | string
+  inputs: PipelineInput[]
+  steps: PipelineStep[]
+  published: PublishedStep[]
+  onColumnChange: OnColumnChange
+  sourceZone: string
+  sourceTable: string
+  incrementalColumn: string | null
+  incrementalStrategy: IncrementalStrategy | string
+  partitionGranularity: PartitionGranularity | string
+  lookbackHours: number
+  transforms: string[]
+  fbicEnabled: boolean
+  targetZone: string
+  targetTable: string
+  schedule: string
+  owner: string
+  description: string | null
+  maxRetries: number
+  dependsOn: string[]
+  name: string
+  status: string
+}
+
 export type PipelineDetail = Omit<Pipeline, "description"> & {
   /** `"dagster"` for a Dagster-native job, `"authored"` for a Postgres-defined pipeline. */
   engine: "dagster" | "authored"
@@ -672,4 +729,18 @@ export interface PipelineService {
    * `steps[i].<field>[j]` (D7).
    */
   stepSql(input: PipelineStepSqlInput, signal?: AbortSignal): Promise<{ sql: string }>
+  /**
+   * `GET /api/pipelines/{id}/versions` — the definition's version rows,
+   * newest first (BLD-30, QA `LH-BLD-15-04`). Metadata only: the snapshot
+   * of one version is `getPipelineVersion`.
+   */
+  listPipelineVersions(id: string, signal?: AbortSignal): Promise<PipelineVersion[]>
+  /** `GET /api/pipelines/{id}/versions/{version}` — one version's editable definition. */
+  getPipelineVersion(id: string, version: number, signal?: AbortSignal): Promise<PipelineDefinitionSnapshot>
+  /**
+   * `POST /api/pipelines/{id}/versions/{version}/restore` — replay that
+   * version's definition (BLD-30). The restore writes a new `restored`
+   * version row, so it can itself be undone by restoring an older one.
+   */
+  restorePipelineVersion(id: string, version: number, signal?: AbortSignal): Promise<Pipeline>
 }
