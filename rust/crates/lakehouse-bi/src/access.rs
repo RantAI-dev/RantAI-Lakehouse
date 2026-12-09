@@ -606,10 +606,8 @@ impl Viewer {
         // GOV-17: a chart on a board hidden by table dependency must not be
         // visible by id either, whatever the board's ACL branch says.
         let hidden = sql_id_list(&self.hidden_boards, "board");
-        // SEC-96: a chart is read in its own tenant (stamped when it was
-        // written) OR through a board in one of the caller's tenants, so a
-        // chart placed on a board carries that board's reach even if the chart
-        // row itself recorded none.
+        // SEC-96: a chart is read in its OWN tenant (stamped when it was
+        // written), or it is a row written before the column existed.
         let tenants = self.chart_tenant_clause();
         if self.all {
             return format!("{tenants}{hidden}");
@@ -624,8 +622,14 @@ impl Viewer {
     }
 
     /// The `AND ...` fragment that keeps a `bi_chart` row in the caller's
-    /// tenants (`SEC-96`): its own stamped tenant, or the tenant of the board
-    /// it sits on. Empty for [`TenantScope::All`]; fail-closed otherwise.
+    /// tenants (`SEC-96`): its own stamped tenant, or a row that records no
+    /// tenant at all. NEVER the tenant of the board it sits on — that branch
+    /// read a chart stamped with ANOTHER tenant (one placed on the built-in
+    /// board, or on a board written before the column existed) in every
+    /// tenant, because such a board records no tenant and was therefore
+    /// admitted (`PR #838 review 1 BLOCKER 1`). A legacy chart (`tenant_id =
+    /// ''`) is the one case with no tenant to compare, and it keeps its
+    /// pre-fix reach.
     fn chart_tenant_clause(&self) -> String {
         match &self.tenants {
             TenantScope::All => String::new(),
@@ -635,19 +639,7 @@ impl Viewer {
                     return " AND tenant_id = ''".to_owned();
                 }
                 let list = tenant_list(ids);
-                let board_own = format!("tenant_id IN ({list}) OR tenant_id = ''");
-                // A chart written before the column existed on the built-in
-                // dashboard (`board = ''`/`default`) has no board row to read a
-                // tenant from and no tenant of its own: it is the starting
-                // point's tile, as the compiled-in built-in tiles are. Every
-                // chart a request writes from now on carries a tenant, so this
-                // keeps legacy Main tiles visible without reopening named
-                // dashboards.
-                format!(
-                    " AND (tenant_id IN ({list}) \
-                       OR tenant_id = '' \
-                       OR board IN (SELECT id FROM console.bi_board FINAL WHERE {board_own}))"
-                )
+                format!(" AND (tenant_id IN ({list}) OR tenant_id = '')")
             }
         }
     }
@@ -1509,22 +1501,22 @@ mod tests {
         assert!(empty.owner_clause().contains("AND tenant_id = ''"));
     }
 
-    /// The chart clause follows its chart's tenant, and a chart placed on a
-    /// board of the caller's tenant is read even if the chart row itself did
-    /// not record one.
+    /// `PR #838 review 1 BLOCKER 1`: a chart is read in its own tenant, never
+    /// through the tenant of the board it sits on. A stamped chart on a board
+    /// that records no tenant (the built-in Main board, or one written before
+    /// the column) is not tenant A's.
     #[test]
-    fn a_chart_is_read_in_its_own_tenant_or_its_boards() {
+    fn a_chart_is_read_in_its_own_tenant_and_never_through_its_board() {
         let viewer = Viewer::user("u1", false).with_tenants(TenantScope::Tenants {
             ids: vec![TENANT_A.to_owned()],
         });
         let clause = viewer.chart_owner_clause();
         assert!(clause.contains("tenant_id IN ('tenant-a')"), "{clause}");
         assert!(
-            clause.contains(
-                "board IN (SELECT id FROM console.bi_board FINAL WHERE tenant_id IN ('tenant-a') OR tenant_id = '')"
-            ),
-            "{clause}"
+            !clause.contains("board IN (SELECT id FROM console.bi_board FINAL WHERE tenant_id"),
+            "the board's tenant must not admit a chart stamped with another: {clause}"
         );
+        assert!(!viewer.sees_tenant(TENANT_B));
     }
 
     /// The server's own reader, the public link and the embed keep every

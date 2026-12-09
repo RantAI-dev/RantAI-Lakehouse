@@ -40,6 +40,12 @@ const BOARD_A: &str = "b_tenant_a";
 const BOARD_B: &str = "b_tenant_b";
 const CHART_A: &str = "c_tenant_a";
 const CHART_B: &str = "c_tenant_b";
+/// A board written before `tenant_id` existed: it records no tenant, so it
+/// stays readable to every tenant (`SEC-96`, legacy rule).
+const BOARD_LEGACY: &str = "b_tenantless";
+/// A chart tenant B placed on that legacy board: a NEW, stamped row
+/// (`PR #838 review 1 BLOCKER 1`).
+const CHART_LEGACY_B: &str = "c_tenantless_b";
 
 /// What the stand-in `ClickHouse` knows: one dashboard and one chart per
 /// tenant. It records nothing; the assertions are on the answers.
@@ -107,6 +113,24 @@ fn tenant_ok(sql: &str, tenant: &str) -> bool {
     }
 }
 
+/// Whether `chart` passes the statement's fragments: its own stamped tenant,
+/// or — when the statement carries the board sub-select — the tenant of the
+/// board it is on. The second arm is what `PR #838 review 1 BLOCKER 1` is
+/// about: it admits a chart stamped with ANOTHER tenant whose board records
+/// none.
+fn chart_passes(sql: &str, chart: &Value, boards: &[Value]) -> bool {
+    if tenant_ok(sql, chart["tenant_id"].as_str().unwrap_or_default()) {
+        return true;
+    }
+    if !sql.contains("board IN (SELECT") {
+        return false;
+    }
+    let board = chart["board"].as_str().unwrap_or_default();
+    boards
+        .iter()
+        .any(|b| b["id"] == board && tenant_ok(sql, b["tenant_id"].as_str().unwrap_or_default()))
+}
+
 /// The literal id a by-id read names, when it names one. The leading space
 /// keeps `owner_id = '…'` from being read as an `id`.
 fn id_of(sql: &str) -> Option<&str> {
@@ -137,10 +161,15 @@ impl FakeCh {
 impl Respond for FakeCh {
     fn respond(&self, request: &MockRequest) -> ResponseTemplate {
         let sql = String::from_utf8_lossy(&request.body).into_owned();
-        let boards = [board_row(BOARD_A, TENANT_A), board_row(BOARD_B, TENANT_B)];
+        let boards = [
+            board_row(BOARD_A, TENANT_A),
+            board_row(BOARD_B, TENANT_B),
+            board_row(BOARD_LEGACY, ""),
+        ];
         let charts = [
             chart_row(CHART_A, BOARD_A, TENANT_A),
             chart_row(CHART_B, BOARD_B, TENANT_B),
+            chart_row(CHART_LEGACY_B, BOARD_LEGACY, TENANT_B),
         ];
         // A by-id row state: `is_deleted, owner_id, tenant_id` (board) or
         // `is_deleted, board, tenant_id` (chart).
@@ -186,7 +215,7 @@ impl Respond for FakeCh {
         if sql.contains("FROM console.bi_chart") {
             let rows: Vec<Value> = charts
                 .iter()
-                .filter(|c| tenant_ok(&sql, c["tenant_id"].as_str().unwrap_or_default()))
+                .filter(|c| chart_passes(&sql, c, &boards))
                 .filter(|c| id_of(&sql).is_none_or(|want| c["id"] == want))
                 .cloned()
                 .collect();
@@ -204,7 +233,13 @@ impl Respond for FakeCh {
                 .collect();
             return Self::rows(&rows);
         }
-        if sql.contains("FROM serving.mart_x") || sql.contains("system.columns") {
+        if sql.contains("FROM system.columns") {
+            return Self::rows(&[
+                json!({ "table": "mart_x", "name": "region", "type": "String" }),
+                json!({ "table": "mart_x", "name": "visitors", "type": "UInt64" }),
+            ]);
+        }
+        if sql.contains("FROM serving.mart_x") {
             return Self::rows(&[json!({ "region": "north", "visitors": 1 })]);
         }
         if sql.trim_start().starts_with("SELECT") {
@@ -323,6 +358,19 @@ async fn call(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+/// The ids of the charts a list or payload answered with.
+fn chart_ids(body: &Value) -> Vec<String> {
+    body["charts"]
+        .as_array()
+        .map(|charts| {
+            charts
+                .iter()
+                .filter_map(|c| c["id"].as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Every read of another tenant's dashboard: the list, the payload and the
@@ -514,4 +562,62 @@ async fn tenant_b_reads_and_writes_nothing_of_tenant_a() {
     assert_cannot_mutate_foreign(&f.app, &f.b, BOARD_A, CHART_A, f.report_a).await;
     assert_fixture_intact(&f, &f.a, BOARD_A, CHART_A, f.report_a).await;
     assert_fixture_intact(&f, &f.b, BOARD_B, CHART_B, f.report_b).await;
+}
+
+/// `SEC-96` (`PR #838 review 1 BLOCKER 1`): a chart tenant B placed on a board
+/// written before the column existed is stamped B, and the board records no
+/// tenant. Tenant A must neither list it nor read it through the board's
+/// payload — the board's own lack of a tenant is not the chart's. Its own
+/// tenant still reads it, and A's delete changes nothing.
+#[tokio::test]
+async fn tenant_a_cannot_read_a_stamped_chart_on_a_legacy_board() {
+    let f = fixture().await;
+
+    // Control: the chart is live for the tenant that wrote it.
+    let (status, charts) = call(&f.app, "GET", "/api/dashboard/specs", &f.b, None).await;
+    assert_eq!(status, StatusCode::OK, "{charts}");
+    assert!(
+        chart_ids(&charts).contains(&CHART_LEGACY_B.to_owned()),
+        "the fixture chart is missing for its own tenant: {charts}"
+    );
+
+    // Tenant A does not list it.
+    let (status, charts) = call(&f.app, "GET", "/api/dashboard/specs", &f.a, None).await;
+    assert_eq!(status, StatusCode::OK, "{charts}");
+    assert!(
+        !chart_ids(&charts).contains(&CHART_LEGACY_B.to_owned()),
+        "the chart list showed another tenant's stamped chart on a legacy board: {charts}"
+    );
+
+    // Nor reads it through the legacy board, which itself stays readable.
+    let uri = format!("/api/dashboard?board={BOARD_LEGACY}");
+    let (status, body) = call(&f.app, "GET", &uri, &f.a, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !chart_ids(&body).contains(&CHART_LEGACY_B.to_owned()),
+        "the board payload showed another tenant's stamped chart: {body}"
+    );
+    // Control for that read: its own tenant sees the tile on the same board.
+    let (status, body) = call(&f.app, "GET", &uri, &f.b, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        chart_ids(&body).contains(&CHART_LEGACY_B.to_owned()),
+        "the fixture chart is missing for its own tenant: {body}"
+    );
+
+    // A delete answers `ok`, as for an unknown chart, and deletes nothing.
+    let (status, body) = call(
+        &f.app,
+        "DELETE",
+        &format!("/api/dashboard/specs?id={CHART_LEGACY_B}"),
+        &f.a,
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, charts) = call(&f.app, "GET", "/api/dashboard/specs", &f.b, None).await;
+    assert!(
+        chart_ids(&charts).contains(&CHART_LEGACY_B.to_owned()),
+        "another tenant's delete removed the owner's chart: {charts}"
+    );
 }
