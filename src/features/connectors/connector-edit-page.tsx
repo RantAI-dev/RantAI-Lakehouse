@@ -389,12 +389,17 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
     ...(basic.direction ? [change("Direction", DIRECTION_LABEL[detail.direction], DIRECTION_LABEL[basic.direction])] : []),
   ]
   const before = connectionReviewItems(adapter, originalDial)
-  const after = connectionReviewItems(adapter, dial)
   const text = (value: React.ReactNode) => (typeof value === "string" ? value : "")
+  // A label-keyed diff, not index-by-index: a rest dial's auth type decides
+  // whether the "API key header" item exists at all, so a change of auth type
+  // would shift every index after it (`SEC-99`).
+  const beforeByLabel = new Map(before.map((item) => [item.label, text(item.value)]))
   const connectionChanges = [
-    ...after.flatMap((item, i) =>
-      text(item.value) !== text(before[i]?.value) ? [change(item.label, text(before[i]?.value), text(item.value))] : []
-    ),
+    ...connectionReviewItems(adapter, dial).flatMap((item) => {
+      const previous = beforeByLabel.get(item.label) ?? ""
+      const next = text(item.value)
+      return next === previous ? [] : [change(item.label, previous, next)]
+    }),
     ...(credentialTyped
       ? [
           {
