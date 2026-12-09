@@ -468,12 +468,18 @@ jobs:
       - name: Build & start backend stack (core + seaweedfs + dagster + trino + sso)
         working-directory: ${{ github.workspace }}
         env:
-          # The tag the CI-built image carries. When the artifact was not
-          # available this stays EMPTY, and the compose default
-          # (`${LAKEHOUSE_API_IMAGE:-rantai-lakehouse-api:local}`) takes
-          # over -- so the fallback path builds and runs the image the
-          # deploy has always built.
-          LAKEHOUSE_API_IMAGE: ${{ steps.api_image.outputs.available == 'true' && 'rantai-lakehouse-api:ci' || '' }}
+          # The tag this deploy runs, on BOTH paths, never left empty for the
+          # compose default to fill in.
+          #
+          # QA LH-EXTRA-11 (OPS-43): with an empty value here the deploy still
+          # ran `:local` when the CI-built image was missing, but "empty" and
+          # "the default" stopped being the same thing once `.env` began
+          # recording the tag the previous deploy ran (the step below): compose
+          # reads `.env` as its own env file, so an unset variable would mean
+          # "whatever the last deploy ran", not `:local`. Naming both tags
+          # explicitly keeps this step independent of the file it is about to
+          # write.
+          LAKEHOUSE_API_IMAGE: ${{ steps.api_image.outputs.available == 'true' && 'rantai-lakehouse-api:ci' || 'rantai-lakehouse-api:local' }}
         # Retry: transient registry/PyPI flakes fail the whole compose build;
         # each retry reuses BuildKit layer cache, so a re-attempt is cheap.
         #
@@ -565,16 +571,49 @@ jobs:
 
           # Three attempts with the CI-built image failed. Fall back to
           # what this deploy did before this change: build the API image
-          # HERE as well. Unsetting the variable is what makes compose
-          # go back to its default image name, so the API is rebuilt
-          # rather than left pointing at an image that is there but
-          # broken.
-          if [ -n "${LAKEHOUSE_API_IMAGE:-}" ]; then
+          # HERE as well. Naming the default image is what makes compose
+          # go back to this VM's own build; an UNSET variable no longer
+          # does, because `.env` now records the tag the previous deploy
+          # ran (QA LH-EXTRA-11, OPS-43) and compose reads `.env` as its
+          # own env file -- unsetting would send this rebuild to `:ci`,
+          # the image that has just failed three times.
+          if [ "${LAKEHOUSE_API_IMAGE:-}" = "rantai-lakehouse-api:ci" ]; then
             echo "::warning::the CI-built API image path failed three times; building the API image on this VM instead"
-            unset LAKEHOUSE_API_IMAGE
+            LAKEHOUSE_API_IMAGE="rantai-lakehouse-api:local"
             compose up -d --build --remove-orphans
           fi
         timeout-minutes: 45
+
+      # QA LH-EXTRA-11 (OPS-43): record the image this deploy runs, so the
+      # next HAND restart starts the same one.
+      #
+      # The deploy passed `LAKEHOUSE_API_IMAGE` in ITS OWN environment only,
+      # and a plain `docker compose up -d` in this checkout does not: it
+      # reads `.env`, found no `LAKEHOUSE_API_IMAGE` line, and took compose's
+      # default `:local` (`docker-compose.yml`). On 29 Nov that was an
+      # eight-day-old image, its migrations older than the schema the
+      # deploy's CI-built image had already applied, so
+      # `lakehouse-db-migrate` died with "migration 145 was previously
+      # applied but is missing in the resolved migrations" and the API was
+      # down for about half an hour.
+      #
+      # The tag is read from the RUNNING container rather than from the value
+      # this workflow passed in: the fallback paths above build and tag an
+      # image of their own, and what a restart has to reuse is what actually
+      # runs.
+      #
+      # A second `lakehouse-api` container would make that answer ambiguous,
+      # and a wrong answer here is what took staging down, so it fails
+      # closed instead of guessing.
+      - name: Record the API image this deploy runs (for a hand restart)
+        run: |
+          set -uo pipefail
+          mapfile -t api_images < <(docker ps --filter 'label=com.docker.compose.service=lakehouse-api' --format '{{.Image}}')
+          if [ "${#api_images[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one running lakehouse-api container, found ${#api_images[@]} (${api_images[*]}); cannot record the image a hand restart has to reuse"
+            exit 1
+          fi
+          scripts/record-staging-api-image.sh "${api_images[0]}" .env
 
       # The cache this build just wrote is what makes the NEXT deploy fast,
       # so it is kept; what grows without bound is the cache of the builds
