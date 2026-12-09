@@ -79,21 +79,51 @@ export function useTableCatalog(): TableCatalog {
 }
 
 /**
- * One table's columns, from the asset's own detail (`AssetDetail.schema`), or
- * `null` when the table has no catalog id or its detail could not be read —
- * the callers then leave their column field as free text.
+ * What a table's column list is: not chosen yet, being read, its columns, or
+ * why there is no list to offer.
+ *
+ * QA LH-WEB-13-01 (WEB-20) finding 3: this used to be `string[] | null`, so a
+ * read still in flight and a table the catalog has no schema for looked the
+ * same, and the Column field fell back to free text in both — a tester saw a
+ * text box at 320 px and a picker at 768 px for the same picked Asset. The
+ * four states let the field stay a picker while the read is on its way, and
+ * say why only when the columns truly cannot be had.
  */
-export function useTableColumns(assetId: string | null): string[] | null {
+export type TableColumns =
+  | { state: "no-table" }
+  | { state: "loading" }
+  | { state: "ready"; columns: string[] }
+  | { state: "unavailable"; note: string }
+
+/**
+ * One table's columns, from the asset's own detail (`AssetDetail.schema`).
+ * `table` is only used to name it in the note; `assetId` is `null` for a
+ * table the catalog does not list, and nothing is read then.
+ */
+export function useTableColumns(assetId: string | null, table: string): TableColumns {
   const state = useService(
     (signal): Promise<AssetDetail | null> =>
       assetId === null ? Promise.resolve(null) : assetService.getAsset(assetId, signal),
     [assetId]
   )
   return React.useMemo(() => {
-    if (state.status !== "success" || state.data === null) return null
-    const names = state.data.schema.map((column) => column.name)
-    return names.length > 0 ? names : null
-  }, [state.status, state.data])
+    if (assetId === null) return { state: "no-table" } as const
+    if (state.status === "loading") return { state: "loading" } as const
+    if (state.status === "error") {
+      // The client's own sentence (never the engine's): `not_found` here means
+      // the catalog has no detail for the row it just listed.
+      const why =
+        state.error.code === "not_found"
+          ? "the catalog has no detail for this table"
+          : state.error.message
+      return { state: "unavailable", note: `Could not read the columns of ${table}: ${why}. Type the column name instead.` } as const
+    }
+    const names = state.data === null ? [] : state.data.schema.map((column) => column.name)
+    if (names.length === 0) {
+      return { state: "unavailable", note: `The catalog lists no columns for ${table}. Type the column name instead.` } as const
+    }
+    return { state: "ready", columns: names } as const
+  }, [assetId, state.status, state.data, state.error, table])
 }
 
 /**
