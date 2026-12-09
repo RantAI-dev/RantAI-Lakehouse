@@ -519,26 +519,44 @@ pub(crate) fn check_sql_source_for_mode(
     Ok(trimmed.to_owned())
 }
 
+/// Schema/database names both engines reserve for their own metadata, never
+/// for user data. The in-place external-source rule ([`external_table_key_allowed`])
+/// and the assistant's SQL boundary (`routes::ai::tools::data`, QA
+/// `LH-ADM-13-05`, `SEC-95`) both read this ONE list, so a new engine
+/// metadata schema is added here once.
+const RESERVED_METADATA_SCHEMAS: [&str; 7] = [
+    "system",
+    "information_schema",
+    "pg_catalog",
+    "jmx",
+    "memory",
+    "tpch",
+    "tpcds",
+];
+
+/// Whether `name` is one of [`RESERVED_METADATA_SCHEMAS`].
+///
+/// `SEC-95`: the assistant's SQL tools use this to keep a non-`*:*` caller
+/// away from the engine's own catalog (`system.tables`, `system.databases`,
+/// …), which the SQL route's user-facing surfaces never offer.
+#[must_use]
+pub(crate) fn is_reserved_metadata_schema(name: &str) -> bool {
+    RESERVED_METADATA_SCHEMAS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
 /// Whether `full` is a 2-/3-part in-place table name, and not a reserved
 /// metadata schema. The first two parts are checked: a 3-part name whose
 /// schema is `system` is as much a metadata read as `system.tables` is.
 fn external_table_key_allowed(full: &str) -> bool {
-    const RESERVED: [&str; 7] = [
-        "system",
-        "information_schema",
-        "pg_catalog",
-        "jmx",
-        "memory",
-        "tpch",
-        "tpcds",
-    ];
     let parts: Vec<&str> = full.split('.').collect();
     (2..=3).contains(&parts.len())
         && parts.iter().all(|part| !part.is_empty())
         && !parts
             .iter()
             .take(2)
-            .any(|part| RESERVED.iter().any(|r| r.eq_ignore_ascii_case(part)))
+            .any(|part| is_reserved_metadata_schema(part))
 }
 
 /// The shared lexical core: trimmed text (one trailing `;` dropped) that is

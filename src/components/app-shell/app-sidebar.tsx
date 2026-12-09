@@ -127,7 +127,7 @@ export function AppSidebar() {
   const router = useRouter()
   const pathname = usePathname()
   const activeHref = activeNavHref(pathname)
-  const { state } = useSidebar()
+  const { state, isMobile, setOpenMobile } = useSidebar()
   const iconMode = state === "collapsed"
   const dashboardsRow = useDashboardsRow()
   const { user, hasPermission, logout } = useAuth()
@@ -208,13 +208,17 @@ export function AppSidebar() {
   const handleNavClick = React.useCallback(
     (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
       setFlyout(null)
+      // QA LH-WEB-13-01 (WEB-20) finding 4: below 768 px the menu is a sheet
+      // over the page, so a chosen page stayed behind it. Picking a row closes
+      // it, as the chat list's own rows already do (`sidebar-chats.tsx`).
+      if (isMobile) setOpenMobile(false)
       const target = rememberTableHref(href)
       if (target !== href) {
         e.preventDefault()
         router.push(target)
       }
     },
-    [router]
+    [router, isMobile, setOpenMobile]
   )
   React.useEffect(() => setFlyout(null), [pathname])
   React.useEffect(() => { if (!iconMode) setFlyout(null) }, [iconMode])

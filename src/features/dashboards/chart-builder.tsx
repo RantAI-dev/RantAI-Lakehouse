@@ -181,6 +181,9 @@ function withCalculated(base: Fields, columns: string[], calculated: CalcField[]
 /** Map id → label for the base-ui select (see KIND_LABELS). */
 const NO_LABEL_ITEMS: Record<string, string> = { [NO_BREAKDOWN]: "— no label —" };
 
+/** The sentence a chart without a title and without a suggested one is refused with (`QA LH-GOV-7-02`). */
+const TITLE_REQUIRED = "Title is required.";
+
 /** One focus ring and easing for the title and description edited in place (owner taste: 150–250 ms, eased). */
 const INLINE_EDIT = "outline-none transition-[background-color,color,box-shadow] duration-200 ease-[cubic-bezier(0.2,0,0,1)] focus-visible:ring-3 focus-visible:ring-ring/50";
 
@@ -287,6 +290,11 @@ export function ChartBuilder({
   };
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  // QA LH-GOV-7-02 (WEB-20) finding 2: the title is a field on the page, so its
+  // own refusal is said on it (and focus goes there), not only in the alert
+  // above the canvas.
+  const [titleError, setTitleError] = React.useState<string | null>(null);
+  const titleRef = React.useRef<HTMLInputElement>(null);
   const [preview, setPreview] = React.useState<Preview | null>(null);
   const [previewBusy, setPreviewBusy] = React.useState(false);
   const [previewError, setPreviewError] = React.useState<string | null>(null);
@@ -956,7 +964,7 @@ export function ChartBuilder({
   function buildPayload(forPreview = false, withSource: ChartSourceChoice | null = choice): Record<string, unknown> {
     if (missing.length) throw new Error(`Still needed: ${missing.join(", ")}.`);
     const payloadTitle = title.trim() || suggestedTitle || (forPreview ? "Chart preview" : "");
-    if (!payloadTitle) throw new Error("Title is required.");
+    if (!payloadTitle) throw new Error(TITLE_REQUIRED);
     let payload: Record<string, unknown>;
     if (isText) {
       payload = { title: payloadTitle, kind, text, span, board: targetBoard };
@@ -1128,13 +1136,32 @@ export function ChartBuilder({
 
   async function save() {
     setError(null);
+    setTitleError(null);
     if (sqlActive && draft.blocker) { draft.markSaveAttempted(); setError(draft.blocker); return; }
     // Phase 2 QA R10: a required field that is missing opens its section and takes focus.
     if (missing.length) {
-      // The first missing field in the order of the old sections.
-      const first = missing.reduce((a, b) => (missingSection(b) < missingSection(a) ? b : a));
-      revealMissing(missingPlace(first));
-      setError(`Still needed: ${missing.join(", ")}.`);
+      // QA LH-GOV-7-02 (WEB-20) finding 2: a static tile's empty title is said
+      // on the title field itself (it is on the page, not under a tab), and
+      // the page line keeps whatever else is missing.
+      const titleMissing = missing.includes("Title");
+      const rest = titleMissing ? missing.filter((label) => label !== "Title") : missing;
+      if (titleMissing) {
+        setTitleError(TITLE_REQUIRED);
+        titleRef.current?.focus();
+      }
+      if (rest.length) {
+        // The first missing field in the order of the old sections.
+        const first = rest.reduce((a, b) => (missingSection(b) < missingSection(a) ? b : a));
+        revealMissing(missingPlace(first));
+        setError(`Still needed: ${rest.join(", ")}.`);
+      }
+      return;
+    }
+    // QA LH-GOV-7-02 (WEB-20) finding 2: a chart with no measure and so no
+    // suggested title is refused on the title field too, never only above it.
+    if (!title.trim() && !suggestedTitle) {
+      setTitleError(TITLE_REQUIRED);
+      titleRef.current?.focus();
       return;
     }
     let payload: Record<string, unknown>;
@@ -1908,13 +1935,25 @@ export function ChartBuilder({
               <KindPicker kind={kind} onPick={pickKind} facts={sourceFacts} preview={galleryPreview} dark={resolvedTheme === "dark"} />
             </div>
             <div className="flex min-h-0 flex-1 flex-col gap-3 px-5 pt-4 pb-4">
-              <div className="grid">
+              <div className="grid gap-1">
                 <Label htmlFor="ch-title" className="sr-only">Title</Label>
+                {/* QA LH-GOV-7-02 (WEB-20) finding 2: the title read as part of
+                    the page (a heading), not as a field. It now has a field's
+                    own border and background, and its required-title refusal is
+                    tied to it rather than only shown in the page alert. */}
                 <input
-                  id="ch-title" aria-required={isStaticTile || undefined} value={title} onChange={(e) => setTitle(e.target.value)}
+                  id="ch-title" ref={titleRef}
+                  aria-required={isStaticTile || undefined}
+                  aria-invalid={titleError ? true : undefined}
+                  aria-describedby={titleError ? "ch-title-error" : undefined}
+                  value={title}
+                  onChange={(e) => { setTitle(e.target.value); setTitleError(null); }}
                   placeholder={suggestedTitle || "e.g. Visitors by Region"}
-                  className={cn("-mx-1.5 min-w-0 rounded-md bg-transparent px-1.5 py-0.5 text-xl font-semibold tracking-tight placeholder:text-muted-foreground/70 hover:bg-muted/70 focus-visible:bg-muted/70", INLINE_EDIT)}
+                  className={cn("-mx-1 min-w-0 rounded-md border border-input bg-card px-2 py-0.5 text-xl font-semibold tracking-tight placeholder:text-muted-foreground/70 hover:border-ring/60 focus-visible:border-ring aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20", INLINE_EDIT)}
                 />
+                {titleError ? (
+                  <p id="ch-title-error" role="alert" className="text-xs text-destructive">{titleError}</p>
+                ) : null}
                 {isStaticTile ? null : describing || subtitle ? (
                   <div className="mt-1 grid">
                     <Label htmlFor="ch-description" className="sr-only">Description</Label>
