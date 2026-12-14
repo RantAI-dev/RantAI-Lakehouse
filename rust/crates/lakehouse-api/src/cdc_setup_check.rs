@@ -1133,7 +1133,10 @@ mod tests {
             Some("ALTER ROLE \"cdc\" REPLICATION;")
         );
 
-        assert!(trace_checks("java.lang.NullPointerException at Foo.bar", Some("cdc")).is_empty());
+        assert_eq!(
+            trace_checks("java.lang.NullPointerException at Foo.bar", Some("cdc")).len(),
+            0
+        );
     }
 
     #[test]
@@ -1156,7 +1159,10 @@ mod tests {
             "Kafka Connect could not reach the source database."
         );
         // An access denial that is not about replication explains nothing.
-        assert!(trace_checks("Access denied for user 'x'@'y'", None).is_empty());
+        assert_eq!(
+            trace_checks("Access denied for user 'x'@'y'", None).len(),
+            0
+        );
     }
 
     #[test]
