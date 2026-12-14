@@ -214,3 +214,7 @@ BLOCKER, no SHOULD-FIX.
 - `cargo audit` and `cargo deny` are red on `main` too (`lettre`, `SEC-106`);
   this PR changes no dependency.
 - Merge waits for the full CI run on the final commit.
+
+Round 2, 2026-12-14. BLOCKER (gate only): CI on `9e2752e63` failed in the new
+g6 step, which read the answer of `delete_groups` as a list of pairs; it is a
+dict. Fixed in `0c7ca9b5d`, read and accepted. The product code did not change.
