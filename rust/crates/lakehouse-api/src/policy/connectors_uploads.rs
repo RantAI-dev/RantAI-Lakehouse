@@ -107,6 +107,8 @@ pub(crate) const CONNECTORS_UPLOADS_ENTRIES: [(&str, &str, Policy); 56] = [
     // connector's state in Kafka Connect; same permission and tenant gate.
     ("POST", "/api/connectors/{id}/pause", Policy::RequiresPermission("connector:manage")),
     ("GET",  "/api/connectors/{id}/change-capture", Policy::RequiresPermission("connector:manage")),
+    // `SRC-55`: start a failed capture again; same permission and tenant gate.
+    ("POST", "/api/connectors/{id}/change-capture/restart", Policy::RequiresPermission("connector:manage")),
     // `SRC-4` slice 4: a person sets the lag a change-capture connector may have
     // before it alerts; the orchestrator posts each table's backlog and last
     // applied change. `ingest:read` is the one permission its service identity

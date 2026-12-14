@@ -1107,6 +1107,9 @@ export type ResumeConnectorResponse = { resumed: boolean }
 /** `POST /api/connectors/{id}/pause` (`SRC-4` decision S2-e). */
 export type PauseConnectorResponse = { paused: boolean }
 
+/** `POST /api/connectors/{id}/change-capture/restart` (`SRC-55`). */
+export type RestartCaptureResponse = { restarted: boolean }
+
 /**
  * `GET /api/connectors/{id}/change-capture`'s response (`SRC-4` decision S2-h). Mirrors Rust
  * `ChangeCaptureResponse` (`rust/crates/lakehouse-api/src/routes/connector_runs.rs`).
@@ -1212,6 +1215,8 @@ export interface ConnectorService {
   resumeConnector(connectorId: string, signal?: AbortSignal): Promise<ResumeConnectorResponse>
   /** `POST /api/connectors/{id}/pause` (`SRC-4`): pauses the connector until a person resumes it. */
   pauseConnector(connectorId: string, signal?: AbortSignal): Promise<PauseConnectorResponse>
+  /** `POST /api/connectors/{id}/change-capture/restart` (`SRC-55`): starts the failed parts of a capture again. */
+  restartCapture(connectorId: string, signal?: AbortSignal): Promise<RestartCaptureResponse>
   /** `GET /api/connectors/{id}/change-capture` (`SRC-4`): the connector's state in the capture service. */
   getChangeCapture(connectorId: string, signal?: AbortSignal): Promise<ChangeCaptureState>
   /** `PUT /api/connectors/{id}/lag-limit` (`SRC-4`): the lag, in minutes (1 to 1440), at which an alert is sent. */

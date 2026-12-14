@@ -358,6 +358,26 @@ async fn the_lag_limit_needs_connector_manage_and_capture_observations_need_inge
     );
 }
 
+/// `SRC-55`: restarting a failed capture is a person's (`connector:manage`), both ways. The
+/// right principal passes the gate (the seeded connector captures no changes, so the handler
+/// answers 409); an `ingest:read`-only principal is refused by the gate.
+#[tokio::test]
+async fn restarting_a_capture_needs_connector_manage() {
+    let TestApp { router, pool } = spin_up().await;
+    let manage = create_principal_with_permissions(&pool, "connector:manage").await;
+    let ingest = create_principal_with_permissions(&pool, "ingest:read").await;
+    let path = "/api/connectors/conn-pg-lakehouse/change-capture/restart";
+
+    let cookie = session_cookie_for_user(&pool, manage).await;
+    let resp = request_with_cookie(&router, "POST", path, &cookie).await;
+    assert_ne!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+    assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+    let cookie = session_cookie_for_user(&pool, ingest).await;
+    let resp = request_with_cookie(&router, "POST", path, &cookie).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+}
+
 /// `SRC-13` (decision D11): the discovery routes are a person's
 /// (`connector:manage`), both ways, and the orchestrator's answer route is the
 /// service identity's (`ingest:read`, then the handler's check). A

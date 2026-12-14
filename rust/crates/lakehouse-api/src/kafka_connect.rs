@@ -409,6 +409,23 @@ impl KafkaConnectClient {
         self.send(request).await.map(|_| ())
     }
 
+    /// Restart only what has failed of connector `name` (`POST
+    /// /connectors/<name>/restart?includeTasks=true&onlyFailed=true`,
+    /// `SRC-55`): a capture that failed stays failed after the source is fixed,
+    /// because `Kafka Connect` does not try again by itself and ignores a
+    /// configuration put again unchanged.
+    ///
+    /// # Errors
+    ///
+    /// The class of the failure; [`ConnectError::NotFound`] if it is not there.
+    pub async fn restart_failed(&self, name: &str) -> Result<(), ConnectError> {
+        let request = self.http.post(format!(
+            "{}/connectors/{name}/restart?includeTasks=true&onlyFailed=true",
+            self.base
+        ));
+        self.send(request).await.map(|_| ())
+    }
+
     /// Delete connector `name`. A connector that is not there is success: the
     /// call is made again after a half-finished delete.
     ///

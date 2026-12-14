@@ -6,6 +6,7 @@ import { Pill } from "@/components/patterns/status-badge"
 import { SectionCard } from "@/components/patterns/section-card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { useAuth } from "@/features/auth/auth-provider"
 import { useService, useServiceAction } from "@/hooks/use-service"
 import { isValidLagLimit, lagTone, lagWords } from "@/lib/connectors/capture-lag"
 import { notifySuccess } from "@/lib/notify"
@@ -130,6 +131,7 @@ function CaptureState({
       <div className="space-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <Pill tone={word?.tone ?? "neutral"}>{word?.label ?? state ?? "Unknown"}</Pill>
+          {state === "failed" ? <RestartCapture connectorId={connectorId} onRestarted={onChanged} /> : null}
           {!pausedReason ? (
             <Button
               type="button"
@@ -165,6 +167,39 @@ function CaptureState({
         ) : null}
       </div>
     </SectionCard>
+  )
+}
+
+/**
+ * Restart for a failed capture (`SRC-55`): after the source is fixed, the capture service does not try again by
+ * itself. Its own component, rendered only for a failed capture, so the session is read only when the button could show.
+ */
+function RestartCapture({ connectorId, onRestarted }: { connectorId: string; onRestarted: () => void }) {
+  const { hasPermission } = useAuth()
+  const restart = useServiceAction(async (signal) => {
+    const result = await connectorService.restartCapture(connectorId, signal)
+    if (!signal.aborted) notifySuccess("Restart requested")
+    return result
+  })
+  if (!hasPermission("connector:manage")) return null
+  return (
+    <>
+      <Button
+        type="button"
+        size="sm"
+        disabled={restart.status === "pending"}
+        onClick={async () => {
+          if (await restart.run()) onRestarted()
+        }}
+      >
+        {restart.status === "pending" ? "Restarting…" : "Restart"}
+      </Button>
+      {restart.status === "error" ? (
+        <p role="alert" className="w-full text-xs text-destructive">
+          {restart.error.message}
+        </p>
+      ) : null}
+    </>
   )
 }
 

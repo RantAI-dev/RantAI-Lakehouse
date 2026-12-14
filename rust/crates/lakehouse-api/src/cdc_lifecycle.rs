@@ -154,9 +154,45 @@ pub async fn provision(state: &AppState, id: &str) -> Result<Provisioned, ApiErr
             Ok(()) | Err(ConnectError::NotFound) => {}
             Err(err) => return Err(err.into()),
         }
+    } else {
+        restart_if_failed(&client, id, &name).await;
     }
     sync_pause_state(state, id).await;
     Ok(Provisioned::Started)
+}
+
+/// `SRC-55` (QA `LH-SRC-4-03`, `-12`, 2026-12-14): after a save, start a failed
+/// capture again. `Kafka Connect` ignores a configuration put again unchanged,
+/// so without this a capture that failed on a source since fixed stays failed.
+/// The save has held by now: a state that cannot be read or a restart that is
+/// refused or times out is a warning in the log, never an error of the save.
+async fn restart_if_failed(client: &KafkaConnectClient, id: &str, name: &str) {
+    if !matches!(client.state(name).await, Ok(ConnectState::Failed)) {
+        return;
+    }
+    if let Err(err) = client.restart_failed(name).await {
+        tracing::warn!(connector_id = %id, error = %err, "the failed capture was not restarted after the save");
+    }
+}
+
+/// Start the failed parts of connector `id`'s capture again, for a person
+/// (`SRC-55`).
+///
+/// # Errors
+///
+/// 503 when `Kafka Connect` is not configured, cannot be reached or does not
+/// answer in time, each with its own fixed sentence; 404 when the worker has no
+/// such connector.
+pub async fn restart_capture(state: &AppState, id: &str) -> Result<(), ApiError> {
+    let Some(client) = KafkaConnectClient::from_config(&state.config) else {
+        return Err(ApiError::Unavailable(
+            crate::kafka_connect::NOT_CONFIGURED.to_owned(),
+        ));
+    };
+    let name =
+        connect_connector_name(id).map_err(|err| ApiError::Unprocessable(err.to_string()))?;
+    client.restart_failed(&name).await?;
+    Ok(())
 }
 
 /// The error a save answers when the settings were stored but the connector
