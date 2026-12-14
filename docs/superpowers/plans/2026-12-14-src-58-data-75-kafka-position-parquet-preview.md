@@ -185,6 +185,15 @@ signature changed (`group_id` is required, keyword-only): it had no product call
 the Kafka broker's metadata is below v10 the topic ID is empty and the match falls back to
 group only, which is the safe side.
 
+**Review round 2 fix (BLOCKER, g6).** `KafkaAdminClient.delete_groups` returns a dict
+`{group_id: 'OK' | '<ErrorClassName>'}` in kafka-python 3.0.11, not a list of tuples; the gate unpacked
+the dict's key. `_group_deletion_outcome` now reads `result[group_id]`: `OK` and `GroupIdNotFoundError`
+are done, `NonEmptyGroupError` retries, any other name fails at once. The rest of
+`_kafka_lose_the_groups_offsets` was re-read against the library source: `committed()` returns an int or
+`None`, `end_offsets()` a `{TopicPartition: int}` dict, `KafkaAdminClient.close()` exists. The outcome
+parsing was exercised with a stand-in dict (OK, not found, non-empty, another error, no answer: all as
+intended); the gate itself is *not verified* locally, CI runs g6.
+
 ## Review
 
 Round 1, 2026-12-14, diff `6ea222fb6..878a4248d` read against the plan. No

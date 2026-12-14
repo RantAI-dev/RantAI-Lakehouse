@@ -1132,6 +1132,25 @@ def _produce_kafka_reload_batch(topic: str, group_id: str) -> int | None:
         consumer.close()
 
 
+def _group_deletion_outcome(result: dict, group_id: str):
+    """What one `KafkaAdminClient.delete_groups` answer means for the gate: `True`
+    (done), `None` (try again) or the error's name (a failure).
+
+    `SRC-58` review round 2 (CI on 9e2752e63): in kafka-python 3.0.11 the answer is a
+    DICT `{group_id: 'OK' | '<KafkaErrorClassName>'}` (`kafka/admin/_groups.py`,
+    `_convert_delete_groups_response` and `_async_delete_groups`), not the list of
+    tuples its docstring says. `GroupIdNotFoundError` counts as done: an earlier try
+    can have deleted the group and lost its answer. The caller raises on a name,
+    because `_wait_for` swallows exceptions.
+    """
+    answer = result.get(group_id, "NoAnswerForTheGroup")
+    if answer in ("OK", "GroupIdNotFoundError"):
+        return True
+    if answer == "NonEmptyGroupError":
+        return None
+    return answer
+
+
 def _kafka_lose_the_groups_offsets(topic: str, group_id: str) -> int:
     """SRC-58: produce `KAFKA_LOST_OFFSET_MESSAGES` messages, then delete the
     consumer group at the broker (which drops its committed offsets, as the
@@ -1170,11 +1189,13 @@ def _kafka_lose_the_groups_offsets(topic: str, group_id: str) -> int:
     admin = KafkaAdminClient(bootstrap_servers=["kafka-g6:9092"], security_protocol="PLAINTEXT")
     try:
         # The group is empty once the ingest consumer has left it, but the broker may need a moment
-        # to see that: NonEmptyGroup is retried, any other error is the gate's failure.
-        def deleted():
-            errors = [str(error.__name__ if isinstance(error, type) else type(error).__name__) for _g, error in admin.delete_groups([group_id]) if getattr(error, "errno", 0)]
-            return True if not errors else (None if errors == ["NonEmptyGroupError"] else errors)
-        outcome = _wait_for(f"consumer group {group_id} deleted", lambda: deleted() or None, 60, interval_s=3.0)
+        # to see that: NonEmptyGroupError is retried, any other answer is the gate's failure.
+        outcome = _wait_for(
+            f"consumer group {group_id} deleted",
+            lambda: _group_deletion_outcome(admin.delete_groups([group_id]), group_id),
+            60,
+            interval_s=3.0,
+        )
         if outcome is not True:
             raise G6Failure(f"the consumer group could not be deleted: {outcome}")
     finally:
