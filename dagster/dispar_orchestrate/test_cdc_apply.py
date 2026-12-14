@@ -712,13 +712,15 @@ def test_a_post_that_cannot_be_sent_is_logged_and_never_raises(monkeypatch) -> N
     assert cdc_apply.post_capture_observations(_observer_cfg(), "conn-a", tables) is False
 
 
-def test_a_post_goes_to_the_capture_route_and_an_empty_one_is_not_sent(monkeypatch) -> None:
+def test_a_post_goes_to_the_capture_route_and_an_empty_one_is_sent_too(monkeypatch) -> None:
+    """`SRC-54`: the API reads the capture's state on each post, so a failed capture with no table
+    topic yet must still be posted."""
     sent: list[tuple[str, dict]] = []
     monkeypatch.setattr(schema_observer, "_post_json", lambda cfg, path, payload, what: sent.append((path, payload)))
     assert cdc_apply.post_capture_observations(_observer_cfg(), "conn-a", []) is True
-    assert sent == []
     assert cdc_apply.post_capture_observations(_observer_cfg(), "conn-a", [{"table": "t", "backlog": 0}]) is True
-    assert sent == [("/api/connectors/conn-a/capture/observations", {"tables": [{"table": "t", "backlog": 0}]})]
+    path = "/api/connectors/conn-a/capture/observations"
+    assert sent == [(path, {"tables": []}), (path, {"tables": [{"table": "t", "backlog": 0}]})]
 
 
 def test_every_connector_is_measured_and_reported_paused_ones_too_and_an_unmeasured_table_is_left_out(monkeypatch) -> None:

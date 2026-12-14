@@ -1027,9 +1027,10 @@ def unconsumed(config: CdcConfig, group_id: str, topics: Sequence[str], consumer
 def post_capture_observations(cfg: schema_observer.ObserverConfig, connector_id: str, tables: list[dict[str, Any]]) -> bool:
     """Tell the API what the orchestrator saw (`tables` is `[{table, backlog?, lastSourceTsMs?}]`).
     Returns whether it was sent and never raises: a report never fails the load, and nothing is
-    queued (the API then shows "not known since"). The log names the kind of failure only."""
-    if not tables:
-        return True
+    queued (the API then shows "not known since"). The log names the kind of failure only.
+
+    An empty `tables` is sent too (`SRC-54`): the API reads the capture's state on every post, and a
+    capture that failed before its first table topic existed has nothing to measure."""
     try:
         schema_observer._post_json(
             cfg, f"/api/connectors/{connector_id}/capture/observations", {"tables": tables}, "capture observation"
@@ -1103,7 +1104,7 @@ def report_backlogs(
     cfg: schema_observer.ObserverConfig, measured: Mapping[str, Mapping[str, int | None] | None]
 ) -> None:
     """Post each connector's measured backlogs. A table that was not measured is left out, not
-    sent as 0."""
+    sent as 0; a connector with none measured is still posted (`SRC-54`)."""
     for connector_id, backlogs in measured.items():
         tables = [{"table": name, "backlog": value} for name, value in (backlogs or {}).items() if value is not None]
         post_capture_observations(cfg, connector_id, tables)

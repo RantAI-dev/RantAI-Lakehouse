@@ -12,6 +12,15 @@
 //! - `PUT /api/connectors/{id}/lag-limit` is a person's (`connector:manage`, the
 //!   tenant gate is the route layer).
 //!
+//! # The capture's state reaches the connector's health
+//!
+//! Each post also reads the capture's state: a `failed` one turns the connector
+//! `unhealthy`, a `running` one puts back `healthy` what the capture itself
+//! changed (`SRC-54`). It is done here and not in the read, so the badge does
+//! not depend on someone opening the tab and a read writes nothing. A post may
+//! name no table: a capture that failed before its first topic existed has
+//! nothing to measure.
+//!
 //! # The alert fires once per crossing
 //!
 //! Each observation post re-evaluates the connector. The `lag_alert_open` flag
@@ -66,7 +75,7 @@ const ALERT_SOURCE: &str = "Change capture";
 /// The title prefix of a lag alert's message.
 const ALERT_TITLE: &str = "Change capture lag";
 
-const BAD_TABLES: &str = "tables must hold between 1 and 1000 entries";
+const BAD_TABLES: &str = "tables must hold at most 1000 entries";
 const NOT_SELECTED: &str = "a table is not one the connector selects";
 const BAD_ENTRY: &str = "each table needs a backlog (0 or more), a lastSourceTsMs, or both";
 const BAD_LIMIT: &str = "minutes must be a whole number from 1 to 1440";
@@ -106,7 +115,7 @@ pub struct ObservationsResponse {
 }
 
 fn validate(req: &ObservationsBody, selected: &[String]) -> Result<Vec<Entry>, ApiError> {
-    if req.tables.is_empty() || req.tables.len() > MAX_TABLES {
+    if req.tables.len() > MAX_TABLES {
         return Err(ApiError::BadRequest(BAD_TABLES.to_owned()));
     }
     req.tables
@@ -141,14 +150,24 @@ pub(super) async fn selected_tables(pool: &PgPool, id: &str) -> Result<Vec<Strin
     Ok(cdc_lifecycle::table_names(&spec.source_objects))
 }
 
-/// Whether `Kafka Connect` says connector `id` runs. Anything else (stopped,
-/// failed, starting, unreachable, not configured) is "not running": a backlog of
-/// 0 is not proof of being up to date then (`crate::capture_lag`).
-pub(super) async fn is_running(state: &AppState, id: &str) -> Result<bool, ApiError> {
-    Ok(matches!(
-        cdc_lifecycle::capture_state(state, id).await?,
-        CaptureState::State(ConnectState::Running)
-    ))
+/// Make the connector's health follow its capture (`SRC-54`, see the module
+/// doc). Any other state (paused, starting, unreachable, not created) says
+/// nothing about health and changes nothing.
+async fn follow_capture_health(
+    pool: &PgPool,
+    id: &str,
+    capture: &CaptureState,
+) -> Result<(), ApiError> {
+    match capture {
+        CaptureState::State(ConnectState::Failed) => {
+            store::mark_capture_unhealthy(pool, id).await?;
+        }
+        CaptureState::State(ConnectState::Running) => {
+            store::clear_capture_unhealthy(pool, id).await?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `POST /api/connectors/{id}/capture/observations` -- see the module doc.
@@ -156,7 +175,7 @@ pub(super) async fn is_running(state: &AppState, id: &str) -> Result<bool, ApiEr
 /// # Errors
 ///
 /// 403 for a caller that is neither the orchestrator's service identity nor an
-/// unrestricted administrator, 400 for a body that is not valid (no table, too
+/// unrestricted administrator, 400 for a body that is not valid (no `tables`, too
 /// many, a table the connector does not select, a negative backlog, an entry
 /// with nothing in it), 404 for an unknown connector, 422 for a connector that
 /// does not capture changes, 503/500 as the store reports. A lag alert that
@@ -175,7 +194,11 @@ pub async fn observe(
     }
     let selected = selected_tables(pool, &id).await?;
     let entries = validate(&req, &selected)?;
-    let running = is_running(&state, &id).await?;
+    // Anything but `running` (stopped, failed, starting, unreachable, not
+    // configured) is "not running": a backlog of 0 is not proof of being up to
+    // date then (`crate::capture_lag`).
+    let capture = cdc_lifecycle::capture_state(&state, &id).await?;
+    let running = matches!(capture, CaptureState::State(ConnectState::Running));
     let now = OffsetDateTime::now_utc();
     for entry in &entries {
         if let Some(backlog) = entry.backlog {
@@ -203,8 +226,11 @@ pub async fn observe(
             store::record_last_change(pool, &id, &entry.table, changed).await?;
         }
     }
-    // The observations are stored; the alert is a consequence, never a reason to
-    // refuse them.
+    // The observations are stored; the health and the alert are consequences,
+    // never a reason to refuse them.
+    if let Err(err) = follow_capture_health(pool, &id, &capture).await {
+        tracing::warn!(?err, connector_id = %id, "the health of a connector could not follow its capture");
+    }
     if let Err(err) = evaluate(&state, pool, &id, &selected, running, now).await {
         tracing::warn!(?err, connector_id = %id, "the lag of a connector could not be evaluated");
     }
@@ -793,7 +819,7 @@ mod tests {
         );
 
         for body in [
-            json!({ "tables": [] }),
+            json!({}),
             json!({ "tables": [{ "table": "public.other", "backlog": 0 }] }),
             json!({ "tables": [{ "table": "public.orders", "backlog": -1 }] }),
             json!({ "tables": [{ "table": "public.orders" }] }),
@@ -827,6 +853,63 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// `SRC-54`: a failed capture turns the connector `unhealthy`, a running one puts
+    /// back what the capture changed and nothing else. A post names no table when
+    /// there is no topic to measure yet.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_connectors_health_follows_its_capture(pool: sqlx::PgPool) {
+        let h = harness(&pool, true).await;
+        let id = cdc_connector(&h, "lag health").await;
+        let health = || async {
+            sqlx::query_scalar::<_, String>("SELECT health FROM connector WHERE id = $1")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let report = || async {
+            let (status, answer) = post(&h, &id, json!({ "tables": [] })).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["recorded"], 0);
+        };
+        let kafka_connect_says = |task: &str| {
+            Mock::given(method("GET"))
+                .and(path(format!("/connectors/lakehouse-{id}/status")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "connector": {"state": "RUNNING"},
+                    "tasks": [{"state": task}],
+                })))
+                .with_priority(1)
+        };
+        sqlx::query("UPDATE connector SET health = 'healthy' WHERE id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let failed = kafka_connect_says("FAILED")
+            .mount_as_scoped(&h.connect)
+            .await;
+        report().await;
+        report().await;
+        assert_eq!(health().await, "unhealthy");
+        drop(failed);
+        report().await;
+        assert_eq!(health().await, "healthy");
+
+        // A connection test that failed is not the capture's to take back.
+        let failed = kafka_connect_says("FAILED")
+            .mount_as_scoped(&h.connect)
+            .await;
+        report().await;
+        connectors::record_test_result(&pool, &id, false, true, None, "authentication failed")
+            .await
+            .unwrap();
+        drop(failed);
+        report().await;
+        assert_eq!(health().await, "unhealthy");
     }
 
     /// The lag limit takes a whole number from 1 to 1440, is audited, is a

@@ -128,6 +128,43 @@ pub async fn list_tables(
     Ok(rows)
 }
 
+/// Turn a connector `unhealthy` because its capture failed (`SRC-54`; migration
+/// `0171`), and remember that the capture did it. A connector that is
+/// `unhealthy` already is left alone, so what made it so is not claimed by the
+/// capture. Idempotent.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failure.
+pub async fn mark_capture_unhealthy(pool: &PgPool, connector_id: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE connector SET health = 'unhealthy', capture_marked_unhealthy = TRUE \
+         WHERE id = $1 AND health <> 'unhealthy'",
+    )
+    .bind(connector_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Put a connector back to `healthy` once its capture runs again, only if
+/// [`mark_capture_unhealthy`] is what made it `unhealthy` and nothing has set
+/// its health since.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failure.
+pub async fn clear_capture_unhealthy(pool: &PgPool, connector_id: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE connector SET health = 'healthy', capture_marked_unhealthy = FALSE \
+         WHERE id = $1 AND capture_marked_unhealthy",
+    )
+    .bind(connector_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// A connector's lag limit and whether its alert is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
 pub struct LagLimit {
