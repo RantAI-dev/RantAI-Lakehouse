@@ -53,7 +53,11 @@ export function UploadColumnsEditor({
         <p className="text-xs text-muted-foreground">
           {fixed
             ? "The names and types are the table's: adding to a table keeps them, so they cannot be changed here."
-            : `Types guessed from the first ${formatNumber(sampledRows)} ${sampledRows === 1 ? "row" : "rows"}. Change a name or a type before loading.`}
+            : sampledRows === 0 && fileTypes !== undefined
+              ? // `DATA-75`: no sample rows (the first row group is over the preview bound), so the
+                // types are the ones the file declares, not a guess.
+                "Types read from the file. Change a name or a type before loading."
+              : `Types guessed from the first ${formatNumber(sampledRows)} ${sampledRows === 1 ? "row" : "rows"}. Change a name or a type before loading.`}
         </p>
       </div>
       <div className="overflow-x-auto rounded-lg border border-border">
@@ -254,7 +258,10 @@ export function UploadBadValuesPanel({ choices, sampledRows }: { readonly choice
       {check.status === "error" ? <Refusal error={check.error} /> : null}
       {check.status === "done" && bad === null ? (
         <p role="status" className="text-sm text-muted-foreground">
-          All {formatNumber(check.result.sampledRows || sampledRows)} sampled rows fit these types.
+          {check.result.sampledRows || sampledRows
+            ? `All ${formatNumber(check.result.sampledRows || sampledRows)} sampled rows fit these types.`
+            : // `DATA-75`: with no sample, "All 0 sampled rows fit" would claim a check that did not happen.
+              "No rows were checked here. The load checks every value."}
         </p>
       ) : null}
       {bad ? <BadValuesReport bad={bad} /> : null}
