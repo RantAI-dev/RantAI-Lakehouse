@@ -1408,7 +1408,7 @@ const ERROR_CLASS_LABEL: Record<string, string> = {
   unreachable: "The source could not be reached",
   timeout: "The source took too long to answer",
   source_busy: "The source was busy",
-  api_unreachable: "The product's own API could not be reached",
+  api_unreachable: "One of the product's own services could not be reached",
   sign_in_refused: "The source refused the sign-in",
   address_refused: "The address was refused",
   unsupported: "The source type or load mode is not supported",

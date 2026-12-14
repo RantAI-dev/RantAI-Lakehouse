@@ -873,6 +873,11 @@ KAFKA_RELOAD_MESSAGES = 5
 # `_produce_kafka_preload`.
 KAFKA_PRELOAD_MESSAGES = 3
 KAFKA_PRELOAD_FIRST_ID = 2000
+# SRC-58 (QA `LH-SRC-6-43`): messages produced just before the group's offsets are deleted at the
+# broker, with ids apart from the live producer's (0..), the reload batch's (1000..) and the
+# preload's (2000..).
+KAFKA_LOST_OFFSET_MESSAGES = 4
+KAFKA_LOST_OFFSET_FIRST_ID = 3000
 KAFKA_TOPIC = "g6-events"
 KAFKA_GROUP_ID = "g6-gate-kafka"
 
@@ -1127,6 +1132,114 @@ def _produce_kafka_reload_batch(topic: str, group_id: str) -> int | None:
         consumer.close()
 
 
+def _group_deletion_outcome(result: dict, group_id: str):
+    """What one `KafkaAdminClient.delete_groups` answer means for the gate: `True`
+    (done), `None` (try again) or the error's name (a failure).
+
+    `SRC-58` review round 2 (CI on 9e2752e63): in kafka-python 3.0.11 the answer is a
+    DICT `{group_id: 'OK' | '<KafkaErrorClassName>'}` (`kafka/admin/_groups.py`,
+    `_convert_delete_groups_response` and `_async_delete_groups`), not the list of
+    tuples its docstring says. `GroupIdNotFoundError` counts as done: an earlier try
+    can have deleted the group and lost its answer. The caller raises on a name,
+    because `_wait_for` swallows exceptions.
+    """
+    answer = result.get(group_id, "NoAnswerForTheGroup")
+    if answer in ("OK", "GroupIdNotFoundError"):
+        return True
+    if answer == "NonEmptyGroupError":
+        return None
+    return answer
+
+
+def _kafka_lose_the_groups_offsets(topic: str, group_id: str) -> int:
+    """SRC-58: produce `KAFKA_LOST_OFFSET_MESSAGES` messages, then delete the
+    consumer group at the broker (which drops its committed offsets, as the
+    broker's own offset retention or a re-created broker does), and return how
+    many messages the group had not committed BEFORE the deletion: the rows the
+    next run must add and no more. A run that read the topic from its start
+    would add every message the topic holds.
+
+    # Errors
+
+    Raises `G6Failure` when the group has no offset to lose, or the deletion or
+    its effect cannot be shown at the broker.
+    """
+    from kafka import KafkaConsumer, KafkaProducer, TopicPartition
+    from kafka.admin import KafkaAdminClient
+
+    consumer = KafkaConsumer(
+        bootstrap_servers=["kafka-g6:9092"], group_id=group_id, enable_auto_commit=False, security_protocol="PLAINTEXT",
+    )
+    try:
+        tps = [TopicPartition(topic, p) for p in sorted(consumer.partitions_for_topic(topic) or ())]
+        if not tps or any(consumer.committed(tp) is None for tp in tps):
+            raise G6Failure("the consumer group has no committed offset after the reload, so there is none to lose")
+        producer = KafkaProducer(bootstrap_servers=["kafka-g6:9092"], security_protocol="PLAINTEXT")
+        try:
+            for i in range(KAFKA_LOST_OFFSET_MESSAGES):
+                producer.send(topic, json.dumps({"id": KAFKA_LOST_OFFSET_FIRST_ID + i, "amount": 3.0 + i}).encode("utf-8"))
+            producer.flush()
+        finally:
+            producer.close()
+        ends = consumer.end_offsets(tps)
+        uncommitted = sum(ends[tp] - consumer.committed(tp) for tp in tps)
+    finally:
+        consumer.close()
+
+    admin = KafkaAdminClient(bootstrap_servers=["kafka-g6:9092"], security_protocol="PLAINTEXT")
+    try:
+        # The group is empty once the ingest consumer has left it, but the broker may need a moment
+        # to see that: NonEmptyGroupError is retried, any other answer is the gate's failure.
+        outcome = _wait_for(
+            f"consumer group {group_id} deleted",
+            lambda: _group_deletion_outcome(admin.delete_groups([group_id]), group_id),
+            60,
+            interval_s=3.0,
+        )
+        if outcome is not True:
+            raise G6Failure(f"the consumer group could not be deleted: {outcome}")
+    finally:
+        admin.close()
+
+    check = KafkaConsumer(
+        bootstrap_servers=["kafka-g6:9092"], group_id=group_id, enable_auto_commit=False, security_protocol="PLAINTEXT",
+    )
+    try:
+        if any(check.committed(tp) is not None for tp in tps):
+            raise G6Failure("the group still has a committed offset after it was deleted")
+    finally:
+        check.close()
+    return uncommitted
+
+
+def _kafka_run_after_the_group_lost_its_offsets(connector_id: str, table: str) -> str:
+    """SRC-58: with the group's offsets deleted at the broker, the next run
+    resumes from the platform's record and adds exactly the messages the group
+    had not committed.
+
+    # Errors
+
+    Raises `G6Failure` with what differed.
+    """
+    before = _bronze_row_count(table)
+    uncommitted = _kafka_lose_the_groups_offsets(KAFKA_TOPIC, KAFKA_GROUP_ID)
+    want = before + uncommitted
+    print(f"[g6] kafka lost offsets: {uncommitted} messages not committed (including {KAFKA_LOST_OFFSET_MESSAGES} new ones), {before} rows before")
+    launched = _post_ingest_run(connector_id).json().get("runId")
+    if not launched:
+        raise G6Failure("the run after the group's offsets were deleted returned no runId")
+    step_wait_for_run_success(launched)
+    try:
+        _wait_for(f"bronze.{table} has {want} rows after the group lost its offsets", lambda: _bronze_row_count(table) == want or None, 30, interval_s=3.0)
+    except G6Failure:
+        raise G6Failure(f"after the group's offsets were deleted bronze.{table} should hold {want} rows ({before} + {uncommitted} uncommitted), it holds {_bronze_row_count(table)}") from None
+    time.sleep(6.0)
+    got = _bronze_row_count(table)
+    if got != want:
+        raise G6Failure(f"bronze.{table} had {want} rows after the run and {got} a few seconds later")
+    return f"after the group's offsets were deleted at the broker the run added exactly the {uncommitted} uncommitted messages ({want} rows)"
+
+
 def _step_reload(connector_ids: dict[str, str], first_counts: dict[str, int]) -> None:
     """SRC-9 task 2, step `reload`: a SECOND run of every connector the
     matrix loaded, started together and waited for together, then the
@@ -1198,7 +1311,16 @@ def _step_reload(connector_ids: dict[str, str], first_counts: dict[str, int]) ->
             _record_fail(TYPE_OF[name], "reload", f"bronze.{table} had {want} rows after the second run and {got} a few seconds later")
         else:
             mode = "added exactly the uncommitted messages" if name == "g6-kafka" else "replace left the same rows"
-            _record(TYPE_OF[name], "reload", "pass", f"{want} rows in bronze.{table}: {mode}")
+            detail = f"{want} rows in bronze.{table}: {mode}"
+            if name == "g6-kafka":
+                # SRC-58: a third run, after the broker lost the group's offsets. It replaces the
+                # cell's record, so the cell passes only when both runs did.
+                try:
+                    detail += "; " + _kafka_run_after_the_group_lost_its_offsets(connector_ids[name], table)
+                except G6Failure as exc:
+                    _record_fail(TYPE_OF[name], "reload", f"lost group offsets: {exc}")
+                    continue
+            _record(TYPE_OF[name], "reload", "pass", detail)
 
 
 def step_ingest_matrix() -> None:

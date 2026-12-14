@@ -67,7 +67,11 @@ export function UploadPreviewGrid({ preview, stale }: { readonly preview: Upload
         <span aria-hidden>·</span>
         <span>
           {rows.length === 0
-            ? "There are no rows below the header row."
+            ? // `DATA-75`: a Parquet file whose first row group is over the preview bound
+              // is shown as its columns and no rows, but it holds rows and loads them all.
+              parquet && parquet.rows > 0
+              ? `No rows to preview: the file's first row group is too big to read here. All ${formatNumber(parquet.rows)} rows are loaded.`
+              : "There are no rows below the header row."
             : parquet && parquet.rows > rows.length
               ? `Showing the first ${formatNumber(rows.length)} rows of ${formatNumber(parquet.rows)}.`
               : truncated
