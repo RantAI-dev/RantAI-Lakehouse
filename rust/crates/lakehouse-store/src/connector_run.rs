@@ -168,7 +168,7 @@ pub enum ErrorClass {
     Timeout,
     /// The source answered "busy" or with a server error.
     SourceBusy,
-    /// The product's own API could not be reached.
+    /// One of the product's own services (its API or its store) could not be reached.
     ApiUnreachable,
     /// The source refused the sign-in.
     SignInRefused,
