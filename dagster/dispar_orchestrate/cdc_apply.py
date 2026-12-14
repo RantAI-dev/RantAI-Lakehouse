@@ -178,9 +178,10 @@ POLL_MS = 1_000
 # one. Bounds the run, not the work: a backlog just takes several runs.
 RUN_SECONDS = 1_200
 SENSOR_SECONDS = 30
-# `SRC-53`: how many empty polls the heartbeat read waits for the last record before it gives up
-# until the next tick.
+# `SRC-53`: how many polls that bring nothing new the heartbeat read allows before it gives up
+# until the next tick, and the group its consumer names (it never commits).
 HEARTBEAT_POLLS = 3
+HEARTBEAT_GROUP = "lakehouse-cdc-heartbeats"
 # `Debezium`'s default `topic.heartbeat.prefix`; the topic is this, then the connector's
 # `topic.prefix` (`cdc.<connector id>`, `lakehouse-store` `render_connect_config`).
 HEARTBEAT_TOPIC_PREFIX = "__debezium-heartbeat"
@@ -1040,63 +1041,60 @@ def heartbeat_topic_of(connector_id: str) -> str:
     return f"{HEARTBEAT_TOPIC_PREFIX}.cdc.{connector_id}"
 
 
-def _newest_record_ms(consumer: Any, topic: str) -> int | None:
-    """The Kafka timestamp of the newest record on `topic`, or `None` when the topic is absent
-    or empty, or nothing could be read from it. Commits nothing."""
+def _newest_records_ms(consumer: Any, topics: Sequence[str]) -> dict[str, int]:
+    """The Kafka timestamp of the newest record of each of `topics` that has one that could be
+    read. Commits nothing."""
     from kafka import TopicPartition
 
-    try:
-        assigned = [TopicPartition(topic, p) for p in sorted(consumer.partitions_for_topic(topic) or set())]
-        if not assigned:
-            return None
-        first = consumer.beginning_offsets(assigned)
-        end = consumer.end_offsets(assigned)
-        pending = {tp for tp in assigned if end[tp] > first[tp]}
-        if not pending:
-            return None
-        consumer.assign(sorted(pending))
-        for tp in pending:
-            consumer.seek(tp, end[tp] - 1)
-        newest: int | None = None
-        empty_polls = 0
-        while pending and empty_polls < HEARTBEAT_POLLS:
-            polled = consumer.poll(timeout_ms=POLL_MS)
-            if not polled:
-                empty_polls += 1
-                continue
-            for tp, records in polled.items():
-                for record in records:
-                    # -1 is Kafka's "no timestamp".
-                    if record.timestamp is not None and record.timestamp >= 0:
-                        newest = record.timestamp if newest is None else max(newest, record.timestamp)
-                pending.discard(tp)
-        return newest
-    except Exception:  # noqa: BLE001 -- any broker failure means "not read"
-        return None
-
-
-def heartbeat_of(config: CdcConfig, connector_id: str, consumer: Any | None = None) -> int | None:
-    """When connector `connector_id` last sent a heartbeat (milliseconds since the Unix epoch),
-    or `None` when that is not known. Never raises: a heartbeat is a report, not the load."""
-    owned = consumer is None
-    try:
-        consumer = consumer or _consumer(config, group_of(connector_id))
-    except Exception:  # noqa: BLE001 -- no broker, no heartbeat read
-        return None
-    try:
-        return _newest_record_ms(consumer, heartbeat_topic_of(connector_id))
-    finally:
-        if owned:
-            consumer.close()
+    assigned = [TopicPartition(topic, p) for topic in topics for p in sorted(consumer.partitions_for_topic(topic) or set())]
+    if not assigned:
+        return {}
+    first = consumer.beginning_offsets(assigned)
+    end = consumer.end_offsets(assigned)
+    pending = {tp for tp in assigned if end[tp] > first[tp]}
+    if not pending:
+        return {}
+    consumer.assign(sorted(pending))
+    for tp in pending:
+        consumer.seek(tp, end[tp] - 1)
+    newest: dict[str, int] = {}
+    empty_polls = 0
+    while pending and empty_polls < HEARTBEAT_POLLS:
+        polled = consumer.poll(timeout_ms=POLL_MS)
+        # A poll with nothing for a partition still waited on counts as empty, so the read ends
+        # even while a topic already read keeps receiving heartbeats.
+        if pending.isdisjoint(polled):
+            empty_polls += 1
+        for tp, records in polled.items():
+            for record in records:
+                # -1 is Kafka's "no timestamp".
+                if record.timestamp is not None and record.timestamp >= 0:
+                    newest[tp.topic] = max(record.timestamp, newest.get(tp.topic, record.timestamp))
+            pending.discard(tp)
+    return newest
 
 
 def measure_heartbeats(
-    config: CdcConfig,
-    connectors: Sequence[Mapping[str, Any]],
-    measure: Callable[[CdcConfig, str], int | None] = heartbeat_of,
+    config: CdcConfig, connectors: Sequence[Mapping[str, Any]], consumer: Any | None = None
 ) -> dict[str, int | None]:
-    """Each connector's newest heartbeat time, `None` where it is not known."""
-    return {connector["id"]: measure(config, connector["id"]) for connector in connectors}
+    """When each connector last sent a heartbeat (milliseconds since the Unix epoch), `None`
+    where that is not known. One consumer reads every heartbeat topic in one pass, so the wait
+    this adds to a sensor tick (at most `HEARTBEAT_POLLS` polls) does not grow with the number
+    of connectors. Never raises: a heartbeat is a report, not the load."""
+    topics = {heartbeat_topic_of(connector["id"]): connector["id"] for connector in connectors}
+    found: dict[str, int] = {}
+    if topics:
+        owned = consumer is None
+        try:
+            consumer = consumer or _consumer(config, HEARTBEAT_GROUP)
+            try:
+                found = _newest_records_ms(consumer, list(topics))
+            finally:
+                if owned:
+                    consumer.close()
+        except Exception as exc:  # noqa: BLE001 -- any broker failure means "not read"
+            logger.warning("the capture heartbeats were not read (%s)", type(exc).__name__)
+    return {connector_id: found.get(topic) for topic, connector_id in topics.items()}
 
 
 def post_capture_observations(

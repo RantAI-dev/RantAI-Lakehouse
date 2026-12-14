@@ -805,13 +805,14 @@ class _Record:
 
 class _HeartbeatConsumer:
     """One partition per topic of `topics`, each a list of record timestamps; the first `lazy`
-    polls answer nothing."""
+    polls answer nothing, and a topic in `never` is never answered."""
 
     def __init__(self, topics: dict[str, list[int]], lazy: int = 0) -> None:
         self.topics = topics
         self.lazy = lazy
         self.positions: dict[Any, int] = {}
-        self.committed_calls = 0
+        self.never: set[str] = set()
+        self.polls = 0
 
     def partitions_for_topic(self, topic):
         return {0} if topic in self.topics else None
@@ -829,10 +830,17 @@ class _HeartbeatConsumer:
         self.positions[tp] = offset
 
     def poll(self, timeout_ms=0):
+        self.polls += 1
         if self.lazy:
             self.lazy -= 1
             return {}
-        return {tp: [_Record(t) for t in self.topics[tp.topic][at:]] for tp, at in self.positions.items()}
+        answered = {}
+        for tp, at in self.positions.items():
+            records = [_Record(t) for t in self.topics[tp.topic][at:]]
+            if records and tp.topic not in self.never:
+                answered[tp] = records
+                self.positions[tp] = len(self.topics[tp.topic])
+        return answered
 
 
 def test_the_heartbeat_time_is_that_of_the_newest_record_of_the_connectors_own_heartbeat_topic() -> None:
@@ -840,22 +848,32 @@ def test_the_heartbeat_time_is_that_of_the_newest_record_of_the_connectors_own_h
     assert cdc_apply.heartbeat_topic_of("conn-a") == topic
     config = CdcConfig("kafka:9092")
     consumer = _HeartbeatConsumer({topic: [1_000, 2_000, 3_000]}, lazy=1)
-    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=consumer) == 3_000
+    assert cdc_apply.measure_heartbeats(config, [{"id": "conn-a"}], consumer=consumer) == {"conn-a": 3_000}
+
+
+def test_one_pass_reads_every_connectors_heartbeat_and_waits_no_longer_for_more_connectors() -> None:
+    topics = {cdc_apply.heartbeat_topic_of(f"conn-{n}"): [n] for n in range(10)}
+    consumer = _HeartbeatConsumer({**topics, cdc_apply.heartbeat_topic_of("conn-silent"): [7]})
+    consumer.never = {cdc_apply.heartbeat_topic_of("conn-silent")}
+    connectors = [{"id": f"conn-{n}"} for n in range(10)] + [{"id": "conn-silent"}, {"id": "conn-new"}]
+    found = cdc_apply.measure_heartbeats(CdcConfig("kafka:9092"), connectors, consumer=consumer)
+    assert found == {**{f"conn-{n}": n for n in range(10)}, "conn-silent": None, "conn-new": None}
+    # One poll that brings the ten, then the empty ones allowed, whatever the number of connectors.
+    assert consumer.polls == 1 + cdc_apply.HEARTBEAT_POLLS
 
 
 def test_a_heartbeat_that_cannot_be_read_is_not_known_never_made_up() -> None:
     config = CdcConfig("kafka:9092")
     topic = "__debezium-heartbeat.cdc.conn-a"
-    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=_HeartbeatConsumer({})) is None
-    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=_HeartbeatConsumer({topic: []})) is None
-    never_answers = _HeartbeatConsumer({topic: [5]}, lazy=100)
-    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=never_answers) is None
+    unknown = {"conn-a": None}
+    for consumer in (_HeartbeatConsumer({}), _HeartbeatConsumer({topic: []}), _HeartbeatConsumer({topic: [5]}, lazy=100)):
+        assert cdc_apply.measure_heartbeats(config, [{"id": "conn-a"}], consumer=consumer) == unknown
 
     class _Broken:
         def partitions_for_topic(self, topic):
             raise RuntimeError("broker gone")
 
-    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=_Broken()) is None
+    assert cdc_apply.measure_heartbeats(config, [{"id": "conn-a"}], consumer=_Broken()) == unknown
 
 
 def test_the_heartbeat_topic_is_not_one_of_the_table_topics() -> None:
@@ -867,9 +885,8 @@ def test_the_heartbeat_goes_with_the_lag_report_and_is_left_out_when_not_known(m
     sent: list[tuple[str, dict]] = []
     monkeypatch.setattr(schema_observer, "_post_json", lambda cfg, path, payload, what: sent.append((path, payload)))
     connectors = [{"id": "conn-a"}, {"id": "conn-b"}]
-    heartbeats = cdc_apply.measure_heartbeats(
-        CdcConfig("kafka:9092"), connectors, measure=lambda config, cid: 42 if cid == "conn-a" else None
-    )
+    consumer = _HeartbeatConsumer({cdc_apply.heartbeat_topic_of("conn-a"): [42]})
+    heartbeats = cdc_apply.measure_heartbeats(CdcConfig("kafka:9092"), connectors, consumer=consumer)
     assert heartbeats == {"conn-a": 42, "conn-b": None}
     cdc_apply.report_backlogs(_observer_cfg(), {"conn-a": {"t": 0}, "conn-b": {"t": 0}}, heartbeats)
     assert [body for _, body in sent] == [
