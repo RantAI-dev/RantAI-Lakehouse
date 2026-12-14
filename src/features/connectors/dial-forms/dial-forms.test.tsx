@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { describe, expect, it, mock } from "bun:test"
 import { chooseOption } from "@/components/patterns/select-field.testing"
 import { SqlDialForm } from "./sql-dial-form"
@@ -175,9 +175,22 @@ describe("dial forms", () => {
     }
     fireEvent.change(screen.getByLabelText("Replica set name"), { target: { value: "rs0" } })
     const sent = onChange.mock.calls[0][0] as Record<string, unknown>
-    expect(sent).toEqual({ driver: "mongodb", hosts: [""], database: "", user: "", replicaSet: "rs0" })
-    // A dial with no TLS choice sends none; the server reads it as `require`.
-    expect("sslMode" in sent).toBe(false)
+    // SRC-57: the TLS mode is always sent, `require` until a person chooses another.
+    expect(sent).toEqual({ driver: "mongodb", hosts: [""], database: "", user: "", replicaSet: "rs0", sslMode: "require" })
+  })
+  it("CdcMongoDialForm shows the TLS choice, sends the chosen mode and keeps a stored one (SRC-57)", () => {
+    const stored = { driver: "mongodb" as const, hosts: ["a:27017"], database: "d", user: "u", replicaSet: "rs0" }
+    const onChange = mock()
+    render(<CdcMongoDialForm value={{ ...stored, sslMode: "disable" }} onChange={onChange} />)
+    expect(screen.getByLabelText("TLS mode").textContent).toContain("Disable (not encrypted)")
+    expect(screen.getByText(/checks the certificate against the capture worker.s trust store/)).toBeDefined()
+    fireEvent.change(screen.getByLabelText("Database"), { target: { value: "sales" } })
+    expect(onChange.mock.calls[0][0]).toMatchObject({ database: "sales", sslMode: "disable" })
+    chooseOption(screen.getByLabelText("TLS mode"), "Verify CA")
+    expect(onChange.mock.calls[1][0]).toMatchObject({ sslMode: "verify-ca" })
+    cleanup()
+    render(<CdcMongoDialForm value={{ ...stored, sslMode: "prefer" }} onChange={mock()} />)
+    expect(screen.getByLabelText("TLS mode").textContent).toContain("prefer")
   })
   it("CdcMongoDialForm has a single host field, no way to add or remove one, and sends a one-entry list (review BLOCKER 1)", () => {
     const onChange = mock()

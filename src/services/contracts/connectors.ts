@@ -543,8 +543,8 @@ export type CdcDial = {
 /** The `dial` of a MongoDB change-capture connector (`ingest_spec.rs`'s `CdcMongoDial`, `SRC-4`
  * slice 5, decision S5-a): a `cdc` dial whose `driver` is `mongodb`. `hosts` are the replica set's
  * explicit `host:port` seeds; `replicaSet` is required (change streams need a replica set). There is
- * no connection string and no `mongodb+srv`: the server refuses an unknown field. `sslMode`
- * is omitted unless chosen; the server then takes `require`. */
+ * no connection string and no `mongodb+srv`: the server refuses an unknown field. The server takes
+ * `require` for a missing `sslMode`; the console's form always sends one (`SRC-57`). */
 export type CdcMongoDial = {
   driver: "mongodb"
   hosts: string[]
