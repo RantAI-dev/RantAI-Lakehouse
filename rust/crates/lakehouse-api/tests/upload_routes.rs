@@ -5420,6 +5420,86 @@ async fn a_parquet_preview_of_a_file_with_no_rows_shows_the_columns_alone() {
 }
 
 #[tokio::test]
+async fn a_parquet_file_whose_first_row_group_is_over_the_bound_previews_its_columns_and_can_be_loaded()
+ {
+    // `DATA-75`: the preview of such a file is the header record alone, and
+    // the parser used to drop it as "the cut record" because the file holds
+    // more than 2,000 rows: "This file has no columns", and Next stayed off.
+    let stack = Stack::with(Options {
+        conversion_parquet_limits: Some((32 * 1024, 64 * 1024)),
+        ..Options::default()
+    })
+    .await;
+    let bayu = stack.bayu().await;
+    // One row group of 4,000 rows, a few hundred KB: over the 64 KiB bound.
+    let bytes = written_parquet(4_000, 4_000);
+    let upload = stack.upload(&bayu, "wide-group.parquet", &bytes).await;
+    let id = id_of(&upload);
+    assert_eq!(upload["parquet"]["rows"], 4_000, "{upload}");
+
+    let reply = stack
+        .get(&bayu, &format!("/api/uploads/{id}/preview"))
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(
+        reply.json["columns"],
+        json!(["id", "note"]),
+        "{}",
+        reply.text
+    );
+    assert_eq!(reply.json["rows"], json!([]));
+    assert_eq!(
+        reply.json["truncated"], true,
+        "the file holds rows the preview does not show"
+    );
+    assert_eq!(reply.json["sampledRows"], 0);
+    let specs = reply.json["columnSpecs"].as_array().unwrap();
+    let declared: Vec<(&str, &str)> = specs
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        declared,
+        [("id", "integer"), ("note", "text")],
+        "one spec per column, with the type the file declares: {}",
+        reply.text
+    );
+
+    mount_free_table(&stack.ch).await;
+    mount_launch(&stack.dagster, "run-1").await;
+    let loaded = stack
+        .ingest(&bayu, &id, parquet_ingest_body("wide_group_raw"))
+        .await;
+    assert_eq!(loaded.status, StatusCode::OK, "{}", loaded.text);
+    assert!(loaded.json["runId"].is_string(), "{}", loaded.text);
+}
+
+#[tokio::test]
+async fn a_complete_parquet_text_of_a_file_over_two_thousand_rows_keeps_its_last_row() {
+    // `DATA-75`: the file holds more than 2,000 rows, but the first row
+    // group's text is complete (ten rows). The parser was told the text was
+    // cut and dropped the tenth row.
+    let stack = Stack::start().await;
+    let bayu = stack.bayu().await;
+    let upload = stack
+        .upload(&bayu, "small-groups.parquet", &written_parquet(2_500, 10))
+        .await;
+    let id = id_of(&upload);
+
+    let reply = stack
+        .get(&bayu, &format!("/api/uploads/{id}/preview"))
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let rows = reply.json["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 10, "{}", reply.text);
+    assert_eq!(rows[9][0], "9", "the last row of the group is kept");
+    assert_eq!(reply.json["truncated"], true);
+    assert_eq!(reply.json["sampledRows"], 10, "{}", reply.text);
+}
+
+#[tokio::test]
 async fn a_text_file_named_like_a_parquet_file_previews_and_loads_as_text() {
     let stack = Stack::start().await;
     let bayu = stack.bayu().await;
