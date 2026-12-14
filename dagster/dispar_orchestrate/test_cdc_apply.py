@@ -675,7 +675,7 @@ def test_a_batch_of_tombstones_reports_no_source_time() -> None:
 
 def test_the_run_posts_each_tables_last_applied_change_to_the_capture_route(run_env, monkeypatch) -> None:
     posts: list[tuple[str, list[dict]]] = []
-    monkeypatch.setattr(cdc_apply, "post_capture_observations", lambda cfg, cid, tables: posts.append((cid, tables)) or True)
+    monkeypatch.setattr(cdc_apply, "post_capture_observations", lambda cfg, cid, tables, heartbeat_at_ms=None: posts.append((cid, tables)) or True)
 
     def fake_apply(consumer, target, bronze, observe, **kwargs):
         kwargs["on_applied"](1_234)
@@ -744,7 +744,7 @@ def test_every_connector_is_measured_and_reported_paused_ones_too_and_an_unmeasu
     assert measured["conn-c"] is None, "a SQL Server dial with no database cannot name its topics"
 
     posts: list[tuple[str, list[dict]]] = []
-    monkeypatch.setattr(cdc_apply, "post_capture_observations", lambda cfg, cid, tables: posts.append((cid, tables)) or True)
+    monkeypatch.setattr(cdc_apply, "post_capture_observations", lambda cfg, cid, tables, heartbeat_at_ms=None: posts.append((cid, tables)) or True)
     cdc_apply.report_backlogs(_observer_cfg(), measured)
     assert posts == [
         ("conn-a", [{"table": "public.orders", "backlog": 7}]),
@@ -793,3 +793,86 @@ def test_a_table_without_a_topic_yet_is_left_out_of_the_post_but_does_not_hold_b
     decided = cdc_apply.run_backlogs(config, connectors, posted, measure=measure)
     assert cdc_apply._total_of(decided["conn-a"]) == 4
     assert cdc_apply._total_of(posted["conn-a"]) is None
+
+
+# ── heartbeats: a sign of life from the source (SRC-53) ──────────────────────────────────
+
+
+class _Record:
+    def __init__(self, timestamp: int) -> None:
+        self.timestamp = timestamp
+
+
+class _HeartbeatConsumer:
+    """One partition per topic of `topics`, each a list of record timestamps; the first `lazy`
+    polls answer nothing."""
+
+    def __init__(self, topics: dict[str, list[int]], lazy: int = 0) -> None:
+        self.topics = topics
+        self.lazy = lazy
+        self.positions: dict[Any, int] = {}
+        self.committed_calls = 0
+
+    def partitions_for_topic(self, topic):
+        return {0} if topic in self.topics else None
+
+    def beginning_offsets(self, tps):
+        return {tp: 0 for tp in tps}
+
+    def end_offsets(self, tps):
+        return {tp: len(self.topics[tp.topic]) for tp in tps}
+
+    def assign(self, tps):
+        self.positions = {tp: 0 for tp in tps}
+
+    def seek(self, tp, offset):
+        self.positions[tp] = offset
+
+    def poll(self, timeout_ms=0):
+        if self.lazy:
+            self.lazy -= 1
+            return {}
+        return {tp: [_Record(t) for t in self.topics[tp.topic][at:]] for tp, at in self.positions.items()}
+
+
+def test_the_heartbeat_time_is_that_of_the_newest_record_of_the_connectors_own_heartbeat_topic() -> None:
+    topic = "__debezium-heartbeat.cdc.conn-a"
+    assert cdc_apply.heartbeat_topic_of("conn-a") == topic
+    config = CdcConfig("kafka:9092")
+    consumer = _HeartbeatConsumer({topic: [1_000, 2_000, 3_000]}, lazy=1)
+    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=consumer) == 3_000
+
+
+def test_a_heartbeat_that_cannot_be_read_is_not_known_never_made_up() -> None:
+    config = CdcConfig("kafka:9092")
+    topic = "__debezium-heartbeat.cdc.conn-a"
+    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=_HeartbeatConsumer({})) is None
+    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=_HeartbeatConsumer({topic: []})) is None
+    never_answers = _HeartbeatConsumer({topic: [5]}, lazy=100)
+    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=never_answers) is None
+
+    class _Broken:
+        def partitions_for_topic(self, topic):
+            raise RuntimeError("broker gone")
+
+    assert cdc_apply.heartbeat_of(config, "conn-a", consumer=_Broken()) is None
+
+
+def test_the_heartbeat_topic_is_not_one_of_the_table_topics() -> None:
+    topics = cdc_apply.topics_of({**_connector(_object("public.orders")), "id": "conn-a"})
+    assert cdc_apply.heartbeat_topic_of("conn-a") not in topics.values()
+
+
+def test_the_heartbeat_goes_with_the_lag_report_and_is_left_out_when_not_known(monkeypatch) -> None:
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(schema_observer, "_post_json", lambda cfg, path, payload, what: sent.append((path, payload)))
+    connectors = [{"id": "conn-a"}, {"id": "conn-b"}]
+    heartbeats = cdc_apply.measure_heartbeats(
+        CdcConfig("kafka:9092"), connectors, measure=lambda config, cid: 42 if cid == "conn-a" else None
+    )
+    assert heartbeats == {"conn-a": 42, "conn-b": None}
+    cdc_apply.report_backlogs(_observer_cfg(), {"conn-a": {"t": 0}, "conn-b": {"t": 0}}, heartbeats)
+    assert [body for _, body in sent] == [
+        {"tables": [{"table": "t", "backlog": 0}], "heartbeatAtMs": 42},
+        {"tables": [{"table": "t", "backlog": 0}]},
+    ]

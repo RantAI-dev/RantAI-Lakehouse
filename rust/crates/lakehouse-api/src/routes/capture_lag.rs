@@ -21,6 +21,14 @@
 //! name no table: a capture that failed before its first topic existed has
 //! nothing to measure.
 //!
+//! # Heartbeats
+//!
+//! The orchestrator also sends the newest `Debezium` heartbeat it read
+//! (`heartbeatAtMs`, `SRC-53`). When it goes stale the capture is silent
+//! (`crate::capture_lag::Silence`): no table is up to date, and the read carries
+//! `silentSince` -- only while the orchestrator is still reading heartbeats, the
+//! capture says `running` and nobody paused it.
+//!
 //! # The alert fires once per crossing
 //!
 //! Each observation post re-evaluates the connector. The `lag_alert_open` flag
@@ -54,7 +62,8 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::audit_coverage;
 use crate::capture_lag::{
-    LagAlert, TableLag, alert_step, back_under_text, crossed_text, tables_lag, worst,
+    LagAlert, STALE_AFTER, Silence, TableLag, alert_step, back_under_text, crossed_text, silence,
+    tables_lag, worst,
 };
 use crate::cdc_lifecycle::{self, CaptureState};
 use crate::error::ApiResult;
@@ -78,6 +87,7 @@ const ALERT_TITLE: &str = "Change capture lag";
 const BAD_TABLES: &str = "tables must hold at most 1000 entries";
 const NOT_SELECTED: &str = "a table is not one the connector selects";
 const BAD_ENTRY: &str = "each table needs a backlog (0 or more), a lastSourceTsMs, or both";
+const BAD_HEARTBEAT: &str = "heartbeatAtMs must be a time in milliseconds";
 const BAD_LIMIT: &str = "minutes must be a whole number from 1 to 1440";
 
 /// One table's report.
@@ -97,6 +107,9 @@ struct TableReport {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ObservationsBody {
     tables: Vec<TableReport>,
+    /// Time (milliseconds since the Unix epoch) of the newest heartbeat on the
+    /// capture's heartbeat topic; absent when there is none to read.
+    heartbeat_at_ms: Option<i64>,
 }
 
 /// A report that passed validation.
@@ -126,9 +139,8 @@ fn validate(req: &ObservationsBody, selected: &[String]) -> Result<Vec<Entry>, A
             }
             let last_source_ts = report
                 .last_source_ts_ms
-                .map(|ms| OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000))
-                .transpose()
-                .map_err(|_| ApiError::BadRequest(BAD_ENTRY.to_owned()))?;
+                .map(|ms| time_of_ms(ms, BAD_ENTRY))
+                .transpose()?;
             let bad_backlog = report.backlog.is_some_and(|b| b < 0);
             if bad_backlog || (report.backlog.is_none() && last_source_ts.is_none()) {
                 return Err(ApiError::BadRequest(BAD_ENTRY.to_owned()));
@@ -140,6 +152,22 @@ fn validate(req: &ObservationsBody, selected: &[String]) -> Result<Vec<Entry>, A
             })
         })
         .collect()
+}
+
+/// The time `ms` milliseconds after the Unix epoch, or a 400 saying `refusal`.
+fn time_of_ms(ms: i64, refusal: &str) -> Result<OffsetDateTime, ApiError> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|_| ApiError::BadRequest(refusal.to_owned()))
+}
+
+/// The capture's silence at `now`, from what is stored.
+async fn stored_silence(
+    pool: &PgPool,
+    id: &str,
+    now: OffsetDateTime,
+) -> Result<Option<Silence>, ApiError> {
+    let heartbeat = store::get_heartbeat(pool, id).await?;
+    Ok(silence(heartbeat.newest, heartbeat.last_resume, now))
 }
 
 /// The tables connector `id` selects, from its stored ingest spec.
@@ -194,21 +222,31 @@ pub async fn observe(
     }
     let selected = selected_tables(pool, &id).await?;
     let entries = validate(&req, &selected)?;
+    let heartbeat = req
+        .heartbeat_at_ms
+        .map(|ms| time_of_ms(ms, BAD_HEARTBEAT))
+        .transpose()?;
     // Anything but `running` (stopped, failed, starting, unreachable, not
     // configured) is "not running": a backlog of 0 is not proof of being up to
     // date then (`crate::capture_lag`).
     let capture = cdc_lifecycle::capture_state(&state, &id).await?;
     let running = matches!(capture, CaptureState::State(ConnectState::Running));
     let now = OffsetDateTime::now_utc();
+    if let Some(heartbeat) = heartbeat {
+        // Capped to now, as a source change time is below and for its reason.
+        store::record_heartbeat(pool, &id, heartbeat.min(now), now).await?;
+    }
+    let silent = stored_silence(pool, &id, now).await?;
     for entry in &entries {
         if let Some(backlog) = entry.backlog {
-            // Up to date needs both: nothing waiting AND the capture running.
+            // Up to date needs all three: nothing waiting, the capture running and
+            // not silent.
             store::record_backlog(
                 pool,
                 &id,
                 &entry.table,
                 backlog,
-                running && backlog == 0,
+                running && backlog == 0 && silent.is_none(),
                 now,
             )
             .await?;
@@ -231,7 +269,7 @@ pub async fn observe(
     if let Err(err) = follow_capture_health(pool, &id, &capture).await {
         tracing::warn!(?err, connector_id = %id, "the health of a connector could not follow its capture");
     }
-    if let Err(err) = evaluate(&state, pool, &id, &selected, running, now).await {
+    if let Err(err) = evaluate(&state, pool, &id, &selected, running, silent, now).await {
         tracing::warn!(?err, connector_id = %id, "the lag of a connector could not be evaluated");
     }
     Ok(ApiJson(ObservationsResponse {
@@ -246,6 +284,7 @@ async fn evaluate(
     id: &str,
     selected: &[String],
     running: bool,
+    silent: Option<Silence>,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
     let detail = connectors::get_connector(pool, id)
@@ -260,7 +299,7 @@ async fn evaluate(
         return Ok(());
     }
     let stored = store::list_tables(pool, id).await?;
-    let lags = tables_lag(selected, &stored, running, false, now);
+    let lags = tables_lag(selected, &stored, running, false, silent, now);
     let limit = store::get_lag_limit(pool, id).await?;
     let name = &detail.connector.name;
     match alert_step(limit.open, limit.minutes, &lags) {
@@ -414,6 +453,14 @@ fn table_json(table: &str, lag: TableLag) -> TableLagJson {
     }
 }
 
+/// What the change-capture read says about a connector's lag.
+pub(super) struct LagRead {
+    /// Each table's lag, the worst one and the limit.
+    pub(super) lag: LagReadout,
+    /// Since when the source gave no sign of life (see the module doc).
+    pub(super) silent_since: Option<OffsetDateTime>,
+}
+
 /// Read connector `id`'s lag at `now` for the change-capture read.
 ///
 /// # Errors
@@ -424,7 +471,7 @@ pub(super) async fn read_lag(
     id: &str,
     running: bool,
     now: OffsetDateTime,
-) -> Result<LagReadout, ApiError> {
+) -> Result<LagRead, ApiError> {
     let pool = pool(state)?;
     let detail = connectors::get_connector(pool, id)
         .await?
@@ -436,16 +483,29 @@ pub(super) async fn read_lag(
         .is_some_and(connectors::is_person_pause_reason);
     let selected = selected_tables(pool, id).await?;
     let stored = store::list_tables(pool, id).await?;
-    let lags = tables_lag(&selected, &stored, running, paused, now);
+    let heartbeat = store::get_heartbeat(pool, id).await?;
+    let silent = silence(heartbeat.newest, heartbeat.last_resume, now);
+    let lags = tables_lag(&selected, &stored, running, paused, silent, now);
     let limit = store::get_lag_limit(pool, id).await?;
-    Ok(LagReadout {
-        worst: worst(&lags).map(|(table, seconds)| WorstJson {
-            table: table.to_owned(),
-            seconds,
-        }),
-        tables: lags.iter().map(|(t, l)| table_json(t, *l)).collect(),
-        limit_minutes: limit.minutes,
-        alert_open: limit.open,
+    // A silent source is claimed only while the heartbeat topic is still being
+    // read: otherwise it is the orchestrator that says nothing.
+    let reading = heartbeat
+        .last_read
+        .is_some_and(|at| now - at <= STALE_AFTER);
+    let silent_since = silent
+        .filter(|_| running && !paused && reading)
+        .map(|silent| silent.since);
+    Ok(LagRead {
+        silent_since,
+        lag: LagReadout {
+            worst: worst(&lags).map(|(table, seconds)| WorstJson {
+                table: table.to_owned(),
+                seconds,
+            }),
+            tables: lags.iter().map(|(t, l)| table_json(t, *l)).collect(),
+            limit_minutes: limit.minutes,
+            alert_open: limit.open,
+        },
     })
 }
 
@@ -910,6 +970,59 @@ mod tests {
         drop(failed);
         report().await;
         assert_eq!(health().await, "unhealthy");
+    }
+
+    /// `SRC-53`: a stale heartbeat makes an empty topic read behind, with
+    /// `silentSince`; a fresh one does not, and neither does a connector a person
+    /// just resumed.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_stale_heartbeat_is_a_silent_source_and_a_fresh_one_is_not(pool: sqlx::PgPool) {
+        let h = harness(&pool, true).await;
+        let id = cdc_connector(&h, "lag silent").await;
+        let me = user(&[h.tenant]);
+        let quiet = |heartbeat_at_ms: i64| {
+            json!({
+                "tables": [{ "table": "public.orders", "backlog": 0 }],
+                "heartbeatAtMs": heartbeat_at_ms,
+            })
+        };
+        let read = || async {
+            let (status, answer) = call(
+                &h,
+                &me,
+                "GET",
+                &format!("/api/connectors/{id}/change-capture"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer
+        };
+
+        let (status, answer) = post(&h, &id, quiet(now_ms() - 600_000)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let answer = read().await;
+        assert!(answer["silentSince"].is_string(), "{answer}");
+        assert_eq!(answer["lag"]["tables"][0]["status"], "behind", "{answer}");
+
+        connectors::pause_connector(&pool, &id).await.unwrap();
+        assert!(read().await["silentSince"].is_null());
+        connectors::resume_connector(&pool, &id).await.unwrap();
+        let answer = read().await;
+        assert!(answer["silentSince"].is_null(), "{answer}");
+        assert_eq!(
+            answer["lag"]["tables"][0]["status"], "up_to_date",
+            "{answer}"
+        );
+
+        let (status, _) = post(&h, &id, quiet(now_ms())).await;
+        assert_eq!(status, StatusCode::OK);
+        let answer = read().await;
+        assert!(answer["silentSince"].is_null(), "{answer}");
+        assert_eq!(
+            answer["lag"]["tables"][0]["status"], "up_to_date",
+            "{answer}"
+        );
     }
 
     /// The lag limit takes a whole number from 1 to 1440, is audited, is a

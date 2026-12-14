@@ -1125,6 +1125,8 @@ export type ChangeCaptureState = {
   /** Why a failed Oracle connector failed, when its trace carries one of the two messages Debezium throws for a
    * source that is not set up (`ARCHIVELOG` off, minimal supplemental logging off; `SRC-4` Amendment 11, S11-d). */
   setupChecks?: SetupCheck[]
+  /** RFC 3339 time since which the source has given no sign of life while the capture says `running` (`SRC-53`). */
+  silentSince?: string
   /** How far behind the source each table is, the limit and whether its alert is open (`SRC-4` slice 4). */
   lag?: ChangeCaptureLag
 }

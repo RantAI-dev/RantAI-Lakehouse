@@ -165,6 +165,67 @@ pub async fn clear_capture_unhealthy(pool: &PgPool, connector_id: &str) -> Resul
     Ok(())
 }
 
+/// A capture's signs of life (`SRC-53`; migration `0172` -- read its header).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromRow)]
+pub struct CaptureHeartbeat {
+    /// The newest heartbeat read for the connector.
+    pub newest: Option<OffsetDateTime>,
+    /// When a heartbeat was last read.
+    pub last_read: Option<OffsetDateTime>,
+    /// When a pause of the connector last ended.
+    pub last_resume: Option<OffsetDateTime>,
+}
+
+/// Read a connector's signs of life.
+///
+/// # Errors
+///
+/// [`StoreError::NotFound`] for an unknown connector, [`StoreError::Database`]
+/// otherwise.
+pub async fn get_heartbeat(
+    pool: &PgPool,
+    connector_id: &str,
+) -> Result<CaptureHeartbeat, StoreError> {
+    let row: Option<CaptureHeartbeat> = sqlx::query_as(
+        "SELECT capture_heartbeat_at AS newest, capture_heartbeat_read_at AS last_read, \
+           capture_resumed_at AS last_resume FROM connector WHERE id = $1",
+    )
+    .bind(connector_id)
+    .fetch_optional(pool)
+    .await?;
+    row.ok_or(StoreError::NotFound)
+}
+
+/// Store the heartbeat the orchestrator read at `at`. The heartbeat never moves
+/// backwards.
+///
+/// # Errors
+///
+/// [`StoreError::NotFound`] for an unknown connector, [`StoreError::Database`]
+/// otherwise.
+pub async fn record_heartbeat(
+    pool: &PgPool,
+    connector_id: &str,
+    heartbeat_at: OffsetDateTime,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    let done = sqlx::query(
+        "UPDATE connector SET \
+           capture_heartbeat_at = GREATEST(capture_heartbeat_at, $2), \
+           capture_heartbeat_read_at = $3 \
+         WHERE id = $1",
+    )
+    .bind(connector_id)
+    .bind(heartbeat_at)
+    .bind(at)
+    .execute(pool)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
 /// A connector's lag limit and whether its alert is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
 pub struct LagLimit {

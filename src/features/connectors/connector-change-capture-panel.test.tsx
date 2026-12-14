@@ -99,6 +99,13 @@ describe("ConnectorChangeCapturePanel", () => {
     expect(screen.getByText(/An alert is open/)).toBeDefined()
   })
 
+  it("says since when the source gave no sign of life, instead of saying changes are captured (SRC-53)", async () => {
+    stub({ supported: true, state: "running", silentSince: "2026-10-30T10:00:00Z", lag: LAG })
+    render(<ConnectorChangeCapturePanel connectorId="conn-a" pausedReason={null} />)
+    expect(await screen.findByText(/^No sign of life from the source since .+\. Kafka Connect keeps trying\.$/)).toBeDefined()
+    expect(screen.queryByText("Changes at the source are being captured.")).toBeNull()
+  })
+
   it("shows why a failed Oracle connector failed, with the command that fixes it (Amendment 11, S11-d)", async () => {
     stub({
       supported: true,

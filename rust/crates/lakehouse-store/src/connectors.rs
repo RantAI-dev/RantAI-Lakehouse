@@ -2109,7 +2109,7 @@ pub async fn resume_connector(pool: &PgPool, id: &str) -> Result<ResumeOutcome, 
     };
     sqlx::query(
         "UPDATE connector SET paused_reason = NULL, paused_at = NULL, failure_streak = 0, \
-           health = 'unknown', capture_marked_unhealthy = FALSE \
+           health = 'unknown', capture_marked_unhealthy = FALSE, capture_resumed_at = now() \
          WHERE id = $1 AND paused_reason = $2",
     )
     .bind(id)
@@ -2717,7 +2717,8 @@ pub async fn update_connector(
     {
         // Before the main UPDATE, so its RETURNING row already shows it.
         sqlx::query(
-            "UPDATE connector SET paused_reason = NULL, paused_at = NULL \
+            "UPDATE connector SET paused_reason = NULL, paused_at = NULL, \
+               capture_resumed_at = now() \
              WHERE id = $1 AND paused_reason = $2",
         )
         .bind(id)

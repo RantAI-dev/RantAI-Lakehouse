@@ -466,6 +466,10 @@ pub struct ChangeCaptureResponse {
     /// alert is open (`SRC-4` slice 4); absent when not supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     lag: Option<super::capture_lag::LagReadout>,
+    /// RFC 3339 time since which the source has given no sign of life, while the
+    /// capture says `running` (`SRC-53`). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    silent_since: Option<String>,
     /// Setup checks a failed connector's trace explains (`SRC-4` Amendment 11, S11-d): for an
     /// Oracle connector that failed because `ARCHIVELOG` or minimal supplemental logging is off.
     /// Absent otherwise.
@@ -496,6 +500,7 @@ pub async fn change_capture(
             reason: Some(NOT_CHANGE_CAPTURE),
             state: None,
             lag: None,
+            silent_since: None,
             setup_checks: None,
         }));
     }
@@ -507,6 +512,7 @@ pub async fn change_capture(
                 reason: Some(crate::kafka_connect::NOT_CONFIGURED),
                 state: None,
                 lag: None,
+                silent_since: None,
                 setup_checks: None,
             }));
         }
@@ -520,7 +526,8 @@ pub async fn change_capture(
         found,
         CaptureState::State(crate::kafka_connect::ConnectState::Running)
     );
-    let lag = super::capture_lag::read_lag(&state, &id, running, OffsetDateTime::now_utc()).await?;
+    let read =
+        super::capture_lag::read_lag(&state, &id, running, OffsetDateTime::now_utc()).await?;
     // S11-d, widened by `SRC-52` (QA `LH-SRC-4-06`, 2026-11-27) from Oracle to every driver: a
     // failed connector says why, when its trace carries a message `Debezium` or the driver throws
     // for a source that is not set up or not reachable. The trace itself is never shown.
@@ -542,7 +549,10 @@ pub async fn change_capture(
         supported: true,
         reason: None,
         state: Some(state_word),
-        lag: Some(lag),
+        lag: Some(read.lag),
+        silent_since: read
+            .silent_since
+            .and_then(|since| since.format(&Rfc3339).ok()),
         setup_checks,
     }))
 }

@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useService, useServiceAction } from "@/hooks/use-service"
 import { isValidLagLimit, lagTone, lagWords } from "@/lib/connectors/capture-lag"
+import { formatDateTime } from "@/lib/format"
 import { notifySuccess } from "@/lib/notify"
 import { connectorService } from "@/services"
 import type { CaptureTableLag, ChangeCaptureLag } from "@/services/contracts/connectors"
@@ -84,6 +85,7 @@ export function ConnectorChangeCapturePanel({
       <CaptureState
         connectorId={connectorId}
         state={data.state}
+        silentSince={data.silentSince}
         pausedReason={pausedReason}
         onChanged={() => {
           onChanged?.()
@@ -106,11 +108,14 @@ export function ConnectorChangeCapturePanel({
 function CaptureState({
   connectorId,
   state,
+  silentSince,
   pausedReason,
   onChanged,
 }: {
   connectorId: string
   state: string | undefined
+  /** Set when a capture that says it runs has lost its source (`SRC-53`). */
+  silentSince?: string
   pausedReason: string | null
   onChanged: () => void
 }) {
@@ -158,7 +163,13 @@ function CaptureState({
             </Button>
           ) : null}
         </div>
-        <p className="text-xs text-muted-foreground">{word?.note ?? ""}</p>
+        {silentSince ? (
+          <p className="text-xs text-amber-600 dark:text-amber-400">
+            No sign of life from the source since {formatDateTime(silentSince)}. Kafka Connect keeps trying.
+          </p>
+        ) : (
+          <p className="text-xs text-muted-foreground">{word?.note ?? ""}</p>
+        )}
         {pausedReason ? <p className="text-xs">Paused: {pausedReason}</p> : null}
         {failure ? (
           <p role="alert" className="text-xs text-destructive">
@@ -207,7 +218,7 @@ function LagTable({ lag }: { lag: ChangeCaptureLag }) {
   return (
     <SectionCard
       title="Lag"
-      description="How far each table is behind the source. A table is up to date when nothing waits to be applied and capture is running."
+      description="How far each table is behind the source. A table is up to date when nothing waits to be applied and capture is running and hearing from the source."
     >
       {lag.tables.length === 0 ? (
         <p className="text-xs text-muted-foreground">No table is selected yet.</p>

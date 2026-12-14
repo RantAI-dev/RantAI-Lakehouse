@@ -78,7 +78,12 @@ best-effort posts go to `POST /api/connectors/{id}/capture/observations`:
 
 - the sensor posts each table's backlog (unread messages on its topic) on every tick, for EVERY
   change-capture connector, paused, busy or failed ones included: a failed connector is the case
-  the lag alert exists for. A table whose backlog could not be measured is left out, never sent as 0;
+  the lag alert exists for. A table whose backlog could not be measured is left out, never sent as 0.
+  With it goes `heartbeatAtMs` (`SRC-53`), the time of the newest record on the connector's
+  `Debezium` heartbeat topic: an empty table topic does not show that the source is being read
+  (with the source stopped for 11 hours, QA `LH-SRC-4-16`, the backlog stayed 0). It is left out
+  when the topic is absent or cannot be read, never made up. The heartbeat topic is not a table
+  topic: the applier reads only the topics of the connector's source objects;
 - the applier posts, after each Bronze commit, the largest `_source_ts_ms` of the batch, the source
   commit time of the last change it applied.
 
@@ -173,6 +178,12 @@ POLL_MS = 1_000
 # one. Bounds the run, not the work: a backlog just takes several runs.
 RUN_SECONDS = 1_200
 SENSOR_SECONDS = 30
+# `SRC-53`: how many empty polls the heartbeat read waits for the last record before it gives up
+# until the next tick.
+HEARTBEAT_POLLS = 3
+# `Debezium`'s default `topic.heartbeat.prefix`; the topic is this, then the connector's
+# `topic.prefix` (`cdc.<connector id>`, `lakehouse-store` `render_connect_config`).
+HEARTBEAT_TOPIC_PREFIX = "__debezium-heartbeat"
 TRIGGER_TAG = "lakehouse/trigger"
 CONNECTOR_TAG = "cdc/connector"
 
@@ -1024,16 +1035,89 @@ def unconsumed(config: CdcConfig, group_id: str, topics: Sequence[str], consumer
     return total_backlog(backlog_by_table(config, group_id, {topic: topic for topic in topics}, consumer, absent=0))
 
 
-def post_capture_observations(cfg: schema_observer.ObserverConfig, connector_id: str, tables: list[dict[str, Any]]) -> bool:
-    """Tell the API what the orchestrator saw (`tables` is `[{table, backlog?, lastSourceTsMs?}]`).
+def heartbeat_topic_of(connector_id: str) -> str:
+    """The `Debezium` heartbeat topic of connector `connector_id`."""
+    return f"{HEARTBEAT_TOPIC_PREFIX}.cdc.{connector_id}"
+
+
+def _newest_record_ms(consumer: Any, topic: str) -> int | None:
+    """The Kafka timestamp of the newest record on `topic`, or `None` when the topic is absent
+    or empty, or nothing could be read from it. Commits nothing."""
+    from kafka import TopicPartition
+
+    try:
+        assigned = [TopicPartition(topic, p) for p in sorted(consumer.partitions_for_topic(topic) or set())]
+        if not assigned:
+            return None
+        first = consumer.beginning_offsets(assigned)
+        end = consumer.end_offsets(assigned)
+        pending = {tp for tp in assigned if end[tp] > first[tp]}
+        if not pending:
+            return None
+        consumer.assign(sorted(pending))
+        for tp in pending:
+            consumer.seek(tp, end[tp] - 1)
+        newest: int | None = None
+        empty_polls = 0
+        while pending and empty_polls < HEARTBEAT_POLLS:
+            polled = consumer.poll(timeout_ms=POLL_MS)
+            if not polled:
+                empty_polls += 1
+                continue
+            for tp, records in polled.items():
+                for record in records:
+                    # -1 is Kafka's "no timestamp".
+                    if record.timestamp is not None and record.timestamp >= 0:
+                        newest = record.timestamp if newest is None else max(newest, record.timestamp)
+                pending.discard(tp)
+        return newest
+    except Exception:  # noqa: BLE001 -- any broker failure means "not read"
+        return None
+
+
+def heartbeat_of(config: CdcConfig, connector_id: str, consumer: Any | None = None) -> int | None:
+    """When connector `connector_id` last sent a heartbeat (milliseconds since the Unix epoch),
+    or `None` when that is not known. Never raises: a heartbeat is a report, not the load."""
+    owned = consumer is None
+    try:
+        consumer = consumer or _consumer(config, group_of(connector_id))
+    except Exception:  # noqa: BLE001 -- no broker, no heartbeat read
+        return None
+    try:
+        return _newest_record_ms(consumer, heartbeat_topic_of(connector_id))
+    finally:
+        if owned:
+            consumer.close()
+
+
+def measure_heartbeats(
+    config: CdcConfig,
+    connectors: Sequence[Mapping[str, Any]],
+    measure: Callable[[CdcConfig, str], int | None] = heartbeat_of,
+) -> dict[str, int | None]:
+    """Each connector's newest heartbeat time, `None` where it is not known."""
+    return {connector["id"]: measure(config, connector["id"]) for connector in connectors}
+
+
+def post_capture_observations(
+    cfg: schema_observer.ObserverConfig,
+    connector_id: str,
+    tables: list[dict[str, Any]],
+    heartbeat_at_ms: int | None = None,
+) -> bool:
+    """Tell the API what the orchestrator saw (`tables` is `[{table, backlog?, lastSourceTsMs?}]`,
+    `heartbeat_at_ms` the newest heartbeat of the connector, left out when not known).
     Returns whether it was sent and never raises: a report never fails the load, and nothing is
     queued (the API then shows "not known since"). The log names the kind of failure only.
 
     An empty `tables` is sent too (`SRC-54`): the API reads the capture's state on every post, and a
     capture that failed before its first table topic existed has nothing to measure."""
+    body: dict[str, Any] = {"tables": tables}
+    if heartbeat_at_ms is not None:
+        body["heartbeatAtMs"] = heartbeat_at_ms
     try:
         schema_observer._post_json(
-            cfg, f"/api/connectors/{connector_id}/capture/observations", {"tables": tables}, "capture observation"
+            cfg, f"/api/connectors/{connector_id}/capture/observations", body, "capture observation"
         )
     except (schema_observer.ObservationRefused, schema_observer.ObservationUnreachable) as exc:
         # Their messages are fixed: the kind of failure and an HTTP status.
@@ -1101,13 +1185,15 @@ def run_backlogs(
 
 
 def report_backlogs(
-    cfg: schema_observer.ObserverConfig, measured: Mapping[str, Mapping[str, int | None] | None]
+    cfg: schema_observer.ObserverConfig,
+    measured: Mapping[str, Mapping[str, int | None] | None],
+    heartbeats: Mapping[str, int | None] | None = None,
 ) -> None:
     """Post each connector's measured backlogs. A table that was not measured is left out, not
     sent as 0; a connector with none measured is still posted (`SRC-54`)."""
     for connector_id, backlogs in measured.items():
         tables = [{"table": name, "backlog": value} for name, value in (backlogs or {}).items() if value is not None]
-        post_capture_observations(cfg, connector_id, tables)
+        post_capture_observations(cfg, connector_id, tables, heartbeat_at_ms=(heartbeats or {}).get(connector_id))
 
 
 def _busy(instance: Any) -> set[str]:
@@ -1179,7 +1265,8 @@ def cdc_apply_sensor(context: SensorEvaluationContext) -> SensorResult:
     # Every connector's backlog is measured and reported, paused, busy or failed ones too: the
     # API needs it for the lag, and a failed connector is what the lag alert is for.
     measured = measure_backlogs(config, connectors)
-    report_backlogs(schema_observer.ObserverConfig.from_env(), measured)
+    heartbeats = measure_heartbeats(config, connectors)
+    report_backlogs(schema_observer.ObserverConfig.from_env(), measured, heartbeats)
     decided = run_backlogs(config, connectors, measured)
     run_requests, notes = evaluate(
         context.instance, connectors, lag=lambda connector: _total_of(decided.get(connector["id"]))
