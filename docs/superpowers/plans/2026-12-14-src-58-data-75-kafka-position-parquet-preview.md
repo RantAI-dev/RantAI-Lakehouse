@@ -144,56 +144,45 @@ with the group's offsets deleted at the broker.
 
 ## Handoff
 
-### Slice 1 (DATA-75 done, SRC-58 tasks 3 done; tasks 4, 5 and the Kafka part of 6 NOT done)
+### Slice 1: all six tasks done (PR #849)
 
-Commits on `fix/src-58-data-75-kafka-position-parquet-preview` (PR #849):
+Commits on `fix/src-58-data-75-kafka-position-parquet-preview`:
 
-- `aa76da69d` task 1, `DATA-75` API (committed by the coordinator from my working tree).
-- `520ad869a` task 2, `DATA-75` console (same).
+- `aa76da69d` task 1, `DATA-75` API; `520ad869a` task 2, `DATA-75` console (both committed by the coordinator from my tree).
 - `11bda7a7d` task 3, `SRC-58` record (`bronze_catalog.py`, `test_bronze_catalog.py`).
 - `3ca50abc8` the `parquet_preview` comment cites `DATA-75` only.
-- The upload doc (task 6, first half) was committed by the coordinator.
+- Decision 3 amendment: the commit "api_unreachable means one of the product's own services" (`StoreUnreachable`, the phrase in `ingest_errors.py`, `connector-ingest-panel.tsx`, `connector_run.rs` doc comment, `connector-operations.md` row 2). No test asserted the old phrase (grep of Python, vitest, Rust).
+- `c473c172b` task 4, `SRC-58` resume (`ingest_factory.py`, `adapters/kafka.py::topic_id`, tests).
+- `bc28c397a` task 5, g6 gate step.
+- `b60da634c` task 6, `connectors-that-work.md` (the upload doc was committed earlier by the coordinator).
 
-**STOP on task 4 (plan against the code).** Decision 3 asks for a class in
-`RETRIED_CLASSES` that is true of "the product's own store (ClickHouse) did
-not answer". None is: `api_unreachable` is shown to the user as "The product's
-own API could not be reached" (`CLASS_PHRASES`, `connector-ingest-panel.tsx`),
-`unreachable`/`timeout`/`source_busy` say "the source" (the Kafka broker, here),
-`rate_limited` is a vendor. The class list is closed and shared with
-migrations (`0072`, `0097`, `0165`), `connector_run.rs` and `connectors.ts`, so a
-new class is a migration plus Rust and TypeScript, which is the planner's call,
-not mine. Options: (a) widen the phrase of `api_unreachable` to "the product's
-own services (API or store)"; (b) a new retried class. Tasks 4 and 5 and the
-Kafka paragraph of `connectors-that-work.md` wait for that decision. Nothing of
-them was started in the code.
+How task 4 works: `_resume_lost_group_offsets` runs inside the run's `try`, before the
+subscribe, for an owned and a caller-supplied consumer alike. Broker calls (`partitions_for_topic`,
+`check_brokers`, `committed`, and the commit) run under `ssrf_guard.checking_resolver()`; the
+ClickHouse read does not (internal address) and happens only when some partition has no group
+offset, so the unmodified path never reads the store. `None` from `committed` was checked in the
+kafka-python source to mean "no offset" only (fetch errors raise). ClickHouse connection errors,
+timeouts and 5xx become `StoreUnreachable` (`api_unreachable`, retried, fixed message); a 4xx or a
+schema drift keeps its own type. A commit the broker refuses (a group with live members) is not
+caught and fails the run. The resume is logged with partitions and next offsets only.
 
-Verified in kafka-python (installed source, 3.x, `~/.cache/rantai-dagster-venv`),
-for when task 4 resumes:
-- `committed(tp)` returns `None` only for "no offset" (broker offset `-1`) or an
-  unknown topic in the group's offsets (a logged warning). Every other
-  fetch error is raised (`consumer/group.py:700`, `coordinator/consumer.py:1136-1165`),
-  so `None` is not a swallowed error.
-- `commit()` while not subscribed uses `NO_GENERATION` (no `partitions_auto_assigned`)
-  and raises on every broker error (`commit_offsets_sync`, `_handle_offset_commit_response`);
-  a group with live members would answer unknown-member or illegal-generation
-  (raised as `CommitFailedError`).
-- `partitions_for_topic` returns an empty set for an unknown topic, so "topic
-  missing" and "no partitions" look the same; the metadata fetch itself raises
-  on a failed request. `cluster.topic_id(name)` returns a UUID or `None` (needs
-  a broker with metadata v10+).
-- The existing `_FakeStreamConsumer` in `test_ingest_factory.py` has only `.commit`; task 4 must give it
-  `partitions_for_topic`, `committed` and `_client.cluster` (`brokers()`, `topic_id()`).
+Commands run (from `/home/hv/lakehouse-src58`):
 
-Commands run (all from `/home/hv/lakehouse-src58`):
+- Rust: NOT run locally (owner's rule), verified by CI on PR #849. `rustfmt --edition 2024 --check` on `routes/uploads.rs`, `tests/upload_routes.rs` and `lakehouse-store/src/connector_run.rs` (a doc comment only): clean. The two new Rust tests were NOT proven to fail on the old code (no cargo run); by reading, the old code passed `cut = true` for any file over 2,000 rows, losing the header (first test) and the tenth row (second).
+- `bun test src/features/connectors/upload-file-page.test.tsx`: 101 pass. The new test fails on the old console code (the two `.tsx` source files stashed: 0 pass, 1 fail). `bun test src/features/connectors/connector-ingest-panel.test.tsx` (phrase change): 100 pass. `bun run typecheck`: no errors; `bun run lint`: 0 errors, 14 warnings, none in touched files (both run before the phrase change, which is one string).
+- `test_bronze_catalog.py`: 21 passed; with the old `bronze_catalog.py` 9 of its tests fail.
+- `test_ingest_factory.py` + `test_adapters_kafka.py`: 104 passed. With the old `ingest_factory.py` stashed, `test_ingest_factory.py`: 10 failed, 87 passed (the ten new resume tests; they fail by `AttributeError` on the missing names, so that proof is weaker than a behaviour diff).
+- `test_ingest_errors.py`: 75 passed.
+- Full `python -m pytest dispar_orchestrate -q`: 2965 passed, 1 skipped, 1 failed: `test_code_server_guard.py::test_a_sigterm_reaches_the_code_server_and_the_guard_exits_zero` (exit code 0, not SIGTERM). It failed in both full runs (also before task 4) and PASSES alone (`1 passed in 2.23s`). The file is identical to `origin/main`'s (`git diff origin/main --stat` is empty for the test and `code_server_guard.py`), so I read it as order-dependent in a full run on this machine. I did not run the full suite on `main`: *not verified* there. I did not change it.
+- `check_intra_package_imports.py` and `check_bare_iceberg_count.py`: both OK.
+- Not run: `ops/g6` (needs the full profile; CI runs g6, *not verified* here; the new step uses `KafkaAdminClient.delete_groups` and its error shape was read, not run), `docker compose` (no compose change).
 
-- Rust: NOT run locally (owner's rule: no cargo here), to be verified by CI on PR #849. `rustfmt --edition 2024 --check` on `routes/uploads.rs` and `tests/upload_routes.rs`: clean. The two new Rust tests (`a_parquet_file_whose_first_row_group_is_over_the_bound_previews_its_columns_and_can_be_loaded`, `a_complete_parquet_text_of_a_file_over_two_thousand_rows_keeps_its_last_row`) were NOT proven to fail on the old code (a first cargo build was started before the rule and killed before it ran any test); reasoning only: the old code passed `cut = true` for any file over 2,000 rows, so the first lost the header and the second lost its tenth row.
-- `bun test src/features/connectors/upload-file-page.test.tsx`: 101 pass, 0 fail. The new test fails on the old console code (stashed the two `.tsx` source changes, `-t "first row group is too big"`: 0 pass, 1 fail).
-- `bun run typecheck`: no errors. `bun run lint`: 0 errors, 14 warnings (none in the files touched; the warning list is `src/services/http.ts` and others).
-- `~/.cache/rantai-dagster-venv/bin/python -m pytest dispar_orchestrate/test_bronze_catalog.py -q`: 21 passed. With the old `bronze_catalog.py` (stashed): 9 failed, 12 passed, so the new tests fail on the old code.
-- `python -m pytest dispar_orchestrate -q` (full): 2953 passed, 1 skipped, 1 failed: `test_code_server_guard.py::test_a_sigterm_reaches_the_code_server_and_the_guard_exits_zero` (child exit code 0, not SIGTERM). Not touched by this work; the machine was swapping during the run, so I take it as a timing failure, but I did not re-run it on `main`: *not verified*.
-- `python3 ops/lint/check_intra_package_imports.py` and `check_bare_iceberg_count.py`: both OK.
-- Not run: `docker compose` checks (no compose change), `ops/g6` (task 5 not written).
-
-Deviations: none from the decisions made. Doubts: (1) the class above; (2) the `ReplacingMergeTree` key excludes `group_id`, so a record of a group that was changed is overwritten by the new group's first commit and going back to the old group ID does not resume (acceptable per decision 2, say so in the Kafka doc); (3) `truncated` for Parquet now compares `info.rows` with the rows shown (at most 20), so it is true for any Parquet file over 20 rows, as before.
+Deviations: none from the decisions. The g6 check is folded into the existing `reload` cell of
+the Kafka row (a second record replaces the first, and steps are a closed list in the registry)
+instead of a new step. Doubts: (1) a group that is put back does not resume, because the table's
+key has no group (documented in the Kafka paragraph); (2) the old `last_committed_offset`
+signature changed (`group_id` is required, keyword-only): it had no product caller; (3) in g6, if
+the Kafka broker's metadata is below v10 the topic ID is empty and the match falls back to
+group only, which is the safe side.
 
 ## Review
