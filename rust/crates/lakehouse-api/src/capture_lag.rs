@@ -36,6 +36,7 @@
 //!   number is 30 s, the true lag 10 s). Slice 4 review SHOULD-FIX 1.
 
 use lakehouse_store::capture_lag::CaptureTable;
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 /// A backlog report older than this is "not known since". The sensor reports
@@ -185,30 +186,48 @@ pub enum LagAlert {
     Crossed {
         /// The worst table.
         table: String,
-        /// Its lag, in seconds.
+        /// Its lag, in seconds; for a table whose lag is not known, the time
+        /// since it last was.
         seconds: i64,
+        /// Set when the lag is not known, rather than a number over the limit.
+        not_known_since: Option<OffsetDateTime>,
     },
     /// The lag is back under the limit while an alert was open.
     BackUnder,
 }
 
-/// Compare `lags` with the limit. `open` is whether an alert has fired and not
-/// been answered. A crossing needs one table over the limit; "back under" needs
+/// Compare `lags` with the limit at `now`. `open` is whether an alert has fired
+/// and not been answered. A crossing needs one table over the limit, or one
+/// whose lag has not been known for longer than the limit (`SRC-53`: a capture
+/// nobody can measure must not stay quiet); "back under" needs
 /// every table to be known (up to date, or behind by no more than the limit):
 /// a table whose lag is not known is not a reason to say the problem is over.
 /// Paused tables are not evaluated (the caller skips a paused connector).
 #[must_use]
-pub fn alert_step(open: bool, limit_minutes: i32, lags: &[(String, TableLag)]) -> LagAlert {
+pub fn alert_step(
+    open: bool,
+    limit_minutes: i32,
+    lags: &[(String, TableLag)],
+    now: OffsetDateTime,
+) -> LagAlert {
     let limit_seconds = i64::from(limit_minutes) * 60;
-    if let Some((table, seconds)) = worst(lags)
-        && seconds > limit_seconds
-    {
+    // A number over the limit says more than "not known", so it comes first.
+    let over = worst(lags)
+        .filter(|(_, seconds)| *seconds > limit_seconds)
+        .map(|(table, seconds)| (table, seconds, None))
+        .or_else(|| {
+            unknown_longest(lags, now)
+                .filter(|(_, seconds, _)| *seconds > limit_seconds)
+                .map(|(table, seconds, since)| (table, seconds, Some(since)))
+        });
+    if let Some((table, seconds, not_known_since)) = over {
         return if open {
             LagAlert::Nothing
         } else {
             LagAlert::Crossed {
                 table: table.to_owned(),
                 seconds,
+                not_known_since,
             }
         };
     }
@@ -222,16 +241,46 @@ pub fn alert_step(open: bool, limit_minutes: i32, lags: &[(String, TableLag)]) -
     }
 }
 
+/// The table whose lag has not been known for the longest, with the seconds
+/// since and the time itself.
+fn unknown_longest(
+    lags: &[(String, TableLag)],
+    now: OffsetDateTime,
+) -> Option<(&str, i64, OffsetDateTime)> {
+    lags.iter()
+        .filter_map(|(name, lag)| match lag {
+            TableLag::NotKnownSince { since } => {
+                Some((name.as_str(), (now - *since).whole_seconds(), *since))
+            }
+            _ => None,
+        })
+        .max_by_key(|(_, seconds, _)| *seconds)
+}
+
 /// The text of the alert for a crossing, in fixed words: the connector, the
-/// worst table, its lag in whole minutes and the limit. Names and numbers only.
+/// worst table, its lag in whole minutes (or since when it is not known) and the
+/// limit. Names, times and numbers only.
 #[must_use]
 pub fn crossed_text(
     connector_name: &str,
     connector_id: &str,
     table: &str,
     seconds: i64,
+    not_known_since: Option<OffsetDateTime>,
     limit_minutes: i32,
 ) -> String {
+    if let Some(since) = not_known_since {
+        let since = since
+            .replace_nanosecond(0)
+            .ok()
+            .and_then(|whole| whole.format(&Rfc3339).ok())
+            .unwrap_or_else(|| "an unreadable time".to_owned());
+        return format!(
+            "Connector {connector_name} ({connector_id}): the lag of change capture of {table} is \
+             not known since {since}, longer than the limit of {limit_minutes} min. View: \
+             /connectors/{connector_id}",
+        );
+    }
     format!(
         "Connector {connector_name} ({connector_id}): change capture of {table} is {} min behind \
          the source, over the limit of {limit_minutes} min. View: /connectors/{connector_id}",
@@ -380,16 +429,17 @@ mod tests {
     fn the_alert_fires_once_when_the_limit_is_passed_and_not_again_while_open() {
         let over = lags(&[("a", TableLag::Behind { seconds: 61 })]);
         assert_eq!(
-            alert_step(false, 1, &over),
+            alert_step(false, 1, &over, at(0)),
             LagAlert::Crossed {
                 table: "a".to_owned(),
-                seconds: 61
+                seconds: 61,
+                not_known_since: None
             }
         );
-        assert_eq!(alert_step(true, 1, &over), LagAlert::Nothing);
+        assert_eq!(alert_step(true, 1, &over, at(0)), LagAlert::Nothing);
         // Exactly at the limit is not over it.
         let at_limit = lags(&[("a", TableLag::Behind { seconds: 60 })]);
-        assert_eq!(alert_step(false, 1, &at_limit), LagAlert::Nothing);
+        assert_eq!(alert_step(false, 1, &at_limit, at(0)), LagAlert::Nothing);
     }
 
     #[test]
@@ -398,13 +448,13 @@ mod tests {
             ("a", TableLag::UpToDate),
             ("b", TableLag::Behind { seconds: 30 }),
         ]);
-        assert_eq!(alert_step(true, 1, &under), LagAlert::BackUnder);
-        assert_eq!(alert_step(false, 1, &under), LagAlert::Nothing);
+        assert_eq!(alert_step(true, 1, &under, at(0)), LagAlert::BackUnder);
+        assert_eq!(alert_step(false, 1, &under, at(0)), LagAlert::Nothing);
         let unknown = lags(&[
             ("a", TableLag::UpToDate),
             ("b", TableLag::NotKnownSince { since: at(0) }),
         ]);
-        assert_eq!(alert_step(true, 1, &unknown), LagAlert::Nothing);
+        assert_eq!(alert_step(true, 1, &unknown, at(0)), LagAlert::Nothing);
     }
 
     #[test]
@@ -414,7 +464,7 @@ mod tests {
             ("b", TableLag::Behind { seconds: 7200 }),
         ]);
         assert!(matches!(
-            alert_step(false, 15, &l),
+            alert_step(false, 15, &l, at(0)),
             LagAlert::Crossed { seconds: 7200, .. }
         ));
     }
@@ -422,7 +472,7 @@ mod tests {
     #[test]
     fn the_texts_hold_only_names_and_numbers() {
         assert_eq!(
-            crossed_text("Orders DB", "conn-1", "public.orders", 125, 1),
+            crossed_text("Orders DB", "conn-1", "public.orders", 125, None, 1),
             "Connector Orders DB (conn-1): change capture of public.orders is 2 min behind the \
              source, over the limit of 1 min. View: /connectors/conn-1"
         );
@@ -474,6 +524,41 @@ mod tests {
                 heartbeat_at: at(0),
                 since: at(9_000)
             })
+        );
+    }
+
+    /// `SRC-53`: a lag nobody can measure crosses once it has been unknown for
+    /// longer than the limit, says so in its own words, and is not "back under".
+    #[test]
+    fn a_lag_unknown_for_longer_than_the_limit_is_a_crossing() {
+        let l = lags(&[
+            ("a", TableLag::UpToDate),
+            ("b", TableLag::NotKnownSince { since: at(0) }),
+        ]);
+        assert_eq!(alert_step(false, 15, &l, at(600)), LagAlert::Nothing);
+        assert_eq!(
+            alert_step(false, 15, &l, at(1200)),
+            LagAlert::Crossed {
+                table: "b".to_owned(),
+                seconds: 1200,
+                not_known_since: Some(at(0))
+            }
+        );
+        assert_eq!(alert_step(true, 15, &l, at(1200)), LagAlert::Nothing);
+        let known = lags(&[("a", TableLag::UpToDate), ("b", TableLag::UpToDate)]);
+        assert_eq!(alert_step(true, 15, &known, at(1200)), LagAlert::BackUnder);
+        assert_eq!(
+            crossed_text(
+                "Orders DB",
+                "conn-1",
+                "public.orders",
+                1200,
+                Some(at(0)),
+                15
+            ),
+            "Connector Orders DB (conn-1): the lag of change capture of public.orders is not \
+             known since 2023-11-14T22:13:20Z, longer than the limit of 15 min. View: \
+             /connectors/conn-1"
         );
     }
 }

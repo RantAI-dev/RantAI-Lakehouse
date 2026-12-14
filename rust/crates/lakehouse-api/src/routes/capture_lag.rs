@@ -302,10 +302,14 @@ async fn evaluate(
     let lags = tables_lag(selected, &stored, running, false, silent, now);
     let limit = store::get_lag_limit(pool, id).await?;
     let name = &detail.connector.name;
-    match alert_step(limit.open, limit.minutes, &lags) {
+    match alert_step(limit.open, limit.minutes, &lags, now) {
         LagAlert::Nothing => Ok(()),
-        LagAlert::Crossed { table, seconds } => {
-            let text = crossed_text(name, id, &table, seconds, limit.minutes);
+        LagAlert::Crossed {
+            table,
+            seconds,
+            not_known_since,
+        } => {
+            let text = crossed_text(name, id, &table, seconds, not_known_since, limit.minutes);
             announce(state, pool, id, false, &text).await
         }
         LagAlert::BackUnder => {
