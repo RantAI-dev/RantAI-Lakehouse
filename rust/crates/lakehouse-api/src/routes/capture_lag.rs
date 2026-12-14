@@ -938,14 +938,21 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{answer}");
             assert_eq!(answer["recorded"], 0);
         };
-        let kafka_connect_says = |task: &str| {
-            Mock::given(method("GET"))
-                .and(path(format!("/connectors/lakehouse-{id}/status")))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "connector": {"state": "RUNNING"},
-                    "tasks": [{"state": task}],
-                })))
-                .with_priority(1)
+        // Reset, not a scoped mock with a priority: wiremock 0.6.5 then drops the wrong mock.
+        let kafka_connect_says = |task: &'static str| {
+            let connect = &h.connect;
+            let status_path = format!("/connectors/lakehouse-{id}/status");
+            async move {
+                connect.reset().await;
+                Mock::given(method("GET"))
+                    .and(path(status_path))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "connector": {"state": "RUNNING"},
+                        "tasks": [{"state": task}],
+                    })))
+                    .mount(connect)
+                    .await;
+            }
         };
         sqlx::query("UPDATE connector SET health = 'healthy' WHERE id = $1")
             .bind(&id)
@@ -953,25 +960,21 @@ mod tests {
             .await
             .unwrap();
 
-        let failed = kafka_connect_says("FAILED")
-            .mount_as_scoped(&h.connect)
-            .await;
+        kafka_connect_says("FAILED").await;
         report().await;
         report().await;
         assert_eq!(health().await, "unhealthy");
-        drop(failed);
+        kafka_connect_says("RUNNING").await;
         report().await;
         assert_eq!(health().await, "healthy");
 
         // A connection test that failed is not the capture's to take back.
-        let failed = kafka_connect_says("FAILED")
-            .mount_as_scoped(&h.connect)
-            .await;
+        kafka_connect_says("FAILED").await;
         report().await;
         connectors::record_test_result(&pool, &id, false, true, None, "authentication failed")
             .await
             .unwrap();
-        drop(failed);
+        kafka_connect_says("RUNNING").await;
         report().await;
         assert_eq!(health().await, "unhealthy");
     }
