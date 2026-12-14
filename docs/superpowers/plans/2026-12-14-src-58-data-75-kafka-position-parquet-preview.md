@@ -67,6 +67,16 @@ Backlog: `SRC-58` (Task, Data, P1), `DATA-75` (Task, Data, P1). Source: QA
    store did not answer" and is in `RETRIED_CLASSES`; if none is true, stop
    and report. `test_last_committed_offset_returns_none_when_the_query_fails`
    encodes the old contract; replace it and say why in the commit.
+   - *Amended 2026-12-14 after the developer's stop:* no class was true, so
+     `api_unreachable` is widened, not a new class added (no migration; the
+     class already means "our side, transient, retried"). Its phrase becomes
+     "One of the product's own services could not be reached" wherever it is
+     shown (`ingest_errors.CLASS_PHRASES`, `connector-ingest-panel.tsx`) or
+     described (`connector_run.rs` doc comment, `connector-operations.md`
+     row 2). The run raises a new typed exception with a fixed message,
+     classified in `_classify_one` beside `ApiUnreachable`. It wraps only
+     "did not answer" (connection error, timeout, 5xx); a schema drift or a
+     refused query keeps its own class.
 4. **`auto_offset_reset="earliest"` stays**, for a real first run and for a
    position the topic no longer holds.
 5. **The broker checks stay in force.** `partitions_for_topic`, `committed`
