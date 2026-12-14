@@ -114,6 +114,25 @@ def _advertised_brokers(consumer) -> BrokerMetadata:
     return BrokerMetadata(brokers=[(b.host, b.port) for b in brokers])
 
 
+def topic_id(consumer, topic: str) -> str:
+    """The broker's ID of `topic` ("" when the broker or the library gives none).
+
+    `SRC-58`: an offset only means something for the incarnation of the topic it
+    was committed for, and a topic deleted and made again gets a new ID. kafka-python
+    keeps the IDs in its cluster metadata (`ClusterMetadata.topic_id`, filled from
+    metadata v10+, Kafka 2.8+); there is no public accessor, so this one helper
+    reads the private `consumer._client.cluster` (the same path
+    `_advertised_brokers` uses) and answers "" rather than raising when the path
+    or the ID is missing: an unknown ID matches any stored one, which is the safe
+    side (not resuming would read the topic twice).
+    """
+    try:
+        value = consumer._client.cluster.topic_id(topic)  # noqa: SLF001 - see docstring
+    except AttributeError:
+        return ""
+    return str(value) if value else ""
+
+
 def check_brokers(consumer, *, resolve_checked=ssrf_guard.resolve_checked) -> None:
     """Resolve-and-check every broker the cluster has advertised to `consumer`
     (`ssrf_guard_kafka.check_all_advertised_brokers`), raising `SsrfBlocked` on the

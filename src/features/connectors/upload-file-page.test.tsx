@@ -953,6 +953,43 @@ describe("UploadFilePage, Check step for a Parquet file", () => {
     expect(screen.getAllByText(/The file keeps nanoseconds/)).toHaveLength(1)
   })
 
+  it("says what is true of a Parquet file whose first row group is too big to preview, and lets it go on", async () => {
+    // `DATA-75` (QA `LH-DATA-17-01`): the API shows such a file's columns and no rows. The page
+    // used to say "This file has no columns." and keep Next off; it must not claim a sample
+    // was read either.
+    url.search = "?id=up-1"
+    stubFetch({
+      get: () => upload({ originalFilename: "orders.parquet" }),
+      preview: () =>
+        preview({
+          columns: ["sku", "qty", "price"],
+          columnSpecs: [
+            { source: "sku", name: "sku", type: "text", guessedType: "text", askDateOrder: false },
+            { source: "qty", name: "qty", type: "integer", guessedType: "integer", askDateOrder: false },
+            { source: "price", name: "price", type: "decimal", guessedType: "decimal", askDateOrder: false },
+          ],
+          sampledRows: 0,
+          rows: [],
+          truncated: true,
+          parquet: PARQUET,
+        }),
+      check: () => ({ sampledRows: 0, count: 0, byColumn: [], rows: [] }),
+    })
+    render(<UploadFilePage lookupDelayMs={0} />)
+    await screen.findByRole("columnheader", { name: /sku/ })
+    expect(screen.queryByText("This file has no columns.")).toBeNull()
+    expect(
+      screen.getByText(
+        "No rows to preview: the file's first row group is too big to read here. All 3,000 rows are loaded."
+      )
+    ).toBeDefined()
+    expect(screen.getByText("Types read from the file. Change a name or a type before loading.")).toBeDefined()
+    expect(screen.queryByText(/Types guessed from the first/)).toBeNull()
+    await screen.findByText("No rows were checked here. The load checks every value.")
+    expect(screen.queryByText(/sampled rows fit these types/)).toBeNull()
+    await waitFor(() => expect(next().disabled).toBe(false))
+  })
+
   it("sends the settings the preview used when Load is pressed (the API ignores them for Parquet), and the review names the format", async () => {
     const started = upload({ status: "ingesting", bronzeTable: "orders", loadMode: "replace" })
     const calls = await openParquet({ ingest: json({ upload: started, runId: "run-1" }) })

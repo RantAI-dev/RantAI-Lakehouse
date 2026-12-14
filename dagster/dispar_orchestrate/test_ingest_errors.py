@@ -76,6 +76,7 @@ _CASES = [
     # api_unreachable
     (schema_observer.ObservationUnreachable("down"), e.API_UNREACHABLE),
     (e.ApiUnreachable("down"), e.API_UNREACHABLE),
+    (e.StoreUnreachable("down"), e.API_UNREACHABLE),
     # sign_in_refused
     (_driver_error("pymysql")(1045, "Access denied"), e.SIGN_IN_REFUSED),
     (_driver_error("pyodbc")("28000", "Login failed"), e.SIGN_IN_REFUSED),

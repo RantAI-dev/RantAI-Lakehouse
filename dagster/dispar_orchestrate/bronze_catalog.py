@@ -859,6 +859,12 @@ def record_ingest_run(
 # literal `ON CONFLICT ... DO UPDATE` (ClickHouse has no such clause);
 # the row for a given (connector_id, topic, partition_id) that survives a
 # background merge is the one `FINAL` returns.
+#
+# SRC-58: it is read by `ingest_factory._resume_lost_group_offsets`, only when the
+# broker has lost the consumer group's offset, and only for the same group and
+# the same topic incarnation (`group_id`, `topic_id`). Because the key has no
+# group, a record of another group is overwritten by the next commit: a group ID
+# that is put back after another group loaded does not resume.
 _INGEST_OFFSET_SCHEMA = TableSchema(
     table_name="bronze_meta.ingest_offset",
     columns=(
@@ -867,9 +873,16 @@ _INGEST_OFFSET_SCHEMA = TableSchema(
         ("partition_id", "Int32"),
         ("committed_offset", "Int64"),
         ("committed_at", "String"),
+        # SRC-58: which consumer group and which incarnation of the topic the
+        # offset was committed for. Appended last, so a table that predates
+        # them gets them through `additive_columns` and keeps its rows (empty
+        # string there: "not known", which a read treats as a match).
+        ("group_id", "String"),
+        ("topic_id", "String"),
     ),
     engine="ReplacingMergeTree",
     order_by=("connector_id", "topic", "partition_id"),
+    additive_columns=(("group_id", "String"), ("topic_id", "String")),
 )
 
 
@@ -879,6 +892,8 @@ def record_ingest_offset(
     partition_id: int,
     committed_offset: int,
     *,
+    group_id: str = "",
+    topic_id: str = "",
     target: "ClickHouseTarget | None" = None,
 ) -> None:
     """Upsert the CURRENT committed offset for one (connector, topic,
@@ -890,50 +905,80 @@ def record_ingest_offset(
     at-least-once, on the next scheduled run.
 
     A fresh `KafkaConsumer` is constructed per scheduled run (this
-    deployment runs no long-lived consumer process), so this table -- not
-    Kafka's own broker-side consumer-group offset alone -- is this build's
-    durable record of "where the last successful run left off".
+    deployment runs no long-lived consumer process), so this table is this
+    build's durable record of "where the last successful run left off".
+    SRC-58: it is also what a run falls back on when the BROKER has lost the
+    group's offset (`last_committed_offset`), so it records which
+    `group_id` and which `topic_id` the offset belongs to: an offset of
+    another group, or of a topic that was deleted and made again, must not
+    be resumed from.
     """
     ch = target or ClickHouseTarget.from_env()
     _assert_or_create_all(ch, (_INGEST_OFFSET_SCHEMA,))
     values = (
         f"({_sql_string_literal(connector_id)}, {_sql_string_literal(topic)}, "
-        f"{int(partition_id)}, {int(committed_offset)}, {_sql_string_literal(_utc_now_iso())})"
+        f"{int(partition_id)}, {int(committed_offset)}, {_sql_string_literal(_utc_now_iso())}, "
+        f"{_sql_string_literal(group_id)}, {_sql_string_literal(topic_id)})"
     )
     _ch_exec(
         ch,
         "INSERT INTO lake.`bronze_meta.ingest_offset` "
-        "(connector_id, topic, partition_id, committed_offset, committed_at) VALUES " + values,
+        "(connector_id, topic, partition_id, committed_offset, committed_at, group_id, topic_id) VALUES "
+        + values,
     )
 
 
+def _same_when_known(stored: str, current: str) -> bool:
+    """An empty value is "not known" (a row written before SRC-58, or a broker
+    that gives no topic ID) and matches: refusing to resume then would read
+    the whole topic again, which is the bug."""
+    return stored == "" or current == "" or stored == current
+
+
 def last_committed_offset(
-    target: ClickHouseTarget, connector_id: str, topic: str, partition_id: int
+    target: ClickHouseTarget,
+    connector_id: str,
+    topic: str,
+    partition_id: int,
+    *,
+    group_id: str,
+    topic_id: str = "",
 ) -> int | None:
     """The last offset `record_ingest_offset` committed for this
-    (connector, topic, partition), or `None` if none has ever been
-    committed -- including `bronze_meta.ingest_offset` not existing yet
-    (a connector's very first scheduled run). `FINAL` reads the
-    post-merge current row for this key, matching the table's own
-    "current position only" contract (see the section header above).
+    (connector, topic, partition) FOR THIS `group_id` and `topic_id`, or
+    `None` when there is nothing to resume from: no row, or a row of another
+    group or of another incarnation of the topic. `FINAL` reads the
+    post-merge current row for this key, matching the table's own "current
+    position only" contract (see the section header above).
+
+    SRC-58: this no longer turns a failed read into `None`. `None` here
+    makes the caller start the topic from its beginning, so "ClickHouse did
+    not answer" must not look like "first run". The schema is ensured first
+    (`_assert_or_create_all` creates the table, or adds the SRC-58 columns to
+    an older one), which is why a missing table needs no error sniffing.
+
+    # Errors
+
+    Whatever `_assert_or_create_all` and the query raise
+    (`requests.RequestException`, `SchemaDriftError`): the caller fails the
+    run.
     """
-    try:
-        rows = _ch_query_json(
-            target,
-            "SELECT committed_offset FROM lake.`bronze_meta.ingest_offset` FINAL "
-            f"WHERE connector_id = {_sql_string_literal(connector_id)} "
-            f"AND topic = {_sql_string_literal(topic)} "
-            f"AND partition_id = {int(partition_id)}",
-        )
-    except requests.RequestException:
-        # Most commonly the table not existing yet (no commit has ever
-        # been recorded for this connector) or ClickHouse being
-        # unreachable -- both mean "no known committed offset", which the
-        # caller should treat the same as "never committed before".
-        return None
+    _assert_or_create_all(target, (_INGEST_OFFSET_SCHEMA,))
+    rows = _ch_query_json(
+        target,
+        "SELECT committed_offset, group_id, topic_id FROM lake.`bronze_meta.ingest_offset` FINAL "
+        f"WHERE connector_id = {_sql_string_literal(connector_id)} "
+        f"AND topic = {_sql_string_literal(topic)} "
+        f"AND partition_id = {int(partition_id)}",
+    )
     if not rows:
         return None
-    value = rows[0].get("committed_offset")
+    row = rows[0]
+    if not _same_when_known(str(row.get("group_id") or ""), group_id):
+        return None
+    if not _same_when_known(str(row.get("topic_id") or ""), topic_id):
+        return None
+    value = row.get("committed_offset")
     return int(value) if value is not None else None
 
 

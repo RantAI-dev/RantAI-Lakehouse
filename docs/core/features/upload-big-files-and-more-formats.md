@@ -80,6 +80,7 @@ Each default was the planner's recommendation.
   - a Parquet file whose single row group is larger than memory (the reader decodes one row group whole);
   - any machine other than that runner.
 - A zip may not hold a Parquet file (decision 13; `DATA-28`).
+- A Parquet file whose first row group is over 64 MiB (the preview bound, `SEC-22` P1) shows its columns with the types the file declares and no rows, and says so: "No rows to preview: the file's first row group is too big to read here. All N rows are loaded." The column types are the file's own, the check says no rows were checked, and the file loads; the load checks every value (`DATA-75`, QA `LH-DATA-17-01`). Before that fix the page said "This file has no columns." and Next stayed off. The preview of any Parquet file over 2,000 rows used to drop one good row of its text as well.
 - An Avro file must be **uncompressed** (the null codec). A compressed container is refused, on both sides, with "This Avro file is compressed. Save it with no compression.": the Avro readers inflate a whole block with no limit on the output (apache-avro 0.21 in the API, fastavro 1.13.1 in the job), so a few MB of a compressed file of zeros would ask for gigabytes of memory. Uncompressed Avro files are the norm for an upload (`PR #186 review BLOCKER 1`).
 - An upload continues after a dropped connection only while its page stays open.
 - Several files load into one table only when their columns match.

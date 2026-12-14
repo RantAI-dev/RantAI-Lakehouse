@@ -185,3 +185,19 @@ def test_consume_refuses_a_batch_whose_first_message_carries_a_nested_value():
             checking_resolver=lambda **_: contextlib.nullcontext(),
         )
 
+
+
+def test_the_topic_id_is_the_brokers_or_empty_when_it_gives_none() -> None:
+    # SRC-58: read through kafka-python's private cluster metadata, and "" (which matches any
+    # stored ID) when the broker has no topic IDs or the library changed shape.
+    import types
+
+    from dispar_orchestrate.adapters.kafka import topic_id
+
+    def consumer_with(value):
+        cluster = types.SimpleNamespace(topic_id=lambda _t: value)
+        return types.SimpleNamespace(_client=types.SimpleNamespace(cluster=cluster))
+
+    assert topic_id(consumer_with("abc-123"), "orders") == "abc-123"
+    assert topic_id(consumer_with(None), "orders") == ""
+    assert topic_id(types.SimpleNamespace(), "orders") == ""
