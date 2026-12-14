@@ -2447,7 +2447,7 @@ async fn parquet_preview(
         delimiter: Some(','),
         header_row: Some(0),
     };
-    // `SRC-58`/`DATA-75`: the parser is told only whether the TEXT ends
+    // `DATA-75`: the parser is told only whether the TEXT ends
     // mid-record, because that is what makes it drop the last record. It
     // used to be told "the file holds more rows than shown" too; for a file
     // whose first row group is over the bound the text is the header alone,
