@@ -211,7 +211,7 @@ BLOCKER, no SHOULD-FIX.
 - Parquet: full CI run 49303810157 on `520ad869a` passed, the two new Rust
   tests included. They are not shown failing on the old code; QA's staging
   retest is that evidence.
-- `cargo audit` and `cargo deny` are red on `main` too (`lettre`, `SEC-106`);
+- `cargo audit` and `cargo deny` are red on `main` too (`lettre`, `SEC-105`, fixed on `main` by #851);
   this PR changes no dependency.
 - Merge waits for the full CI run on the final commit.
 
