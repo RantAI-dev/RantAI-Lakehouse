@@ -460,6 +460,10 @@ pub struct MssqlFacts {
     pub tables: Option<Vec<(String, String, bool)>>,
     /// The Agent's state.
     pub agent: AgentState,
+    /// Whether the login holds `SELECT` on the `cdc` schema. `None` when it could
+    /// not be read, or the database has no such schema yet (the server answers
+    /// `NULL`).
+    pub cdc_schema_select: Option<bool>,
 }
 
 /// `N'value'` with embedded quotes doubled.
@@ -468,13 +472,38 @@ fn mssql_string(value: &str) -> String {
 }
 
 /// The `SQL Server` checks: `CDC` on the database, `CDC` on each selected
-/// table, and the Agent.
+/// table, the login's read access to the `cdc` schema, and the Agent. `user`
+/// is the dial's, for the command that grants the access.
 #[must_use]
-pub fn mssql_checks(facts: &MssqlFacts, tables: &[String]) -> Vec<SetupCheck> {
+pub fn mssql_checks(facts: &MssqlFacts, user: &str, tables: &[String]) -> Vec<SetupCheck> {
     let mut checks = vec![mssql_database(facts)];
     checks.extend(tables.iter().map(|table| mssql_table(facts, table)));
+    checks.push(mssql_cdc_schema(facts, user));
     checks.push(mssql_agent(facts));
     checks
+}
+
+/// `name` as a bracketed identifier, with `]` doubled.
+fn mssql_identifier(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+/// `SRC-56` (QA `LH-SRC-4-09`, 2026-12-14): without `SELECT` on the `cdc`
+/// schema every other check passed, the capture ran, and no row arrived.
+fn mssql_cdc_schema(facts: &MssqlFacts, user: &str) -> SetupCheck {
+    const SETTING: &str = "Read access to the cdc schema";
+    match facts.cdc_schema_select {
+        None => unchecked(
+            SETTING,
+            "Could not be read. The cdc schema exists only once CDC is enabled on the database.",
+        ),
+        Some(true) => ok(SETTING, "The login may read the cdc schema."),
+        Some(false) => missing(
+            SETTING,
+            "The login may not read the cdc schema, where the captured changes are kept, so no row arrives.",
+            format!("GRANT SELECT ON SCHEMA::cdc TO {};", mssql_identifier(user)),
+        ),
+    }
 }
 
 fn mssql_database(facts: &MssqlFacts) -> SetupCheck {
@@ -1241,10 +1270,11 @@ mod tests {
             cdc_enabled: Some(true),
             tables: Some(Vec::new()),
             agent: AgentState::NotListed,
+            cdc_schema_select: Some(true),
         };
-        let checks = mssql_checks(&facts, &[]);
-        assert_eq!(checks[1].status, SetupStatus::Unchecked);
-        assert!(checks[1].message.contains("lists no SQL Server Agent"));
+        let checks = mssql_checks(&facts, "cdc", &[]);
+        assert_eq!(checks[2].status, SetupStatus::Unchecked);
+        assert!(checks[2].message.contains("lists no SQL Server Agent"));
     }
 
     #[test]
@@ -1277,13 +1307,14 @@ mod tests {
                 ("dbo".to_owned(), "extra".to_owned(), false),
             ]),
             agent: AgentState::Unread,
+            cdc_schema_select: Some(true),
         };
         let selected = vec![
             "dbo.orders".to_owned(),
             "dbo.items".to_owned(),
             "dbo.extra".to_owned(),
         ];
-        let checks = mssql_checks(&facts, &selected);
+        let checks = mssql_checks(&facts, "cdc", &selected);
         assert_eq!(
             statuses(&checks),
             [
@@ -1291,6 +1322,7 @@ mod tests {
                 SetupStatus::Ok,
                 SetupStatus::Ok,
                 SetupStatus::Missing,
+                SetupStatus::Ok,
                 SetupStatus::Unchecked
             ]
         );
@@ -1300,7 +1332,7 @@ mod tests {
                 "EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'extra', @role_name = NULL;"
             )
         );
-        assert!(checks[4].message.contains("VIEW SERVER STATE"));
+        assert!(checks[5].message.contains("VIEW SERVER STATE"));
     }
 
     #[test]
@@ -1309,13 +1341,15 @@ mod tests {
             cdc_enabled: Some(false),
             tables: Some(Vec::new()),
             agent: AgentState::NotRunning,
+            cdc_schema_select: None,
         };
-        let checks = mssql_checks(&facts, &["dbo.orders".to_owned()]);
+        let checks = mssql_checks(&facts, "cdc", &["dbo.orders".to_owned()]);
         assert_eq!(
             statuses(&checks),
             [
                 SetupStatus::Missing,
                 SetupStatus::Missing,
+                SetupStatus::Unchecked,
                 SetupStatus::Missing
             ]
         );
@@ -1323,10 +1357,41 @@ mod tests {
             checks[0].command.as_deref(),
             Some("EXEC sys.sp_cdc_enable_db;")
         );
-        assert!(checks[2].command.is_none());
-        let unread = mssql_checks(&MssqlFacts::default(), &["dbo.orders".to_owned()]);
+        assert!(checks[3].command.is_none());
+        let unread = mssql_checks(&MssqlFacts::default(), "cdc", &["dbo.orders".to_owned()]);
         assert_eq!(unread[0].status, SetupStatus::Unchecked);
         assert_eq!(unread[1].status, SetupStatus::Unchecked);
+    }
+
+    /// `SRC-56`: granted, not granted, and not answerable.
+    #[test]
+    fn sql_server_says_whether_the_login_may_read_the_cdc_schema() {
+        let check = |cdc_schema_select, user: &str| {
+            let facts = MssqlFacts {
+                cdc_schema_select,
+                ..MssqlFacts::default()
+            };
+            mssql_checks(&facts, user, &[])
+                .into_iter()
+                .find(|c| c.setting == "Read access to the cdc schema")
+                .unwrap()
+        };
+
+        let granted = check(Some(true), "cdc");
+        assert_eq!(granted.status, SetupStatus::Ok);
+        assert!(granted.command.is_none());
+
+        let refused = check(Some(false), "o]dd");
+        assert_eq!(refused.status, SetupStatus::Missing);
+        assert_eq!(
+            refused.command.as_deref(),
+            Some("GRANT SELECT ON SCHEMA::cdc TO [o]]dd];")
+        );
+
+        let unanswered = check(None, "cdc");
+        assert_eq!(unanswered.status, SetupStatus::Unchecked);
+        assert!(unanswered.message.contains("once CDC is enabled"));
+        assert!(unanswered.command.is_none());
     }
 
     // ── MongoDB (SRC-4 Amendment 8) ──
