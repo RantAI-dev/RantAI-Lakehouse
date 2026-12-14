@@ -2940,8 +2940,13 @@ async fn deprovision_with_names(
 }
 
 /// The slot and publication names every other registered `PostgreSQL`
-/// change-capture connector uses (`SRC-51`). A connector whose dial does not
-/// parse is skipped here: it cannot name anything this delete could break,
+/// change-capture connector uses (`SRC-51`).
+///
+/// A dial that parses always holds both names: `Dial::parse` refuses a
+/// `PostgreSQL` change-capture dial without `slotName` or `publicationName`
+/// (`lakehouse-store` `ingest_spec.rs`, `postgres_dial_refusal`), so the two
+/// `?` below never skip one name of a pair. A connector whose dial does not
+/// parse is skipped: it cannot be captured from (the same parse refuses it),
 /// and its own delete reports the data problem.
 async fn other_capture_names(
     state: &AppState,
