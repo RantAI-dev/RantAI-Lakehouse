@@ -1,0 +1,194 @@
+# SRC-51..57 — change-capture fixes from the QA rounds of 2026-11-27 and 2026-12-14
+
+Planner/reviewer: Claude Opus. Developer: a non-Opus agent. Base: `origin/main`
+at `6ea222fb6`, branch `fix/src-51-cdc-qa-findings`. The plan was first written
+at `b6617a3e7` with the IDs `SRC-50..54`; `SRC-50` was taken on `main` meanwhile
+(#807), so every ID moved up by one. One pull request, opened as a draft so the
+full Rust build and the `g4-*` gates run in CI, not on the development machine.
+
+## Why
+
+Change capture (`SRC-4`) was tested on staging against real sources. Each row
+was reproduced there.
+
+| ID | QA case | What happened |
+|---|---|---|
+| `SRC-51` | (new, Major) | Deleting a PostgreSQL CDC connector tried to drop a publication another live connector captures through. |
+| `SRC-52` | `LH-SRC-4-06`, `-19` (Fail) | A MySQL login without `LOCK TABLES`/`RELOAD` passed every setup check, then Debezium failed. A failed capture says why only for Oracle. |
+| `SRC-53` | `LH-SRC-4-16`, `-17`, `-19` (Fail) | With the PostgreSQL source stopped for 11 hours the console showed `running` and `up_to_date`, gave no reason, and the lag alert never opened. |
+| `SRC-54` | `LH-SRC-4-03`, `-12` | A connector whose capture is `failed` keeps the badge `healthy`. |
+| `SRC-55` | `LH-SRC-4-03`, `-12` | A capture that failed because the source was not set up stays `failed` after every check is `ok`. On 2026-12-14 an Oracle capture did not recover after saving the same settings again, nor after Pause and Resume; only changing the table list and changing it back restarted it. |
+| `SRC-56` | `LH-SRC-4-09`, `-15` | (a) SQL Server: without `SELECT` on the `cdc` schema all three checks were `ok`, the capture `running` and the connector `healthy`, and for 12 minutes no row arrived; the snapshot started 9 seconds after the grant. (b) Saving against a source that is not ready answered 503 "Kafka Connect is not reachable right now" after 10 seconds: the worker was up and still checking the source; the request timed out. |
+| `SRC-57` | `LH-SRC-4-13` | The console's MongoDB CDC form has no TLS choice and leaves `sslMode` out, so the server reads `require`; a source without TLS can only be set up through the API. |
+
+## Decisions
+
+1. **SRC-51.** Deleting a connector never drops a slot or a publication that
+   another registered connector still names on the same source (same host,
+   port and database). The delete goes on (204) and the log names the object
+   kept and the connector that still uses it. Nothing else about deprovisioning
+   changes (R5 stays covered: a slot nobody else names is still dropped).
+2. **SRC-52 (checks).** MySQL setup checks gain one check, `snapshot
+   privileges`: `ok` when the login holds `ALL PRIVILEGES`, or `RELOAD`, or
+   `LOCK TABLES` on `*.*`; `missing` otherwise, with the command
+   `GRANT RELOAD, LOCK TABLES ON *.* TO <account>;`; `unchecked` when the
+   grants could not be read (same rule as `mysql_grants`). Debezium's default
+   snapshot takes a global read lock (needs `RELOAD`) and falls back to table
+   locks (needs `LOCK TABLES`); having neither is what failed on staging.
+3. **SRC-52 (traces).** The change-capture answer explains a **failed**
+   capture for every driver, not only Oracle: the trace is matched against
+   fixed fragments and turned into fixed setup checks. The trace itself is
+   never shown (principle 4). Fragments, at least:
+   - MySQL `"'LOCK TABLES' privilege"` or `"RELOAD privilege"` → `snapshot privileges` missing (decision 2's check and command);
+   - MySQL `"REPLICATION SLAVE"` / `"REPLICATION CLIENT"` with "Access denied" → `replication privileges` missing;
+   - PostgreSQL `"Creation of replication slot failed"` or `"must be superuser or replication role"` → the existing PG replication-attribute check, missing;
+   - any driver `"Communications link failure"`, `"Connect timed out"`, `"Connection refused"`, `"UnknownHostException"` → a new check `source reachable`, missing, message "Kafka Connect could not reach the source database.", no command.
+   An unknown trace gives no checks (as today).
+4. **SRC-53.** Two changes, both needed:
+   a. **Heartbeats.** Every Debezium config the store renders sets
+      `heartbeat.interval.ms=30000`. The applier sensor reads the newest
+      record timestamp of each connector's heartbeat topic
+      (`__debezium-heartbeat.cdc.<connector id>`, Debezium's default prefix
+      plus our `topic.prefix`) and posts it with the lag report as
+      `heartbeatAtMs` (per connector; absent when the topic is absent or
+      unreadable, never invented). The API stores it (new column on the
+      connector's capture state, new migration). In `table_lag`, when a
+      heartbeat time is known and older than `HEARTBEAT_STALE` (3 minutes),
+      the table is **not** up to date: it is `Behind` with
+      `now - max(last_source_ts, heartbeat_at)`. When no heartbeat was ever
+      stored, today's behaviour holds (connectors provisioned before this
+      change).
+   b. **Not knowing is alertable.** `alert_step` treats a table that is
+      `NotKnownSince { since }` for longer than the limit as a crossing
+      (seconds = `now - since`), with the alert text saying the lag is not
+      known since that time (fixed words). It must therefore take `now`.
+      "Back under" keeps its rule (every table known and under the limit).
+   Also find out why `observed_at` alternated during the outage (sensor
+   reports skipped for some ticks): report the cause in the handoff; fix it
+   only if it is inside `cdc_apply.py` and small.
+5. **SRC-54.** When the change-capture answer finds the capture `failed`, the
+   connector's health becomes `unhealthy` (one store call, idempotent); when it
+   is `running` again, health goes back to `healthy`.
+   Amendment (2026-12-14): do it where the applier's lag report is evaluated
+   (`routes/capture_lag.rs`, every 30 s), not in the `GET`: a badge must not
+   depend on someone opening the tab, and a read must not write. Going back to
+   `healthy` happens only if the capture set the connector `unhealthy`; record
+   that fact in the migration of decision 4a.
+6. **SRC-55.** New route `POST /api/connectors/{id}/change-capture/restart`
+   (permission `connector:manage`, audit action `connector.capture_restart`):
+   404 unknown connector, 409 "this connector does not capture changes" for a
+   non-CDC connector, 503 when Kafka Connect is not configured or unreachable
+   (fixed text), else Kafka Connect `restart?includeTasks=true&onlyFailed=true`
+   and `{"restarted": true}`. The console's change-capture panel shows a
+   **Restart** button only when the state is `failed`, for users who can
+   manage the connector.
+   Amendment (2026-12-14): the button alone is not enough. `cdc_lifecycle::provision`
+   (a save) also restarts the connector when Kafka Connect reports it `FAILED`
+   after the config was put: Kafka Connect ignores an unchanged config. A
+   restart refused or timed out after a good save is a warning in the log, not
+   an error of the save. The 503 text for the route separates "not configured",
+   "not reachable" and "did not answer in time" (decision 7b).
+7. **SRC-56.** a. `mssql_checks` gains one check, `Read access to the cdc
+   schema`, from `SELECT HAS_PERMS_BY_NAME(N'cdc', N'SCHEMA', N'SELECT')`:
+   1 → `ok`; 0 → `missing` with `GRANT SELECT ON SCHEMA::cdc TO [<user>];`
+   (the user bracketed, `]` doubled); NULL or unreadable → `unchecked`, with
+   the message saying the schema exists only once CDC is enabled on the
+   database. Only this permission: it is the one staging proved blocks data.
+   b. A request to Kafka Connect that timed out is `ConnectError::TimedOut`,
+   a class of its own, still 503, with the fixed sentence "Kafka Connect did
+   not answer in time; it may still be checking the source". `Unavailable`
+   keeps its sentence for a worker that could not be reached. `put_config`
+   and `validate_config` get a longer per-request timeout of 30 s (the worker
+   dials the source inside them); every other call keeps 10 s. Check that no
+   proxy or client timeout on the path is shorter, and say what was found.
+8. **SRC-53, a silent source.** Heartbeats (decision 4a) also explain: when
+   the connector is `running`, not paused, and its heartbeat is older than
+   `HEARTBEAT_STALE`, the change-capture answer carries `silentSince` (RFC
+   3339), and the panel says "No sign of life from the source since <time>.
+   Kafka Connect keeps trying." It does not claim the source is down: that is
+   not known. A paused connector sends no heartbeat, so staleness is measured
+   from the later of the last heartbeat and the last resume, never across a
+   pause. A source with no heartbeat ever stored shows nothing.
+9. **SRC-57.** The MongoDB CDC form offers the same TLS choices as the other
+   CDC form (`CDC_SSL_MODES`, default `DEFAULT_CDC_SSL_MODE`), always sends
+   `sslMode`, and keeps an unknown stored value selectable, as `cdc-dial-form.tsx`
+   does. One help line: every TLS mode checks the certificate against the
+   capture worker's trust store.
+
+## Anchors (first read at `b6617a3e7`; the files that changed since were read again at `6ea222fb6`)
+
+- Deprovision call sites: `rust/crates/lakehouse-api/src/routes/connectors.rs:2690-2760` (names from the dial, legacy slug names), `:2770-2845` (`deprovision_with_names`, dial + `drop_slot_and_publication`); the work: `rust/crates/lakehouse-api/src/connector_deprovision.rs:270-330`.
+- MySQL checks: `rust/crates/lakehouse-api/src/cdc_setup_check.rs:263` (`mysql_checks`), `:330-364` (`has_replication_grants`, `mysql_grants`); helpers `ok`/`missing`/`unchecked` at `:45-70`; Oracle trace checks `:764`.
+- Where the trace is read: `rust/crates/lakehouse-api/src/routes/connector_runs.rs:479-505` (Oracle only today); `crate::cdc_lifecycle::failure_trace` `cdc_lifecycle.rs:326`; `KafkaConnectClient::restart` used at `cdc_lifecycle.rs:153`; status words `kafka_connect.rs:133-160`.
+- Debezium configs: `rust/crates/lakehouse-store/src/cdc.rs:535-575` (common keys), PG `:609-616`, MySQL `:630-640`, SQL Server `:654`, Oracle `:707`, Mongo `:847`.
+- Lag: `rust/crates/lakehouse-api/src/capture_lag.rs:59-90` (`table_lag`), `:145` (`alert_step`); evaluation on each report `routes/capture_lag.rs:215-250`; read for the console `routes/capture_lag.rs:396-420`; store `rust/crates/lakehouse-store/src/capture_lag.rs:29-130`. Migrations in `rust/migrations/` (last `0170` at the base; take the next free number).
+- Applier sensor: `dagster/dispar_orchestrate/cdc_apply.py:962` (`_topic_backlog`), `:988` (`backlog_by_table`), `:1028` (the lag post), `:1060-1100`.
+- Policy: `rust/crates/lakehouse-api/src/policy/connectors_uploads.rs:105-108`; route auth test `tests/route_auth.rs`; audit coverage `src/audit_coverage.rs:~400`.
+- Console: `src/features/connectors/connector-change-capture-panel.tsx` (+ `.test.tsx`), `src/services/contracts/connectors.ts`, `src/services/clients/connectors.ts`.
+- Save and restart: `cdc_lifecycle.rs:92-162` (`provision`), `after_save` `:167`; Kafka Connect client `kafka_connect.rs:65` (`REQUEST_TIMEOUT`), `:73-105` (`ConnectError`), `:267` (`put_config`), `:301` (`validate_config`), `:374` (`restart`), `send` `:412`.
+- SQL Server checks: `cdc_setup_check.rs:419` (`MssqlFacts`), `:436` (`mssql_checks`); its statements are in the probe (`connector_probe.rs`).
+- MongoDB form: `src/features/connectors/dial-forms/cdc-mongo-dial-form.tsx`; the TLS choices `cdc-dial-form.tsx:29-149`.
+
+Line numbers are a guide: if one moved, find the symbol. If a decision does not
+fit the code, stop and report it.
+
+## Tasks (one commit each, in this order)
+
+0. **Done already, rebased on the base:** `SRC-51` (`c25b01cd7`), `SRC-52`
+   checks (`3e7272678`), `SRC-52` traces (`51b2a1f91`). Their code comments
+   still carry the old IDs: `SRC-50` → `SRC-51` and `SRC-51` → `SRC-52` in the
+   lines those commits added (not in lines that were on `main`, where `SRC-50`
+   is the OAuth item). One commit.
+1. **SRC-56** (decision 7). *Check:* unit tests for the new check (1, 0, NULL,
+   a user with `]`); mocked Kafka Connect: a slow answer → `TimedOut` and its
+   sentence, a refused connection → `Unavailable`; update the `g4-mssql` gate's
+   expected settings.
+2. **SRC-55** (decision 6 and its amendment). *Check:* route tests
+   404/409/503/200, `route_auth` both ways, audit coverage; a save with Kafka
+   Connect reporting `FAILED` sends one restart, with `RUNNING` none; panel test
+   (button only when failed and allowed).
+3. **SRC-54** (decision 5). *Check:* mocked `FAILED` → `unhealthy`; `RUNNING`
+   → `healthy` only when the capture set it unhealthy (a failed connection test
+   must not be overwritten by a running capture).
+4. **SRC-53 heartbeats** (decision 4a) and **silent source** (decision 8).
+   *Check:* `table_lag` (stale → Behind, fresh → UpToDate, none → as before,
+   just resumed → not stale); the store column; every driver's config carries
+   `heartbeat.interval.ms`; Python tests without network; panel test. Confirm
+   from the compose file or Kafka Connect's settings that the heartbeat topic
+   can be created, and that the applier does not treat it as a table topic.
+5. **SRC-53 alert** (decision 4b). *Check:* not known 10 min, limit 15 →
+   nothing; 20 min → crossed; open + not known → nothing; all known and under →
+   back under.
+6. **SRC-57** (decision 9). *Check:* form test: the choice is shown, the
+   default is sent, a stored `disable` is kept.
+7. **Docs.** `docs/core/BACKLOG.md` rows `SRC-51..57` (Task, Data, P1 for
+   51–53 and 55–56, P2 for 54 and 57, In Progress, the QA cases as the source)
+   in the style of `SRC-50`, and their Dates rows if `SRC-50` has one;
+   `docs/core/features/databases-and-change-capture.md` where behaviour
+   changed. No names of people, hosts or addresses.
+
+Assistant parity: not a BI feature, no assistant change.
+
+## Verification
+
+Development machine: 11 GB RAM, so one cargo job at a time with
+`CARGO_BUILD_JOBS=2` and `CARGO_TARGET_DIR=$HOME/.cache/lakehouse-cdcfix-target`.
+Per Rust commit, locally: `cargo fmt --check`, `cargo clippy -p <crate>
+--all-targets -- -D warnings`, and `cargo test -p <crate> --lib <filter>` for
+the new unit tests. Not locally: the workspace build, integration tests that
+need a database, the `g4-*` gates; they run in CI on the draft pull request and
+are *not verified* in the handoff until the run is quoted. TypeScript and
+Python checks run in full locally.
+
+## Out of scope
+
+The load findings of the business-app connectors; `LH-SRC-4-18` (Oracle batch
+over TLS); the `sslMode` names; merging.
+
+## Handoff
+
+(developer appends here)
+
+## Review
+
+(planner appends here)
