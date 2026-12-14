@@ -134,8 +134,8 @@ fit the code, stop and report it.
 
 ## Tasks (one commit each, in this order)
 
-0. **Done already, rebased on the base:** `SRC-51` (`c25b01cd7`), `SRC-52`
-   checks (`3e7272678`), `SRC-52` traces (`51b2a1f91`). Their code comments
+0. **Done already, rebased on the base:** `SRC-51` (`20ee0807d`), `SRC-52`
+   checks (`60d173bff`), `SRC-52` traces (`e0e8989e0`). Their code comments
    still carry the old IDs: `SRC-50` → `SRC-51` and `SRC-51` → `SRC-52` in the
    lines those commits added (not in lines that were on `main`, where `SRC-50`
    is the OAuth item). One commit.
@@ -197,21 +197,21 @@ the first compile of its test code since `SRC-56`.
 
 | Commit | What |
 |---|---|
-| `1fce0db8f` | Task 0, the renumbering (also the `rustfmt` fixes the three earlier commits lacked) |
-| `794198366` | `SRC-52` test fix for `clippy::assert_is_empty` |
-| `fab995316` | `SRC-56` |
-| `bc866e86e` | `SRC-55` |
-| `832df01ac` | `SRC-54` (migration `0171`) |
-| `87c41862a` | `SRC-53` heartbeats and silent source (migration `0172`; review item 1, the QA IDs in its header, is in this commit) |
-| `bee1ad0de` | `SRC-53` one heartbeat read for all connectors (review item 3b) |
-| `6974d4e5c` | `SRC-57` |
-| `2b50de99b` | `SRC-55` fix: the restart route was missing from the policy table's two counts |
-| `fdc9955b1` | `SRC-53` alert |
-| `429abbedf` | Review item 2 |
-| `3cf79c8c1` | Task 7 |
+| `dda5582b8` | Task 0, the renumbering (also the `rustfmt` fixes the three earlier commits lacked) |
+| `4c1cc2e58` | `SRC-52` test fix for `clippy::assert_is_empty` |
+| `3b581e545` | `SRC-56` |
+| `0c6ac63b6` | `SRC-55` |
+| `8afe321e7` | `SRC-54` (migration `0171`) |
+| `d84574b1f` | `SRC-53` heartbeats and silent source (migration `0172`; review item 1, the QA IDs in its header, is in this commit) |
+| `ca1cb98c7` | `SRC-53` one heartbeat read for all connectors (review item 3b) |
+| `3f83df10f` | `SRC-57` |
+| `e110e6acd` | `SRC-55` fix: the restart route was missing from the policy table's two counts |
+| `9f501343d` | `SRC-53` alert |
+| `52c88f133` | Review item 2 |
+| `2c719aa15` | Task 7 |
 
-`bc866e86e` to `6974d4e5c` do not compile `lakehouse-api` on their own (the
-missing counts, fixed by `2b50de99b`). Squash or merge the branch whole.
+`0c6ac63b6` to `3f83df10f` do not compile `lakehouse-api` on their own (the
+missing counts, fixed by `e110e6acd`). Squash or merge the branch whole.
 
 ### Checks
 
@@ -219,11 +219,11 @@ Ran, on the head's content unless a commit is named:
 
 - `cargo fmt --check`: exit 0.
 - `cargo clippy -p lakehouse-api --all-targets -- -D warnings`: passed on the
-  `fab995316` tree only.
+  `3b581e545` tree only.
 - `cargo clippy -p lakehouse-store -p lakehouse-api --all-targets`: never
-  exited 0 after `fab995316`. `lakehouse-store` is inferred clean for its
+  exited 0 after `3b581e545`. `lakehouse-store` is inferred clean for its
   current sources (later runs did not check it again, and neither it nor the
-  migrations changed since `87c41862a`).
+  migrations changed since `d84574b1f`).
 - `bun run typecheck`: exit 0. `bun run lint`: 0 errors, 14 warnings, none in
   a file this branch changes.
 - `bun run test`: 5779 pass, 1 skip, **1 fail** (510 files):
@@ -236,7 +236,7 @@ Ran, on the head's content unless a commit is named:
 
 **Not verified:**
 
-- Clippy for `lakehouse-api`, lib and tests, from `bc866e86e` to the head. The
+- Clippy for `lakehouse-api`, lib and tests, from `0c6ac63b6` to the head. The
   last local run stopped at the two-hour limit while the machine was swapping
   against another build; the planner then stopped local compiles.
 - Every Rust unit test, both crates, including the new ones.
@@ -259,7 +259,7 @@ observation of ... was not sent" and failed `cdc_apply_sensor` ticks.
 
 **(b) Worst case of one sensor tick.** Dagster 1.13.20 gives a sensor 60 s
 (neither `docker-compose.yml` nor `.env.example` sets a longer one). The
-heartbeat read, after `bee1ad0de`: one consumer, one poll when healthy, at
+heartbeat read, after `ca1cb98c7`: one consumer, one poll when healthy, at
 most about 3 s of empty polls, whatever the number of connectors (before:
 up to 3 s each). The rest of the tick can still pass 60 s: one post per
 connector with a 10 s timeout, so ten connectors against an API that waits on
@@ -321,4 +321,29 @@ snapshot was not read. The limit is on the feature page.
 
 ## Review
 
-(planner appends here)
+Round 1 (planner, 2026-12-14), on the whole diff, the earlier `SRC-51` and
+`SRC-52` commits included. By reading only: nothing was compiled on the
+development machine, on the product owner's rule that Rust builds run in CI.
+The verdict on the Rust code is the CI run of the pull request.
+
+**No open BLOCKER.** Two SHOULD-FIX, both closed before the handoff: the QA IDs
+in the header of migration `0172`, and the doc comment of `other_capture_names`.
+
+Accepted as they are:
+
+- A heartbeat topic that alone cannot be read reads "behind" after three
+  minutes. Fail closed: the other choice would turn a long outage back into
+  "up to date" once the broker drops the last heartbeat.
+- A connector that copies its tables again reads silent until the copy ends
+  (on the feature page).
+- A successful load can show a failed capture as healthy for up to one report.
+
+Open, not caused by this branch and not fixed here: one sensor tick posts for
+each connector in turn with a 10 s limit, so a hung Kafka Connect and about six
+connectors can pass Dagster's 60 s for a sensor (answer b); and the API asks
+Kafka Connect for the state before it stores a report, which may be why
+`observed_at` alternated (answer a). Needs its own backlog item.
+
+To check on staging before the QA retest, because no gate covers it: the
+heartbeat topic exists and moves for each of the five drivers while the source
+is idle, and stops when the source stops.
