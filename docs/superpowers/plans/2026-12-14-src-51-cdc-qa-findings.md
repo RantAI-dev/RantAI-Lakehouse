@@ -187,7 +187,137 @@ over TLS); the `sslMode` names; merging.
 
 ## Handoff
 
-(developer appends here)
+Tasks 0 to 7 are done, on base `6ea222fb6`. Nothing is pushed.
+
+**Read first:** `lakehouse-api` was **not** linted or tested locally at the
+head, and no Rust unit test was run at all. CI on the draft pull request is
+the first compile of its test code since `SRC-56`.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `1fce0db8f` | Task 0, the renumbering (also the `rustfmt` fixes the three earlier commits lacked) |
+| `794198366` | `SRC-52` test fix for `clippy::assert_is_empty` |
+| `fab995316` | `SRC-56` |
+| `bc866e86e` | `SRC-55` |
+| `832df01ac` | `SRC-54` (migration `0171`) |
+| `87c41862a` | `SRC-53` heartbeats and silent source (migration `0172`; review item 1, the QA IDs in its header, is in this commit) |
+| `bee1ad0de` | `SRC-53` one heartbeat read for all connectors (review item 3b) |
+| `6974d4e5c` | `SRC-57` |
+| `2b50de99b` | `SRC-55` fix: the restart route was missing from the policy table's two counts |
+| `fdc9955b1` | `SRC-53` alert |
+| `429abbedf` | Review item 2 |
+| `3cf79c8c1` | Task 7 |
+
+`bc866e86e` to `6974d4e5c` do not compile `lakehouse-api` on their own (the
+missing counts, fixed by `2b50de99b`). Squash or merge the branch whole.
+
+### Checks
+
+Ran, on the head's content unless a commit is named:
+
+- `cargo fmt --check`: exit 0.
+- `cargo clippy -p lakehouse-api --all-targets -- -D warnings`: passed on the
+  `fab995316` tree only.
+- `cargo clippy -p lakehouse-store -p lakehouse-api --all-targets`: never
+  exited 0 after `fab995316`. `lakehouse-store` is inferred clean for its
+  current sources (later runs did not check it again, and neither it nor the
+  migrations changed since `87c41862a`).
+- `bun run typecheck`: exit 0. `bun run lint`: 0 errors, 14 warnings, none in
+  a file this branch changes.
+- `bun run test`: 5779 pass, 1 skip, **1 fail** (510 files):
+  `src/components/sql-editor-fold.test.tsx`, "SqlEditor fold keys". The file
+  passes alone (8 pass, 0 fail); this branch touches neither it nor its
+  component.
+- `python -m pytest dispar_orchestrate -q`: 2953 passed, 1 skipped.
+- `ops/lint/check_intra_package_imports.py` and
+  `check_bare_iceberg_count.py`: exit 0.
+
+**Not verified:**
+
+- Clippy for `lakehouse-api`, lib and tests, from `bc866e86e` to the head. The
+  last local run stopped at the two-hour limit while the machine was swapping
+  against another build; the planner then stopped local compiles.
+- Every Rust unit test, both crates, including the new ones.
+- Database tests (`sqlx::test`), `route_auth`, the workspace build and test,
+  the `g4-*` gates. `docker compose` was not edited and not run.
+- Anything against a running source, broker or Kafka Connect.
+
+### Answers to the review
+
+**(a) Why `observed_at` alternated: not determined.** It moves only when a
+sensor post with that table's backlog is accepted. A tick misses it when the
+connector list cannot be fetched, the tick fails or passes Dagster's timeout,
+the table's backlog cannot be measured (the table is left out), or the post
+fails. One coupling could fit the outage: the sensor gives up on a post after
+10 s (`schema_observer._TIMEOUT`), the API's handler asks Kafka Connect for
+the state (10 s limit) **before** it stores anything, and a handler whose
+caller has gone is dropped. A slow state answer would then store nothing. Not
+reproduced and not fixed; on the deployment, look for "the capture
+observation of ... was not sent" and failed `cdc_apply_sensor` ticks.
+
+**(b) Worst case of one sensor tick.** Dagster 1.13.20 gives a sensor 60 s
+(neither `docker-compose.yml` nor `.env.example` sets a longer one). The
+heartbeat read, after `bee1ad0de`: one consumer, one poll when healthy, at
+most about 3 s of empty polls, whatever the number of connectors (before:
+up to 3 s each). The rest of the tick can still pass 60 s: one post per
+connector with a 10 s timeout, so ten connectors against an API that waits on
+a hung Kafka Connect take up to 100 s. That existed before for connectors with
+a measured table; `SRC-54` adds a post for connectors with none. Not bounded
+here. Posts accepted before the deadline are stored. With the broker down,
+each new consumer also waits on it; that time was not measured.
+
+**(c) The heartbeat topic can be created** (read from files, not seen on a
+running stack): the `kafka` service in `docker-compose.yml`
+(`apache/kafka:3.8.0`) does not set `auto.create.topics.enable`, so the
+broker's default (on) applies, and no connector sets `topic.creation.*`; the
+table topics are created the same way. No `g4` gate asserts the topic. The
+applier reads only the topics of the source objects
+(`test_the_heartbeat_topic_is_not_one_of_the_table_topics`).
+
+**(d) No timeout on the path is shorter than 30 s.** The console's
+`apiFetch` sets none; the Next proxy 310 s (`next.config.ts`); the API
+request 60 s (`DEFAULT_REQUEST_TIMEOUT`, `routes/mod.rs`); the Kafka Connect
+client 30 s for put and validate, 10 s otherwise, 5 s to connect. But a save
+in the worst case (put 30 s, then state, restart and pause sync at up to 10 s
+each) can reach the API's 60 s.
+
+**(e) No heartbeat during a snapshot.** In
+`debezium-connector-common-3.6.2` (from a local image)
+`RelationalSnapshotChangeEventSource` sends one heartbeat when the copy ends
+and none while it copies. The worker runs 3.7.0 and the MongoDB connector's
+snapshot was not read. The limit is on the feature page.
+
+### Where the code differs from the plan, and open points
+
+- `SRC-53` adds `capture_heartbeat_read_at`: "no sign of life" is claimed only
+  while heartbeats are being read. The table lag follows the plan (stored
+  heartbeat only), so a heartbeat topic that alone cannot be read for three
+  minutes reads behind.
+- `SRC-53`: `caught_up_at` does not advance while silent, or an outage would
+  move it.
+- `SRC-53`: an existing capture sends heartbeats only after it is saved again;
+  nothing renders the configs again at start-up. Behaviour until then is as
+  before, so **the staging connectors of the QA cases need a save before the
+  retest**.
+- `SRC-53`: two migrations (`0171` for `SRC-54`, `0172`), one per task.
+- That MySQL, SQL Server, Oracle and MongoDB keep sending heartbeats while an
+  idle source answers, and that the unwrap transform passes heartbeat records
+  through, is from knowledge of Debezium, not verified.
+- `SRC-54`: the observations route now accepts an empty `tables`; one existing
+  refusal case changed to a body without `tables`. A successful run report can
+  turn the badge `healthy` while the capture is failed, until the next report
+  (about 30 s).
+- `SRC-55`: the existing restart after a changed password still fails the save
+  when it is refused; only the new restart of a failed capture is a warning.
+- `SRC-56`: a 5 s connect timeout was added, so an address that never answers
+  reads "not reachable", not "did not answer in time". The `GRANT` command
+  names the dial's login; the database user mapped to it can have another
+  name.
+- `SRC-57`: on the MongoDB form `require` is labelled "host name not checked",
+  not the shared "certificate not checked", which is false for MongoDB.
+- `SRC-50` has no Dates row in the backlog, so none was added.
 
 ## Review
 
