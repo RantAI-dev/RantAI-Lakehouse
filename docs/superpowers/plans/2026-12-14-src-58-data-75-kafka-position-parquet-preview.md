@@ -186,3 +186,22 @@ the Kafka broker's metadata is below v10 the topic ID is empty and the match fal
 group only, which is the safe side.
 
 ## Review
+
+Round 1, 2026-12-14, diff `6ea222fb6..878a4248d` read against the plan. No
+BLOCKER, no SHOULD-FIX.
+
+- The resume runs before the subscribe, under the checking resolver, inside
+  the `try`; the ClickHouse read is outside the resolver, as it must be.
+- `last_committed_offset` fails closed, and only a lost offset reads it.
+  Note: a partition that has never delivered a message has no group offset
+  either, so a topic with one reads the record on every run. Harmless: no row,
+  nothing committed.
+- The g6 step proves the case QA found against a real broker. It is the
+  evidence that counts, since the ten unit tests fail on the old code only by
+  missing names.
+- Parquet: full CI run 49303810157 on `520ad869a` passed, the two new Rust
+  tests included. They are not shown failing on the old code; QA's staging
+  retest is that evidence.
+- `cargo audit` and `cargo deny` are red on `main` too (`lettre`, `SEC-106`);
+  this PR changes no dependency.
+- Merge waits for the full CI run on the final commit.
