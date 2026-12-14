@@ -104,35 +104,116 @@ def test_record_ingest_offset_creates_the_table_and_inserts_a_row(monkeypatch):
     assert ", 0, 11, " in insert  # partition_id, committed_offset -- integers, not quoted
 
 
-def test_last_committed_offset_returns_none_when_nothing_was_ever_committed(monkeypatch):
+_CH = ClickHouseTarget(url="http://ch", user="default", password="")
+
+
+def _offset_store(monkeypatch, rows, *, table_exists=True):
+    """A ClickHouse that holds `rows` for the offset read and nothing else.
+    Returns what was executed. `table_exists=False` makes the schema step
+    create the table, as on a connector's first run."""
+    executed: list[str] = []
+
+    def query(target, stmt):
+        if "FROM system.tables" in stmt:
+            return [{"engine": "ReplacingMergeTree", "sorting_key": "connector_id, topic, partition_id"}] if table_exists else []
+        if "FROM system.columns" in stmt:
+            return [{"name": name, "type": ty} for name, ty in bronze_catalog._INGEST_OFFSET_SCHEMA.columns]
+        executed.append(stmt)
+        return rows
+
+    monkeypatch.setattr(bronze_catalog, "_ch_query_json", query)
+    monkeypatch.setattr(bronze_catalog, "_ch_exec", lambda target, stmt: executed.append(stmt))
+    return executed
+
+
+def test_record_ingest_offset_writes_the_group_and_the_topic_id(monkeypatch):
+    # SRC-58: the record says which group and which incarnation of the topic it is for.
+    executed = []
     monkeypatch.setattr(bronze_catalog, "_ch_query_json", lambda target, stmt: [])
-    result = last_committed_offset(
-        ClickHouseTarget(url="http://ch", user="default", password=""), "conn-kafka", "orders", 0
-    )
-    assert result is None
+    monkeypatch.setattr(bronze_catalog, "_ch_exec", lambda target, stmt: executed.append(stmt))
+    record_ingest_offset("conn-kafka", "orders", 0, 11, group_id="grp-a", topic_id="tid-1", target=_CH)
+    insert = next(s for s in executed if "INSERT INTO lake.`bronze_meta.ingest_offset`" in s)
+    assert "group_id, topic_id) VALUES" in insert
+    assert insert.rstrip().endswith("'grp-a', 'tid-1')")
 
 
-def test_last_committed_offset_returns_none_when_the_query_fails(monkeypatch):
-    # Mirrors latest_maintenance_run_at's own "table not created yet, or
-    # ClickHouse unreachable -> treat as never committed" contract.
+def test_the_offset_table_gets_the_two_new_columns_through_the_additive_path(monkeypatch):
+    # SRC-58: a table created before the two columns existed keeps its rows and is ALTERed.
+    executed = []
+    old_columns = bronze_catalog._INGEST_OFFSET_SCHEMA.columns[:-2]
+    state = {"columns": old_columns}
+
+    def query(target, stmt):
+        if "FROM system.tables" in stmt:
+            return [{"engine": "ReplacingMergeTree", "sorting_key": "connector_id, topic, partition_id"}]
+        if "FROM system.columns" in stmt:
+            return [{"name": name, "type": ty} for name, ty in state["columns"]]
+        return []
+
+    def run(target, stmt):
+        executed.append(stmt)
+        if stmt.startswith("ALTER TABLE"):
+            state["columns"] = bronze_catalog._INGEST_OFFSET_SCHEMA.columns
+
+    monkeypatch.setattr(bronze_catalog, "_ch_query_json", query)
+    monkeypatch.setattr(bronze_catalog, "_ch_exec", run)
+    record_ingest_offset("conn-kafka", "orders", 0, 11, group_id="g", target=_CH)
+    alters = [s for s in executed if s.startswith("ALTER TABLE")]
+    assert any("group_id String" in s for s in alters)
+    assert any("topic_id String" in s for s in alters)
+
+
+def test_last_committed_offset_returns_none_when_nothing_was_ever_committed(monkeypatch):
+    _offset_store(monkeypatch, [])
+    assert last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="g") is None
+
+
+def test_last_committed_offset_on_a_first_run_creates_the_table_and_returns_none(monkeypatch):
+    # SRC-58: "the table does not exist" is a first run, found by the schema step and not by
+    # sniffing an error from the query.
+    executed = _offset_store(monkeypatch, [], table_exists=False)
+    assert last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="g") is None
+    assert any("CREATE TABLE IF NOT EXISTS lake.`bronze_meta.ingest_offset`" in s for s in executed)
+
+
+def test_last_committed_offset_does_not_hide_a_failed_read_as_a_first_run(monkeypatch):
+    # SRC-58 (replaces `..._returns_none_when_the_query_fails`): the old contract turned "ClickHouse
+    # did not answer" into None, and the caller read the whole topic again. Now the failure
+    # reaches the caller, which fails the run and loads nothing.
     import requests
 
     def _raise(target, stmt):
         raise requests.ConnectionError("unreachable")
 
     monkeypatch.setattr(bronze_catalog, "_ch_query_json", _raise)
-    result = last_committed_offset(
-        ClickHouseTarget(url="http://ch", user="default", password=""), "conn-kafka", "orders", 0
-    )
-    assert result is None
+    monkeypatch.setattr(bronze_catalog, "_ch_exec", lambda target, stmt: None)
+    with pytest.raises(requests.ConnectionError):
+        last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="g")
 
 
 def test_last_committed_offset_returns_the_real_committed_value(monkeypatch):
-    monkeypatch.setattr(bronze_catalog, "_ch_query_json", lambda target, stmt: [{"committed_offset": "11"}])
-    result = last_committed_offset(
-        ClickHouseTarget(url="http://ch", user="default", password=""), "conn-kafka", "orders", 0
-    )
-    assert result == 11
+    _offset_store(monkeypatch, [{"committed_offset": "11", "group_id": "g", "topic_id": "t1"}])
+    assert last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="g", topic_id="t1") == 11
+
+
+def test_last_committed_offset_does_not_resume_another_group(monkeypatch):
+    # SRC-58 decision 2: changing the group ID is how a user reads a topic again on purpose.
+    _offset_store(monkeypatch, [{"committed_offset": "11", "group_id": "old-group", "topic_id": "t1"}])
+    assert last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="new-group", topic_id="t1") is None
+
+
+def test_last_committed_offset_does_not_resume_a_topic_that_was_made_again(monkeypatch):
+    _offset_store(monkeypatch, [{"committed_offset": "11", "group_id": "g", "topic_id": "t1"}])
+    assert last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="g", topic_id="t2") is None
+
+
+def test_last_committed_offset_matches_when_a_stored_or_a_current_id_is_unknown(monkeypatch):
+    # A row written before SRC-58 has neither id; a broker without topic IDs gives none. Both match,
+    # because not resuming would double the table.
+    _offset_store(monkeypatch, [{"committed_offset": "11", "group_id": "", "topic_id": ""}])
+    assert last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="g", topic_id="t2") == 11
+    _offset_store(monkeypatch, [{"committed_offset": "12", "group_id": "g", "topic_id": "t1"}])
+    assert last_committed_offset(_CH, "conn-kafka", "orders", 0, group_id="g", topic_id="") == 12
 
 
 # ── DATA-40 D2: the slug guard on the write side ─────────────────────────
