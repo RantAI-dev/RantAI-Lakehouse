@@ -859,6 +859,12 @@ def record_ingest_run(
 # literal `ON CONFLICT ... DO UPDATE` (ClickHouse has no such clause);
 # the row for a given (connector_id, topic, partition_id) that survives a
 # background merge is the one `FINAL` returns.
+#
+# SRC-58: it is read by `ingest_factory._resume_lost_group_offsets`, only when the
+# broker has lost the consumer group's offset, and only for the same group and
+# the same topic incarnation (`group_id`, `topic_id`). Because the key has no
+# group, a record of another group is overwritten by the next commit: a group ID
+# that is put back after another group loaded does not resume.
 _INGEST_OFFSET_SCHEMA = TableSchema(
     table_name="bronze_meta.ingest_offset",
     columns=(
