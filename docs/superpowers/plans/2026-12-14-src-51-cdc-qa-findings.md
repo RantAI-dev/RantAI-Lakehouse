@@ -347,3 +347,22 @@ Kafka Connect for the state before it stores a report, which may be why
 To check on staging before the QA retest, because no gate covers it: the
 heartbeat topic exists and moves for each of the five drivers while the source
 is idle, and stops when the source stops.
+
+Round 2 (planner, 2026-12-14), on the first full CI run (49310854795, head
+`9ab447169`): 45 checks passed and 5 failed. Two failures were in this branch's
+tests, not in the product code, and both fixes are accepted:
+
+- `Rust · test 2/6`: 1562 passed, 1 failed. `the_connectors_health_follows_its_capture`
+  swapped scoped mocks, which the mock server can answer in the wrong order;
+  the test now resets the server for each state (`2200ad64b`).
+- `G4 MySQL`: the gate's "missing privilege" login lacked two privileges the
+  new `SRC-52` check also asks for, so it now lacks only `REPLICATION CLIENT`
+  (`845c797d5`). The gate's later steps had not run yet; the next run is their
+  first verdict.
+
+`ci-required` failed because of those two. `cargo audit` and `cargo deny` are
+red on `main` too, for the mail library (`SEC-105`). This branch does not touch
+dependencies, but both checks are required, so `SEC-105` has to merge first or
+someone with the right has to bypass them.
+
+**No open BLOCKER in the diff.** The next CI run decides.
