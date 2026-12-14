@@ -2861,7 +2861,7 @@ async fn deprovision_with_names(
     (slot_name, publication_name): (&str, &str),
     others: &[(String, connector_deprovision::CaptureNames)],
 ) -> Result<Deprovisioned, ApiError> {
-    // SRC-50 (QA LH-SRC-4, 2026-11-27): never drop a slot or publication that
+    // SRC-51 (QA LH-SRC-4, 2026-11-27): never drop a slot or publication that
     // another registered connector on the same source still names.
     let own = connector_deprovision::CaptureNames {
         host: target.host.clone(),
@@ -2940,7 +2940,7 @@ async fn deprovision_with_names(
 }
 
 /// The slot and publication names every other registered `PostgreSQL`
-/// change-capture connector uses (`SRC-50`). A connector whose dial does not
+/// change-capture connector uses (`SRC-51`). A connector whose dial does not
 /// parse is skipped here: it cannot name anything this delete could break,
 /// and its own delete reports the data problem.
 async fn other_capture_names(

@@ -483,7 +483,7 @@ pub async fn change_capture(
         CaptureState::State(crate::kafka_connect::ConnectState::Running)
     );
     let lag = super::capture_lag::read_lag(&state, &id, running, OffsetDateTime::now_utc()).await?;
-    // S11-d, widened by `SRC-51` (QA `LH-SRC-4-06`, 2026-11-27) from Oracle to every driver: a
+    // S11-d, widened by `SRC-52` (QA `LH-SRC-4-06`, 2026-11-27) from Oracle to every driver: a
     // failed connector says why, when its trace carries a message `Debezium` or the driver throws
     // for a source that is not set up or not reachable. The trace itself is never shown.
     let failed = matches!(
@@ -514,9 +514,7 @@ pub async fn change_capture(
 /// checks are advice, and the state answer must not fail for them.
 async fn capture_user(state: &AppState, id: &str) -> Option<String> {
     let pool = pool(state).ok()?;
-    let info = connectors::get_connector_dial_info(pool, id)
-        .await
-        .ok()??;
+    let info = connectors::get_connector_dial_info(pool, id).await.ok()??;
     let dial = Dial::parse(info.adapter.as_deref()?, &info.dial).ok()?;
     dial.as_cdc().map(|cdc| cdc.user.clone())
 }

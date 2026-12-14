@@ -370,7 +370,7 @@ fn mysql_grants(facts: &MysqlFacts, account: &str) -> SetupCheck {
     }
 }
 
-/// Whether the grants let `Debezium` take its initial snapshot (`SRC-51`): the default
+/// Whether the grants let `Debezium` take its initial snapshot (`SRC-52`): the default
 /// snapshot takes a global read lock, which needs `RELOAD`, and falls back to table locks,
 /// which need `LOCK TABLES`; either one, or `ALL PRIVILEGES`, is enough.
 fn has_snapshot_grants(grants: &[String]) -> bool {
@@ -815,7 +815,7 @@ pub fn oracle_trace_checks(trace: &str) -> Vec<SetupCheck> {
     checks
 }
 
-// ── Failed captures, every driver (`SRC-51`) ───────────────────────────────
+// ── Failed captures, every driver (`SRC-52`) ───────────────────────────────
 
 /// Fragments of the failure traces `Debezium` and its drivers produce for a source that is not
 /// set up or cannot be reached (QA `LH-SRC-4-06` and `-19`, 2026-11-27, both traces seen on
@@ -1029,7 +1029,8 @@ mod tests {
             binlog_format: Some("ROW".to_owned()),
             binlog_row_image: Some("FULL".to_owned()),
             grants: Some(vec![
-                "GRANT RELOAD, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc`@`%`".to_owned(),
+                "GRANT RELOAD, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc`@`%`"
+                    .to_owned(),
                 "GRANT SELECT ON `app`.* TO `cdc`@`%`".to_owned(),
             ]),
             expire_seconds: Some("2592000".to_owned()),
@@ -1076,7 +1077,7 @@ mod tests {
         assert_eq!(checks[0].status, SetupStatus::Ok);
     }
 
-    /// `SRC-51` (QA `LH-SRC-4-06`, 2026-11-27): a login with the two replication privileges
+    /// `SRC-52` (QA `LH-SRC-4-06`, 2026-11-27): a login with the two replication privileges
     /// but neither `RELOAD` nor `LOCK TABLES` passed every check and then failed in `Debezium`.
     #[test]
     fn the_snapshot_privileges_check_needs_all_privileges_reload_or_lock_tables() {
@@ -1105,7 +1106,7 @@ mod tests {
         assert_eq!(check(None).status, SetupStatus::Unchecked);
     }
 
-    /// `SRC-51`: the two traces seen on staging on 2026-11-27, and one that explains nothing.
+    /// `SRC-52`: the two traces seen on staging on 2026-11-27, and one that explains nothing.
     #[test]
     fn a_failed_capture_trace_is_matched_against_fixed_fragments_for_every_driver() {
         let mysql = "org.apache.kafka.connect.errors.ConnectException: User does not have the \

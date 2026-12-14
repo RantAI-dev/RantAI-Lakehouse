@@ -90,7 +90,7 @@ pub enum DropOutcome {
     /// The object did not exist — nothing to do, not an error.
     NotPresent,
     /// The object was left alone on purpose: another registered connector on
-    /// the same source still names it (`SRC-50`, [`plan_drops`]).
+    /// the same source still names it (`SRC-51`, [`plan_drops`]).
     Kept,
 }
 
@@ -247,7 +247,7 @@ async fn with_timeout<T, E>(
 }
 
 /// Where a `PostgreSQL` change-capture connector's slot and publication live
-/// and what it calls them: the facts [`plan_drops`] compares (`SRC-50`).
+/// and what it calls them: the facts [`plan_drops`] compares (`SRC-51`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureNames {
     /// The source host as registered (compared case-insensitively).
@@ -283,7 +283,7 @@ pub struct DropPlan {
     pub publication_kept_for: Option<String>,
 }
 
-/// Decide which of `own`'s slot and publication may be dropped (`SRC-50`,
+/// Decide which of `own`'s slot and publication may be dropped (`SRC-51`,
 /// QA 2026-11-27: deleting a connector tried to drop a publication another
 /// live connector captures through; had the dial worked, that connector's
 /// capture would have broken). An object is kept when another registered
@@ -339,7 +339,7 @@ pub async fn drop_slot_and_publication(
     drop_planned(target, Some(slot_name), Some(publication_name), ca).await
 }
 
-/// [`drop_slot_and_publication`] for a [`DropPlan`] (`SRC-50`): an object the
+/// [`drop_slot_and_publication`] for a [`DropPlan`] (`SRC-51`): an object the
 /// plan keeps is passed as `None` and reported as [`DropOutcome::Kept`]; when
 /// both are kept the source is not dialled at all.
 ///
