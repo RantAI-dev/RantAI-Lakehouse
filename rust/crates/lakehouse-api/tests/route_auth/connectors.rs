@@ -359,8 +359,9 @@ async fn the_lag_limit_needs_connector_manage_and_capture_observations_need_inge
 }
 
 /// `SRC-55`: restarting a failed capture is a person's (`connector:manage`), both ways. The
-/// right principal passes the gate (the seeded connector captures no changes, so the handler
-/// answers 409); an `ingest:read`-only principal is refused by the gate.
+/// right principal passes the permission gate (what it is answered after that, by the tenant
+/// gate for a user in no tenant, is not this test's claim); an `ingest:read`-only principal is
+/// refused by the permission gate.
 #[tokio::test]
 async fn restarting_a_capture_needs_connector_manage() {
     let TestApp { router, pool } = spin_up().await;

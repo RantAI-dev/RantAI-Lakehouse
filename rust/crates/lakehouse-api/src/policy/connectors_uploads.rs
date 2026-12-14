@@ -4,7 +4,7 @@
 use super::Policy;
 
 #[rustfmt::skip]
-pub(crate) const CONNECTORS_UPLOADS_ENTRIES: [(&str, &str, Policy); 56] = [
+pub(crate) const CONNECTORS_UPLOADS_ENTRIES: [(&str, &str, Policy); 57] = [
     // ── Connectors: seeded Data Engineer permission `connector:manage`. ──
     ("GET",  "/api/connectors",             Policy::RequiresPermission("connector:manage")),
     // `ingest:read` (`0033_connector_ingest_spec.sql`'s grant) is a
