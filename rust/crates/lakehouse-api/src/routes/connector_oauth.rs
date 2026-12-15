@@ -593,7 +593,10 @@ async fn finish_sign_in(
 /// The fixed page the person's window ends on. `message` is always one of this
 /// module's constants, never request or provider text, so it is written into
 /// the page as it is. The script (allowed by a one-time nonce; nothing else
-/// may run) tells the console window and closes this one.
+/// may run) closes this window and does nothing else: the console opens it
+/// with `noopener`, so `window.opener` is empty and a message posted to it
+/// reaches nobody. The console learns of the sign-in by asking for the status
+/// (`SRC-63`, QA `SN-F2`).
 fn result_page(ok: bool, message: &str) -> Response {
     let nonce = lakehouse_auth::generate_opaque_token();
     let nonce = nonce.expose();
@@ -608,9 +611,8 @@ fn result_page(ok: bool, message: &str) -> Response {
          <title>{title}</title>\
          <style>body{{font:16px system-ui,sans-serif;margin:3rem auto;max-width:34rem;padding:0 1rem}}</style>\
          </head><body><h1>{title}</h1><p>{message}</p>\
-         <script nonce=\"{nonce}\">try{{if(window.opener){{window.opener.postMessage(\
-         {{type:\"lakehouse-oauth\",ok:{ok}}},window.location.origin)}}}}catch(e){{}}\
-         setTimeout(function(){{window.close()}},{close_after})</script></body></html>",
+         <script nonce=\"{nonce}\">setTimeout(function(){{window.close()}},{close_after})\
+         </script></body></html>",
         close_after = if ok { 1500 } else { 8000 },
     );
     let mut response = (StatusCode::OK, body).into_response();
