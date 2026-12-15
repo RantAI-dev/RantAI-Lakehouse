@@ -150,7 +150,145 @@ Python first, then Rust, then TypeScript, so the Rust work sits together.
 
 ## Handoff
 
-(developer)
+Developer, 2026-12-15. Nothing is pushed. **`SRC-61` is not fixed, and
+`SRC-63` is only partly built**: both stopped where the plan does not match
+the code. Four questions for the planner are below.
+
+### State per item
+
+| Item | State |
+| --- | --- |
+| `SRC-60` | Built |
+| `SRC-61` | **Stopped**, no code (question 1) |
+| `SRC-62` | Built |
+| `SRC-63` | Partly: dead `postMessage` removed, "Stop waiting" added. `signedInAt`, the wait and the refused mark **not built** (question 2) |
+| `SRC-64` | Built; the API check is not where the plan's anchor puts it (question 3) |
+| `SRC-65` | Built for the six vendors with one cursor column; no Rust part (question 4) |
+
+### Commits
+
+- `a36ec5ce8` SRC-60 fix(ingest): read a browser sign-in's tables one at a time
+- `fd1234694` SRC-62 fix(api): say when the provider refused the app's own credentials
+- `cf4e83523` SRC-63 fix(api): drop the sign-in page's message to a window that is not there
+- `b4b0b5a6c` SRC-64 fix(api): refuse a ServiceNow table name of the wrong shape at save
+- `ef89f26b5` SRC-63, SRC-64, SRC-65 fix(console): stop waiting, check table names, fix the cursor
+- `849fb95ab` SRC-60 to SRC-65 docs: backlog rows and limits
+- this entry
+
+### `SRC-60`: the serial run
+
+Mechanism: the multiprocess executor's `max_concurrent: 1`, in that run's own
+config (`execution.config.multiprocess.max_concurrent`). Not a tag limit:
+run-level tag limits count runs, not the steps of one run. It works for a
+single run because it is executor config of that run; other runs keep their
+parallel steps. Checked with a throwaway job of three 3-second mapped steps:
+steps overlapped by default and did not with the setting.
+
+Both launchers set it: the schedule sensor (`ingest_factory.py`) and the
+API's Run now (`routes/connectors.rs`, `ingest_run_config`). Task 2 names
+only the loader, but Run now sends its own run config and is what QA used.
+A launch by hand from Dagster's console does not get it (there only the
+one-time re-read protects). Such runs take longer; `max_runtime` still
+applies.
+
+### Commands run
+
+| Command | Result |
+| --- | --- |
+| `cd dagster && python -m pytest dispar_orchestrate -q -p no:cacheprovider -W ignore` (local venv: dlt 1.30.0, pyiceberg 0.12.0, dagster 1.13.20; `loader` tests included) | 2976 passed, 1 skipped, on `849fb95ab` |
+| `bun run test` (`bun test src`), after `bun install --frozen-lockfile` | 5784 pass, 1 skip, 0 fail (before `ef89f26b5` was committed; later commits change docs only) |
+| `bun run typecheck` | clean |
+| `bun run lint` | 0 errors, 14 warnings |
+| `cd rust && cargo fmt --check` | clean |
+| `python3 ops/lint/check_intra_package_imports.py` | OK |
+| `python3 ops/lint/check_bare_iceberg_count.py` | OK |
+
+### Not verified
+
+- **No Rust was compiled, linted or tested** (owner's rule). New and changed
+  Rust tests have never run. CI is the verdict, also for `clippy` and
+  `tests/sec11_guard.rs`.
+- `docker compose` checks: not run (compose is not touched).
+- Nothing was tried against Salesforce, HubSpot, ServiceNow or staging.
+- A browser check of the console changes: not done.
+
+### Question 1, `SRC-61`: the plan's step changes nothing
+
+dlt 1.30.0 already adds new columns before a merge
+(`dlt/common/libs/pyiceberg.py:103` in `merge_iceberg_table`, `:445` in
+`evolve_table`). The failure is in pyiceberg 0.12.0: `Transaction.upsert`
+scans the matched rows through `use_ref` (`pyiceberg/table/__init__.py:939`),
+which projects the schema of the **current snapshot**. A schema change makes
+no snapshot, so those rows lack the new column, and
+`upsert_util.py:92` (`source_table.cast(target_table.schema)`) raises
+`ValueError: Target schema's field names are not matching ...`. It reaches
+`ingest_errors.py:546` as `setting_rejected`. Product side of the merge:
+`adapters/sink.py:1217-1218`.
+
+Measured with throwaway tests (removed) on the local Lab harness, a second
+`incremental_dedup` run:
+
+| Second run | Today | With the candidate fix |
+| --- | --- | --- |
+| New column | fails | succeeds, values stored |
+| Changed type (dlt adds `n__v_text`) | fails | succeeds |
+| Dropped column | succeeds; the updated row's value becomes null | unchanged |
+| Table already stuck from an earlier failure | fails | repaired |
+
+Candidate fix, **not committed**: wrap dlt's `merge_iceberg_table` (the way
+`adapters/iceberg_stream.install` already patches the Iceberg job) and, when
+the current snapshot's schema lacks a column of `table.schema()`, first
+commit one empty snapshot
+(`iceberg_snapshot.write_one_snapshot(table, tx, iter(()), replace=False)`).
+It leaves one extra snapshot, with the same rows, in the table's history on a
+schema change. Left-out and held columns never reach the data, so they are
+not added. **Decide:** accept this, or choose another.
+
+Error class (also a stop-and-report): the classes are `unreachable`,
+`timeout`, `source_busy`, `api_unreachable`, `sign_in_refused`,
+`address_refused`, `unsupported`, `setting_rejected`,
+`schema_decision_pending`, `other`, `permission_missing`, `rate_limited`,
+`not_signed_in`. None means "the table does not match its data". The
+classifier is unchanged. With the fix this `ValueError` no longer occurs.
+**Decide:** leave it, use `other`, or add a class.
+
+### Question 2, `SRC-63`: no row holds the time of the stored token
+
+`store_refresh_token` (`routes/connectors.rs:2272`) goes through
+`replace_credentials` (`:2236`), which swaps only refs that changed
+(`:2243`). The managed ref of the token is fixed, so a second sign-in writes
+the sealed file and **no database row**. The first sign-in does update
+`connector.secret_ref_secondary`, but `connector` has no column for when.
+So `signedInAt` cannot come "from the row `store_refresh_token` writes".
+
+Recommended: a migration (`0171`) adding
+`connector.oauth_signed_in_at timestamptz`, set **by the sign-in callback
+only**. Rotation reports from runs also call `store_refresh_token`; a time
+that moves on a rotation would end the wait and clear the refused mark
+without any new sign-in. The other way, the sealed file's modification time,
+needs no migration but moves on rotations too. **Decide.**
+
+### Question 3, `SRC-64`: where the API checks
+
+The plan's anchor, `validate_saas_dial_post_parse` (`ingest_spec.rs:1598`),
+sees only `dial.objects`. "Add by name" saves into `sourceObjects`. A refusal
+there is also a 400 (`dial_refusal`, `routes/connectors.rs:616`), not the
+decided 422. The check is therefore its own function
+(`servicenow_table_names_are_valid`), called by the save, reading both lists.
+The console and the assistant's `set_ingest_spec` share that save. **Confirm.**
+
+### Question 4, `SRC-65`: which cursor wins, and what is left
+
+The vendor's wins: `adapters/saas.py:308` refuses an incremental load whose
+`incrementalKey` differs from the declaration's cursor. So there is no Rust
+part and the form shows the column read-only.
+
+The console is not told a vendor's cursor. For the six vendors with one
+`CURSOR_FIELD` the form holds a copy, checked against the Python by
+`saas-tables.test.ts`. HubSpot, Zendesk and GA4 name it per object and keep
+the editable field, so a wrong column there still fails at the run. Closing
+that means sending `cursor` with each listed object (`discover.py`, then the
+console). **Decide:** in this pull request or a new item.
 
 ## Review
 
