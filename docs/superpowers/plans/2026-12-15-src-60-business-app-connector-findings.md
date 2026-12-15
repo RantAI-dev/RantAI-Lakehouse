@@ -97,6 +97,13 @@ base. They are fixed here so the cases can be retested to Pass.
    is before building. The "already running" error of Run now is cleared when
    the watched run ends (`connector-ingest-panel.tsx:1621`).
 
+### Planner answers to the handoff (2026-12-15)
+
+1. SRC-61: ACCEPTED, the empty snapshot before the merge, only when the merge's incoming columns include one the current snapshot's schema lacks (no extra snapshot otherwise). Comment at the site: the pyiceberg 0.12.0 upsert behaviour with file:line in the installed package, and that dlt already unions the schema (pyiceberg.py:101-103). Tests in test_sink_dedup_modes.py (loader marker): (a) a second incremental run whose rows carry a new column succeeds and the column holds the values — show in the handoff that this test FAILS without the fix; (b) a table already stuck from an earlier failed run (schema evolved, no snapshot) loads on the next run; (c) no extra snapshot when no column was added; (d) a left-out column (SRC-48) and a column held by Ask first are still not added. Classifier unchanged; say so in the commit body.
+2. SRC-63: ACCEPTED, new nullable column connector.oauth_signed_in_at, written only by the sign-in callback after the refresh token is stored. Migration number 0173 (main ends at 0170 and open PR #850 adds 0171 and 0172), file name rust/migrations/0173_connector_oauth_signed_in_at.sql with a why-header; it is never set by the rotation route. Then build the rest of decision 4: signedInAt in the status response and contract, the panel stops waiting when signedInAt is newer than the moment Sign in was pressed, and the refused mark shows only when that run ended after signedInAt. Tests: Rust unit/API test for the field (store + route), TS tests in connector-oauth-panel.test.tsx for "already signed in, token replaced" and for the refused mark hidden after a newer sign-in.
+3. SRC-64: CONFIRMED, your own function on the save path. The status must be 422 as decided (fixed message naming the rule); if the existing save path makes 422 awkward, say why in the handoff rather than changing it.
+4. SRC-65: NOT in this PR. Add a backlog row SRC-66 (Data, P3, Todo): for HubSpot, Zendesk and Google Analytics the cursor is chosen per object and the console is not told which, so a wrong cursor still fails at run time; Source: QA SN-F4 follow-up, plan 2026-12-15-src-60. Mention it in the feature page's limits.
+
 ## Tasks, in order (one commit each)
 
 Python first, then Rust, then TypeScript, so the Rust work sits together.
