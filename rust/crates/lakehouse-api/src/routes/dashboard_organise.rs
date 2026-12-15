@@ -114,7 +114,9 @@ pub(crate) fn author_of(principal: &Principal) -> Author {
 /// [`Gate::Store`] when the store is unreachable.
 pub(crate) async fn require_board(ch: &ChClient, id: &str, viewer: &Viewer) -> Result<(), Gate> {
     match store::board_row_state(ch, id).await.map_err(Gate::Store)? {
-        Some((0, owner)) if viewer.sees_board(id, &owner) => Ok(()),
+        // SEC-96 (QA LH-ADM-18-04): the tenant rides on the row state, so a
+        // foreign tenant's dashboard is the same "missing" as an unknown id.
+        Some((0, owner, tenant)) if viewer.sees_board(id, &owner, &tenant) => Ok(()),
         _ => Err(Gate::Missing(BOARD_NOT_FOUND)),
     }
 }
@@ -154,8 +156,8 @@ pub(crate) async fn require_chart_board(
         // A dashboard that was purged for good (state 1) is refused like one
         // in the trash: a chart may not be created on a dashboard that is
         // gone (`PR #199 review O SHOULD-FIX 2`).
-        None | Some((1 | 2, _)) => Err(Gate::Missing(BOARD_NOT_FOUND)),
-        Some((_, owner)) if !viewer.sees_board(board, &owner) => {
+        None | Some((1 | 2, _, _)) => Err(Gate::Missing(BOARD_NOT_FOUND)),
+        Some((_, owner, tenant)) if !viewer.sees_board(board, &owner, &tenant) => {
             Err(Gate::Missing(BOARD_NOT_FOUND))
         }
         _ => Ok(()),
@@ -189,10 +191,21 @@ pub(crate) async fn snapshot(ch: &ChClient, board: &str, principal: &Principal) 
     let _ = snapshot_version(ch, board, Some(principal), None).await;
 }
 
-/// [`snapshot`] for a change made with no signed-in person attached (the
-/// assistant's tools outside a session): recorded as the assistant.
+/// The assistant's board tools write a version through this, not [`snapshot`]
+/// (`AI-21`): the version is labelled as the assistant's change, so its undo
+/// can tell it from a person's edit. With no signed-in person attached, the
+/// author is recorded as the assistant.
 pub(crate) async fn snapshot_as(ch: &ChClient, board: &str, principal: Option<&Principal>) {
-    let _ = snapshot_version(ch, board, principal, None).await;
+    let author = principal.map_or_else(
+        || Author {
+            id: String::new(),
+            name: "Assistant".to_owned(),
+        },
+        author_of,
+    );
+    if let Err(err) = versions::record_by_assistant(ch, board, &author).await {
+        let _logged = upstream_error::report_ch(&upstream_error::DATABASE, &err);
+    }
 }
 
 async fn snapshot_version(
@@ -229,10 +242,16 @@ pub(crate) async fn visible_live_chart_board(
     id: &str,
     viewer: &Viewer,
 ) -> Result<Option<String>, Gate> {
-    let Some((state, board)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)? else {
+    let Some((state, board, tenant)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)?
+    else {
         return Ok(None);
     };
     if state != 0 {
+        return Ok(None);
+    }
+    // SEC-96 (QA LH-ADM-18-04): a chart of another tenant is not a chart the
+    // caller may see, whatever board it names.
+    if !viewer.sees_tenant(&tenant) {
         return Ok(None);
     }
     Ok(require_chart_board(ch, Some(&board), viewer)
@@ -259,12 +278,18 @@ pub(crate) async fn require_editable_chart(
     id: &str,
     viewer: &Viewer,
 ) -> Result<String, Gate> {
-    let Some((state, board)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)? else {
+    let Some((state, board, tenant)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)?
+    else {
         // An id that never existed used to be edited into a new chart, so the
         // status code told a caller that the chart is unknown, while one on a
         // board they cannot see was refused.
         return Err(Gate::Missing(CHART_NOT_FOUND));
     };
+    // SEC-96 (QA LH-ADM-18-04): another tenant's chart answers like an id that
+    // never existed; a mutation must never reach it.
+    if !viewer.sees_tenant(&tenant) {
+        return Err(Gate::Missing(CHART_NOT_FOUND));
+    }
     match state {
         0 => {
             // The chart's own sentence, not the dashboard's: a caller must not
@@ -641,14 +666,46 @@ async fn rebuild_chart(
 pub async fn revert(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
     // refused first, whatever the request says.
     crate::routes::dashboard_access::require_can_ever(&state, &principal, Level::Edit).await?;
     let body: RevertBody = parse(&body)?;
-    let id = body.board.trim();
-    if id.is_empty() || body.version == 0 {
+    let label = format!("Restored v{}", body.version);
+    restore_version(
+        &state,
+        &principal,
+        &headers,
+        body.board.trim(),
+        body.version,
+        &label,
+    )
+    .await
+}
+
+/// Write version `number` of dashboard `board` back as a new version labelled
+/// `label`: the whole of [`revert`] after its permission and body checks. The
+/// assistant's undo calls it too (`AI-21`), so every check it makes is the
+/// console's.
+///
+/// # Errors
+///
+/// As [`revert`]: 400 without a board or a version, 403 when reverting an
+/// embed-enabled dashboard fails embed publisher coverage, 404 for a dashboard
+/// the caller cannot read or a version that is not kept, 422 with a sentence
+/// naming the first thing that no longer holds (nothing is written then), 503
+/// when the store is unreachable.
+pub(crate) async fn restore_version(
+    state: &AppState,
+    principal: &Principal,
+    headers: &axum::http::HeaderMap,
+    id: &str,
+    number: u32,
+    label: &str,
+) -> ApiResult<ApiJson<Value>> {
+    if id.is_empty() || number == 0 {
         return Err(ApiError::BadRequest("board and version are required.".to_owned()).into());
     }
     if id == store::DEFAULT_BOARD_ID {
@@ -658,24 +715,38 @@ pub async fn revert(
     }
     let ch = &state.clickhouse;
     // BI-19 B1 review R5: the resolved viewer, so a restricted dashboard is a 404.
-    let scope = crate::routes::dashboard_access::scope_for_write(&state, &principal).await?;
+    let scope = crate::routes::dashboard_access::scope_for_write(state, principal).await?;
     require_board(ch, id, &scope.viewer).await?;
     // BI-19 B2 (plan D8): going back is an edit.
-    crate::routes::dashboard_access::require_board_level(&state, &scope, id, Level::Edit).await?;
-    let Some(stored) = versions::load(ch, id, body.version)
+    crate::routes::dashboard_access::require_board_level(state, &scope, id, Level::Edit).await?;
+    let Some(stored) = versions::load(ch, id, number)
         .await
         .map_err(|err| classify_ch_error(&err))?
     else {
         return Err(ApiError::NotFound("That version is not kept any more.".to_owned()).into());
     };
-    let time = crate::routes::settings::time_context(&state).await?;
-    let plan = prepare_revert(ch, &stored, id, body.version, &time).await?;
+    let time = crate::routes::settings::time_context(state).await?;
+    let plan = prepare_revert(ch, &stored, id, number, &time).await?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): reverting an embed-enabled board
+    // must pass embed publisher coverage against the post-revert chart set
+    // before any chart or board field is written.
+    crate::dashboard_visibility::check_embed_board_charts_write(
+        state,
+        principal,
+        headers,
+        id,
+        &plan.charts,
+    )
+    .await?;
     // Past this line nothing is refused for the content's sake; a failing
     // write is a store failure and the same request can be sent again.
     // A chart that was in the trash comes out of it here: the new row has the
     // defaults (`is_deleted = 0`, no `deleted_*`), and is the newest of its id.
+    // SEC-96 (QA LH-ADM-18-04): a reverted tile records the caller's tenant; it
+    // is still read through its dashboard's own tenant (`Viewer::chart_clause`).
+    let tenant = crate::routes::dashboard_access::first_tenant(principal);
     for chart in &plan.charts {
-        store::insert_chart_unchecked(ch, chart)
+        store::insert_chart_unchecked(ch, chart, &tenant)
             .await
             .map_err(|err| classify_ch_error(&err))?;
     }
@@ -704,11 +775,10 @@ pub async fn revert(
     .await
     .map_err(|err| classify_bi_error(&err))?;
     // R8: the version a revert writes says what it is.
-    let label = format!("Restored v{}", body.version);
-    let version = snapshot_version(ch, id, Some(&principal), Some(&label)).await;
+    let version = snapshot_version(ch, id, Some(principal), Some(label)).await;
     Ok(ApiJson(json!({
         "ok": true,
-        "restoredFrom": body.version,
+        "restoredFrom": number,
         "version": version,
         "chartsRemoved": plan.added_since.len(),
         "chartsRestored": plan.restored,
@@ -764,6 +834,7 @@ pub struct RestoreBody {
 pub async fn trash_restore(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
@@ -810,7 +881,7 @@ pub async fn trash_restore(
             }
         }
         Some(Kind::Chart) => {
-            if let Some((_, board)) = store::chart_row_state(ch, id)
+            if let Some((_, board, _tenant)) = store::chart_row_state(ch, id)
                 .await
                 .map_err(|err| classify_ch_error(&err))?
             {
@@ -823,6 +894,19 @@ pub async fn trash_restore(
             }
         }
         None => {}
+    }
+    // SEC-90 Opus R1 review fix (BLOCKER 1): restoring a chart onto an
+    // embed-enabled board, or restoring a trashed board with `embed_enabled = 1`,
+    // must pass embed publisher coverage before the restore executes.
+    if let Some(kind) = Kind::parse(body.kind.trim()) {
+        crate::dashboard_visibility::check_embed_trash_restore(
+            &state,
+            &principal,
+            &headers,
+            kind == Kind::Board,
+            id,
+        )
+        .await?;
     }
     let outcome = match Kind::parse(body.kind.trim()) {
         Some(Kind::Board) => trash::restore_board(ch, id, &viewer).await,
@@ -848,7 +932,7 @@ pub async fn trash_restore(
     match outcome.kind {
         "board" => snapshot(ch, id, &principal).await,
         _ => {
-            if let Some((_, board)) = store::chart_row_state(ch, id)
+            if let Some((_, board, _tenant)) = store::chart_row_state(ch, id)
                 .await
                 .map_err(|err| classify_ch_error(&err))?
             {

@@ -180,6 +180,14 @@ const RIGHT_PROPOSAL: &str = r#"{"sql":"SELECT order_id FROM silver.orders","rea
 /// A `run_sql` call whose statement the engine refuses.
 const RUN_SQL_FAILING: &str = r#"{"sql":"SELECT pengunjungg FROM silver.orders"}"#;
 
+/// SEC-20 follow-up (console internal tables, finding 2026-11-28): a model
+/// call that reads another person's chat transcript.
+const RUN_SQL_INTERNAL: &str = r#"{"sql":"SELECT count() FROM console.chat_session"}"#;
+
+/// The fixed refusal `policy_engine::refusal_message` gives for
+/// `RewriteError::ConsoleInternalTable`, byte for byte.
+const INTERNAL_REFUSAL: &str = "this table is internal to the console and cannot be queried";
+
 #[tokio::test]
 async fn an_allowlist_naming_propose_sql_offers_it_with_the_rules() {
     let llm = mock_model(vec![model_round(Some("Explained."), &[])]).await;
@@ -358,6 +366,47 @@ async fn a_failed_run_sql_shows_the_person_a_fixed_sentence_and_the_model_the_di
     assert!(
         model_error.contains(&format!(" Reference: {reference}")),
         "the model's copy carries the same reference: {model}"
+    );
+}
+
+/// SEC-20 follow-up (console internal tables, finding 2026-11-28): the
+/// assistant's `run_sql` uses the same classifier as Query Studio. A model
+/// call reading `console.chat_session` is refused with the fixed sentence and
+/// NO rows, and never reaches the engine: `run_sql` classifies synchronously
+/// before its `EXPLAIN AST` dry run (SEC-9's reason for that ordering).
+#[tokio::test]
+async fn a_run_sql_reading_an_internal_console_table_returns_the_refusal_not_rows() {
+    let llm = mock_model(vec![
+        model_round(None, &[("call_1", "run_sql", RUN_SQL_INTERNAL)]),
+        model_round(Some("I can't read that table."), &[]),
+    ])
+    .await;
+    let ch = mock_clickhouse(ResponseTemplate::new(200)).await;
+
+    let (status, body) = chat(
+        &llm,
+        &ch,
+        "true",
+        Some(json!(["run_sql"])),
+        "berapa percakapan yang ada?",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let trace = body["toolTrace"].as_array().expect("trace is a list");
+    assert_eq!(trace.len(), 1, "one step, the refused run: {trace:?}");
+    assert_eq!(trace[0]["tool"], "run_sql");
+    assert_eq!(trace[0]["ok"], false, "{trace:?}");
+    let result = &trace[0]["result"];
+    assert_eq!(result["error"], INTERNAL_REFUSAL, "{result}");
+    assert!(
+        result.get("rows").is_none(),
+        "an internal table yields no rows to the model: {result}"
+    );
+    let sent = statements(&ch).await;
+    assert!(
+        !sent.iter().any(|sql| sql.contains("chat_session")),
+        "the internal statement never reaches ClickHouse: {sent:?}"
     );
 }
 
@@ -631,8 +680,28 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 // sentences), placed at the end of the Ask suffix, and the Build prompt's
 // bytes are unchanged. (Before: `bdb95459...f810`.) The AI team reviews the
 // sentence (Assistant parity).
+// Updated by hand for `AI-17`: the ask-back block (`ASK_BACK_RULES`, which
+// this chat's prompt includes because `ask_user` is offered and `AI_ASK_BACK`
+// defaults on) was rewritten so a reply that uses a reading opens with one
+// short sentence naming it, and trimmed to fit the viewer ceiling with the
+// ceilings unchanged. The new hash is the old bytes with the rewritten block
+// in place of the old four bullets. (Before: `f77c95e5...762ae1ed`.)
+//
+// Checked for `BLD-19` (PR #707 review fix, ci-required failure on da2a7c9):
+// `create_pipeline`'s tool description now names `serving` instead of `gold`,
+// but that description lives in the registry schema, which travels in the
+// request's `tools` array — not in these system-prompt bytes. The prompt's
+// own Pipelines line (`prompt.rs`) names the tool only ("authors one as a
+// draft") and carries no zone words, so this pin does not move; the zone
+// wording is pinned by `tests/fixtures/tool_schemas.json` instead. The
+// offered-tool list above is untouched — no tool was added or removed.
+//
+// Updated by hand for PR #735 (`AI-13`): the pin follows the ASK prompt's
+// text, which gained the chart-lineage sentence. (Before: `61ee2789...d159`.)
+//
+// Updated by hand for AI-16 (ai-161): the shared base prompt gained the suggestion and text-match clauses. (Before: `233ecf82...4c8e4`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "f77c95e5d54877e61a80a4ef1dee442a31e92a5ecda832d3f803148f762ae1ed";
+    "86b08fb31d8888ac3a24a4f8377b60dc238492d1dc35733b8f384eb866e18e00";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;
@@ -647,13 +716,10 @@ fn sha256_hex(text: &str) -> String {
 #[tokio::test]
 async fn a_chat_with_no_allowlist_is_offered_today_s_tools_and_today_s_prompt() {
     for switch in ["true", "false"] {
-        // The DATA MAP cache is one entry for the whole process, kept for two
-        // minutes: a chat that ran before this one in the same process would
-        // leave its map behind, and the prompt's bytes would then be the ones
-        // of that map instead of the ones this test mocks. The cache is
-        // cleared here, so the pin is the same in one process as it is alone
-        // (`AI-32`).
-        lakehouse_api::clear_data_map_cache().await;
+        // OPS-36: the DATA MAP cache lives on each AppState now, so this app
+        // gets the map its own mocks build. A chat in another test app can no
+        // longer leave its map in a process-wide slot and change the pinned
+        // bytes, even when the assistant tests run in parallel (`AI-32`).
         let llm = mock_model(vec![model_round(Some("Hi."), &[])]).await;
         let ch = mock_clickhouse(ResponseTemplate::new(200)).await;
 

@@ -88,15 +88,27 @@ async fn body_string(resp: &mut axum::http::Response<Body>) -> String {
     String::from_utf8(bytes.to_vec()).expect("UTF-8 body")
 }
 
-/// Seeds a working `provider = 'local'` password identity for the seeded
-/// Platform Admin, with `must_change_password = false` so a correct login
-/// is a 200 and the only variable under test is the throttle.
-async fn seed_password_identity(pool: &sqlx::PgPool) {
+/// The username the QA round typed in `LH-ADM-11-06`; the account's email is
+/// [`THROTTLED_EMAIL`]. Together with the letter-case variants they are the
+/// five identifiers QA spread the five wrong passwords over.
+const ALIAS_USERNAME: &str = "qa-adm11-01";
+
+/// The seeded Platform Admin's id — the account every throttle here belongs
+/// to.
+async fn seeded_user_id(pool: &sqlx::PgPool) -> uuid::Uuid {
     let (user_id,): (uuid::Uuid,) = sqlx::query_as("SELECT id FROM app_user WHERE email = $1")
         .bind(THROTTLED_EMAIL)
         .fetch_one(pool)
         .await
         .expect("seeded fajar@meridian.example (0002_seed_identity.sql)");
+    user_id
+}
+
+/// Seeds a working `provider = 'local'` password identity for the seeded
+/// Platform Admin, with `must_change_password = false` so a correct login
+/// is a 200 and the only variable under test is the throttle.
+async fn seed_password_identity(pool: &sqlx::PgPool) {
+    let user_id = seeded_user_id(pool).await;
     lakehouse_auth::password::create_local_identity(
         pool,
         user_id,
@@ -167,6 +179,193 @@ async fn a_nonexistent_email_gets_the_same_statuses_and_bodies_as_a_real_one() {
     assert_eq!(real_bodies, ghost_bodies);
 }
 
+/// The aliases of the seeded account, in the order QA typed them: the
+/// username, the same in upper case, the email, the email in upper case, and
+/// the username again — five identifiers, ONE account.
+const QA_ALIASES: [&str; 5] = [
+    ALIAS_USERNAME,
+    "QA-ADM11-01",
+    THROTTLED_EMAIL,
+    "FAJAR@MERIDIAN.EXAMPLE",
+    ALIAS_USERNAME,
+];
+
+/// Seed the local identity of the seeded Platform Admin and give it a
+/// username that is not its email, so [`QA_ALIASES`] are aliases of ONE
+/// account (the username migration backfilled `username = lower(email)`).
+async fn seed_alias_account(pool: &sqlx::PgPool) -> uuid::Uuid {
+    let user_id = seeded_user_id(pool).await;
+    let renamed = sqlx::query(
+        "UPDATE app_user SET username = $2 \
+         WHERE id = $1 AND username = lower($3)",
+    )
+    .bind(user_id)
+    .bind(ALIAS_USERNAME)
+    .bind(THROTTLED_EMAIL)
+    .execute(pool)
+    .await
+    .expect("give the seeded account a username that is not its email");
+    assert_eq!(
+        renamed.rows_affected(),
+        1,
+        "the seed's username is lower(email), so the aliases below are aliases of one account"
+    );
+    seed_password_identity(pool).await;
+    user_id
+}
+
+/// `QA LH-ADM-11-06` (`SEC-94`): five wrong passwords spread over the aliases
+/// of ONE account lock that account, and the correct password is then refused
+/// through every alias.
+///
+/// The count used to be kept per TYPED identifier, so these five failures were
+/// two keys of three and two failures — the limit was never reached and the
+/// correct password signed in. This test fails on `origin/main` at the first
+/// `429` below.
+#[tokio::test]
+async fn five_wrong_passwords_over_the_aliases_of_one_account_lock_it_for_every_alias() {
+    let TestApp { router, pool } = spin_up_with_env(&env_with("5", "300")).await;
+    let user_id = seed_alias_account(&pool).await;
+
+    for alias in QA_ALIASES {
+        let resp = login(&router, alias, WRONG_PASSWORD).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{alias}: the fifth wrong password is the one that sets the lock, \
+             no alias may refuse earlier"
+        );
+    }
+
+    // The fifth failure set the lock on the ACCOUNT. The correct password,
+    // through any of the aliases, is refused with the lock answer.
+    let mut bodies = Vec::new();
+    for alias in QA_ALIASES {
+        let mut resp = login(&router, alias, REAL_PASSWORD).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{alias}: the account is locked, so this alias cannot try a fresh key"
+        );
+        assert!(
+            resp.headers().get("retry-after").is_some(),
+            "{alias}: the lock answer carries Retry-After"
+        );
+        bodies.push(body_string(&mut resp).await);
+    }
+    assert!(
+        bodies.iter().all(|body| *body == bodies[0]),
+        "one account, one lock, one answer: {bodies:?}"
+    );
+
+    // One row, under the account's key. Any per-identifier row would be a
+    // second key the fix promised not to keep.
+    let key = lakehouse_auth::throttle::key_for_account(user_id);
+    let keys: Vec<(String,)> = sqlx::query_as("SELECT key_hash FROM login_throttle")
+        .fetch_all(&pool)
+        .await
+        .expect("read the account throttle");
+    assert_eq!(keys, vec![(key,)], "one account, one throttle row");
+}
+
+/// `SEC-94`: an identifier that names no account is still counted by its own
+/// normalised text, exactly as before — the account key changed nothing for
+/// it, and no per-account limit was loosened.
+#[tokio::test]
+async fn an_unknown_identifier_is_still_counted_and_locked_by_its_own_text() {
+    let TestApp { router, pool } = spin_up_with_env(&env_with("5", "300")).await;
+
+    // Five failures over the letter-case variants of ONE unknown text: the
+    // key normalises case, so this is the same lock behaviour main had.
+    for alias in [
+        "unknown-qa@meridian.example",
+        "UNKNOWN-QA@MERIDIAN.EXAMPLE",
+        "Unknown-Qa@Meridian.Example",
+        "unknown-qa@meridian.example",
+        "UNKNOWN-QA@meridian.example",
+    ] {
+        let resp = login(&router, alias, WRONG_PASSWORD).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{alias}");
+    }
+    let mut resp = login(&router, "unknown-qa@meridian.example", REAL_PASSWORD).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "an unknown identifier still walks itself into its own lock"
+    );
+    assert!(resp.headers().get("retry-after").is_some());
+    let body = body_string(&mut resp).await;
+    assert!(
+        body.contains("Too many failed sign-in attempts"),
+        "the lock answer is unchanged: {body}"
+    );
+
+    // A different unknown text is a different key: it does not inherit the
+    // lock, and neither does an account.
+    let resp = login(&router, GHOST_EMAIL, WRONG_PASSWORD).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "another unknown identifier must not inherit the lock"
+    );
+
+    // The rows are text keys only: no account-shaped key exists without an
+    // account.
+    let keys: Vec<String> = sqlx::query_scalar("SELECT key_hash FROM login_throttle")
+        .fetch_all(&pool)
+        .await
+        .expect("read the throttle");
+    assert!(
+        keys.contains(&lakehouse_auth::throttle::key_for(
+            "unknown-qa@meridian.example"
+        )),
+        "the unknown text keeps its own key: {keys:?}"
+    );
+    assert!(
+        keys.iter().all(|key| !key.starts_with("account:")),
+        "no account key without an account: {keys:?}"
+    );
+}
+
+/// `SEC-94`: the account-keyed lock must not become an account-existence
+/// oracle. A locked account and a locked unknown identifier answer with the
+/// same status and the same body, and both carry `Retry-After`.
+#[tokio::test]
+async fn a_locked_account_and_a_locked_unknown_identifier_answer_identically() {
+    let account = spin_up_with_env(&env_with("5", "300")).await;
+    seed_alias_account(&account.pool).await;
+    for alias in QA_ALIASES {
+        let resp = login(&account.router, alias, WRONG_PASSWORD).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let mut known = login(&account.router, ALIAS_USERNAME, REAL_PASSWORD).await;
+
+    let ghost = spin_up_with_env(&env_with("5", "300")).await;
+    for alias in [
+        "unknown-qa@meridian.example",
+        "UNKNOWN-QA@MERIDIAN.EXAMPLE",
+        "Unknown-Qa@Meridian.Example",
+        "unknown-qa@meridian.example",
+        "UNKNOWN-QA@meridian.example",
+    ] {
+        let resp = login(&ghost.router, alias, WRONG_PASSWORD).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let mut unknown = login(&ghost.router, "unknown-qa@meridian.example", REAL_PASSWORD).await;
+
+    assert_eq!(known.status(), unknown.status());
+    assert_eq!(
+        known.headers().get("retry-after").is_some(),
+        unknown.headers().get("retry-after").is_some(),
+        "both lock answers carry Retry-After or neither does"
+    );
+    assert_eq!(
+        body_string(&mut known).await,
+        body_string(&mut unknown).await,
+        "a locked account and a locked unknown identifier must read the same"
+    );
+}
+
 #[tokio::test]
 async fn a_correct_login_before_the_limit_resets_the_failure_count() {
     let TestApp { router, pool } = spin_up_with_env(&env_with(MAX_FAILURES, "300")).await;
@@ -178,10 +377,12 @@ async fn a_correct_login_before_the_limit_resets_the_failure_count() {
     let resp = login(&router, THROTTLED_EMAIL, REAL_PASSWORD).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Success clears the stored count for this key entirely.
+    // Success clears the stored count for this key entirely. `SEC-94`: the
+    // key is the ACCOUNT's, not the email's.
+    let account_key = lakehouse_auth::throttle::key_for_account(seeded_user_id(&pool).await);
     let cleared: Option<(i32,)> =
         sqlx::query_as("SELECT failures FROM login_throttle WHERE key_hash = $1")
-            .bind(lakehouse_auth::throttle::key_for(THROTTLED_EMAIL))
+            .bind(&account_key)
             .fetch_optional(&pool)
             .await
             .expect("query login_throttle");
@@ -250,10 +451,11 @@ async fn the_lock_sets_exactly_one_audit_event_naming_neither_the_email_nor_the_
         "the lock row says only what happened"
     );
     // Nothing of the identifier or of its throttle key is anywhere in the
-    // row, and the password is in none of it either.
-    let key = lakehouse_auth::throttle::key_for(THROTTLED_EMAIL);
+    // row, and the password is in none of it either. `SEC-94`: the key the
+    // lock is counted under is the ACCOUNT's.
+    let key = lakehouse_auth::throttle::key_for_account(seeded_user_id(&pool).await);
     let text = row.to_string();
-    for forbidden in [THROTTLED_EMAIL, WRONG_PASSWORD, &key[..12]] {
+    for forbidden in [THROTTLED_EMAIL, WRONG_PASSWORD, key.as_str()] {
         assert!(
             !text.contains(forbidden),
             "the lock row must not carry {forbidden}: {text}"
@@ -321,9 +523,13 @@ async fn a_lock_is_listed_in_the_audit_log_as_the_sign_in_forms_and_not_the_assi
 }
 
 /// QA LH-SEC-5-01 (`ADM-14` decisions D9 and D14): a sign-in records the
-/// browser it came from, records no network address (the API has no trusted
-/// source for one), and creates exactly one session — the six rows QA saw for
-/// one administrator are six sign-ins, not one sign-in that repeats.
+/// browser it came from and creates exactly one session — the six rows QA
+/// saw for one administrator are six sign-ins, not one sign-in that
+/// repeats.
+///
+/// The network address stays unrecorded (`ADM-14` D10; `SEC-82` may change
+/// that): the API has no trusted source for it, so the created session's
+/// `created_ip` is `null` whatever the request's peer or headers were.
 #[tokio::test]
 async fn a_sign_in_records_the_browser_and_creates_exactly_one_session() {
     let TestApp { router, pool } = spin_up_with_env(&env_with(MAX_FAILURES, "300")).await;
@@ -349,8 +555,9 @@ async fn a_sign_in_records_the_browser_and_creates_exactly_one_session() {
     assert_eq!(count, 1, "one sign-in, one session");
     assert_eq!(user_agent.as_deref(), Some("QA-Browser/1.0"));
     assert_eq!(
-        created_ip, None,
-        "the network address is not recorded (ADM-14 D10)"
+        created_ip.as_deref(),
+        None,
+        "the session records no network address (ADM-14 D10; SEC-82 may change this)"
     );
 }
 
@@ -359,7 +566,8 @@ async fn a_storage_failure_during_login_is_not_rendered_or_counted_as_a_wrong_pa
     let TestApp { router, pool } = spin_up_with_env(&env_with(MAX_FAILURES, "300")).await;
     seed_password_identity(&pool).await;
 
-    // Break the login lookup itself: `password::verify` SELECTs from
+    // Break the login lookup itself: the sign-in route's first query is
+    // `password::resolve_identifier` (SEC-94) selecting from
     // `auth_identity`, so renaming the table turns every login into a
     // storage error for the duration of the rename. A storage error must
     // surface as its classified 500 — never as the non-enumerated 401 a
@@ -520,6 +728,14 @@ async fn a_successful_sign_in_writes_one_auth_login_row_without_the_email_or_the
 
 /// `GOV-1`: a refused sign-in is on the audit trail too, with no principal
 /// (nobody proved who they were) and nothing the visitor typed.
+///
+/// `SEC-75` decision 3: the trail records the FIRST failure of a source and
+/// a window, and counts the later ones. Both tries below come from the same
+/// source (a test request has no peer address, so it is the `unknown`
+/// bucket), so the second try would only count and write no row of its
+/// own. The counter row is deleted between the two tries, so that each one
+/// is the first of its window, and the test keeps comparing what an
+/// existing account and a missing one write.
 #[tokio::test]
 async fn a_wrong_password_writes_one_refused_auth_login_row_without_the_email_or_the_password() {
     let TestApp { router, pool } = spin_up_with_env(&env_with(MAX_FAILURES, "300")).await;
@@ -527,6 +743,10 @@ async fn a_wrong_password_writes_one_refused_auth_login_row_without_the_email_or
 
     let resp = login(&router, THROTTLED_EMAIL, WRONG_PASSWORD).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    sqlx::query("DELETE FROM login_source_throttle")
+        .execute(&pool)
+        .await
+        .expect("clear the per-source counter");
     // The same sentence for an account that does not exist: the trail must
     // not become the oracle the response is built not to be.
     let resp = login(&router, GHOST_EMAIL, WRONG_PASSWORD).await;
@@ -542,7 +762,13 @@ async fn a_wrong_password_writes_one_refused_auth_login_row_without_the_email_or
         );
         assert!(row["principal_id"].is_null(), "nobody signed in: {row}");
         assert!(row["principal_kind"].is_null(), "nobody signed in: {row}");
-        assert_eq!(row["detail"], "The email or the password did not match.");
+        // QA LH-ADM-11-01 (ADM-20): the trail's sentence names the identifiers
+        // the form accepts — a username signs in as well as an email, so the
+        // old "email" alone described the wrong field for half the attempts.
+        assert_eq!(
+            row["detail"],
+            "The username, email or the password did not match."
+        );
         // `GOV-1 review`: the first 48 bits of an unsalted hash of what the
         // visitor typed would let a reader of the trail test guessed emails
         // against it (and a password typed into the identifier box leaks a

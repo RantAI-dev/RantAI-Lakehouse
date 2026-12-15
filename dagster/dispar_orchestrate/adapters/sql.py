@@ -78,14 +78,16 @@ strictly safer than proving a quoting rule for it.
 `_validate_hostname` is `rust/crates/lakehouse-store/src/ingest_spec.rs`'s
 `validate_hostname` (WS3 plan review Z13) ported VERBATIM: RFC 1123 labels
 (letters/digits/hyphens, no leading/trailing hyphen, 1-63 chars each)
-separated by `.`, total length <= 253. Its allowlist -- alphanumerics and
-`-` per label only -- is why an IPv4 literal such as `10.0.0.9` passes
-(each dot-separated label is all digits, which the alphanumeric check
-allows) while an IPv6 literal never can: `:` is not in the allowlist,
-and `:` is itself a delimiter in an ODBC connection string
-(`Server=tcp:<host>,<port>`), so refusing it is exactly the property
-this rule exists for. Keep both copies in sync (same discipline as
-`secret_resolver.py`/`secret.rs`'s `CONNECTOR_ALLOWED_SECRET_REF_PATTERNS`,
+separated by `.`, total length <= 253, or an IP address literal. Its
+allowlist -- alphanumerics and `-` per label only -- is why an IPv4
+literal such as `10.0.0.9` passes (each dot-separated label is all digits,
+which the alphanumeric check allows). An IPv6 literal carries `:`, which
+is a delimiter in an ODBC connection string
+(`Server=tcp:<address>,<port>`), so it is accepted as an address and
+written in brackets where ODBC needs it (`_odbc_server_address`), rather
+than refused before the SSRF guard can decide whether it is internal
+(QA `LH-SEC-15-07`, `SEC-99`). Keep both copies in sync (same discipline
+as `secret_resolver.py`/`secret.rs`'s `CONNECTOR_ALLOWED_SECRET_REF_PATTERNS`,
 WS3 plan review Z6, and `column_gate.py`/`cdc.rs`'s
 `NESTED_TYPE_MARKERS`, WS3 plan review X9): a Rust-side change to
 `validate_hostname` must land in the SAME commit as a change here.
@@ -99,6 +101,7 @@ task's diff small. This module's `_DRIVERNAMES` therefore has no
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import urllib.parse
 from dataclasses import dataclass
@@ -130,13 +133,25 @@ class AdapterBuildResult:
 # `validate_hostname` (WS3 plan review Z13) -- see the module docstring's "ODBC
 # injection" section for why this exact allowlist (alphanumerics and `-`
 # per label) is the rule this module needs, not a looser or a different
-# one. Keep both in sync.
+# one. An address literal is accepted as a shape and left to the SSRF guard
+# (`SEC-99`). Keep both in sync.
 _HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 def _validate_hostname(field: str, host: str) -> None:
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
     if not host or len(host) > 253 or not all(_HOSTNAME_LABEL_RE.match(label) for label in host.split(".")):
         raise ValueError(f"{field} is not a valid hostname: {host!r}")
+
+
+def _odbc_server_address(ip: str) -> str:
+    """An address as `Server=tcp:<address>,<port>` takes it: ODBC needs an
+    IPv6 literal in brackets because `:` is its own delimiter (`SEC-99`)."""
+    return f"[{ip}]" if ipaddress.ip_address(ip).version == 6 else ip
 
 
 def _reject_control_characters(field: str, value: str) -> None:
@@ -177,7 +192,7 @@ def _mssql_connection_string(spec: dict, secrets: dict[str, str], resolved: ssrf
     odbc = (
         "DRIVER={ODBC Driver 18 for SQL Server};"
         "Encrypt=yes;TrustServerCertificate=no;"
-        f"SERVER=tcp:{resolved.ip},{spec['port']};"
+        f"SERVER=tcp:{_odbc_server_address(resolved.ip)},{spec['port']};"
         f"HostNameInCertificate={spec['host']};"
         f"DATABASE={_odbc_quote(spec['database'])};"
         f"UID={_odbc_quote(spec['user'])};"

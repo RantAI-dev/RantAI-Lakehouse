@@ -88,9 +88,10 @@ function credentialFact(source: ConnectorDetail["credentialSource"]): string {
  * `credentialSource` alone read "Stored by lakehouse, encrypted" while the
  * review step said "No credential is stored"), `unknown` while the ingest spec
  * is still loading (a dash, not a claim it may have to take back), and
- * `stored` otherwise — a read that failed included, which keeps today's fact.
+ * `stored` otherwise — a read that failed included, which keeps today's fact. `signed_out`
+ * (`SRC-50`): an OAuth connector whose sign-in status says no token is stored.
  */
-type CredentialState = "none" | "unknown" | "stored"
+type CredentialState = "none" | "unknown" | "stored" | "signed_out"
 
 /**
  * The row of facts under the title, the asset page's `MetadataList` with the
@@ -115,7 +116,9 @@ function connectorFacts(
           ? "None: this connection authenticates with none"
           : credential === "unknown"
             ? "—"
-            : credentialFact(c.credentialSource),
+            : credential === "signed_out"
+              ? "Not signed in: no token is stored"
+              : credentialFact(c.credentialSource),
     },
     // `SRC-12` part B: which secret manager this installation reads from, when
     // the operator set one up.
@@ -264,6 +267,10 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
   // (`SRC-12` part C); its ingest spec says which one that is.
   const ingestSpec = useService((s) => connectorService.getIngestSpec(id, s), [id])
   const oauth = ingestSpec.status === "success" ? oauthSignIn(ingestSpec.data) : null
+  // `SRC-50`: what the Sign in panel's own status call says, passed up instead of asked twice.
+  // `null` until it answers, so the header keeps today's display meanwhile.
+  const [oauthSignedIn, setOauthSignedIn] = useState<boolean | null>(null)
+  const signedOut = oauth !== null && oauthSignedIn === false
   // A connector that captures changes shows the Change capture tab (`SRC-4` S4-g) and, on
   // its Overview tab, its own Postgres replication slot (`WEB-3` S2-D3). Both read this one
   // predicate so a connector cannot show one and not the other (rule 4); the spec may say
@@ -357,7 +364,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
         title={c.name}
         titleAccessory={
           <>
-            <HealthBadge health={c.health} />
+            {signedOut ? <Pill tone="warning">Not signed in</Pill> : <HealthBadge health={c.health} />}
             <Pill tone="neutral">{DIRECTION_LABEL[c.direction]}</Pill>
             {c.pausedReason ? <Pill tone="warning">Paused: {c.pausedReason}</Pill> : null}
             {c.environment ? <Pill tone="neutral">{c.environment}</Pill> : null}
@@ -424,7 +431,9 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
             : ingestSpec.status === "success" &&
                 usesNoCredential(ingestSpec.data.adapter ?? null, ingestSpec.data.dial)
               ? "none"
-              : "stored"
+              : signedOut
+                ? "signed_out"
+                : "stored"
         )}
       />
       <ConnectorDeleteDialog
@@ -435,7 +444,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
         onDeleted={() => router.push("/connectors")}
         oauth={oauth}
       />
-      {oauth ? <ConnectorOAuthPanel connectorId={id} onChanged={state.reload} /> : null}
+      {oauth ? <ConnectorOAuthPanel connectorId={id} onChanged={state.reload} onSignedIn={setOauthSignedIn} /> : null}
       {testAction.data ? <TestNotice result={testAction.data} /> : null}
       <div ref={tabsRootRef}>
         <Tabs value={shownTab} onValueChange={(v) => selectTab(v as ConnectorTab)} className="gap-3">
@@ -466,6 +475,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
               waitingTables={waiting.tables}
               onResumed={state.reload}
               onRunEnded={onRunEnded}
+              signInReason={signedOut ? "Sign in on the connector page before running." : null}
             />
           </TabsContent>
           {capturesChanges ? (

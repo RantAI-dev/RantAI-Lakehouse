@@ -41,6 +41,49 @@ const conversation: Msg[] = [
 ]
 
 describe("ChatMessages (RantAI-Agents layout)", () => {
+  it("shows each picked @mention token as a pill in the user's bubble (AI-26)", () => {
+    const { container } = renderMessages({
+      messages: [{
+        id: "u1",
+        role: "user",
+        content: "@Mart Wisman what columns are there?",
+        at: "2026-11-30T07:00:00Z",
+        mentions: [{ kind: "table", key: "serving.mart_wisman", name: "Mart Wisman" }],
+      }],
+      busy: false,
+    })
+    expect(container.querySelector("[data-mention-pill]")?.textContent).toBe("@Mart Wisman")
+    expect(container.querySelector("[data-mention-pill]")?.className).toContain("text-primary")
+    expect(container.querySelector("[data-mention-pill]")?.className).toContain("dark:text-brand-1")
+    expect(within(container).getByText("what columns are there?")).toBeDefined()
+    expect(container.textContent).not.toContain("Remove mention")
+  })
+
+  it("leaves an @word that was never picked as plain text (AI-26)", () => {
+    const { container } = renderMessages({
+      messages: [{
+        id: "u1",
+        role: "user",
+        content: "Ping @someone about @Mart Wisman",
+        at: "2026-11-30T07:00:00Z",
+        mentions: [{ kind: "table", key: "serving.mart_wisman", name: "Mart Wisman" }],
+      }],
+      busy: false,
+    })
+    const pills = Array.from(container.querySelectorAll("[data-mention-pill]")).map((el) => el.textContent)
+    expect(pills).toEqual(["@Mart Wisman"])
+    expect(container.textContent).toContain("Ping @someone about ")
+  })
+
+  it("shows a pre-pick message with no mentions verbatim (AI-26)", () => {
+    const { container } = renderMessages({
+      messages: [{ id: "u1", role: "user", content: "@Mart Wisman what columns are there?", at: "2026-11-30T07:00:00Z" }],
+      busy: false,
+    })
+    expect(within(container).getByText("@Mart Wisman what columns are there?")).toBeDefined()
+    expect(container.querySelector("[data-mention-pill]")).toBeNull()
+  })
+
   it("shows the answer with a closed reasoning box, one row per tool and the answer time, and no name or avatar", () => {
     const { container } = renderMessages({ messages: conversation, busy: false })
     const view = within(container)
@@ -310,11 +353,16 @@ describe("ChatMessages status line after a confirm", () => {
     expect(container.textContent).toContain("Saved: Rename board")
   })
 
-  it("keeps the line out of the history the console sends next", () => {
+  it("names the save in the history the console sends next, not the status words", () => {
+    // The chat shows the status line; the model reads the save as its own
+    // `Saved:` line, after the reply the model wrote (AI-21 follow-up).
     const messages = draftReply([SAVED_CHART])
     expect(chatHistory(messages)).toEqual([
       { role: "user", content: "Add a chart" },
-      { role: "assistant", content: "The draft is ready. Confirm it in the console to save it." },
+      {
+        role: "assistant",
+        content: 'The draft is ready. Confirm it in the console to save it.\nSaved: create_chart c1 "Revenue by month"',
+      },
     ])
   })
 })

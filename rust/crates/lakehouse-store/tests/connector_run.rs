@@ -116,6 +116,43 @@ async fn a_run_with_two_attempts_keeps_each_attempt_and_its_totals(
     Ok(())
 }
 
+/// `SRC-50` (`0165`): `not_signed_in` is stored, read back and worded in
+/// fixed text, and is not retried.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_not_signed_in_attempt_is_stored_worded_and_not_retried(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    assert!(!ErrorClass::NotSignedIn.is_transient());
+    assert_eq!(ErrorClass::NotSignedIn.as_str(), "not_signed_in");
+    let t0 = OffsetDateTime::now_utc() - Duration::minutes(5);
+    assert!(
+        start_run(&pool, PG, "run-signed-out", RunTrigger::Schedule, None, t0)
+            .await
+            .unwrap()
+    );
+    let report = AttemptReport {
+        error_class: Some(ErrorClass::NotSignedIn),
+        wait_seconds: None,
+        ..failed("tickets", 1, t0 + Duration::seconds(1), None)
+    };
+    assert!(
+        record_attempt(&pool, PG, "run-signed-out", &report)
+            .await
+            .unwrap()
+    );
+    let log = get_run_log(&pool, PG, "run-signed-out")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        log.attempts[0].error_class.as_deref(),
+        Some("not_signed_in")
+    );
+    let text = log.to_text();
+    assert!(text.contains("the connector is not signed in"), "{text}");
+    Ok(())
+}
+
 /// `SRC-3` slice 1 review, BLOCKER 1 (`0097`): `permission_missing` and
 /// `rate_limited` are stored, read back and worded in fixed text, and only
 /// the second is retried. A word outside the list is still refused by the

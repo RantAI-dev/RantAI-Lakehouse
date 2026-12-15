@@ -43,13 +43,17 @@ at `c338862` on 2026-10-09; evidence is in the plan, section 2.
   visibility today (Decision 5).
 - Plain-language search ("tables about customer churn"): the AI team,
   `AI-16`.
-- The assistant's own table lookup. It keeps searching titles only; changing
-  it is the AI team's (`AI-16`).
+- Meaning-based search in the assistant's table lookup. The lookup is a plain
+  word match (see "Asking the assistant").
 
 ## Asking the assistant
 
-Not part of the dashboards assistant. The assistant's `list_datasets` tool is
-not changed by this work.
+The assistant's `list_datasets` tool matches the query's words against table
+titles, slugs, confirmed meanings, confirmed synonyms and the person's own
+terms (`AI-16`). It is a plain word match, not semantic search: a word that no
+field contains does not match, even when it means the same thing. Only
+confirmed entries count; a draft does not. The lookup still searches only the
+tables the caller can read.
 
 ## Decisions
 

@@ -81,7 +81,9 @@ pub const OIDC_PROMPT_OFF: &str = "off";
 /// Only `PORT`, `CATALOG_TENANT_ID`, `AI_DEFAULT_REPLY_LANGUAGE`,
 /// `AI_SEMANTIC_LAYER`, `AI_ASK_BACK`, `AI_RELEVANT_TABLES`, `AI_SQL_HELP`,
 /// `CONNECTOR_TYPED_CREDENTIALS`, `EMBED_TOKEN_MAX_LIFETIME_SECONDS`,
-/// `CONNECTOR_TLS_CA_FILE` and `SMTP_CA_FILE` can fail resolution. `PORT` is load-bearing and Rust-only (the TypeScript
+/// `CONNECTOR_TLS_CA_FILE`, `SMTP_CA_FILE`, `LAKEHOUSE_INSTALL_MODE`,
+/// `LAKEHOUSE_QUERY_ENGINE`, the two engines' mutual exclusion (`BI-44`)
+/// and `TRUSTED_PROXIES` can fail resolution. `PORT` is load-bearing and Rust-only (the TypeScript
 /// backend runs under Next.js and never binds a port itself), so an
 /// unparseable value refusing to boot is the correct, Rust-specific failure
 /// mode. `SMTP_PORT` deliberately has no equivalent error variant —
@@ -123,6 +125,15 @@ pub enum ConfigError {
     /// quietly keep refusing the internal webhook target the operator listed.
     #[error("WEBHOOK_ALLOWED_CIDRS: {0}")]
     MalformedWebhookAllowedCidrs(String),
+    /// `TRUSTED_PROXIES` holds an entry that is neither a network, nor an
+    /// address, nor a compose service name (`SEC-75` decision B).
+    ///
+    /// Fails config resolution for the same reason
+    /// [`ConfigError::MalformedWebhookAllowedCidrs`] does: a dropped
+    /// entry would quietly keep refusing to trust a proxy the operator
+    /// listed, and the API would then see one source for every caller.
+    #[error("TRUSTED_PROXIES: {0}")]
+    MalformedTrustedProxies(String),
     /// `SECRET_MANAGER` or the settings of the manager it names are unusable
     /// (`SRC-12` part B). Fails config resolution: an operator who named a
     /// manager must not get an installation that quietly has none.
@@ -220,6 +231,23 @@ pub enum ConfigError {
     /// bundle cannot be used (`SEC-56` D5).
     #[error("SMTP_CA_FILE must contain at least one PEM certificate, found none in {0:?}")]
     EmptySmtpCaFile(std::path::PathBuf),
+    /// `LAKEHOUSE_INSTALL_MODE` was set to something other than `"full"`
+    /// or `"bi-only"`. Failing start-up is the only honest answer: a typo
+    /// must not silently leave a customer's data being copied into a
+    /// lakehouse when they asked for an in-place installation (`BI-44`).
+    #[error("LAKEHOUSE_INSTALL_MODE must be \"full\" or \"bi-only\", got {0:?}")]
+    InvalidInstallMode(String),
+    /// `LAKEHOUSE_QUERY_ENGINE` was set to something other than
+    /// `"clickhouse"` or `"trino"`. A fallback would dial an engine the
+    /// operator did not choose, so the deployment refuses to boot.
+    #[error("LAKEHOUSE_QUERY_ENGINE must be \"clickhouse\" or \"trino\", got {0:?}")]
+    InvalidQueryEngine(String),
+    /// `bi-only` was configured with both engine URLs, or with Trino
+    /// chosen but no `TRINO_URL`: the owner decided that only ONE engine
+    /// runs per installation so the two never compete for the host's
+    /// memory (`BI-44`). The message names the conflicting variables.
+    #[error("{0}")]
+    EngineMutualExclusion(String),
 }
 
 /// The language the copilot answers in when the user's message is too short
@@ -240,6 +268,91 @@ impl ReplyLanguage {
         match self {
             Self::Indonesian => "Indonesian",
             Self::English => "English",
+        }
+    }
+}
+
+/// What kind of installation this deployment is (`BI-44`).
+///
+/// `Full` is the existing stack: it copies source data into the lakehouse
+/// and runs every service. `BiOnly` reads the customer's own database in
+/// place through ONE query engine; the lakehouse-only services (object
+/// store, catalog, orchestration) are not part of the installation. The
+/// default is `Full`, so every existing config and deployment is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMode {
+    /// The whole lakehouse stack (the only mode before `BI-44`).
+    Full,
+    /// Dashboards, Query Studio and the assistant over an external source,
+    /// with no copy into the lakehouse.
+    BiOnly,
+}
+
+impl InstallMode {
+    /// The spelling `GET /api/settings/deployment` and the console use.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::BiOnly => "bi-only",
+        }
+    }
+
+    /// Parse `LAKEHOUSE_INSTALL_MODE`: trimmed and case-insensitive, with
+    /// unset or empty meaning the `Full` default. A non-empty unknown value
+    /// is an error, never a silent fallback.
+    fn from_env_value(raw: Option<&str>) -> Result<Self, ConfigError> {
+        let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::Full);
+        };
+        if raw.eq_ignore_ascii_case("full") {
+            Ok(Self::Full)
+        } else if raw.eq_ignore_ascii_case("bi-only") {
+            Ok(Self::BiOnly)
+        } else {
+            Err(ConfigError::InvalidInstallMode(raw.to_owned()))
+        }
+    }
+}
+
+/// The ONE query engine a `bi-only` installation reads its source through
+/// (`BI-44`). In `Full` mode both engines may run; this value names the
+/// default for ad hoc queries, not a restriction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryEngine {
+    /// `ClickHouse` external engines (`PostgreSQL`, `MySQL`, remote
+    /// `ClickHouse`). The default, matching every pre-`BI-44` config.
+    ClickHouse,
+    /// `Trino` federated catalogs (the wider source list in
+    /// `docs/core/specs/bi-44.md`).
+    Trino,
+}
+
+impl QueryEngine {
+    /// The spelling `GET /api/settings/deployment`, the query routes and
+    /// the console use.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ClickHouse => "clickhouse",
+            Self::Trino => "trino",
+        }
+    }
+
+    /// Parse `LAKEHOUSE_QUERY_ENGINE`: trimmed and case-insensitive, with
+    /// unset or empty meaning the `ClickHouse` default. A non-empty unknown
+    /// value is an error, never a silent fallback to a different engine.
+    fn from_env_value(raw: Option<&str>) -> Result<Self, ConfigError> {
+        let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::ClickHouse);
+        };
+        if raw.eq_ignore_ascii_case("clickhouse") {
+            Ok(Self::ClickHouse)
+        } else if raw.eq_ignore_ascii_case("trino") {
+            Ok(Self::Trino)
+        } else {
+            Err(ConfigError::InvalidQueryEngine(raw.to_owned()))
         }
     }
 }
@@ -303,6 +416,22 @@ pub struct Config {
     /// deliberately no "allow every internal address" switch for webhooks.
     /// Empty by default.
     pub webhook_allowed_cidrs: Vec<ipnet::IpNet>,
+    /// The addresses and networks of the declared edge proxies whose
+    /// `X-Forwarded-For` the API reads (`TRUSTED_PROXIES`, `SEC-75`
+    /// decision B).
+    ///
+    /// Empty by default: with nothing trusted, every request's source is
+    /// the peer address, and a header nobody vouched for is never read
+    /// (fail closed).
+    pub trusted_proxy_cidrs: Vec<ipnet::IpNet>,
+    /// The compose service names of the declared edge proxies whose
+    /// `X-Forwarded-For` the API reads (`TRUSTED_PROXIES`, `SEC-75`
+    /// decision B).
+    ///
+    /// A name, not an address, because a compose network's addresses are
+    /// not fixed: the name is resolved again every few minutes (see
+    /// [`crate::client_source::refresh_trusted_proxies`]).
+    pub trusted_proxy_names: Vec<String>,
     /// Test-only: lets webhook tests reach a `wiremock` listener on
     /// loopback, which no deployment setting can open. `WEBHOOK_TEST_ALLOW_ALL`
     /// is read only when compiled for tests (`cfg!(test)`), so in a service
@@ -392,6 +521,17 @@ pub struct Config {
     /// and read-only in `kafka-connect` at the SAME path, because the connector
     /// JSON names the file by this path. Set it only in a test.
     pub cdc_secrets_dir: String,
+    /// The kind of installation (`LAKEHOUSE_INSTALL_MODE`, `BI-44`).
+    /// `Full` by default: adding the variable to an existing deployment
+    /// changes nothing. `BiOnly` makes the API report lakehouse-only
+    /// services as unchecked and refuses to dial an engine the operator
+    /// did not choose — see [`Config::engine_allowed`].
+    pub install_mode: InstallMode,
+    /// The query engine chosen for this installation
+    /// (`LAKEHOUSE_QUERY_ENGINE`, `BI-44`). `ClickHouse` by default. In
+    /// `Full` mode this only sets the default engine of an ad hoc query; in
+    /// `BiOnly` mode it is the ONLY engine the API may use.
+    pub query_engine: QueryEngine,
     /// `ClickHouse` HTTP interface URL. Default
     /// `"http://localhost:18123"` (`clickhouse.ts:11`, `??`).
     pub ch_url: String,
@@ -778,6 +918,19 @@ pub struct Config {
     /// [`lakehouse_core::secret::SecretValue`], so it is neither logged nor
     /// printed.
     pub db_app_password: Option<lakehouse_core::secret::SecretValue>,
+    /// The password of the source reader role (`LAKEHOUSE_DB_SOURCE_READER_PASSWORD`,
+    /// `ops-145` decision 1). `None` when unset or empty.
+    ///
+    /// Only the `migrate` command needs it, for the same reason as
+    /// [`Self::db_app_password`]. The Dagster code location holds this
+    /// password, never the console's.
+    pub db_source_reader_password: Option<lakehouse_core::secret::SecretValue>,
+    /// The schemas the source reader role may read (`SOURCE_READER_SCHEMAS`,
+    /// `ops-145` decision 2): a comma list, default `ingest_demo`.
+    ///
+    /// Only the `migrate` command reads it. A console schema in the list is
+    /// refused there, see [`crate::db_roles::setup_source_reader_role`].
+    pub source_reader_schemas: Vec<String>,
     /// ADR 0010/0011 — path to a file holding the `gold-export` Lakekeeper
     /// principal's pre-minted static bearer token (`iceberg-catalog-rest`'s
     /// `token` property — see `lakehouse-iceberg::catalog`'s module doc on
@@ -1235,6 +1388,8 @@ impl std::fmt::Debug for Config {
     )]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
+            .field("install_mode", &self.install_mode)
+            .field("query_engine", &self.query_engine)
             .field("ch_url", &self.ch_url)
             .field("ch_user", &self.ch_user)
             .field("ch_password", &REDACTED)
@@ -1345,6 +1500,8 @@ impl std::fmt::Debug for Config {
                 &self.connector_probe_allowed_cidrs,
             )
             .field("webhook_allowed_cidrs", &self.webhook_allowed_cidrs)
+            .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .field("trusted_proxy_names", &self.trusted_proxy_names)
             .field("webhook_test_allow_all", &self.webhook_test_allow_all)
             .field("connector_secrets_dir", &self.connector_secrets_dir)
             .field(
@@ -1392,6 +1549,11 @@ impl std::fmt::Debug for Config {
                 "db_app_password",
                 &self.db_app_password.as_ref().map(|_| REDACTED),
             )
+            .field(
+                "db_source_reader_password",
+                &self.db_source_reader_password.as_ref().map(|_| REDACTED),
+            )
+            .field("source_reader_schemas", &self.source_reader_schemas)
             .field(
                 "lakekeeper_gold_export_token_file",
                 &self.lakekeeper_gold_export_token_file,
@@ -1542,6 +1704,44 @@ fn or_default(env: &HashMap<String, String>, key: &str, default: &str) -> String
 /// when `key` is absent *or* present-but-empty.
 fn truthy(env: &HashMap<String, String>, key: &str) -> Option<String> {
     env.get(key).filter(|v| !v.is_empty()).cloned()
+}
+
+/// Whether an operator explicitly named an engine's URL. An empty or
+/// whitespace-only value is "not set": compose files and `.env` templates
+/// pass empty strings for variables nobody filled in (`ADM-9 review R6`),
+/// and an empty address cannot dial anything.
+fn explicitly_set(env: &HashMap<String, String>, key: &str) -> bool {
+    env.get(key).is_some_and(|value| !value.trim().is_empty())
+}
+
+/// The `BI-44` mutual-exclusion gate: in `bi-only` mode exactly one engine
+/// may be named, and it must be the chosen one. The owner decided the two
+/// never run side by side so they do not compete for the host's memory.
+/// `Full` mode is deliberately untouched — a deployment with both URLs
+/// keeps working exactly as before this setting existed.
+fn validate_bi_only_engines(
+    install_mode: InstallMode,
+    query_engine: QueryEngine,
+    env: &HashMap<String, String>,
+) -> Result<(), ConfigError> {
+    if install_mode != InstallMode::BiOnly {
+        return Ok(());
+    }
+    let trino_set = explicitly_set(env, "TRINO_URL");
+    let clickhouse_set = explicitly_set(env, "CH_URL");
+    let side_by_side = "ClickHouse and Trino cannot run side by side in bi-only mode; unset the other engine's URL";
+    match query_engine {
+        QueryEngine::Trino if !trino_set => Err(ConfigError::EngineMutualExclusion(format!(
+            "LAKEHOUSE_QUERY_ENGINE=trino in bi-only mode requires TRINO_URL to be set; {side_by_side}"
+        ))),
+        QueryEngine::Trino if clickhouse_set => Err(ConfigError::EngineMutualExclusion(format!(
+            "LAKEHOUSE_QUERY_ENGINE=trino in bi-only mode forbids CH_URL; {side_by_side}"
+        ))),
+        QueryEngine::ClickHouse if trino_set => Err(ConfigError::EngineMutualExclusion(format!(
+            "LAKEHOUSE_QUERY_ENGINE=clickhouse in bi-only mode forbids TRINO_URL; {side_by_side}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Reads an on/off switch that is on unless set. Empty is unset (see
@@ -1800,6 +2000,18 @@ fn parse_role_map(raw: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// Parse `SOURCE_READER_SCHEMAS`' `"schema1,schema2"` format into the list
+/// of schema names. Entries are trimmed, and an empty entry is skipped, the
+/// same way [`parse_role_map`] skips a malformed one: a stray comma is not a
+/// reason to refuse to start.
+fn parse_schema_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|schema| !schema.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Config {
     /// Resolve configuration from an explicit map, for testability without
     /// touching real process environment.
@@ -1832,6 +2044,11 @@ impl Config {
     ///   [`ConfigError::EmptySmtpCaFile`], if `SMTP_CA_FILE` is set and
     ///   non-empty but names a file that cannot be read, or one that holds
     ///   no PEM certificate (`SEC-56` D5).
+    /// - [`ConfigError::InvalidInstallMode`] or
+    ///   [`ConfigError::InvalidQueryEngine`], if either `BI-44` setting is
+    ///   non-empty but not one of its two names.
+    /// - [`ConfigError::EngineMutualExclusion`], if `bi-only` mode names
+    ///   both engine URLs, or names Trino without a `TRINO_URL`.
     ///
     /// An unparseable `SMTP_PORT` does NOT error — see [`Config::smtp_port`].
     #[allow(
@@ -1877,6 +2094,16 @@ impl Config {
                 .map_err(|_| ConfigError::InvalidPort(raw.clone()))?,
             None => 8080,
         };
+        // `TRUSTED_PROXIES` (`SEC-75` decision B): the networks, addresses
+        // and compose service names of the declared edge proxies whose
+        // `X-Forwarded-For` the API reads. Refused when an entry is none
+        // of those, for the same reason `CONNECTOR_PROBE_ALLOWED_CIDRS`
+        // is: a dropped entry would quietly stop trusting a proxy the
+        // operator meant to trust.
+        let trusted_proxies = crate::client_source::parse_trusted_proxies(
+            env.get("TRUSTED_PROXIES").map_or("", String::as_str),
+        )
+        .map_err(ConfigError::MalformedTrustedProxies)?;
 
         // LLM_KEY || MINIMAX_API_KEY || "" — the one `||` chain in this
         // config; an empty LLM_KEY falls through to MINIMAX_API_KEY.
@@ -1916,7 +2143,19 @@ impl Config {
             None => (None, None),
         };
 
+        // `BI-44`: resolve the two installation settings before any field
+        // is built, then check the one-engine invariant. A typo or a
+        // both-engines config stops the process here rather than silently
+        // starting a second memory-hungry service.
+        let install_mode =
+            InstallMode::from_env_value(env.get("LAKEHOUSE_INSTALL_MODE").map(String::as_str))?;
+        let query_engine =
+            QueryEngine::from_env_value(env.get("LAKEHOUSE_QUERY_ENGINE").map(String::as_str))?;
+        validate_bi_only_engines(install_mode, query_engine, env)?;
+
         Ok(Self {
+            install_mode,
+            query_engine,
             ch_url: or_default(env, "CH_URL", "http://localhost:18123"),
             ch_user: or_default(env, "CH_USER", "default"),
             ch_password: or_default(env, "CH_PASSWORD", ""),
@@ -1991,6 +2230,13 @@ impl Config {
                 env.get("WEBHOOK_ALLOWED_CIDRS").map_or("", String::as_str),
             )
             .map_err(ConfigError::MalformedWebhookAllowedCidrs)?,
+            // `SEC-75` decision B: the proxies whose `X-Forwarded-For`
+            // the API reads. A list of networks, addresses and compose
+            // service names; an entry that is none of them refuses the
+            // configuration instead of being dropped (a dropped entry
+            // would quietly stop trusting a proxy the operator listed).
+            trusted_proxy_cidrs: trusted_proxies.0,
+            trusted_proxy_names: trusted_proxies.1,
             webhook_test_allow_all: cfg!(test)
                 && env
                     .get("WEBHOOK_TEST_ALLOW_ALL")
@@ -2059,6 +2305,13 @@ impl Config {
             database_url: or_default(env, "DATABASE_URL", ""),
             db_app_password: truthy(env, "LAKEHOUSE_DB_APP_PASSWORD")
                 .map(lakehouse_core::secret::SecretValue::new),
+            db_source_reader_password: truthy(env, "LAKEHOUSE_DB_SOURCE_READER_PASSWORD")
+                .map(lakehouse_core::secret::SecretValue::new),
+            source_reader_schemas: parse_schema_list(&or_default(
+                env,
+                "SOURCE_READER_SCHEMAS",
+                "ingest_demo",
+            )),
             lakekeeper_gold_export_token_file: or_default(
                 env,
                 "LAKEKEEPER_GOLD_EXPORT_TOKEN_FILE",
@@ -2254,6 +2507,36 @@ impl Config {
             allowed: self.webhook_allowed_cidrs.clone(),
         }
     }
+
+    /// Whether this installation reads its source in place and runs only
+    /// one query engine (`BI-44`).
+    #[must_use]
+    pub const fn is_bi_only(&self) -> bool {
+        matches!(self.install_mode, InstallMode::BiOnly)
+    }
+
+    /// The engine a request that names none gets: the installation's
+    /// chosen engine in `bi-only` mode, `ClickHouse` in the full stack
+    /// (unchanged pre-`BI-44` behaviour).
+    #[must_use]
+    pub const fn default_query_engine_name(&self) -> &'static str {
+        self.query_engine.name()
+    }
+
+    /// Whether a request may name this engine at all. In `bi-only` mode
+    /// only the configured engine is a real service; the other one was
+    /// deliberately not started, so a request naming it must be refused
+    /// before anything dials it. Unknown names are never allowed here, so
+    /// a typo cannot fall through to the full stack's `ClickHouse`
+    /// fallback (`sql_rewrite::Engine::from_name`). The full stack keeps
+    /// its two engines and its fallback for unknown names.
+    #[must_use]
+    pub fn engine_allowed(&self, engine_name: &str) -> bool {
+        if !self.is_bi_only() {
+            return true;
+        }
+        engine_name.trim() == self.query_engine.name()
+    }
 }
 
 #[cfg(test)]
@@ -2267,6 +2550,44 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    /// With no `SOURCE_READER_SCHEMAS`, the source reader may read `ingest_demo`
+    /// and nothing else (`ops-145`, decision 2).
+    #[test]
+    fn the_source_reader_reads_ingest_demo_when_no_schema_list_is_set() {
+        let cfg = Config::from_map(&map(&[])).unwrap();
+        assert_eq!(cfg.source_reader_schemas, vec!["ingest_demo".to_owned()]);
+        assert!(cfg.db_source_reader_password.is_none());
+    }
+
+    /// The schema list is a comma list: entries are trimmed, and an empty
+    /// entry is skipped rather than refused.
+    #[test]
+    fn the_source_reader_schema_list_trims_entries_and_skips_empty_ones() {
+        let cfg =
+            Config::from_map(&map(&[("SOURCE_READER_SCHEMAS", " ingest_demo , ,sales,")])).unwrap();
+        assert_eq!(
+            cfg.source_reader_schemas,
+            vec!["ingest_demo".to_owned(), "sales".to_owned()]
+        );
+    }
+
+    /// The source reader's password is read from its own variable, and its
+    /// `Debug` output does not carry the value.
+    #[test]
+    fn the_source_reader_password_is_read_from_its_variable_and_not_debug_printed() {
+        let cfg = Config::from_map(&map(&[(
+            "LAKEHOUSE_DB_SOURCE_READER_PASSWORD",
+            "sec84-test-value-not-a-secret",
+        )]))
+        .unwrap();
+        let password = cfg
+            .db_source_reader_password
+            .as_ref()
+            .expect("the password is read");
+        assert_eq!(password.expose_secret(), "sec84-test-value-not-a-secret");
+        assert!(!format!("{cfg:?}").contains("sec84-test-value-not-a-secret"));
     }
 
     /// A plain identifier is kept; anything that could not be interpolated
@@ -3802,5 +4123,118 @@ mod tests {
                 ConfigError::InvalidUploadLimit("UPLOAD_SESSION_TTL_HOURS", bad.to_owned())
             );
         }
+    }
+
+    /// `BI-44`: an installation that never set the new variables keeps
+    /// every pre-existing config and its `ClickHouse` default, including a
+    /// deployment that names BOTH engine URLs (the full stack runs both).
+    #[test]
+    fn the_full_installation_remains_the_default_with_both_engines_allowed() {
+        let cfg = Config::from_map(&map(&[
+            ("CH_URL", "http://clickhouse:8123"),
+            ("TRINO_URL", "http://trino:8080"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.install_mode, InstallMode::Full);
+        assert_eq!(cfg.query_engine, QueryEngine::ClickHouse);
+        assert!(!cfg.is_bi_only());
+        assert_eq!(cfg.default_query_engine_name(), "clickhouse");
+        assert!(cfg.engine_allowed("clickhouse"));
+        assert!(cfg.engine_allowed("trino"));
+        assert!(cfg.engine_allowed("typo"));
+    }
+
+    /// The two values are trimmed and case-insensitive; an empty value is
+    /// the same as unset, but a non-empty unknown one refuses to boot.
+    #[test]
+    fn install_mode_and_query_engine_parse_trimmed_and_fail_closed_on_unknown_values() {
+        let cfg = Config::from_map(&map(&[
+            ("LAKEHOUSE_INSTALL_MODE", " BI-ONLY "),
+            ("LAKEHOUSE_QUERY_ENGINE", " TrInO "),
+            ("TRINO_URL", "http://trino:8080"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.install_mode, InstallMode::BiOnly);
+        assert_eq!(cfg.query_engine, QueryEngine::Trino);
+        assert_eq!(cfg.default_query_engine_name(), "trino");
+        assert_eq!(
+            Config::from_map(&env_with("LAKEHOUSE_INSTALL_MODE", "half")).unwrap_err(),
+            ConfigError::InvalidInstallMode("half".to_owned())
+        );
+        assert_eq!(
+            Config::from_map(&env_with("LAKEHOUSE_QUERY_ENGINE", "duckdb")).unwrap_err(),
+            ConfigError::InvalidQueryEngine("duckdb".to_owned())
+        );
+        let empty = Config::from_map(&map(&[
+            ("LAKEHOUSE_INSTALL_MODE", ""),
+            ("LAKEHOUSE_QUERY_ENGINE", "  "),
+        ]))
+        .unwrap();
+        assert_eq!(empty.install_mode, InstallMode::Full);
+        assert_eq!(empty.query_engine, QueryEngine::ClickHouse);
+    }
+
+    /// The owner's one-engine rule (`BI-44`): a Trino-only install must
+    /// name `TRINO_URL` and must not name `CH_URL`; an empty URL is not an
+    /// explicit setting.
+    #[test]
+    fn bi_only_trino_requires_its_url_and_forbids_clickhouse() {
+        let cfg = Config::from_map(&map(&[
+            ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+            ("LAKEHOUSE_QUERY_ENGINE", "trino"),
+            ("TRINO_URL", "http://trino:8080"),
+            ("CH_URL", "  "),
+        ]))
+        .unwrap();
+        assert!(cfg.is_bi_only());
+        assert!(cfg.engine_allowed("trino"));
+        assert!(!cfg.engine_allowed("clickhouse"));
+        assert!(!cfg.engine_allowed("typo"));
+        let err = Config::from_map(&map(&[
+            ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+            ("LAKEHOUSE_QUERY_ENGINE", "trino"),
+        ]))
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::EngineMutualExclusion(_)),
+            "a missing Trino URL must refuse start-up: {err:?}"
+        );
+        let err = Config::from_map(&map(&[
+            ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+            ("LAKEHOUSE_QUERY_ENGINE", "trino"),
+            ("TRINO_URL", "http://trino:8080"),
+            ("CH_URL", "http://clickhouse:8123"),
+        ]))
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::EngineMutualExclusion(_)),
+            "a second engine must refuse start-up: {err:?}"
+        );
+    }
+
+    /// The mirror of the Trino case: a ClickHouse-only install refuses a
+    /// `TRINO_URL` but needs none of its own (the code default applies).
+    #[test]
+    fn bi_only_clickhouse_forbids_a_trino_url() {
+        let cfg = Config::from_map(&map(&[
+            ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+            ("LAKEHOUSE_QUERY_ENGINE", "clickhouse"),
+            ("TRINO_URL", ""),
+        ]))
+        .unwrap();
+        assert!(cfg.engine_allowed("clickhouse"));
+        assert!(!cfg.engine_allowed("trino"));
+        assert_eq!(cfg.default_query_engine_name(), "clickhouse");
+        let err = Config::from_map(&map(&[
+            ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+            ("LAKEHOUSE_QUERY_ENGINE", "clickhouse"),
+            ("CH_URL", "http://clickhouse:8123"),
+            ("TRINO_URL", "http://trino:8080"),
+        ]))
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::EngineMutualExclusion(_)),
+            "a second engine must refuse start-up: {err:?}"
+        );
     }
 }

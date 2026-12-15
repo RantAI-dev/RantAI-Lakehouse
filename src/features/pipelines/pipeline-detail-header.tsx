@@ -39,10 +39,17 @@ function ScheduleChip({
   // BLD-11 F2/D3: with a target lag the stored cron never fires, so naming
   // it (or saying "Manual only") would deny that the lag sensor runs this.
   if (isLagTrigger(trigger)) {
+    // BLD-18: the lag sensor is the trigger here, so a paused pipeline
+    // must say so on this chip — the same `· paused` cue the cron chip
+    // carries, never just the amber status badge elsewhere on the page.
     return (
-      <Pill tone="violet">
+      <Pill
+        tone={paused ? "warning" : "violet"}
+        className={paused ? "border border-dashed border-border" : undefined}
+      >
         <RadarIcon className="size-3" aria-hidden />
         {trigger.label}
+        {paused ? <span className="font-medium">· paused</span> : null}
       </Pill>
     )
   }
@@ -191,6 +198,8 @@ function Vital({
 export function PipelineVitals({
   summary,
   latest,
+  lastRunAt,
+  runsUnavailable = false,
   nextRunAt,
   schedule,
   schedulePaused,
@@ -199,6 +208,9 @@ export function PipelineVitals({
 }: {
   summary: RunSummary
   latest: PipelineRun | null
+  /** Fallback from `PipelineDetail.lastRunAt` when the run list is empty or unavailable (BLD-27, LH-BLD-1-09). */
+  lastRunAt?: string | null
+  runsUnavailable?: boolean
   nextRunAt: string | null | undefined
   schedule: ParsedSchedule
   schedulePaused: boolean
@@ -209,9 +221,16 @@ export function PipelineVitals({
   const rate = summary.successRate
   // BLD-11 D3: a target-lag pipeline has no next scheduled fire time.
   const lagDriven = targetLag != null
+  const lastRunFoot = latest
+    ? `${formatDateTime(latest.startedAt)}`
+    : lastRunAt
+      ? `${formatDateTime(lastRunAt)}`
+      : runsUnavailable
+        ? "Run history unavailable"
+        : "No run in the orchestrator's history"
   return (
     <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border bg-border lg:grid-cols-4 [&>*]:bg-card">
-      <Vital label="Last run" delay={0} foot={latest ? `${formatDateTime(latest.startedAt)}` : "No run in the orchestrator's history"}>
+      <Vital label="Last run" delay={0} foot={lastRunFoot}>
         {latest ? (
           <>
             <StatusBadge status={latest.status} />
@@ -220,6 +239,8 @@ export function PipelineVitals({
               <span className="font-mono text-xs tabular-nums text-muted-foreground">{formatDuration(latestMs)}</span>
             ) : null}
           </>
+        ) : lastRunAt ? (
+          <span className="text-lg font-semibold tracking-tight">{formatRelativeTime(lastRunAt, now)}</span>
         ) : (
           <span className="text-lg font-semibold text-muted-foreground">—</span>
         )}
@@ -229,7 +250,9 @@ export function PipelineVitals({
         delay={60}
         foot={
           rate === null
-            ? "No finished run yet"
+            ? runsUnavailable
+              ? "Run history unavailable"
+              : "No finished run yet"
             : `${summary.succeeded} of ${summary.finished} finished · last ${summary.total} runs`
         }
       >

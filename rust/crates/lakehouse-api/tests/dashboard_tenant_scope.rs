@@ -376,6 +376,33 @@ async fn the_catalog_tenant_reads_the_tile() {
     );
 }
 
+/// SEC-20 follow-up (console internal tables, finding 2026-11-28): the
+/// classifier now refuses `console.bi_board` for user SQL. The server's own
+/// dashboard read (`store::dashboard`) reads that table directly through
+/// `ClickHouse`, never through the classifier, so a board still renders with
+/// its tile's rows. This test pins that decision.
+#[tokio::test]
+async fn a_bi_board_read_still_returns_its_tile_after_the_internal_table_deny() {
+    let fake = FakeCh::new();
+    let server = fake.serve().await;
+    let TestApp { router, pool } = spin_up_with_clickhouse(&server.uri()).await;
+    let owner = member_of(&pool, OWNER_TENANT).await;
+    let cookie = session_cookie_for_user(&pool, owner).await;
+
+    let (status, body) = get_dashboard(&router, &cookie).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["results"][TILE].get("error").is_none(),
+        "the board still renders: {body}"
+    );
+    assert_eq!(
+        body["results"][TILE]["rows"].as_array().map(Vec::len),
+        Some(1),
+        "the tile's own row is still read: {body}"
+    );
+}
+
 /// `SEC-50` slice 2 R1: the unrestricted principal reads every table, so the
 /// gate changes nothing for it.
 #[tokio::test]

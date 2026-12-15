@@ -259,3 +259,61 @@ describe("a reopened approval step shows what the run did (AI-28, LH-AI-18-09)",
     )
   })
 })
+
+describe("a run_saved_query step shows the values it ran with (QS-5)", () => {
+  const runStep = (result: unknown, args: unknown): ToolStep => ({ tool: "run_saved_query", args, ok: true, result })
+
+  // The result's `parameters` are the effective values; the call's own
+  // arguments say Bali, so the step must show EU to prove the result wins.
+  it("shows the query's title and the value of each parameter the run used", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={runStep(
+          { savedQuery: { id: "zz-qa-qs5-region", title: "Regional sales" }, parameters: { region: "EU" } },
+          { id: "zz-qa-qs5-region", parameters: { region: "Bali" } },
+        )}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("Regional sales")
+    expect(container.textContent).toContain("region = EU")
+    expect(container.textContent).not.toContain("region = Bali")
+  })
+
+  it("falls back to the call's own parameters when an older result carries none", () => {
+    const { container } = render(
+      <ToolStepCard step={runStep({ rows: [] }, { id: "zz-qa-qs5-region", parameters: { region: "Bali" } })} />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("region = Bali")
+  })
+
+  // A date range is an object with a start and an end, and a multi-select is
+  // an array: neither may print as "[object Object]" or as a JSON array.
+  it("shows a date range as 'start to end' and a list as comma-separated values", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={runStep(
+          {
+            savedQuery: { id: "zz-qa-qs5-range", title: "Sales by period" },
+            parameters: { period: { start: "2026-01-01", end: "2026-01-31" }, regions: ["EU", "US"] },
+          },
+          { id: "zz-qa-qs5-range" },
+        )}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("period = 2026-01-01 to 2026-01-31")
+    expect(container.textContent).toContain("regions = EU, US")
+    expect(container.textContent).not.toContain("[object Object]")
+  })
+
+  it("renders another tool's step unchanged, with no name = value line", () => {
+    const { container } = render(
+      <ToolStepCard step={{ tool: "list_charts", args: { parameters: { region: "EU" } }, ok: true, result: { charts: [] } }} />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain('"charts": []')
+    expect(container.textContent).not.toContain("= ")
+  })
+})

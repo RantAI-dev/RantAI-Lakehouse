@@ -181,6 +181,9 @@ function withCalculated(base: Fields, columns: string[], calculated: CalcField[]
 /** Map id → label for the base-ui select (see KIND_LABELS). */
 const NO_LABEL_ITEMS: Record<string, string> = { [NO_BREAKDOWN]: "— no label —" };
 
+/** The sentence a chart without a title and without a suggested one is refused with (`QA LH-GOV-7-02`). */
+const TITLE_REQUIRED = "Title is required.";
+
 /** One focus ring and easing for the title and description edited in place (owner taste: 150–250 ms, eased). */
 const INLINE_EDIT = "outline-none transition-[background-color,color,box-shadow] duration-200 ease-[cubic-bezier(0.2,0,0,1)] focus-visible:ring-3 focus-visible:ring-ring/50";
 
@@ -287,6 +290,11 @@ export function ChartBuilder({
   };
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  // QA LH-GOV-7-02 (WEB-20) finding 2: the title is a field on the page, so its
+  // own refusal is said on it (and focus goes there), not only in the alert
+  // above the canvas.
+  const [titleError, setTitleError] = React.useState<string | null>(null);
+  const titleRef = React.useRef<HTMLInputElement>(null);
   const [preview, setPreview] = React.useState<Preview | null>(null);
   const [previewBusy, setPreviewBusy] = React.useState(false);
   const [previewError, setPreviewError] = React.useState<string | null>(null);
@@ -656,7 +664,7 @@ export function ChartBuilder({
     ...(shape.steps.length ? ["steps"] : []),
     ...(shape.bin || shape.breakdownBin ? ["bins"] : []),
   ];
-  const noFieldsHint = isNewSql ? "run the SQL first" : "pick a source first";
+  const noFieldsHint = isNewSql ? "Run the SQL first" : "Pick a source";
   // Required fields still empty: listed in the preview before the user
   // hits Create, and the same list is the save-time error.
   const missing: string[] = isStaticTile
@@ -956,7 +964,7 @@ export function ChartBuilder({
   function buildPayload(forPreview = false, withSource: ChartSourceChoice | null = choice): Record<string, unknown> {
     if (missing.length) throw new Error(`Still needed: ${missing.join(", ")}.`);
     const payloadTitle = title.trim() || suggestedTitle || (forPreview ? "Chart preview" : "");
-    if (!payloadTitle) throw new Error("Title is required.");
+    if (!payloadTitle) throw new Error(TITLE_REQUIRED);
     let payload: Record<string, unknown>;
     if (isText) {
       payload = { title: payloadTitle, kind, text, span, board: targetBoard };
@@ -1128,13 +1136,32 @@ export function ChartBuilder({
 
   async function save() {
     setError(null);
+    setTitleError(null);
     if (sqlActive && draft.blocker) { draft.markSaveAttempted(); setError(draft.blocker); return; }
     // Phase 2 QA R10: a required field that is missing opens its section and takes focus.
     if (missing.length) {
-      // The first missing field in the order of the old sections.
-      const first = missing.reduce((a, b) => (missingSection(b) < missingSection(a) ? b : a));
-      revealMissing(missingPlace(first));
-      setError(`Still needed: ${missing.join(", ")}.`);
+      // QA LH-GOV-7-02 (WEB-20) finding 2: a static tile's empty title is said
+      // on the title field itself (it is on the page, not under a tab), and
+      // the page line keeps whatever else is missing.
+      const titleMissing = missing.includes("Title");
+      const rest = titleMissing ? missing.filter((label) => label !== "Title") : missing;
+      if (titleMissing) {
+        setTitleError(TITLE_REQUIRED);
+        titleRef.current?.focus();
+      }
+      if (rest.length) {
+        // The first missing field in the order of the old sections.
+        const first = rest.reduce((a, b) => (missingSection(b) < missingSection(a) ? b : a));
+        revealMissing(missingPlace(first));
+        setError(`Still needed: ${rest.join(", ")}.`);
+      }
+      return;
+    }
+    // QA LH-GOV-7-02 (WEB-20) finding 2: a chart with no measure and so no
+    // suggested title is refused on the title field too, never only above it.
+    if (!title.trim() && !suggestedTitle) {
+      setTitleError(TITLE_REQUIRED);
+      titleRef.current?.focus();
       return;
     }
     let payload: Record<string, unknown>;
@@ -1240,7 +1267,7 @@ export function ChartBuilder({
             <div className="grid gap-1.5">
             <Label htmlFor="ch-source">Data source <Req /></Label>
             <Select value={source} items={sourceLabels} onValueChange={(v) => onSourceChange(v ?? "")}>
-              <SelectTrigger id="ch-source" aria-required className="w-full"><SelectValue placeholder={canWriteSql ? "pick a mart or SQL source, or write SQL" : "pick a mart or SQL source"} /></SelectTrigger>
+              <SelectTrigger id="ch-source" aria-required className="w-full"><SelectValue placeholder="Pick a mart or SQL source" /></SelectTrigger>
               <SelectContent>
                 <SelectGroup>
                   <SelectLabel>Gold marts</SelectLabel>
@@ -1353,15 +1380,28 @@ export function ChartBuilder({
   // one long column name widened the whole form. Every grid of the form without columns of its own
   // gets a `minmax(0, 1fr)` track, which the container, not the content, sizes.
   // The data panel's content: inline at the left from 1280 px of builder width, else in the "Pick data" sheet.
+  // The panel is one grid with a `minmax(0, 1fr)` track, in the inline panel and in the sheet alike:
+  // the source select's `nowrap` value would otherwise be the track's minimum and push the panel
+  // wider than its column (the sideways scrollbar the narrow inline panel showed). Before a source
+  // is picked, the panel says what fills it, rather than leaving the column empty.
   const dataPanel = (
-    <>
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-4 [&_.grid:not([class*=grid-cols])]:grid-cols-[minmax(0,1fr)]">
       {sourcePanel}
+      {!choice && !isNewSql ? (
+        <div data-slot="data-panel-empty" className="grid justify-items-center gap-3 px-3 pt-10 pb-6 text-center">
+          <span className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground"><Database className="size-5" aria-hidden /></span>
+          <div className="grid gap-1">
+            <p className="text-sm font-medium text-foreground">Columns appear here</p>
+            <p className="text-xs text-muted-foreground">Pick a mart to see its columns.</p>
+          </div>
+        </div>
+      ) : null}
       <ColumnList
         columns={panelColumns} fieldLabel={fieldLabel} textOf={titleText}
         xEmpty={!dimension} valueEmpty={!measureRows[0]?.column} onUse={applyColumnUse}
       />
       {chosenMart ? <p className="px-2 text-xs text-muted-foreground tabular-nums">{formatLocaleNumber(chosenMart.rows)} rows in {chosenMart.name}</p> : null}
-    </>
+    </div>
   );
   const FORM_GRID = "grid min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-5 px-5 py-4 [&_.grid:not([class*=grid-cols])]:grid-cols-[minmax(0,1fr)]";
   /** A group of settings under the main ones of a tab, set apart by a rule. */
@@ -1750,10 +1790,10 @@ export function ChartBuilder({
       <span className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground"><ChartColumn className="size-5" aria-hidden /></span>
       <div className="grid max-w-xs gap-1">
         <p className="text-sm font-medium text-foreground">Your chart appears here</p>
-        <p className="text-sm text-muted-foreground">{`Fill in ${missing.join(", ")} to see real data here.`}</p>
+        <p className="text-balance text-sm text-muted-foreground">{`Fill in ${missing.join(", ")} to see your chart.`}</p>
       </div>
       {!choice && !isNewSql ? (
-        <Button type="button" variant="outline" size="sm" className="@7xl:hidden" onClick={() => setDataSheet(true)}>
+        <Button type="button" variant="outline" size="sm" className="@7xl/builder:hidden" onClick={() => setDataSheet(true)}>
           <Database aria-hidden /> Pick data
         </Button>
       ) : null}
@@ -1829,7 +1869,7 @@ export function ChartBuilder({
     // navbar (4rem) and `main`'s top padding (1.5rem) above, and the frame's `--content-bottom` below.
     // Owner QA 2026-11-14, composer: that bottom room is now just the composer and a small gap, the
     // same token `main` pads with, so the zones end about 14 px above the composer.
-    <div className="@container" data-slot="chart-builder" onPointerDownCapture={markTouched} onKeyDownCapture={markTouched} onInputCapture={markTouched}>
+    <div className="@container/builder" data-slot="chart-builder" onPointerDownCapture={markTouched} onKeyDownCapture={markTouched} onInputCapture={markTouched}>
       <div className="flex flex-col gap-4 @3xl:h-[calc(100dvh-5.5rem-var(--content-bottom,1.5rem))] @3xl:min-h-[30rem] @3xl:transition-[height] @3xl:duration-200 @3xl:ease-out motion-reduce:transition-none">
         {/*
           BI-58 review round 1, SHOULD-FIX 4 and 5 (owner): one action, one button. The back arrow
@@ -1871,12 +1911,12 @@ export function ChartBuilder({
 
         <div className={cn(
           "grid min-h-0 flex-1 gap-4",
-          isStaticTile ? "@3xl:grid-cols-[minmax(0,1fr)_20rem]" : "@3xl:grid-cols-[minmax(0,1fr)_20rem] @7xl:grid-cols-[16rem_minmax(0,1fr)_20rem]",
+          isStaticTile ? "@3xl:grid-cols-[minmax(0,1fr)_20rem]" : "@3xl:grid-cols-[minmax(0,1fr)_20rem] @7xl/builder:grid-cols-[16rem_minmax(0,1fr)_20rem]",
         )}>
           {isStaticTile ? null : (
             <aside
               aria-label="Data" ref={(n) => { panelRefs.current[1] = n; }}
-              className="hidden min-h-0 min-w-0 flex-col gap-4 overflow-y-auto rounded-xl bg-card p-3 ring-1 ring-foreground/6 @7xl:flex"
+              className="hidden min-h-0 min-w-0 overflow-x-hidden overflow-y-auto rounded-xl bg-card p-3 ring-1 ring-foreground/6 @7xl/builder:block"
             >
               {dataPanel}
             </aside>
@@ -1886,7 +1926,7 @@ export function ChartBuilder({
             <div data-slot="canvas-toolbar" className={cn("flex items-center gap-2 border-b border-border/60 px-3", ZONE_HEADER)}>
               {isStaticTile ? null : (
                 <Button
-                  type="button" variant="outline" size="sm" className="max-w-44 shrink-0 @7xl:hidden"
+                  type="button" variant="outline" size="sm" className="max-w-44 shrink-0 @7xl/builder:hidden"
                   aria-haspopup="dialog" aria-label={choice || isNewSql ? `Data: ${sourceLabels[source] ?? source}` : "Pick data"} onClick={() => setDataSheet(true)}
                 >
                   <Database aria-hidden /> <span className="truncate">{choice || isNewSql ? sourceLabels[source] ?? source : "Pick data"}</span>
@@ -1895,13 +1935,25 @@ export function ChartBuilder({
               <KindPicker kind={kind} onPick={pickKind} facts={sourceFacts} preview={galleryPreview} dark={resolvedTheme === "dark"} />
             </div>
             <div className="flex min-h-0 flex-1 flex-col gap-3 px-5 pt-4 pb-4">
-              <div className="grid">
+              <div className="grid gap-1">
                 <Label htmlFor="ch-title" className="sr-only">Title</Label>
+                {/* QA LH-GOV-7-02 (WEB-20) finding 2: the title read as part of
+                    the page (a heading), not as a field. It now has a field's
+                    own border and background, and its required-title refusal is
+                    tied to it rather than only shown in the page alert. */}
                 <input
-                  id="ch-title" aria-required={isStaticTile || undefined} value={title} onChange={(e) => setTitle(e.target.value)}
+                  id="ch-title" ref={titleRef}
+                  aria-required={isStaticTile || undefined}
+                  aria-invalid={titleError ? true : undefined}
+                  aria-describedby={titleError ? "ch-title-error" : undefined}
+                  value={title}
+                  onChange={(e) => { setTitle(e.target.value); setTitleError(null); }}
                   placeholder={suggestedTitle || "e.g. Visitors by Region"}
-                  className={cn("-mx-1.5 min-w-0 rounded-md bg-transparent px-1.5 py-0.5 text-xl font-semibold tracking-tight placeholder:text-muted-foreground/70 hover:bg-muted/70 focus-visible:bg-muted/70", INLINE_EDIT)}
+                  className={cn("-mx-1 min-w-0 rounded-md border border-input bg-card px-2 py-0.5 text-xl font-semibold tracking-tight placeholder:text-muted-foreground/70 hover:border-ring/60 focus-visible:border-ring aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20", INLINE_EDIT)}
                 />
+                {titleError ? (
+                  <p id="ch-title-error" role="alert" className="text-xs text-destructive">{titleError}</p>
+                ) : null}
                 {isStaticTile ? null : describing || subtitle ? (
                   <div className="mt-1 grid">
                     <Label htmlFor="ch-description" className="sr-only">Description</Label>
@@ -1979,7 +2031,7 @@ export function ChartBuilder({
               <SheetTitle className="text-base">Data</SheetTitle>
               <SheetDescription>Pick the source, then click a column to use it.</SheetDescription>
             </SheetHeader>
-            <div ref={sheetPanel} className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-3 pb-6">{dataPanel}</div>
+            <div ref={sheetPanel} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-3 pb-6">{dataPanel}</div>
           </SheetContent>
         </Sheet>
       )}

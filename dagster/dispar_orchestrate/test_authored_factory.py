@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Sequence
 from unittest import mock
 
+import json
 import requests
 from dagster import (
     AssetKey,
@@ -40,20 +41,28 @@ from dagster import (
     DagsterRunStatus,
     DefaultScheduleStatus,
     Jitter,
-    JobSelector,
     RetryPolicy,
     RunRequest,
     RunsFilter,
+    SkipReason,
     build_op_context,
+    build_sensor_context,
     job,
     op,
 )
 
-from dispar_orchestrate import authored_factory
+from dispar_orchestrate import authored_factory, iceberg_sync, reupload_chain
+from dispar_orchestrate.incremental_write import IncrementalConfig, MaterializationResult
 from dispar_orchestrate.authored_factory import (
+    AUTHORED_DEPENDENCY_SENSOR_NAME,
     DAGSTER_LOCATION,
     DAGSTER_REPO,
-    _upstream_job_selector,
+    DEPENDENCY_TRIGGER_VALUE,
+    REUPLOAD_ROOT_TAG,
+    REUPLOAD_TABLE_TAG,
+    TRIGGER_TAG,
+    ChainEntry,
+    _upstream_job_name,
     build_authored_dependency_sensor,
 )
 from dispar_orchestrate.bronze_catalog import ClickHouseTarget
@@ -62,6 +71,22 @@ from dispar_orchestrate.bronze_catalog import ClickHouseTarget
 def _cfg(run_token: str = "a-real-token") -> authored_factory.AuthoredPipelineConfig:
     return authored_factory.AuthoredPipelineConfig(
         api_url="http://lakehouse-api.invalid:8080", run_token=run_token,
+    )
+
+
+def _compiled_run(
+    sql: str,
+    reads_iceberg: bool = False,
+    published: tuple[authored_factory.PublishedSql, ...] = (),
+    on_column_change: str = "replace",
+) -> authored_factory.CompiledRun:
+    """The compile answer the op reads (BLD-17 S1-T9: a dataclass, not a
+    tuple, because the answer also carries the published statements)."""
+    return authored_factory.CompiledRun(
+        sql=sql,
+        reads_iceberg=reads_iceberg,
+        published=tuple(published),
+        on_column_change=on_column_change,
     )
 
 
@@ -78,8 +103,15 @@ def _compile_passthrough(reads_iceberg: bool = False):
     with mock.patch.object(
         authored_factory,
         "_compiled_sql",
-        side_effect=lambda cfg, pid: (compiled, reads_iceberg),
-    ) as compiled_call:
+        side_effect=lambda cfg, pid: _compiled_run(compiled, reads_iceberg),
+    ) as compiled_call, mock.patch.object(
+        # BLD-17 S1-T9: the op asks the API before it commits. These tests are
+        # about the write, so the check approves; its own cases are
+        # `PublishCheckTest` below.
+        authored_factory,
+        "_publish_check",
+        return_value=None,
+    ):
         yield compiled_call
 
 
@@ -210,7 +242,7 @@ class BronzeSourceTest(unittest.TestCase):
         pipeline = _ready_pipeline(**definition_overrides)
         run_fn = authored_factory._op_for_pipeline(pipeline)
         calls: list[tuple[str, str]] = []
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         with mock.patch.object(
             authored_factory,
             "_ch_exec",
@@ -252,7 +284,7 @@ class BronzeSourceTest(unittest.TestCase):
         pipeline = _ready_pipeline(**self._bronze_pipeline())
         run_fn = authored_factory._op_for_pipeline(pipeline)
         calls: list[tuple[str, str]] = []
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         with mock.patch.object(
             authored_factory,
             "_ch_exec",
@@ -268,11 +300,10 @@ class BronzeSourceTest(unittest.TestCase):
         ), mock.patch.object(
             authored_factory,
             "_compiled_sql",
-            side_effect=lambda cfg, pid: (
-                "SELECT id, name FROM icecat_api.`bronze.g3a_orders`",
-                True,
+            side_effect=lambda cfg, pid: _compiled_run(
+                "SELECT id, name FROM icecat_api.`bronze.g3a_orders`", True
             ),
-        ):
+        ), mock.patch.object(authored_factory, "_publish_check", return_value=None):
             run_fn(build_op_context())
         reads = [s for s in self._statements(calls) if "icecat_api" in s]
         self.assertEqual(len(reads), 3, f"expected CREATE, staging CREATE and INSERT: {reads}")
@@ -307,6 +338,93 @@ class BronzeSourceTest(unittest.TestCase):
         self.assertTrue([s for s in self._statements(calls) if "silver.`orders_clean`" in s])
 
 
+class AuthoredSyncAskTest(unittest.TestCase):
+    """`DATA-66` T6/D7/D3: after the write and its materialization, the op
+    asks the API to sync this one table — and nothing that ask does may
+    fail the pipeline. The compile call is stubbed (`_compile_passthrough`)
+    so the only HTTP request under test is the ask itself."""
+
+    def _run(self, target_zone: str, target_table: str, post: Any) -> Any:
+        pipeline = _ready_pipeline(
+            targetZone=target_zone, targetTable=target_table
+        )
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
+        cfg = mock.Mock(api_url="http://api.invalid:8080", run_token="tok")
+        with mock.patch.object(authored_factory, "_ch_exec"), \
+             mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
+             mock.patch.object(
+                 authored_factory.ClickHouseTarget,
+                 "from_env",
+                 return_value=ClickHouseTarget("http://ch", "default", ""),
+             ), \
+             _compile_passthrough(), \
+             mock.patch.object(
+                 iceberg_sync.GoldExportConfig, "from_env", return_value=cfg
+             ), \
+             mock.patch.object(iceberg_sync.requests, "post", side_effect=post) as mocked_post:
+            result = run_fn(build_op_context())
+        return result, mocked_post
+
+    def test_a_gold_target_asks_with_zone_serving_and_returns_its_result(self) -> None:
+        after = mock.Mock(ok=True, status_code=200)
+        result, mocked_post = self._run("serving", "orders_clean", lambda *a, **k: after)
+        self.assertEqual(result["rows"], 3)
+        mocked_post.assert_called_once()
+        url = mocked_post.call_args.args[0]
+        self.assertEqual(
+            url,
+            "http://api.invalid:8080/api/gold/export/orders_clean/after-write",
+        )
+        self.assertEqual(mocked_post.call_args.kwargs["params"], {"zone": "serving"})
+
+    def test_a_silver_target_asks_with_zone_silver(self) -> None:
+        after = mock.Mock(ok=True, status_code=200)
+        _, mocked_post = self._run("silver", "orders", lambda *a, **k: after)
+        self.assertEqual(mocked_post.call_args.kwargs["params"], {"zone": "silver"})
+
+    def test_a_connection_error_does_not_fail_the_op(self) -> None:
+        def post(*args: Any, **kwargs: Any) -> Any:
+            raise requests.ConnectionError("connection refused")
+
+        result, _ = self._run("serving", "orders_clean", post)
+        self.assertEqual(result["rows"], 3)
+
+    def test_a_500_answer_does_not_fail_the_op(self) -> None:
+        after = mock.Mock(ok=False, status_code=500)
+        after.json.return_value = {"error": "upstream text"}
+        result, _ = self._run("serving", "orders_clean", lambda *a, **k: after)
+        self.assertEqual(result["rows"], 3)
+
+    def test_a_timeout_does_not_fail_the_op(self) -> None:
+        def post(*args: Any, **kwargs: Any) -> Any:
+            raise requests.Timeout("timed out")
+
+        result, _ = self._run("serving", "orders_clean", post)
+        self.assertEqual(result["rows"], 3)
+
+    def test_no_post_when_the_run_token_is_unset(self) -> None:
+        pipeline = _ready_pipeline(targetZone="serving", targetTable="orders_clean")
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
+        cfg = mock.Mock(api_url="http://api.invalid:8080", run_token="")
+        with mock.patch.object(authored_factory, "_ch_exec"), \
+             mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
+             mock.patch.object(
+                 authored_factory.ClickHouseTarget,
+                 "from_env",
+                 return_value=ClickHouseTarget("http://ch", "default", ""),
+             ), \
+             _compile_passthrough(), \
+             mock.patch.object(
+                 iceberg_sync.GoldExportConfig, "from_env", return_value=cfg
+             ), \
+             mock.patch.object(iceberg_sync.requests, "post") as mocked_post:
+            result = run_fn(build_op_context())
+        mocked_post.assert_not_called()
+        self.assertEqual(result["rows"], 3)
+
+
 class CompileSqlTest(unittest.TestCase):
     """BLD-1 / D4: the SQL the op RUNS is the API's rewrite of the SQL it
     BUILT, never the SQL it built.
@@ -337,12 +455,13 @@ class CompileSqlTest(unittest.TestCase):
     def _run_op_with(self, post: Any, **definition_overrides: object) -> Any:
         pipeline = _ready_pipeline(**definition_overrides)
         run_fn = authored_factory._op_for_pipeline(pipeline)
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         statements: list[str] = []
         with mock.patch.object(authored_factory, "_ch_exec", side_effect=lambda t, s: statements.append(s)), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")), \
              mock.patch.object(authored_factory.requests, "post", return_value=post) as mocked_post, \
+             mock.patch.object(authored_factory, "_publish_check", return_value=None), \
              mock.patch.dict(os.environ, {"LAKEHOUSE_API_URL": "http://api.invalid:8080", "PIPELINE_RUN_TOKEN": "run-tok"}):
             result = run_fn(build_op_context())
         return result, statements, mocked_post
@@ -478,7 +597,7 @@ class OpForPipelineTest(unittest.TestCase):
         # insert on staging, after exchange on target -- the staging
         # table is dropped after EXCHANGE, so the post-count must
         # read the swapped-in target).
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])  # before, after
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])  # before, after
         exec_calls: list[str] = []
         with mock.patch.object(authored_factory, "_ch_exec", side_effect=lambda t, s: exec_calls.append(s)), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
@@ -511,7 +630,7 @@ class OpForPipelineTest(unittest.TestCase):
         # from `_ensure_target_table`, so 0). Second count(): after
         # EXCHANGE, on the swapped-in target that started as staging
         # and now holds the 3 rows -- 3.
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")), \
@@ -540,7 +659,8 @@ class OpForPipelineTest(unittest.TestCase):
         pipeline = _ready_pipeline()
         run_fn = authored_factory._op_for_pipeline(pipeline)
 
-        # Each invocation: before=0, after=3. We don't share state
+        # Each invocation: before=0, staged=3, after=3 (BLD-17 S1-T9 adds the
+        # staged count the publish check sends). We don't share state
         # between calls because `_write_clickhouse_table` drops the
         # staging table before the INSERT, so each run begins from
         # the same starting point. One iter per invocation (not a
@@ -548,7 +668,7 @@ class OpForPipelineTest(unittest.TestCase):
         # fresh iter were returned on every call, the second
         # `_ch_query_json` would also read `{"n":"0"}` and the row
         # delta would be 0.
-        counts_1 = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts_1 = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         # First invocation -- staging-write + EXCHANGE.
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts_1)), \
@@ -557,7 +677,7 @@ class OpForPipelineTest(unittest.TestCase):
             first = run_fn(build_op_context())
         self.assertEqual(first["rows"], 3)
 
-        counts_2 = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts_2 = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         # Second invocation -- same op body, must still report 3
         # rows of delta (no double-count, no leftover staging rows).
         with mock.patch.object(authored_factory, "_ch_exec"), \
@@ -571,7 +691,7 @@ class OpForPipelineTest(unittest.TestCase):
         pipeline = _ready_pipeline(fbicEnabled=True)
         run_fn = authored_factory._op_for_pipeline(pipeline)
 
-        counts = iter([[{"n": "0"}], [{"n": "1"}]])
+        counts = iter([[{"n": "0"}], [{"n": "1"}], [{"n": "1"}]])
         with mock.patch.object(authored_factory, "_ch_exec"), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")), \
@@ -620,13 +740,14 @@ class OpForPipelineTest(unittest.TestCase):
         run_fn = authored_factory._op_for_pipeline(pipeline)
         compiled = "SELECT id, name FROM icecat_api.`bronze.orders`"
 
-        counts = iter([[{"n": "0"}], [{"n": "3"}]])
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
         exec_calls: list[str] = []
         with mock.patch.object(
             authored_factory,
             "_compiled_sql",
-            side_effect=lambda _cfg, _pipeline_id: (compiled, True),
+            side_effect=lambda _cfg, _pipeline_id: _compiled_run(compiled, True),
         ), mock.patch.object(authored_factory, "_ch_exec", side_effect=lambda t, s: exec_calls.append(s)), \
+             mock.patch.object(authored_factory, "_publish_check", return_value=None), \
              mock.patch.object(authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)), \
              mock.patch.object(authored_factory.ClickHouseTarget, "from_env", return_value=ClickHouseTarget("http://ch", "default", "")):
             result = run_fn(build_op_context())
@@ -695,6 +816,121 @@ class OpForPipelineTest(unittest.TestCase):
         self.assertFalse(ctx.exception.allow_retries)
         self.assertIsInstance(ctx.exception.__cause__, authored_factory.AuthoredJobError)
         mocked_exec.assert_not_called()
+
+
+class ServingGoldZoneTest(unittest.TestCase):
+    """BLD-19: Gold marts live in the ClickHouse `serving` database — it is
+    the only Gold database `routes::catalog` lists and the one
+    `routes::lineage` names `table:serving.<name>` with `layer: gold`. A
+    definition stored before that rule can still say `gold`; both spellings
+    must write `serving.<target_table>`, never create an orphan `gold`
+    database, and emit a `serving.<target_table>` asset materialization.
+
+    No network and no ClickHouse: the same seams `OpForPipelineTest` uses
+    (`_ch_exec`, `_ch_query_json`, `ClickHouseTarget.from_env`,
+    `_compile_passthrough`), plus the op context's `log_event` is replaced so
+    the materialization the op logs can be inspected.
+    """
+
+    @staticmethod
+    def _run(target_zone: str, **definition_overrides: object):
+        pipeline = _ready_pipeline(targetZone=target_zone, **definition_overrides)
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        counts = iter([[{"n": "0"}], [{"n": "3"}], [{"n": "3"}]])
+        exec_calls: list[str] = []
+        events: list[Any] = []
+        context = build_op_context()
+        with mock.patch.object(
+            authored_factory, "_ch_exec", side_effect=lambda t, s: exec_calls.append(s)
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), _compile_passthrough(), mock.patch.object(
+            context, "log_event", side_effect=events.append
+        ):
+            result = run_fn(context)
+        return run_fn, exec_calls, events, result, pipeline
+
+    def test_only_gold_is_aliased_to_serving(self) -> None:
+        self.assertEqual(authored_factory._canonical_clickhouse_zone("gold"), "serving")
+        self.assertEqual(authored_factory._canonical_clickhouse_zone("serving"), "serving")
+        self.assertEqual(authored_factory._canonical_clickhouse_zone("silver"), "silver")
+        self.assertEqual(authored_factory._canonical_clickhouse_zone("bronze"), "bronze")
+        self.assertEqual(authored_factory._canonical_clickhouse_zone("lake"), "lake")
+
+    def test_a_serving_target_writes_and_materializes_serving(self) -> None:
+        run_fn, exec_calls, events, result, _ = self._run("serving")
+        self.assertEqual(result["rows"], 3)
+        self.assertIn("CREATE DATABASE IF NOT EXISTS serving", exec_calls)
+        self.assertTrue(
+            any("INSERT INTO serving.`__staging_orders_clean`" in s for s in exec_calls)
+        )
+        self.assertTrue(any("EXCHANGE TABLES serving.`orders_clean`" in s for s in exec_calls))
+        self.assertEqual(run_fn.tags["writes"], "ClickHouse serving.orders_clean")
+        self.assertEqual(len(events), 1, "exactly one asset materialization per run")
+        self.assertEqual(events[0].asset_key.path, ["serving", "orders_clean"])
+        self.assertEqual(events[0].metadata["rows"].value, 3)
+
+    def test_a_legacy_gold_target_writes_and_materializes_serving(self) -> None:
+        run_fn, exec_calls, events, result, pipeline = self._run("gold")
+        self.assertEqual(result["rows"], 3)
+        self.assertIn("CREATE DATABASE IF NOT EXISTS serving", exec_calls)
+        self.assertTrue(
+            any("INSERT INTO serving.`__staging_orders_clean`" in s for s in exec_calls)
+        )
+        self.assertTrue(any("EXCHANGE TABLES serving.`orders_clean`" in s for s in exec_calls))
+        # The whole point: no statement may name the orphan Gold database.
+        self.assertFalse(
+            any("gold." in s or "DATABASE IF NOT EXISTS gold" in s for s in exec_calls),
+            f"a legacy gold target leaked into ClickHouse SQL: {exec_calls}",
+        )
+        self.assertEqual(run_fn.tags["writes"], "ClickHouse serving.orders_clean")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].asset_key.path, ["serving", "orders_clean"])
+        self.assertEqual(events[0].metadata["rows"].value, 3)
+        # Normalisation is a read-time decision: the stored row is untouched.
+        self.assertEqual(pipeline["definition"]["targetZone"], "gold")
+
+    def test_a_legacy_gold_source_zone_is_named_serving_in_source_metadata(self) -> None:
+        run_fn, _, _, _, _ = self._run("serving", sourceZone="gold")
+        self.assertEqual(run_fn.tags["reads"], "ClickHouse serving.orders")
+
+    def test_a_legacy_gold_input_zone_is_named_serving_in_source_metadata(self) -> None:
+        run_fn, _, _, _, _ = self._run(
+            "serving",
+            sourceZone="gold",
+            inputs=[{"name": "orders", "zone": "gold", "table": "orders"}],
+        )
+        self.assertEqual(run_fn.tags["reads"], "ClickHouse serving.orders")
+
+    def test_the_write_helpers_normalize_a_legacy_gold_zone_on_their_own(self) -> None:
+        """Defence in depth: `_write_clickhouse_table` and its
+        `_ensure_target_table` callee normalise the zone themselves, so a
+        direct call with a legacy `gold` still never issues
+        `CREATE DATABASE IF NOT EXISTS gold`."""
+        calls: list[str] = []
+        # BLD-26 (`LH-BLD-15-05`): `_write_clickhouse_table` now reports the
+        # rebuilt table's actual row count (`after`) rather than `after - before`,
+        # so it performs a single count query after the table swap.
+        counts = iter([[{"n": "2"}]])
+        with mock.patch.object(
+            authored_factory, "_ch_exec", side_effect=lambda t, s: calls.append(s)
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda t, s: next(counts)
+        ):
+            rows = authored_factory._write_clickhouse_table(
+                ClickHouseTarget("http://ch", "default", ""),
+                "gold",
+                "mart",
+                "SELECT 1",
+                False,
+            )
+        self.assertEqual(rows, 2)
+        self.assertIn("CREATE DATABASE IF NOT EXISTS serving", calls)
+        self.assertFalse(any("gold." in s for s in calls), f"orphan Gold SQL: {calls}")
 
 
 class RunnableFetchTest(unittest.TestCase):
@@ -804,6 +1040,7 @@ class _FakeDagsterRun:
         start_time: float | None,
         end_time: float | None,
         run_config: Any = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         self.job_name = job_name
         self.run_id = run_id
@@ -811,6 +1048,9 @@ class _FakeDagsterRun:
         self.start_time = start_time
         self.end_time = end_time
         self.run_config = run_config
+        # BLD-14 D5: a chain-launched run carries the re-upload root and
+        # table, which is how `_after` recognises a parent the chain owns.
+        self.tags = tags or {}
 
 
 class _FakeRunRecord:
@@ -898,6 +1138,13 @@ class _StubInstance:
             # BLD-4 review R1 SHOULD-FIX 5
             statuses_set = set(filters.statuses)
             runs = [r for r in runs if r.status in statuses_set]
+        if filters and filters.updated_after is not None:
+            cutoff = filters.updated_after.timestamp()
+            runs = [
+                r
+                for r in runs
+                if r.end_time is None or r.end_time >= cutoff
+            ]
         if limit is not None:
             runs = runs[:limit]
         return [_FakeRunRecord(run) for run in runs]
@@ -927,156 +1174,148 @@ class _StubInstance:
 
 
 class _StubContext:
-    """Carries the two attributes the sensor body reads:
-    `dagster_run` (the upstream run that triggered THIS tick) and
-    `instance` (the run-storage stub)."""
+    """Carries the cursor, `update_cursor`, `log`, and `instance` attributes
+    the consolidated polling dependency sensor reads."""
 
-    def __init__(self, dagster_run: _FakeDagsterRun, instance: _StubInstance) -> None:
-        self.dagster_run = dagster_run
+    def __init__(
+        self,
+        instance: _StubInstance,
+        cursor: str | None = '{"floor": 0.0}',
+    ) -> None:
         self.instance = instance
+        self.cursor = cursor
+        self.updated_cursor: str | None = None
+        self.warnings: list[str] = []
+        self.log = mock.Mock()
+        self.log.warning.side_effect = self.warnings.append
+
+    def update_cursor(self, new_cursor: str) -> None:
+        self.cursor = new_cursor
+        self.updated_cursor = new_cursor
 
 
 def _dep_pipeline(pid: str, depends_on: list[str]) -> dict[str, Any]:
-    """A pipeline dict shaped for the sensor body. Mirrors the REAL
-    wire format the Rust `RunnablePipeline` serializes
-    (`#[serde(rename_all = "camelCase")]` in
-    `rust/crates/lakehouse-store/src/pipelines.rs`): the upstream-list
-    field is `dependsOn` on the wire, never `depends_on`. The body
-    reads `pipeline["id"]` and `pipeline["dependsOn"]`; everything
-    else is HEAD's `_ready_pipeline` shape so the `definition`
-    fixture stays the single source of truth."""
+    """A pipeline dict shaped for the consolidated dependency sensor."""
     return {**_ready_pipeline(), "id": pid, "dependsOn": depends_on}
 
 
 def _dep_pipeline_status(pid: str, depends_on: list[str], status: str) -> dict[str, Any]:
-    """A pipeline dict with an explicit `status` field, so the F1.2
-    paused-skip test can exercise the `paused` branch without changing
-    the default `ready` shape every other test in this class relies on."""
     return {**_dep_pipeline(pid, depends_on), "status": status}
 
 
-def _build_dep_sensor(pid: str, depends_on: list[str]):
-    """Helper: build the pipeline dict, then build and return the
-    sensor `RunStatusSensorDefinition`. The sensor body is a closure
-    over `pid` and `depends_on`, so this is the only factory the
-    tests need. `request_job` MUST be a real `JobDefinition` (not a
-    `JobSelector`) because Dagster 1.13.20's `SensorDefinition`
-    superclass coerces it through `AutomationTarget.from_coercible`,
-    which only handles `JobDefinition`/`UnresolvedAssetJobDefinition`
-    -- a placeholder `@job` named the same way the factory would
-    name it is enough."""
-    @job(name=f"authored__{pid.replace('-', '_')}")
+def _placeholder_authored_job(pid: str) -> Any:
+    safe_name = f"authored__{authored_factory._dagster_safe_name(pid)}"
+
+    @job(name=safe_name)
     def _placeholder_job() -> None:
         return None
-    return build_authored_dependency_sensor(
-        _dep_pipeline(pid, depends_on), authored_job=_placeholder_job
+
+    return _placeholder_job
+
+
+def _eval_dep_sensor(
+    pipelines: list[dict[str, Any]],
+    instance: _StubInstance,
+    *,
+    jobs: list[Any] | None = None,
+    cursor: str | None = '{"floor": 0.0}',
+    cfg: authored_factory.AuthoredPipelineConfig | None = None,
+) -> tuple[list[Any], _StubContext, list[dict[str, Any]]]:
+    """Evaluate consolidated `authored_dependency_sensor` for one tick."""
+    job_defs = (
+        jobs
+        if jobs is not None
+        else [_placeholder_authored_job(str(p["id"])) for p in pipelines]
     )
+    sensor = build_authored_dependency_sensor(job_defs, cfg=cfg or _cfg())
+    ctx = _StubContext(instance, cursor=cursor)
+    posted: list[dict[str, Any]] = []
+
+    def _capture_checks(_cfg: Any, checks: list[dict[str, Any]], _ctx: Any = None) -> bool:
+        posted.extend(checks)
+        return True
+
+    with (
+        mock.patch.object(authored_factory, "_fetch_runnable_triggers", return_value=pipelines),
+        mock.patch.object(authored_factory, "_post_trigger_checks", side_effect=_capture_checks),
+    ):
+        out = list(sensor._raw_fn(ctx))
+    return out, ctx, posted
 
 
 class TestDependencySensor:
-    """Sensor-body tests for R3 plan 2a. Plain pytest class (no
-    `unittest.TestCase`) so the per-test asserts render with pytest's
-    own introspection instead of `self.assertEqual`'s."""
+    """Sensor-body tests for consolidated `authored_dependency_sensor` (BLD-24 D4b)."""
 
-    def test_returns_none_when_target_lag_is_set(self) -> None:
-        """BLD-2 D3: a pipeline with targetLag (either kind) builds no dependency sensor,
-        even when dependsOn is populated. Removing target lag restores the sensor."""
-        @job(name="authored__pl_lag_dep")
-        def _job() -> None:
-            return None
-        for lag in ({"kind": "lag", "minutes": 10}, {"kind": "downstream"}):
-            pipeline = {**_dep_pipeline("pl-lag-dep", ["pl-up-a"]), "targetLag": lag}
-            assert build_authored_dependency_sensor(pipeline, _job) is None
-        restored = {**_dep_pipeline("pl-lag-dep", ["pl-up-a"]), "targetLag": None}
-        assert build_authored_dependency_sensor(restored, _job) is not None
-
-    def test_returns_none_when_depends_on_is_empty(self) -> None:
-        """A pipeline with `depends_on=[]` produces NO `run_status_sensor`:
-        `Definitions(sensors=...)` is the union of every chain's first
-        downstream, and "no chain" means "no sensor". An empty list there
-        is the factory's whole point for pipelines without upstream wiring.
-        """
-        assert build_authored_dependency_sensor(_dep_pipeline("pl-empty", []), None) is None
-
-    def test_returns_none_when_a_chained_pipeline_is_paused(self) -> None:
-        """F1.2 SHOULD-FIX (#57): a `paused` pipeline with a non-empty
-        `dependsOn` produces NO `run_status_sensor`. Dagster keeps the
-        sensor's RUNNING/STOPPED state across a code-location reload,
-        so a sensor shipped RUNNING continues to fire even after the
-        pipeline's source `dependsOn` disappears — pausing the
-        pipeline must therefore skip the sensor at code-load time, AND
-        the API's `authored_status` route must stop the stored sensor
-        next to the schedule. The first half is asserted here; the
-        API half is the Rust `routes::pipelines::authored_status` wire
-        in F1.2's second step."""
-        @job(name="authored__pl_paused_down")
-        def _placeholder_job() -> None:
-            return None
-        assert (
-            build_authored_dependency_sensor(
-                _dep_pipeline_status("pl-paused-down", ["pl-up-a"], "paused"),
-                _placeholder_job,
-            )
-            is None
-        )
-
-    def test_returns_a_sensor_when_depends_on_is_set(self) -> None:
-        """A non-empty `depends_on` produces a sensor with the
-        `authored__<safe_id>_after` name and `JobSelector`s for `monitored_jobs`
-        (verified by inspecting the `RunStatusSensorDefinition`'s internal
-        `_monitored_jobs` -- the public surface has no `monitored_jobs`
-        property in dagster 1.13.20)."""
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a"])
-        assert sensor is not None
-        assert sensor.name == "authored__pl_down_1_after"
-        assert sensor.default_status.name == "RUNNING"
-        assert list(sensor._monitored_jobs) == [  # type: ignore[attr-defined]
-            JobSelector(
-                location_name=DAGSTER_LOCATION,
-                repository_name=DAGSTER_REPO,
-                job_name="authored__pl_up_a",
-            )
-        ]
-        assert sensor.job is not None
-        assert sensor.job.name == "authored__pl_down_1"
-
-    def test_upstream_job_selector_resolves_authored_id_through_dagster_safe_name(self) -> None:
-        """`pl-up-a` -> `authored__pl_up_a`; the same `_dagster_safe_name`
-        rule the job/schedule names use, so the `run_status_sensor`'s
-        `monitored_jobs` actually matches what the factory built."""
-        assert _upstream_job_selector("pl-up-a") == JobSelector(
-            location_name=DAGSTER_LOCATION,
-            repository_name=DAGSTER_REPO,
+    def test_target_lag_pipeline_is_skipped_live_even_when_depends_on_is_populated(self) -> None:
+        """BLD-2 D3 + BLD-24 D4b: a pipeline with targetLag (either kind) is
+        ignored live by `authored_dependency_sensor` even when dependsOn is set;
+        clearing targetLag immediately restores triggering."""
+        upstream_run = _FakeDagsterRun(
             job_name="authored__pl_up_a",
+            run_id="upstream-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=180.0,
+            end_time=200.0,
         )
+        instance = _StubInstance({"authored__pl_down_1": [], "authored__pl_up_a": [upstream_run]})
+        for lag in ({"kind": "lag", "minutes": 10}, {"kind": "downstream"}):
+            pipeline = {**_dep_pipeline("pl-down-1", ["pl-up-a"]), "targetLag": lag}
+            out, _, _ = _eval_dep_sensor([pipeline], instance)
+            assert len(out) == 1 and isinstance(out[0], SkipReason)
 
-    def test_upstream_job_selector_passes_a_dagster_native_id_through_verbatim(self) -> None:
-        """Dagster-native upstreams (e.g. `ingest_job`) are already valid
-        job names; the factory uses the id as the `job_name` field on the
-        selector rather than re-running `_dagster_safe_name`."""
-        assert _upstream_job_selector("ingest_job") == JobSelector(
-            location_name=DAGSTER_LOCATION,
-            repository_name=DAGSTER_REPO,
-            job_name="ingest_job",
+        restored = {**_dep_pipeline("pl-down-1", ["pl-up-a"]), "targetLag": None}
+        out, _, _ = _eval_dep_sensor([restored], instance)
+        assert len(out) == 1 and isinstance(out[0], RunRequest)
+        assert out[0].job_name == "authored__pl_down_1"
+        assert out[0].tags == {TRIGGER_TAG: DEPENDENCY_TRIGGER_VALUE}
+
+    def test_skips_when_depends_on_is_empty(self) -> None:
+        """A pipeline with `dependsOn=[]` is not eligible for dependency triggering."""
+        instance = _StubInstance({})
+        out, _, _ = _eval_dep_sensor([_dep_pipeline("pl-empty", [])], instance)
+        assert len(out) == 1 and isinstance(out[0], SkipReason)
+
+    def test_skips_when_a_chained_pipeline_is_paused(self) -> None:
+        """F1.2 + BLD-24 D4b: a `paused` pipeline with non-empty `dependsOn`
+        never launches — pausing takes effect live without a code reload."""
+        upstream_run = _FakeDagsterRun(
+            job_name="authored__pl_up_a",
+            run_id="upstream-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=180.0,
+            end_time=200.0,
         )
+        instance = _StubInstance(
+            {"authored__pl_paused_down": [], "authored__pl_up_a": [upstream_run]}
+        )
+        out, _, _ = _eval_dep_sensor(
+            [_dep_pipeline_status("pl-paused-down", ["pl-up-a"], "paused")],
+            instance,
+        )
+        assert len(out) == 1 and isinstance(out[0], SkipReason)
 
-    def test_yields_run_request_with_run_key_equal_to_sorted_upstream_run_ids_when_all_fresh(self) -> None:
-        """Happy path: the downstream has one prior run (start_time=100);
-        upstream has one SUCCESS run that ended at 200 (>100). Yield
-        `RunRequest(run_key=authored-deps:<sorted upstream run ids>)`.
+    def test_consolidated_sensor_metadata_and_running_default(self) -> None:
+        """BLD-24 D4b: one consolidated sensor named `authored_dependency_sensor`
+        with 30 s interval and `DefaultSensorStatus.RUNNING`."""
+        sensor = build_authored_dependency_sensor([_placeholder_authored_job("pl-down-1")])
+        assert sensor.name == AUTHORED_DEPENDENCY_SENSOR_NAME
+        assert sensor.minimum_interval_seconds == 30
+        assert sensor.default_status.name == "RUNNING"
 
-        F1.3 (#57): the OLD `run_key = upstream_run.run_id` would launch
-        one downstream per upstream in a multi-upstream chain (each
-        upstream's own tick yielded a key derived only from itself; the
-        daemon's dedup was per-key, not per-round). The new key is the
-        sorted tuple of every upstream's latest SUCCESS run id, prefixed
-        with `authored-deps:`, so two ticks that see the same set of
-        upstream successes ask for the same downstream launch once.
+    def test_upstream_job_name_resolves_authored_id_through_dagster_safe_name(self) -> None:
+        """`pl-up-a` -> `authored__pl_up_a`."""
+        assert _upstream_job_name("pl-up-a") == "authored__pl_up_a"
 
-        With one upstream the new value is the same as the old (modulo
-        the prefix); the multi-upstream "one run per round" property is
-        asserted in `test_yields_one_run_request_for_two_upstream_events`.
-        """
+    def test_upstream_job_name_passes_a_dagster_native_id_through_verbatim(self) -> None:
+        """Dagster-native upstreams (e.g. `ingest_job`) pass through verbatim."""
+        assert _upstream_job_name("ingest_job") == "ingest_job"
+
+    def test_yields_run_request_with_run_key_equal_to_pipeline_and_sorted_upstream_run_ids_when_all_fresh(
+        self,
+    ) -> None:
+        """Happy path: downstream prior run start_time=100; upstream SUCCESS
+        ended at 200 (>100). Yields `RunRequest` with pipeline-scoped `run_key`
+        and `lakehouse/trigger = dependency`."""
         upstream_run = _FakeDagsterRun(
             job_name="authored__pl_up_a",
             run_id="upstream-1",
@@ -1098,20 +1337,18 @@ class TestDependencySensor:
                 "authored__pl_up_a": [upstream_run],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        out = list(body(_StubContext(upstream_run, instance)))
+        out, _, checks = _eval_dep_sensor([_dep_pipeline("pl-down-1", ["pl-up-a"])], instance)
         assert len(out) == 1
         request = out[0]
         assert isinstance(request, RunRequest)
-        assert request.run_key == "authored-deps:upstream-1"
+        assert request.job_name == "authored__pl_down_1"
+        assert request.run_key == "authored-deps:pl-down-1:upstream-1"
+        assert request.tags == {TRIGGER_TAG: DEPENDENCY_TRIGGER_VALUE}
+        assert len(checks) == 1 and checks[0]["status"] == "SUCCESS"
 
     def test_yields_skip_reason_naming_the_stale_upstream_when_one_is_behind(self) -> None:
-        """One upstream's latest SUCCESS ends at 50 (< downstream start
-        100). The chain must NOT fire; the `SkipReason` must name the
-        upstream that is behind (so the UI can render "waiting on pl-up-b").
-        A bare "wait" would force the operator to read the sensor's
-        `monitored_jobs` to figure out which dependency stalled."""
+        """One upstream's latest SUCCESS ends at 50 (< downstream start 100).
+        Must NOT fire; the `SkipReason` and trigger-check name `pl-up-b`."""
         upstream_run = _FakeDagsterRun(
             job_name="authored__pl_up_a",
             run_id="upstream-1",
@@ -1130,10 +1367,6 @@ class TestDependencySensor:
                         end_time=120.0,
                     ),
                 ],
-                # `pl-up-a` is fresh (200 > 100); `pl-up-b` is stale (50 <
-                # 100). The first stale upstream encountered is named in
-                # the skip reason -- the body returns immediately on the
-                # first failure to keep the per-tick work bounded.
                 "authored__pl_up_a": [upstream_run],
                 "authored__pl_up_b": [
                     _FakeDagsterRun(
@@ -1146,16 +1379,17 @@ class TestDependencySensor:
                 ],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a", "pl-up-b"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        out = list(body(_StubContext(upstream_run, instance)))
+        out, _, checks = _eval_dep_sensor(
+            [_dep_pipeline("pl-down-1", ["pl-up-a", "pl-up-b"])],
+            instance,
+            cursor='{"floor": 150.0}',
+        )
         assert len(out) == 1
         reason = out[0]
-        assert not isinstance(reason, RunRequest)
-        # `SkipReason.skip_message` is the documented attribute (str).
+        assert isinstance(reason, SkipReason)
         assert "pl-up-b" in reason.skip_message
-        # The body should have asked for the stale upstream's runs and
-        # stopped -- no need to query `pl-up-a` again on the same tick.
+        assert checks[0]["status"] == "SKIPPED"
+        assert "pl-up-b" in checks[0]["skipReason"]
         upstream_b_calls = [
             c
             for c in instance.calls
@@ -1164,13 +1398,7 @@ class TestDependencySensor:
         assert upstream_b_calls, "the sensor must have queried the stale upstream"
 
     def test_yields_run_request_immediately_on_first_downstream_run(self) -> None:
-        """When the downstream has NEVER run, `downstream_start` is `None`.
-        The chain must fire on this upstream's tick: there is no prior
-        downstream start to compare against, so "after the downstream's
-        start" is trivially satisfied. Without this rule, the very first
-        run of any chained downstream would never fire -- it would always
-        see its upstream's latest SUCCESS as "before the downstream's
-        start" because there is no downstream start."""
+        """When the downstream has NEVER run, `downstream_start` is `None`."""
         upstream_run = _FakeDagsterRun(
             job_name="authored__pl_up_a",
             run_id="upstream-1",
@@ -1184,20 +1412,14 @@ class TestDependencySensor:
                 "authored__pl_up_a": [upstream_run],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        out = list(body(_StubContext(upstream_run, instance)))
+        out, _, _ = _eval_dep_sensor([_dep_pipeline("pl-down-1", ["pl-up-a"])], instance)
         assert len(out) == 1
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:upstream-1"
+        assert out[0].run_key == "authored-deps:pl-down-1:upstream-1"
 
     def test_queries_only_success_runs_for_upstreams(self) -> None:
-        """The freshness walk asks `context.instance.get_runs` with
-        `statuses=[DagsterRunStatus.SUCCESS]` for every upstream. A FAILURE
-        run on the upstream does not refresh the chain -- otherwise a
-        failing upstream whose last successful run was ages ago would
-        silence the sensor into a false-green. The downstream query has no
-        status filter (it just needs the latest start)."""
+        """The global scan and fallback upstream lookups filter by
+        `statuses=[DagsterRunStatus.SUCCESS]`."""
         upstream_run = _FakeDagsterRun(
             job_name="authored__pl_up_a",
             run_id="upstream-1",
@@ -1219,25 +1441,18 @@ class TestDependencySensor:
                 "authored__pl_up_a": [upstream_run],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        list(body(_StubContext(upstream_run, instance)))
-        upstream_queries = [
-            f
-            for f, _limit in instance.calls
-            if f is not None and f.job_name == "authored__pl_up_a"
+        _eval_dep_sensor([_dep_pipeline("pl-down-1", ["pl-up-a"])], instance)
+        global_queries = [
+            f for f, _limit in instance.calls if f is not None and f.job_name is None
         ]
-        assert upstream_queries, "the sensor must have queried the upstream"
-        for f in upstream_queries:
-            assert f.statuses == [DagsterRunStatus.SUCCESS]
+        assert len(global_queries) == 1
+        assert global_queries[0].statuses == [DagsterRunStatus.SUCCESS]
 
     def test_treats_missing_upstream_success_run_as_stale(self) -> None:
-        """An upstream that has NEVER had a SUCCESS run is stale by
-        definition. The `latest is None` branch must produce a
-        `SkipReason` -- the chain cannot fire on hope."""
-        upstream_run = _FakeDagsterRun(
+        """An upstream that has NEVER had a SUCCESS run produces a `SkipReason`."""
+        upstream_a = _FakeDagsterRun(
             job_name="authored__pl_up_a",
-            run_id="upstream-1",
+            run_id="upstream-a-1",
             status=DagsterRunStatus.SUCCESS,
             start_time=180.0,
             end_time=200.0,
@@ -1253,35 +1468,19 @@ class TestDependencySensor:
                         end_time=120.0,
                     ),
                 ],
-                # No `authored__pl_up_a` entry -> instance.get_runs
-                # returns `[]`. The walk must still treat this as stale.
+                "authored__pl_up_a": [upstream_a],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        out = list(body(_StubContext(upstream_run, instance)))
+        out, _, _ = _eval_dep_sensor(
+            [_dep_pipeline("pl-down-1", ["pl-up-a", "pl-up-missing"])], instance
+        )
         assert len(out) == 1
-        assert "pl-up-a" in out[0].skip_message
+        assert isinstance(out[0], SkipReason)
+        assert "pl-up-missing" in out[0].skip_message
 
-    def test_uses_job_selector_with_dagster_native_id_when_upstream_is_native(self) -> None:
-        """When `depends_on` lists a Dagster-native job (e.g. `ingest_job`,
-        not a `pl-` id), the sensor watches that job's SUCCESS runs
-        verbatim -- Dagster itself resolves the selector to a job that is
-        not in this code location, which is the whole point of
-        `JobSelector(job_name=id)` (vs the authored branch, which goes
-        through `_dagster_safe_name`).
-
-        The pipeline built here reads `silver.orders`, which after BLD-4 / D2
-        a `ingest_job` upstream can never feed: that job writes Bronze, so a
-        non-Bronze source has no table to match and the chain waits instead
-        of firing. This test used to assert the tick yielded a `RunRequest`
-        on the unchanged silver pipeline; that was the behaviour the feature
-        removes, so the assertion is the D2 fail-closed skip
-        (`AGENTS.md` rule 2: the test was wrong about what should happen, and
-        says why it changed). The firing half of this pair lives in
-        `TestIngestUpstreamIsFilteredByTable`;
-        `test_upstream_job_selector_passes_a_dagster_native_id_through_verbatim`
-        pins the selector itself."""
+    def test_uses_dagster_native_id_and_fails_closed_for_non_bronze_ingest_upstream(self) -> None:
+        """BLD-4 / D2: `ingest_job` writes Bronze, so a silver-sourced pipeline
+        has no Bronze table to match and skips honestly."""
         upstream_run = _FakeDagsterRun(
             job_name="ingest_job",
             run_id="ingest-1",
@@ -1303,28 +1502,14 @@ class TestDependencySensor:
                 "ingest_job": [upstream_run],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["ingest_job"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        out = list(body(_StubContext(upstream_run, instance)))
+        out, _, _ = _eval_dep_sensor([_dep_pipeline("pl-down-1", ["ingest_job"])], instance)
         assert len(out) == 1
-        assert not isinstance(out[0], RunRequest)
+        assert isinstance(out[0], SkipReason)
         assert "ingest_job" in out[0].skip_message
         assert "connector load" in out[0].skip_message
 
     def test_first_downstream_run_does_not_fire_when_one_upstream_never_succeeded(self) -> None:
-        """F1.3 (#57): on the chain's first-ever tick (the downstream has
-        no runs yet), the sensor body MUST check that EVERY upstream has had
-        a SUCCESS run -- even when the downstream has never run before,
-        "first run" does not waive ALL-semantics, only the "must-be-newer-
-        than-downstream-start" comparison.
-
-        The buggy old code took `if downstream_start is None: yield
-        RunRequest(...)` and returned before the upstream walk. With one
-        upstream that has never run, that path launched the downstream on
-        the first success of any OTHER upstream and never waited for the
-        missing one -- silently dead-chains that the UI then had to
-        diagnose. The fix walks every upstream first and yields
-        `SkipReason` when one has never had a SUCCESS."""
+        """F1.3 (#57): ALL-semantics applies even when downstream has never run."""
         triggering_upstream = _FakeDagsterRun(
             job_name="authored__pl_up_a",
             run_id="upstream-a-1",
@@ -1335,30 +1520,20 @@ class TestDependencySensor:
         instance = _StubInstance(
             {
                 "authored__pl_down_1": [],
-                # `pl-up-a` has one SUCCESS run; `pl-up-b` has never
-                # had a SUCCESS run. ALL semantics means the chain must
-                # NOT fire on `pl-up-a`'s tick.
                 "authored__pl_up_a": [triggering_upstream],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a", "pl-up-b"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        out = list(body(_StubContext(triggering_upstream, instance)))
+        out, _, _ = _eval_dep_sensor(
+            [_dep_pipeline("pl-down-1", ["pl-up-a", "pl-up-b"])], instance
+        )
         assert len(out) == 1
-        assert not isinstance(out[0], RunRequest)
+        assert isinstance(out[0], SkipReason)
         assert "pl-up-b" in out[0].skip_message
         assert "never had a SUCCESS run" in out[0].skip_message
 
     def test_yields_skip_reason_when_downstream_latest_run_is_queued(self) -> None:
-        """F1.3 (#57): a downstream whose latest run has not started yet
-        (status `QUEUED` / `NOT_STARTED` -- the `start_time` is None)
-        must NOT launch another downstream run. The old `get_runs`
-        comment said "filtered by status" but the call had NO status
-        filter, so `latest_downstream.start_time` was None for a queued
-        run and the body treated it as "no downstream run yet" -- a
-        false-green that double-fires the chain until the queued run
-        finishes. The fix short-circuits on `start_time is None`
-        before any upstream walk."""
+        """F1.3 (#57): a downstream with a QUEUED run (`start_time is None`)
+        must not double-launch."""
         upstream_run = _FakeDagsterRun(
             job_name="authored__pl_up_a",
             run_id="upstream-1",
@@ -1369,7 +1544,6 @@ class TestDependencySensor:
         queued_downstream = _FakeDagsterRun(
             job_name="authored__pl_down_1",
             run_id="downstream-queued-1",
-            # `start_time = None` is the queued / not-yet-started shape.
             status=DagsterRunStatus.QUEUED,
             start_time=None,
             end_time=None,
@@ -1380,32 +1554,16 @@ class TestDependencySensor:
                 "authored__pl_up_a": [upstream_run],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        out = list(body(_StubContext(upstream_run, instance)))
+        out, _, _ = _eval_dep_sensor([_dep_pipeline("pl-down-1", ["pl-up-a"])], instance)
         assert len(out) == 1
-        assert not isinstance(out[0], RunRequest)
+        assert isinstance(out[0], SkipReason)
         assert "queued run" in out[0].skip_message
         assert "downstream-queued-1" in out[0].skip_message
 
     def test_yields_one_run_request_for_two_upstream_events_in_one_round(self) -> None:
-        """F1.3 (#57): the chain's `run_key` MUST be derived from the
-        SORTED set of the upstreams' latest SUCCESS run ids, so two
-        upstream ticks that both see the same ALL-fresh upstream set
-        ask the daemon for the same downstream launch exactly once.
-        The old code keyed each upstream on its own run id and the
-        daemon's dedup kept each upstream from launching the same
-        downstream twice FOR THAT UPCELLING -- but two ticks that both
-        asked to launch yielded ONE downstream per tick, regardless of
-        dedup, because the keys were different. The daemon therefore saw
-        two consecutive RunRequests for a downstream that should have
-        launched once.
-
-        This test simulates the per-tick body twice (one body per
-        upstream tick) and asserts both ticks yield the SAME
-        `run_key`, so the daemon's own dedup keeps the second tick
-        from launching a second downstream run.
-        """
+        """F1.3 (#57): the chain's `run_key` is derived from the pipeline id
+        plus the SORTED set of upstreams' latest SUCCESS run ids, so repeated
+        ticks seeing the same upstream set emit the exact same `run_key`."""
         upstream_a = _FakeDagsterRun(
             job_name="authored__pl_up_a",
             run_id="upstream-a-1",
@@ -1435,18 +1593,13 @@ class TestDependencySensor:
                 "authored__pl_up_b": [upstream_b],
             }
         )
-        sensor = _build_dep_sensor("pl-down-1", ["pl-up-a", "pl-up-b"])
-        body = sensor._run_status_sensor_fn  # type: ignore[attr-defined]
-        # Tick #1 fires on upstream_a's SUCCESS run.
-        out_a = list(body(_StubContext(upstream_a, instance)))
+        pipelines = [_dep_pipeline("pl-down-1", ["pl-up-a", "pl-up-b"])]
+        out_a, _, _ = _eval_dep_sensor(pipelines, instance)
+        out_b, _, _ = _eval_dep_sensor(pipelines, instance)
         assert len(out_a) == 1 and isinstance(out_a[0], RunRequest)
-        # Tick #2 fires on upstream_b's SUCCESS run (after the daemon
-        # has had a chance to launch the first downstream).
-        out_b = list(body(_StubContext(upstream_b, instance)))
         assert len(out_b) == 1 and isinstance(out_b[0], RunRequest)
-        # Same key for both ticks = one daemon-decided downstream run.
         assert out_a[0].run_key == out_b[0].run_key
-        assert out_a[0].run_key == "authored-deps:upstream-a-1,upstream-b-1"
+        assert out_a[0].run_key == "authored-deps:pl-down-1:upstream-a-1,upstream-b-1"
 
 
 def _file_ingest_run(
@@ -1488,30 +1641,34 @@ def _file_ingest_run(
     )
 
 
-def _build_bronze_dep_sensor(pid: str, depends_on: list[str], source_zone: str, source_table: str):
-    """A sensor for a pipeline whose SOURCE is `source_zone.source_table`
-    -- the field DATA-19 / D1 filters a `file_ingest_job` upstream by."""
+def _bronze_dep_pipeline(
+    pid: str, depends_on: list[str], source_zone: str, source_table: str
+) -> dict[str, Any]:
+    """A pipeline dict whose SOURCE is `source_zone.source_table`."""
     pipeline = _dep_pipeline(pid, depends_on)
-    pipeline["definition"] = {**_ready_pipeline()["definition"], "sourceZone": source_zone, "sourceTable": source_table}
+    pipeline["definition"] = {
+        **_ready_pipeline()["definition"],
+        "sourceZone": source_zone,
+        "sourceTable": source_table,
+    }
+    return pipeline
 
-    @job(name=f"authored__{pid.replace('-', '_')}")
-    def _placeholder_job() -> None:
-        return None
 
-    return build_authored_dependency_sensor(pipeline, authored_job=_placeholder_job)
-
-
-def _tick(sensor: Any, instance: _StubInstance, upstream_run: _FakeDagsterRun) -> list[Any]:
-    return list(sensor._run_status_sensor_fn(_StubContext(upstream_run, instance)))
+def _tick(
+    pipeline: dict[str, Any],
+    instance: _StubInstance,
+    _upstream_run: _FakeDagsterRun | None = None,
+    *,
+    cursor: str = '{"floor": 0.0}',
+) -> list[Any]:
+    out, _, _ = _eval_dep_sensor([pipeline], instance, cursor=cursor)
+    return out
 
 
 class TestFileIngestUpstreamIsFilteredByTable:
-    """DATA-19 / D1: `file_ingest_job` is a per-TABLE job, so a pipeline
-    that names it counts only the SUCCESS runs whose own run config says
-    they loaded THAT pipeline's source table. A load of any other table is
-    a run of a different chain and must not trigger this one -- otherwise
-    every upload anywhere re-runs every Bronze pipeline in the
-    deployment."""
+    """DATA-19 / D1 + BLD-24 D4b: `file_ingest_job` is a per-TABLE job, so a
+    pipeline that names it counts only the SUCCESS runs whose own run config
+    says they loaded THAT pipeline's source table."""
 
     def _instance(self, table_runs: list[_FakeDagsterRun]) -> _StubInstance:
         return _StubInstance(
@@ -1530,103 +1687,65 @@ class TestFileIngestUpstreamIsFilteredByTable:
         )
 
     def test_a_successful_load_of_the_source_table_triggers_the_pipeline(self) -> None:
-        """The whole point of the feature: a re-upload of the pipeline's
-        OWN source table is a fresh SUCCESS run, so the chain fires with
-        a run_key naming that run."""
         instance = self._instance([_file_ingest_run("up-1", "orders")])
-        sensor = _build_bronze_dep_sensor("pl-down-1", ["file_ingest_job"], "bronze", "orders")
-        out = _tick(sensor, instance, _file_ingest_run("tick", "orders"))
+        pipeline = _bronze_dep_pipeline("pl-down-1", ["file_ingest_job"], "bronze", "orders")
+        out = _tick(pipeline, instance)
 
         assert len(out) == 1
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:up-1"
+        assert out[0].run_key == "authored-deps:pl-down-1:up-1"
 
     def test_a_load_of_another_table_does_not_trigger_the_pipeline(self) -> None:
-        """A newer SUCCESS run of `file_ingest_job` that loaded a DIFFERENT
-        table is not a run of this chain. The unfiltered rule (newest run
-        wins) would have fired here, and would have fired again on every
-        upload in the deployment."""
         instance = self._instance(
             [
                 _file_ingest_run("other-new", "invoices", end_time=250.0),
                 _file_ingest_run("ours", "orders", end_time=200.0),
             ]
         )
-        sensor = _build_bronze_dep_sensor("pl-down-1", ["file_ingest_job"], "bronze", "orders")
-        out = _tick(sensor, instance, _file_ingest_run("tick", "other-new"))
+        pipeline = _bronze_dep_pipeline("pl-down-1", ["file_ingest_job"], "bronze", "orders")
+        out = _tick(pipeline, instance)
 
         assert len(out) == 1
-        # It did NOT skip: its own table's load IS fresh, so the chain is
-        # allowed to run -- and the run_key names THAT run, never the
-        # other table's.
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:ours"
+        assert out[0].run_key == "authored-deps:pl-down-1:ours"
 
     def test_only_a_load_of_another_table_is_not_even_a_success_for_this_chain(self) -> None:
-        """With NO run for the source table at all, the chain waits and
-        says why -- the reason names the table and the rule, because
-        "waiting on file_ingest_job" alone reads as "the upload has not
-        run yet" when the real answer is "a DIFFERENT upload has, twice".
-        """
         instance = self._instance(
             [_file_ingest_run("other-1", "invoices"), _file_ingest_run("other-2", "shipments")]
         )
-        sensor = _build_bronze_dep_sensor("pl-down-1", ["file_ingest_job"], "bronze", "orders")
-        out = _tick(sensor, instance, _file_ingest_run("tick", "invoices"))
+        pipeline = _bronze_dep_pipeline("pl-down-1", ["file_ingest_job"], "bronze", "orders")
+        out = _tick(pipeline, instance)
 
         assert len(out) == 1
         reason = out[0]
-        assert not isinstance(reason, RunRequest)
+        assert isinstance(reason, SkipReason)
         assert "orders" in reason.skip_message
         assert "file_ingest_job" in reason.skip_message
 
     def test_a_run_without_the_config_is_not_a_match(self) -> None:
-        """A `file_ingest_job` run launched without the op config (a job
-        launch, a hand-made run, a future config shape) reads as "not
-        about our table", never as a match on an empty name."""
         instance = self._instance([_file_ingest_run("no-config", None)])
-        sensor = _build_bronze_dep_sensor("pl-down-1", ["file_ingest_job"], "bronze", "orders")
-        out = _tick(sensor, instance, _file_ingest_run("tick", "orders"))
+        pipeline = _bronze_dep_pipeline("pl-down-1", ["file_ingest_job"], "bronze", "orders")
+        out = _tick(pipeline, instance)
 
         assert len(out) == 1
-        assert not isinstance(out[0], RunRequest)
+        assert isinstance(out[0], SkipReason)
 
     def test_a_pipeline_whose_source_is_not_bronze_never_fires_on_an_upload(self) -> None:
-        """A stored row can predate the API's refusal
-        (`routes::authored_pipelines::validate_per_table_upstream`). A
-        non-Bronze source has no Bronze table to match, so the filter
-        matches nothing and the chain waits: unsupported, honestly, never
-        "works, approximately" by firing on every upload."""
         instance = self._instance([_file_ingest_run("up-1", "orders")])
-        sensor = _build_bronze_dep_sensor("pl-down-1", ["file_ingest_job"], "silver", "orders_clean")
-        out = _tick(sensor, instance, _file_ingest_run("tick", "orders"))
+        pipeline = _bronze_dep_pipeline(
+            "pl-down-1", ["file_ingest_job"], "silver", "orders_clean"
+        )
+        out = _tick(pipeline, instance)
 
         assert len(out) == 1
         reason = out[0]
-        assert not isinstance(reason, RunRequest)
+        assert isinstance(reason, SkipReason)
         assert "silver" in reason.skip_message or "orders_clean" in reason.skip_message
 
     def test_the_filtered_upstream_reads_more_than_one_run(self) -> None:
-        """The other upstreams still ask for exactly ONE run; the filtered
-        one asks for a bounded window, because "the newest run that loaded
-        our table" is not in the first one whenever a later upload
-        loaded another table."""
-        instance = self._instance(
-            [_file_ingest_run(f"other-{i}", "invoices") for i in range(3)]
-            + [_file_ingest_run("ours", "orders", end_time=150.0)]
-        )
-        sensor = _build_bronze_dep_sensor("pl-down-1", ["file_ingest_job"], "bronze", "orders")
-        _tick(sensor, instance, _file_ingest_run("tick", "orders"))
-
-        limits = [limit for filters, limit in instance.calls if filters and filters.job_name == "file_ingest_job"]
-        assert limits == [authored_factory.PER_TABLE_UPSTREAM_SCAN_LIMIT]
-
-    def test_the_all_upstreams_rule_holds_with_a_filtered_and_an_authored_upstream(self) -> None:
-        """Section 6, question 2: mixing a per-table `file_ingest_job`
-        with an authored pipeline changes WHICH run of the first one
-        counts, not the ALL rule: every upstream must be fresh, the first
-        stale one ends the tick with its own reason, and one round of
-        successes asks for one downstream run keyed on both."""
+        """When another upstream triggers the tick while `file_ingest_job`'s
+        load of our table happened before the cursor floor, the fallback scan
+        reads a bounded window (`PER_TABLE_UPSTREAM_SCAN_LIMIT`)."""
         instance = _StubInstance(
             {
                 "authored__pl_down_1": [
@@ -1638,8 +1757,48 @@ class TestFileIngestUpstreamIsFilteredByTable:
                         end_time=120.0,
                     )
                 ],
-                # Fresh for THIS chain, but the newest run of the job
-                # loaded another table.
+                "file_ingest_job": [
+                    _file_ingest_run(f"other-{i}", "invoices", end_time=160.0 + i)
+                    for i in range(3)
+                ]
+                + [_file_ingest_run("ours", "orders", end_time=150.0)],
+                "authored__pl_up_a": [
+                    _FakeDagsterRun(
+                        job_name="authored__pl_up_a",
+                        run_id="upstream-a-1",
+                        status=DagsterRunStatus.SUCCESS,
+                        start_time=240.0,
+                        end_time=260.0,
+                    )
+                ],
+            }
+        )
+        pipeline = _bronze_dep_pipeline(
+            "pl-down-1", ["file_ingest_job", "pl-up-a"], "bronze", "orders"
+        )
+        out = _tick(pipeline, instance, cursor='{"floor": 200.0}')
+
+        assert len(out) == 1 and isinstance(out[0], RunRequest)
+        assert out[0].run_key == "authored-deps:pl-down-1:ours,upstream-a-1"
+        limits = [
+            limit
+            for filters, limit in instance.calls
+            if filters and filters.job_name == "file_ingest_job"
+        ]
+        assert limits == [authored_factory.PER_TABLE_UPSTREAM_SCAN_LIMIT]
+
+    def test_the_all_upstreams_rule_holds_with_a_filtered_and_an_authored_upstream(self) -> None:
+        instance = _StubInstance(
+            {
+                "authored__pl_down_1": [
+                    _FakeDagsterRun(
+                        job_name="authored__pl_down_1",
+                        run_id="downstream-1",
+                        status=DagsterRunStatus.SUCCESS,
+                        start_time=100.0,
+                        end_time=120.0,
+                    )
+                ],
                 "file_ingest_job": [
                     _file_ingest_run("other-new", "invoices", end_time=250.0),
                     _file_ingest_run("ours", "orders", end_time=200.0),
@@ -1655,14 +1814,15 @@ class TestFileIngestUpstreamIsFilteredByTable:
                 ],
             }
         )
-        sensor = _build_bronze_dep_sensor("pl-down-1", ["file_ingest_job", "pl-up-a"], "bronze", "orders")
+        pipeline = _bronze_dep_pipeline(
+            "pl-down-1", ["file_ingest_job", "pl-up-a"], "bronze", "orders"
+        )
 
-        fired = _tick(sensor, instance, _file_ingest_run("tick", "orders"))
+        fired = _tick(pipeline, instance)
         assert len(fired) == 1
-        assert fired[0].run_key == "authored-deps:ours,upstream-a-1"
+        assert isinstance(fired[0], RunRequest)
+        assert fired[0].run_key == "authored-deps:pl-down-1:ours,upstream-a-1"
 
-        # The same graph with the AUTHORED upstream behind: the tick ends
-        # on that upstream, by name, and asks for nothing.
         instance._runs_by_job["authored__pl_up_a"] = [
             _FakeDagsterRun(
                 job_name="authored__pl_up_a",
@@ -1672,9 +1832,9 @@ class TestFileIngestUpstreamIsFilteredByTable:
                 end_time=50.0,
             )
         ]
-        behind = _tick(sensor, instance, _file_ingest_run("tick", "orders"))
+        behind = _tick(pipeline, instance, cursor='{"floor": 150.0}')
         assert len(behind) == 1
-        assert not isinstance(behind[0], RunRequest)
+        assert isinstance(behind[0], SkipReason)
         assert "pl-up-a" in behind[0].skip_message
 
 
@@ -1684,11 +1844,6 @@ def _ingest_run(
     start_time: float = 180.0,
     status: DagsterRunStatus = DagsterRunStatus.SUCCESS,
 ) -> _FakeDagsterRun:
-    """An `ingest_job` run: ONE static job for every connector, launched
-    with the `connector_id` of the connector it loads
-    (`ingest_factory._ingest_run_config`), so its config names the
-    CONNECTOR and never the tables the load wrote. That is exactly why the
-    per-table filter for this job reads materializations, not the config."""
     return _FakeDagsterRun(
         job_name="ingest_job",
         run_id=run_id,
@@ -1700,11 +1855,6 @@ def _ingest_run(
 
 
 def _materialized(run_id: str, table: str, timestamp: float = 250.0) -> _FakeMaterialization:
-    """A materialization event logged inside run `run_id` for the Bronze
-    table `table`, shaped as `ingest_factory.ingest_source_object` logs it
-    (`AssetMaterialization(asset_key=f"bronze.{obj['target']}")`). The asset
-    key is built through `authored_factory._bronze_asset_key` so the test
-    cannot disagree with the filter about the key's shape."""
     return _FakeMaterialization(
         run_id=run_id,
         timestamp=timestamp,
@@ -1713,24 +1863,14 @@ def _materialized(run_id: str, table: str, timestamp: float = 250.0) -> _FakeMat
 
 
 class TestIngestUpstreamIsFilteredByTable:
-    """BLD-4 / D1: `ingest_job` is ONE job for every connector, so ANY
-    connector's successful load fires every pipeline that names it, whatever
-    table the pipeline reads. The anchor is instead the newest SUCCESS run
-    that materialized the pipeline's own Bronze source table, read from the
-    run's own materialization (`_latest_record_for_ingest_table`)."""
+    """BLD-4 / D1 + BLD-24 D4b: `ingest_job` per-table filtering in the
+    consolidated `authored_dependency_sensor`."""
 
     def _instance(
         self,
         materializations: list[_FakeMaterialization],
         runs: list[_FakeDagsterRun] | None = None,
     ) -> _StubInstance:
-        """The stub instance one tick of this chain sees: the downstream's
-        own most-recent run, `ingest_job`'s SUCCESS runs, and the
-        materializations `materializations` names -- indexed by each
-        event's OWN asset key, exactly as the real event log is, so a
-        materialization of `bronze.invoices` is never found under a query
-        for `bronze.orders`. `runs` defaults to the one run
-        `materializations` say loaded the table."""
         by_key: dict[tuple[str, ...], list[_FakeMaterialization]] = {}
         for materialization in materializations:
             by_key.setdefault(tuple(materialization.asset_key.path), []).append(
@@ -1752,58 +1892,38 @@ class TestIngestUpstreamIsFilteredByTable:
             materializations=by_key,
         )
 
-    def _sensor(self, depends_on: list[str], source_zone: str = "bronze", source_table: str = "orders"):
-        return _build_bronze_dep_sensor(
-            "pl-down-1", depends_on, source_zone, source_table
-        )
+    def _pipeline(
+        self, depends_on: list[str], source_zone: str = "bronze", source_table: str = "orders"
+    ) -> dict[str, Any]:
+        return _bronze_dep_pipeline("pl-down-1", depends_on, source_zone, source_table)
 
     def test_a_load_of_the_source_table_triggers_the_pipeline(self) -> None:
-        """The whole point of the feature: the run that materialized the
-        pipeline's own table is a fresh SUCCESS run, so the chain fires with
-        a run_key naming THAT run."""
         ours = _ingest_run("ours")
         instance = self._instance([_materialized("ours", "orders")], runs=[ours])
-        out = _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        out = _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(out) == 1
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:ours"
+        assert out[0].run_key == "authored-deps:pl-down-1:ours"
 
     def test_a_load_of_another_table_does_not_trigger_the_pipeline(self) -> None:
-        """A newer SUCCESS run of `ingest_job` that loaded a DIFFERENT table
-        (same connector, other objects) is not a run of this chain. The
-        unfiltered rule -- newest run of the job wins -- is what fired on
-        every connector load in the deployment."""
         ours = _ingest_run("ours", end_time=200.0)
         other = _ingest_run("other-new", end_time=250.0)
         instance = self._instance(
             [
                 _materialized("ours", "orders"),
-                # The newer run really did load -- and did load
-                # `invoices`, which is the whole point: one connector,
-                # several objects, one run.
                 _materialized("other-new", "invoices"),
             ],
             runs=[other, ours],
         )
-        out = _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        out = _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(out) == 1
-        # It did NOT skip: its own table's load IS fresh, so the chain is
-        # allowed to run -- and the run_key names THAT run, never the other
-        # table's.
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:ours"
+        assert out[0].run_key == "authored-deps:pl-down-1:ours"
 
     def test_a_run_that_materialized_the_table_and_failed_does_not_trigger(self) -> None:
-        """The anchor is the RUN's status, not the event's existence: the
-        event log is append-only per step, so a run whose mapped step
-        loaded the table and whose LATER step failed still carries the
-        materialization (proven on a real instance in
-        `TestIngestMaterializationKeyTest`). Such a run is not a load this
-        chain may follow, so the tick looks past it to the SUCCESS run."""
         ours = _ingest_run("ours", end_time=200.0)
-        # BLD-4 review R1 SHOULD-FIX 5: feed the failed run to the stub
         broken = _ingest_run("broken", end_time=250.0, status=DagsterRunStatus.FAILURE)
         instance = self._instance(
             [
@@ -1812,41 +1932,29 @@ class TestIngestUpstreamIsFilteredByTable:
             ],
             runs=[broken, ours],
         )
-        out = _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        out = _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(out) == 1
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:ours"
+        assert out[0].run_key == "authored-deps:pl-down-1:ours"
 
     def test_only_failed_loads_of_the_table_inside_the_window_skip(self) -> None:
-        """When every materialization in the window belongs to a run that
-        FAILED, the chain waits and says why: the table's last load did not
-        succeed, which is a different fact from "never loaded"."""
-        # BLD-4 review R1 SHOULD-FIX 5: feed the failed run to the stub
         broken = _ingest_run("broken", end_time=250.0, status=DagsterRunStatus.FAILURE)
+        other_ok = _ingest_run("other-ok", end_time=260.0, status=DagsterRunStatus.SUCCESS)
         instance = self._instance(
-            [_materialized("broken", "orders", timestamp=260.0)],
-            runs=[broken],
+            [_materialized("broken", "orders", timestamp=250.0)],
+            runs=[other_ok, broken],
         )
-        out = _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        out = _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(out) == 1
-        assert not isinstance(out[0], RunRequest)
+        assert isinstance(out[0], SkipReason)
         assert "orders" in out[0].skip_message
         assert "ingest_job" in out[0].skip_message
 
     def test_more_than_twenty_success_runs_of_other_tables_after_own_run_still_triggers(self) -> None:
-        """BLD-4 review R1 BLOCKER 1: The SUCCESS-run window is keyed on the
-        table's materializations, not the deployment's newest runs. More than 20
-        SUCCESS runs of other tables after this table's own SUCCESS run must
-        still find this table's run and trigger the pipeline. Under the old
-        deployment-wide window, 20 newer runs of other tables pushed ours out
-        of the window, falsely skipping."""
         ours = _ingest_run("ours", end_time=200.0)
-        other_runs = [
-            _ingest_run(f"other-{i}", end_time=210.0 + i)
-            for i in range(25)
-        ]
+        other_runs = [_ingest_run(f"other-{i}", end_time=210.0 + i) for i in range(25)]
         other_materializations = [
             _materialized(f"other-{i}", "invoices", timestamp=210.0 + i)
             for i in range(25)
@@ -1856,18 +1964,13 @@ class TestIngestUpstreamIsFilteredByTable:
             [_materialized("ours", "orders", timestamp=200.0)] + other_materializations,
             runs=all_runs,
         )
-        out = _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        out = _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(out) == 1
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:ours"
+        assert out[0].run_key == "authored-deps:pl-down-1:ours"
 
     def test_stale_anchor_skip_names_the_table_when_per_table_upstream_is_behind(self) -> None:
-        """BLD-4 review R1 SHOULD-FIX 1: When a per-table upstream's latest
-        SUCCESS run for this table is behind the downstream's start, the skip
-        reason must name the table (D4) rather than falsely claiming the job
-        itself has no SUCCESS run after the downstream start when other tables
-        have loaded."""
         ours = _ingest_run("ours", end_time=50.0)
         other = _ingest_run("other-new", end_time=200.0)
         instance = self._instance(
@@ -1877,72 +1980,53 @@ class TestIngestUpstreamIsFilteredByTable:
             ],
             runs=[other, ours],
         )
-        out = _tick(self._sensor(["ingest_job"]), instance, other)
+        out = _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(out) == 1
-        assert not isinstance(out[0], RunRequest)
+        assert isinstance(out[0], SkipReason)
         assert "orders" in out[0].skip_message
         assert "ingest_job" in out[0].skip_message
         assert "stale" in out[0].skip_message
 
     def test_nothing_inside_the_window_skips_with_the_table_named(self) -> None:
-        """D4: the reason names the table, the job and the window size,
-        because "waiting on ingest_job" alone reads as "no connector load
-        has run yet" when the real answer is "loads of other tables
-        have"."""
         other = _ingest_run("other-1", end_time=250.0)
         instance = self._instance(
             [_materialized("other-1", "invoices", timestamp=260.0)],
             runs=[other],
         )
-        out = _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        out = _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(out) == 1
         reason = out[0]
-        assert not isinstance(reason, RunRequest)
+        assert isinstance(reason, SkipReason)
         assert "orders" in reason.skip_message
         assert "ingest_job" in reason.skip_message
         assert f"in its last {authored_factory.PER_TABLE_UPSTREAM_SCAN_LIMIT} loads" in reason.skip_message
         assert "a load of another table never triggers this pipeline" in reason.skip_message
 
     def test_a_pipeline_whose_source_is_not_bronze_never_fires_on_a_connector_load(self) -> None:
-        """D2, stored row that predates the API's refusal: a non-Bronze
-        source has no Bronze table to match, so the filter matches nothing
-        and the chain waits. Unsupported, honestly, never "works,
-        approximately" by firing on every connector load."""
         ours = _ingest_run("ours")
-        instance = self._instance(
-            [_materialized("ours", "orders")], runs=[ours]
-        )
+        instance = self._instance([_materialized("ours", "orders")], runs=[ours])
         out = _tick(
-            self._sensor(["ingest_job"], source_zone="silver", source_table="orders_clean"),
+            self._pipeline(["ingest_job"], source_zone="silver", source_table="orders_clean"),
             instance,
-            _ingest_run("tick"),
         )
 
         assert len(out) == 1
         reason = out[0]
-        assert not isinstance(reason, RunRequest)
+        assert isinstance(reason, SkipReason)
         assert "silver" in reason.skip_message or "orders_clean" in reason.skip_message
         assert "no connector load can trigger it" in reason.skip_message
 
     def test_the_filtered_upstream_asks_a_bounded_window_of_both_kinds(self) -> None:
-        """One window for the whole filter (`AGENTS.md` rule 4: one window,
-        not two): the materialization query and the SUCCESS-run query both
-        use `PER_TABLE_UPSTREAM_SCAN_LIMIT`, and the SKIP-side query is made
-        only when the asset key has materializations at all."""
         ours = _ingest_run("ours")
         instance = self._instance([_materialized("ours", "orders")], runs=[ours])
-        _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(instance.materialization_calls) == 1
         records_filter, limit = instance.materialization_calls[0]
-        # The asset key the filter asks for: TWO components, never the
-        # one-component `bronze.orders` string (see
-        # `TestIngestMaterializationKeyTest`).
         assert tuple(records_filter.path) == ("bronze", "orders")
         assert limit == authored_factory.PER_TABLE_UPSTREAM_SCAN_LIMIT
-        # BLD-4 review R1 BLOCKER 1: run lookup is keyed on materializations' run_ids
         run_calls = [
             (filters, limit)
             for filters, limit in instance.calls
@@ -1959,14 +2043,12 @@ class TestIngestUpstreamIsFilteredByTable:
         ]
 
     def test_an_asset_key_that_was_never_loaded_makes_no_run_query(self) -> None:
-        """A table nobody ever loaded is one instance call for THIS upstream,
-        not two: no materialization means no SUCCESS-run query to join
-        against."""
-        instance = self._instance([])
-        _tick(self._sensor(["ingest_job"]), instance, _ingest_run("tick"))
+        # Another connector table loaded in this tick window; `bronze.orders`
+        # itself has never been materialized, so no run_ids lookup is made.
+        instance = self._instance([], runs=[_ingest_run("other-ok", end_time=250.0)])
+        _tick(self._pipeline(["ingest_job"]), instance)
 
         assert len(instance.materialization_calls) == 1
-        # BLD-4 review R1 BLOCKER 1
         ingest_run_calls = [
             (filters, limit)
             for filters, limit in instance.calls
@@ -1975,11 +2057,6 @@ class TestIngestUpstreamIsFilteredByTable:
         assert ingest_run_calls == []
 
     def test_the_all_upstreams_rule_holds_with_an_ingest_and_an_authored_upstream(self) -> None:
-        """Mixing a per-table `ingest_job` with an authored pipeline changes
-        WHICH run of the first one counts, not the ALL rule: every upstream
-        must be fresh, the first stale one ends the tick with its own
-        reason, and one round of successes asks for one downstream run keyed
-        on both."""
         ours = _ingest_run("ours")
         other = _ingest_run("other-new", end_time=250.0)
         instance = _StubInstance(
@@ -2008,14 +2085,13 @@ class TestIngestUpstreamIsFilteredByTable:
                 ("bronze", "orders"): [_materialized("ours", "orders")],
             },
         )
-        sensor = self._sensor(["ingest_job", "pl-up-a"])
+        pipeline = self._pipeline(["ingest_job", "pl-up-a"])
 
-        fired = _tick(sensor, instance, _ingest_run("tick"))
+        fired = _tick(pipeline, instance)
         assert len(fired) == 1
-        assert fired[0].run_key == "authored-deps:ours,upstream-a-1"
+        assert isinstance(fired[0], RunRequest)
+        assert fired[0].run_key == "authored-deps:pl-down-1:ours,upstream-a-1"
 
-        # The same graph with the AUTHORED upstream behind: the tick ends on
-        # that upstream, by name, and asks for nothing.
         instance._runs_by_job["authored__pl_up_a"] = [
             _FakeDagsterRun(
                 job_name="authored__pl_up_a",
@@ -2025,16 +2101,12 @@ class TestIngestUpstreamIsFilteredByTable:
                 end_time=50.0,
             )
         ]
-        behind = _tick(sensor, instance, _ingest_run("tick"))
+        behind = _tick(pipeline, instance, cursor='{"floor": 150.0}')
         assert len(behind) == 1
-        assert not isinstance(behind[0], RunRequest)
+        assert isinstance(behind[0], SkipReason)
         assert "pl-up-a" in behind[0].skip_message
 
     def test_a_file_ingest_upstream_behaves_exactly_as_before(self) -> None:
-        """BLD-4 / D3: nothing else changes. A `file_ingest_job` upstream on
-        the same Bronze pipeline keeps DATA-19's rule -- its own run config
-        says which table it loaded -- and the two per-table upstreams carry
-        the same D4 sentence shape for a chain that names both."""
         ours = _file_ingest_run("ours", "orders")
         instance = _StubInstance(
             {
@@ -2054,15 +2126,11 @@ class TestIngestUpstreamIsFilteredByTable:
                 ("bronze", "orders"): [_materialized("ingest-ours", "orders")],
             },
         )
-        out = _tick(
-            self._sensor(["file_ingest_job", "ingest_job"]),
-            instance,
-            _file_ingest_run("tick", "orders"),
-        )
+        out = _tick(self._pipeline(["file_ingest_job", "ingest_job"]), instance)
 
         assert len(out) == 1
         assert isinstance(out[0], RunRequest)
-        assert out[0].run_key == "authored-deps:ingest-ours,ours"
+        assert out[0].run_key == "authored-deps:pl-down-1:ingest-ours,ours"
 
 
 class TestIngestMaterializationKeyTest:
@@ -2368,411 +2436,308 @@ class TestFileIngestRunConfigReader:
 
 
 class TestLagSensor:
-    """BLD-2 D3 + D6: target-lag sensor tests."""
+    """BLD-24 D4a (`LH-BLD-1-12` & `LH-EXTRA-16`): consolidated `authored_lag_sensor` tests."""
 
     @job(name="authored__pl_lag_order")
     def _order_job() -> None:
         return None
 
-    def test_returns_none_when_target_lag_is_absent_or_not_lag_kind(self) -> None:
-        """Pipelines without targetLag or with kind='downstream' build no lag sensor."""
-        assert authored_factory.build_authored_lag_sensor({"id": "pl-none", "targetLag": None}, self._order_job) is None
-        assert authored_factory.build_authored_lag_sensor({"id": "pl-down", "targetLag": {"kind": "downstream"}}, self._order_job) is None
-
-    def test_returns_none_when_pipeline_is_paused(self) -> None:
-        """A paused pipeline gets no lag sensor."""
-        pipeline = {
-            "id": "pl-paused",
-            "status": "paused",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
-        assert authored_factory.build_authored_lag_sensor(pipeline, self._order_job) is None
-
-    def test_builds_running_sensor_with_30s_interval_when_ready(self) -> None:
-        """A ready pipeline with kind='lag' gets a sensor named authored__<safe_id>_lag with 30s interval."""
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job)
-        assert sensor is not None
-        assert sensor.name == "authored__pl_lag_order_lag"
-        assert sensor.minimum_interval_seconds == 30
-        assert sensor.default_status == authored_factory.DefaultSensorStatus.RUNNING
-        assert sensor.job.name == "authored__pl_lag_order"
-
-    def _eval_sensor(self, response_mock: Any) -> list[Any]:
-        from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
-        cfg = authored_factory.AuthoredPipelineConfig(
-            api_url="http://fake-api:8080",
-            run_token="test-token",
-        )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
-        with mock.patch.object(authored_factory.requests, "post", response_mock):
-            return list(sensor(build_sensor_context()))
-
-    def test_sensor_yields_one_run_request_on_run_decision(self) -> None:
-        """Decision 'run' yields one RunRequest with the given run key and job."""
-        resp = mock.Mock(status_code=200)
-        resp.json.return_value = {
-            "decision": "run",
-            "runKey": "lag-run-key-abc",
-            "jobName": "authored__pl_lag_order",
-        }
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 1
-        req = requests_[0]
-        assert req.run_key == "lag-run-key-abc"
-        assert req.job_name == "authored__pl_lag_order"
-
-    def test_sensor_yields_nothing_on_wait_decision(self) -> None:
-        """Decision 'wait' yields nothing."""
-        resp = mock.Mock(status_code=200)
-        resp.json.return_value = {
-            "decision": "wait",
-            "reason": "inputs unchanged",
-        }
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 0
-
-    def test_sensor_skips_on_4xx_without_raising(self) -> None:
-        """4xx is logged and skipped, yields nothing, never raises."""
-        resp = mock.Mock(status_code=404, text="Pipeline not found")
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 0
-
-    def test_sensor_skips_on_5xx_without_raising(self) -> None:
-        """5xx is skipped for this tick, yields nothing, never raises."""
-        resp = mock.Mock(status_code=503, text="Service Unavailable")
-        requests_ = self._eval_sensor(mock.Mock(return_value=resp))
-        assert len(requests_) == 0
-
-    def test_sensor_skips_on_transport_error_without_raising(self) -> None:
-        """Transport error is skipped for this tick, yields nothing, never raises."""
-        requests_ = self._eval_sensor(mock.Mock(side_effect=requests.ConnectionError("unreachable")))
-        assert len(requests_) == 0
-
-
     @job(name="authored__pl_u")
     def _upstream_job() -> None:
         return None
 
-    def test_sensor_yields_run_request_with_different_allowed_job_name(self) -> None:
-        """BLD-2 review R1 BLOCKER 2: sensor can launch upstream job when API directs."""
+    def _eval_sensor(
+        self,
+        response_mock: Any,
+        jobs: list[Any] | None = None,
+        run_token: str = "test-token",
+    ) -> tuple[list[Any], Any]:
         from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
+
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
-            run_token="test-token",
+            run_token=run_token,
         )
-        sensor = authored_factory.build_authored_lag_sensor(
-            pipeline,
-            self._order_job,
-            allowed_jobs=[self._order_job, self._upstream_job],
+        sensor_def = authored_factory.build_authored_lag_sensor(
+            jobs if jobs is not None else [self._order_job, self._upstream_job],
             cfg=cfg,
         )
-        assert sensor is not None
-        resp = mock.Mock(status_code=200)
-        resp.json.return_value = {
-            "decision": "run",
-            "runKey": "lag-run-key-upstream",
-            "jobName": "authored__pl_u",
-        }
-        with mock.patch.object(authored_factory.requests, "post", mock.Mock(return_value=resp)):
-            requests_ = list(sensor(build_sensor_context()))
-        assert len(requests_) == 1
-        req = requests_[0]
-        assert req.run_key == "lag-run-key-upstream"
-        assert req.job_name == "authored__pl_u"
+        ctx = build_sensor_context()
+        with mock.patch.object(authored_factory.requests, "post", response_mock):
+            return list(sensor_def(ctx)), ctx
 
-    def test_sensor_skips_when_job_name_not_allowed(self) -> None:
-        """BLD-2 review R1 BLOCKER 2 / R2 SHOULD-FIX 7: unexpected jobName is logged and skipped."""
-        from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
+    def test_builds_single_running_consolidated_sensor_with_30s_interval(self) -> None:
+        """One consolidated sensor named `authored_lag_sensor` with 30 s interval and RUNNING default."""
+        sensor_empty = authored_factory.build_authored_lag_sensor([])
+        assert sensor_empty.name == "authored_lag_sensor"
+        assert sensor_empty.minimum_interval_seconds == 30
+        assert sensor_empty.default_status == authored_factory.DefaultSensorStatus.RUNNING
+
+        sensor_two = authored_factory.build_authored_lag_sensor(
+            [self._order_job, self._upstream_job]
+        )
+        assert sensor_two.name == authored_factory.AUTHORED_LAG_SENSOR_NAME
+        assert {j.name for j in sensor_two.jobs} == {
+            "authored__pl_lag_order",
+            "authored__pl_u",
         }
+
+    def test_1000_lag_pipelines_yield_constant_one_lag_sensor_and_zero_per_pipeline_lag_sensors(
+        self,
+    ) -> None:
+        """BLD-24 D4a (`LH-BLD-1-12`): 1,000 lag pipelines build 1,000 jobs and ONE lag sensor, ZERO per-pipeline `_lag` sensors."""
+        from dispar_orchestrate.definitions import defs
+
+        pipelines = [
+            {
+                "id": f"pl-scale-{i:04d}",
+                "status": "ready",
+                "targetLag": {"kind": "lag", "minutes": 5},
+                "definition": {
+                    "sourceZone": "bronze",
+                    "sourceTable": f"orders_{i:04d}",
+                    "targetZone": "silver",
+                    "targetTable": f"clean_{i:04d}",
+                    "schedule": "manual",
+                },
+            }
+            for i in range(1000)
+        ]
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
             run_token="test-token",
         )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
+        with mock.patch.object(
+            authored_factory, "_fetch_authored_pipelines", return_value=pipelines
+        ):
+            jobs, _schedules, _pipeline_jobs = authored_factory.build_authored_definitions(
+                cfg=cfg
+            )
+        assert len(jobs) == 1000
+
+        consolidated = authored_factory.build_authored_lag_sensor(jobs, cfg=cfg)
+        assert consolidated.name == "authored_lag_sensor"
+        assert len(consolidated.jobs) == 1000
+
+        # Code location `Definitions` registers the one consolidated sensor and ZERO per-pipeline `_lag` sensors.
+        sensor_names = [s.name for s in (defs.sensors or [])]
+        assert sensor_names.count("authored_lag_sensor") == 1
+        assert [n for n in sensor_names if n.startswith("authored__") and n.endswith("_lag")] == []
+
+    def test_sensor_posts_batch_endpoint_and_emits_tagged_run_requests(self) -> None:
+        """POST /api/pipelines/runnable/lag-checks emits ONLY RunRequests (no SkipReason) tagged lakehouse/trigger=lag."""
         resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
         resp.json.return_value = {
-            "decision": "run",
-            "runKey": "lag-run-key-abc",
-            "jobName": "authored__unknown_job",
+            "checked": 2,
+            "waiting": 0,
+            "budgetExhausted": False,
+            "decisions": [
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "runKey": "lag:pl-lag-order:abc:0",
+                    "jobName": "authored__pl_lag_order",
+                    "tags": {"lakehouse/pipeline_id": "pl-lag-order"},
+                },
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "runKey": "lag:pl-u:def:0",
+                    "jobName": "authored__pl_u",
+                },
+            ],
+        }
+        post_mock = mock.Mock(return_value=resp)
+        items, _ctx = self._eval_sensor(post_mock)
+
+        post_mock.assert_called_once()
+        assert post_mock.call_args.args[0] == "http://fake-api:8080/api/pipelines/runnable/lag-checks"
+        assert post_mock.call_args.kwargs["timeout"] == authored_factory.LAG_BATCH_TIMEOUT_SECONDS
+        resp.raise_for_status.assert_called_once()
+
+        assert len(items) == 2
+        assert all(isinstance(item, RunRequest) for item in items)
+        assert items[0].run_key == "lag:pl-lag-order:abc:0"
+        assert items[0].job_name == "authored__pl_lag_order"
+        assert items[0].tags["lakehouse/trigger"] == "lag"
+        assert items[0].tags["lakehouse/pipeline_id"] == "pl-lag-order"
+        assert items[1].run_key == "lag:pl-u:def:0"
+        assert items[1].job_name == "authored__pl_u"
+        assert items[1].tags["lakehouse/trigger"] == "lag"
+
+    def test_sensor_never_emits_run_request_for_disallowed_job_name(self) -> None:
+        """BLD-2 R1 BLOCKER 2: arbitrary or unlisted jobName from API is rejected and logged."""
+        from dagster import build_sensor_context
+
+        cfg = authored_factory.AuthoredPipelineConfig(
+            api_url="http://fake-api:8080",
+            run_token="test-token",
+        )
+        sensor_def = authored_factory.build_authored_lag_sensor([self._order_job], cfg=cfg)
+
+        # Case 1: mixed valid + disallowed -> emits ONLY valid RunRequest (never mixes SkipReason).
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
+        resp.json.return_value = {
+            "checked": 2,
+            "waiting": 0,
+            "decisions": [
+                {
+                    "pipelineId": "pl-evil",
+                    "decision": "run",
+                    "runKey": "lag:evil:1:0",
+                    "jobName": "bronze_maintenance_job",
+                },
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "runKey": "lag:pl-lag-order:1:0",
+                    "jobName": "authored__pl_lag_order",
+                },
+            ],
         }
         ctx = build_sensor_context()
         with mock.patch.object(authored_factory.requests, "post", mock.Mock(return_value=resp)):
             with mock.patch.object(ctx.log, "warning") as mock_warn:
-                requests_ = list(sensor(ctx))
-        assert len(requests_) == 0
+                items = list(sensor_def(ctx))
+        assert len(items) == 1
+        assert isinstance(items[0], RunRequest)
+        assert items[0].job_name == "authored__pl_lag_order"
         mock_warn.assert_called_once()
-        assert "unexpected jobName 'authored__unknown_job'" in mock_warn.call_args[0][0]
+        assert "unexpected jobName 'bronze_maintenance_job'" in mock_warn.call_args[0][0]
+
+        # Case 2: ONLY disallowed jobName -> emits one SkipReason, zero RunRequests.
+        resp_only_bad = mock.Mock(status_code=200)
+        resp_only_bad.raise_for_status = mock.Mock()
+        resp_only_bad.json.return_value = {
+            "checked": 1,
+            "waiting": 0,
+            "decisions": [
+                {
+                    "pipelineId": "pl-evil",
+                    "decision": "run",
+                    "runKey": "lag:evil:2:0",
+                    "jobName": "authored__unknown_job",
+                }
+            ],
+        }
+        ctx2 = build_sensor_context()
+        with mock.patch.object(
+            authored_factory.requests, "post", mock.Mock(return_value=resp_only_bad)
+        ):
+            with mock.patch.object(ctx2.log, "warning") as mock_warn2:
+                items2 = list(sensor_def(ctx2))
+        assert len(items2) == 1
+        assert isinstance(items2[0], SkipReason)
+        mock_warn2.assert_called_once()
+        assert "unexpected jobName 'authored__unknown_job'" in mock_warn2.call_args[0][0]
 
     def test_sensor_skips_when_run_key_missing(self) -> None:
-        """BLD-2 review R1 BLOCKER 2 / R2 SHOULD-FIX 7: missing runKey is logged and skipped."""
+        """Missing runKey is logged and skipped cleanly."""
         from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
-        }
+
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
             run_token="test-token",
         )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
+        sensor_def = authored_factory.build_authored_lag_sensor([self._order_job], cfg=cfg)
         resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
         resp.json.return_value = {
-            "decision": "run",
-            "jobName": "authored__pl_lag_order",
+            "checked": 1,
+            "waiting": 0,
+            "decisions": [
+                {
+                    "pipelineId": "pl-lag-order",
+                    "decision": "run",
+                    "jobName": "authored__pl_lag_order",
+                }
+            ],
         }
         ctx = build_sensor_context()
         with mock.patch.object(authored_factory.requests, "post", mock.Mock(return_value=resp)):
             with mock.patch.object(ctx.log, "warning") as mock_warn:
-                requests_ = list(sensor(ctx))
-        assert len(requests_) == 0
+                items = list(sensor_def(ctx))
+        assert len(items) == 1
+        assert isinstance(items[0], SkipReason)
         mock_warn.assert_called_once()
         assert "without runKey" in mock_warn.call_args[0][0]
 
-    def test_sensor_logs_warning_when_run_token_unset(self) -> None:
-        """BLD-2 review R1 SHOULD-FIX 17 / R2 SHOULD-FIX 12: sensor logs warning once when run_token is unset."""
-        from dagster import build_sensor_context
-        pipeline = {
-            "id": "pl-lag-order",
-            "status": "ready",
-            "targetLag": {"kind": "lag", "minutes": 15},
+    def test_sensor_yields_one_skip_reason_when_no_decisions_due(self) -> None:
+        """Zero launch decisions yield exactly one SkipReason."""
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status = mock.Mock()
+        resp.json.return_value = {
+            "checked": 5,
+            "waiting": 0,
+            "budgetExhausted": False,
+            "decisions": [],
         }
+        items, _ctx = self._eval_sensor(mock.Mock(return_value=resp))
+        assert len(items) == 1
+        assert isinstance(items[0], SkipReason)
+        assert "checked=5" in items[0].skip_message
+
+    def test_sensor_skips_on_http_and_transport_errors_without_raising(self) -> None:
+        """4xx, 5xx (via raise_for_status), and transport errors yield one SkipReason and never raise."""
+        for status in (403, 503):
+            resp = mock.Mock(status_code=status)
+            resp.raise_for_status.side_effect = requests.HTTPError(f"{status} error")
+            items, _ctx = self._eval_sensor(mock.Mock(return_value=resp))
+            assert len(items) == 1
+            assert isinstance(items[0], SkipReason)
+
+        items_net, _ctx = self._eval_sensor(
+            mock.Mock(side_effect=requests.ConnectionError("unreachable"))
+        )
+        assert len(items_net) == 1
+        assert isinstance(items_net[0], SkipReason)
+
+    def test_sensor_logs_warning_once_when_run_token_unset(self) -> None:
+        """BLD-2 R2 SHOULD-FIX 12: unset DISPAR_RUN_TOKEN logs once via cursor and yields SkipReason."""
+        from dagster import build_sensor_context
+
         cfg = authored_factory.AuthoredPipelineConfig(
             api_url="http://fake-api:8080",
             run_token="",
         )
-        sensor = authored_factory.build_authored_lag_sensor(pipeline, self._order_job, cfg=cfg)
-        assert sensor is not None
+        sensor_def = authored_factory.build_authored_lag_sensor([self._order_job], cfg=cfg)
         ctx = build_sensor_context()
         with mock.patch.object(ctx.log, "warning") as mock_warn:
-            reqs = list(sensor(ctx))
-        assert len(reqs) == 0
+            items = list(sensor_def(ctx))
+        assert len(items) == 1
+        assert isinstance(items[0], SkipReason)
         mock_warn.assert_called_once()
         assert "DISPAR_RUN_TOKEN is unset" in mock_warn.call_args[0][0]
 
-        # Second evaluation with the same cursor must NOT log again
         ctx2 = build_sensor_context(cursor=ctx.cursor)
         with mock.patch.object(ctx2.log, "warning") as mock_warn2:
-            reqs2 = list(sensor(ctx2))
-        assert len(reqs2) == 0
+            items2 = list(sensor_def(ctx2))
+        assert len(items2) == 1
+        assert isinstance(items2[0], SkipReason)
         mock_warn2.assert_not_called()
 
-    def test_build_authored_lag_sensors_attaches_only_read_downstream_jobs(self) -> None:
-        """BLD-2 review R2 SHOULD-FIX 7: lag sensor attaches only jobs of downstream pipelines it actually reads."""
-        # P: reads silver.u1, tenant t1
-        p_pipe = {
-            "id": "pl-p",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "silver.u1",
-            "target": "gold.p",
-            "targetLag": {"kind": "lag", "minutes": 10},
-        }
-        # U1: reads bronze.u2, produces silver.u1, downstream, tenant t1
-        u1_pipe = {
-            "id": "pl-u1",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.u2",
-            "target": "silver.u1",
-            "targetLag": {"kind": "downstream"},
-        }
-        # U2: reads bronze.orders, produces bronze.u2, downstream, tenant t1 (transitive upstream of P)
-        u2_pipe = {
-            "id": "pl-u2",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.orders",
-            "target": "bronze.u2",
-            "targetLag": {"kind": "downstream"},
-        }
-        # U3: downstream, tenant t1, but produces silver.unrelated (nobody reads it)
-        u3_pipe = {
-            "id": "pl-u3",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.other",
-            "target": "silver.unrelated",
-            "targetLag": {"kind": "downstream"},
-        }
-        # U4: downstream, produces silver.u1, but tenant t2 (different tenant!)
-        u4_pipe = {
-            "id": "pl-u4",
-            "status": "ready",
-            "tenantId": "t2",
-            "source": "bronze.orders",
-            "target": "silver.u1",
-            "targetLag": {"kind": "downstream"},
-        }
+    def test_dagster_yaml_enables_threaded_sensors(self) -> None:
+        """BLD-24 D4a: `dagster/dagster.yaml` sets `sensors.use_threads: true` and parses in Dagster."""
+        from pathlib import Path
+        import tempfile
+        import yaml
+        from dagster import DagsterInstance
+        from dagster._core.instance.ref import InstanceRef
 
-        @job(name="authored__pl_p")
-        def j_p() -> None:
-            pass
+        dagster_yaml_path = Path(__file__).resolve().parents[1] / "dagster.yaml"
+        raw = yaml.safe_load(dagster_yaml_path.read_text(encoding="utf-8"))
+        assert raw["sensors"]["use_threads"] is True
 
-        @job(name="authored__pl_u1")
-        def j_u1() -> None:
-            pass
-
-        @job(name="authored__pl_u2")
-        def j_u2() -> None:
-            pass
-
-        @job(name="authored__pl_u3")
-        def j_u3() -> None:
-            pass
-
-        @job(name="authored__pl_u4")
-        def j_u4() -> None:
-            pass
-
-        pipeline_jobs = [
-            (p_pipe, j_p),
-            (u1_pipe, j_u1),
-            (u2_pipe, j_u2),
-            (u3_pipe, j_u3),
-            (u4_pipe, j_u4),
-        ]
-        sensors = authored_factory.build_authored_lag_sensors(pipeline_jobs)
-        # Exactly one sensor built (for P; downstream pipelines get no lag sensor)
-        assert len(sensors) == 1
-        p_sensor = sensors[0]
-        # Inspect jobs attached to P sensor
-        attached_job_names = {j.name for j in p_sensor.jobs}
-        assert "authored__pl_p" in attached_job_names
-        assert "authored__pl_u1" in attached_job_names, "Direct downstream upstream must be attached"
-        assert "authored__pl_u2" in attached_job_names, "Transitive downstream upstream must be attached"
-        assert "authored__pl_u3" not in attached_job_names, "Unrelated downstream must NOT be attached"
-        assert "authored__pl_u4" not in attached_job_names, "Different tenant downstream must NOT be attached"
-
-    def test_a_lag_pipeline_is_watched_at_every_input(self) -> None:
-        """BLD-1 part 1 / D11, review R1-B7: a pipeline with a time lag that
-        reads TWO tables must attach the downstream pipeline producing the
-        SECOND one too — it used to see only `sourceZone`/`sourceTable`, so
-        that producer never ran for it."""
-        p_pipe = {
-            "id": "pl-multi",
-            "status": "ready",
-            "tenantId": "t1",
-            "definition": {
-                "inputs": [
-                    {"name": "left_t", "zone": "silver", "table": "first"},
-                    {"name": "right_t", "zone": "silver", "table": "second"},
-                ],
-                "steps": [],
-                "sourceZone": "silver",
-                "sourceTable": "first",
-            },
-            "target": "gold.multi",
-            "targetLag": {"kind": "lag", "minutes": 10},
-        }
-        second_producer = {
-            "id": "pl-second",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.raw",
-            "target": "silver.second",
-            "targetLag": {"kind": "downstream"},
-        }
-        unrelated = {
-            "id": "pl-unrelated",
-            "status": "ready",
-            "tenantId": "t1",
-            "source": "bronze.other",
-            "target": "silver.elsewhere",
-            "targetLag": {"kind": "downstream"},
-        }
-
-        @job(name="authored__pl_multi")
-        def j_multi() -> None:
-            pass
-
-        @job(name="authored__pl_second")
-        def j_second() -> None:
-            pass
-
-        @job(name="authored__pl_unrelated")
-        def j_unrelated() -> None:
-            pass
-
-        sensors = authored_factory.build_authored_lag_sensors(
-            [
-                (p_pipe, j_multi),
-                (second_producer, j_second),
-                (unrelated, j_unrelated),
-            ]
-        )
-        assert len(sensors) == 1
-        attached = {j.name for j in sensors[0].jobs}
-        assert "authored__pl_second" in attached, (
-            "the producer of the pipeline's SECOND input must be attached"
-        )
-        assert "authored__pl_unrelated" not in attached
-
-    def test_an_unassigned_lag_pipeline_links_no_downstream_even_to_another_unassigned_pipeline(
-        self,
-    ) -> None:
-        """BLD-2 review R4 SHOULD-FIX 2: an unassigned pipeline's runtime
-        `tenantId` is None, and per R3 a NULL tenant matches no membership —
-        so an unassigned lag pipeline has no reader edge at all, not even to
-        another unassigned pipeline, and it must attach nothing beyond its
-        own job. The R3 text claimed two unassigned pipelines match each
-        other; this test pins that they cannot."""
-        # Reading pipeline with no tenant at all.
-        p_pipe = {
-            "id": "pl-p-unassigned",
-            "status": "ready",
-            # No "tenantId" key: unassigned.
-            "source": "silver.u1",
-            "target": "gold.p",
-            "targetLag": {"kind": "lag", "minutes": 10},
-        }
-        # Unassigned downstream pipeline producing silver.u1 — the tenant
-        # filter would pair them under the old None == None rule.
-        u_pipe = {
-            "id": "pl-u-unassigned",
-            "status": "ready",
-            # No "tenantId" key: unassigned.
-            "source": "bronze.x",
-            "target": "silver.u1",
-            "targetLag": {"kind": "downstream"},
-        }
-
-        @job(name="authored__pl_p_unassigned")
-        def j_p() -> None:
-            pass
-
-        @job(name="authored__pl_u_unassigned")
-        def j_u() -> None:
-            pass
-
-        sensors = authored_factory.build_authored_lag_sensors([(p_pipe, j_p), (u_pipe, j_u)])
-        assert len(sensors) == 1
-        attached_job_names = {j.name for j in sensors[0].jobs}
-        assert attached_job_names == {"authored__pl_p_unassigned"}, (
-            "an unassigned lag pipeline links nothing: only its own job is attached"
-        )
+        # Also prove Dagster's own instance loader accepts the sensors section.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            minimal = {"sensors": raw["sensors"]}
+            (Path(tmpdir) / "dagster.yaml").write_text(
+                yaml.safe_dump(minimal), encoding="utf-8"
+            )
+            with DagsterInstance.from_ref(InstanceRef.from_dir(tmpdir)) as instance:
+                assert instance.get_settings("sensors") == {"use_threads": True}
 
 
 class PerPipelineRetryPolicyTest(unittest.TestCase):
@@ -2819,19 +2784,9 @@ class PerPipelineRetryPolicyTest(unittest.TestCase):
 
 
 class CodeLocationLoadTest(unittest.TestCase):
-    """F1.1 BLOCKER: a pipeline with `dependsOn` MUST load under a real
-    `Definitions(jobs, schedules, sensors)` — Dagster 1.13.20 refuses two
-    `JobDefinition`s with the same name on a single location load, and
-    building the job twice (once for `jobs`, once inside the sensor
-    builder's `build_authored_job(pipeline)` call) used to do exactly
-    that, taking the WHOLE code location down with it.
-
-    The load call is the real-Dagster-load seam the plan requires: every
-    other test in this file monkeypatches the HTTP fetch and inspects the
-    factory's return values, which never crosses the `Definitions`
-    validation step that fails in production. `load_all_definitions()`
-    is what `dagster code-server start` runs at reload time — failing
-    here is what was failing there."""
+    """F1.1 + BLD-24 D4b: pipelines with `dependsOn`, `targetLag`, and re-upload
+    chains MUST load under a real `Definitions(jobs, schedules, sensors)` with
+    constant 3 consolidated authored sensors and zero duplicate job definitions."""
 
     def test_a_chain_pipeline_loads_the_code_location_without_a_duplicate_job(self) -> None:
         from dagster import Definitions
@@ -2843,29 +2798,29 @@ class CodeLocationLoadTest(unittest.TestCase):
         resp.json.return_value = {"pipelines": [upstream, downstream]}
         resp.raise_for_status.return_value = None
         with mock.patch.object(authored_factory.requests, "get", return_value=resp):
-            jobs, schedules, deps = authored_factory.build_authored_definitions(_cfg())
+            jobs, schedules, _deps = authored_factory.build_authored_definitions(_cfg())
 
-        sensors = authored_factory.build_authored_dependency_sensors(deps)
+        sensors = [
+            authored_factory.build_authored_lag_sensor(jobs, _cfg()),
+            authored_factory.build_authored_dependency_sensor(jobs, _cfg()),
+            reupload_chain.build_authored_chain_sensor(jobs, _cfg()),
+        ]
         defs = Definitions(jobs=jobs, schedules=schedules, sensors=sensors)
-        # `load_all_definitions` walks the whole graph (jobs, schedules,
-        # sensors, their dependencies) and is what raises
-        # `DagsterInvalidDefinitionError: Duplicate job definition found`
-        # when the sensor builder reuses a name that is already taken by
-        # `authored_jobs`. A second `build_authored_job(pipeline)` here
-        # is the mutation that re-introduces the BLOCKER (see the
-        # `CodeLocationLoadMutationTest` below).
         repo = defs.get_repository_def()
         repo.load_all_definitions()  # must NOT raise
+        self.assertEqual(
+            sorted(s.name for s in sensors),
+            [
+                "authored_chain_sensor",
+                "authored_dependency_sensor",
+                "authored_lag_sensor",
+            ],
+        )
 
 
 class CodeLocationLoadMutationTest(unittest.TestCase):
-    """F1.1 mutation evidence. Building the downstream's job a second
-    time inside the sensor builder is the exact regression the BLOCKER
-    fix removed — this test re-introduces it and asserts that
-    `load_all_definitions()` fails with the same `DagsterInvalidDefinitionError`
-    the production code path raised. The assertion checks for the
-    typename AND the offending job name so a future refactor that moves
-    the failure somewhere else still requires a real review."""
+    """F1.1 mutation evidence: passing a duplicate `JobDefinition` with the
+    same name to the sensor still triggers `DagsterInvalidDefinitionError`."""
 
     def test_building_the_job_twice_breaks_load_with_duplicate_definition_error(self) -> None:
         from dagster import Definitions, DagsterInvalidDefinitionError
@@ -2879,17 +2834,1255 @@ class CodeLocationLoadMutationTest(unittest.TestCase):
         with mock.patch.object(authored_factory.requests, "get", return_value=resp):
             jobs, _schedules, _deps = authored_factory.build_authored_definitions(_cfg())
 
-        # Mutation: build the downstream's job a SECOND time — the
-        # regression the fix removed. The two `JobDefinition` objects
-        # share the name `authored__pl_down_1`; `Definitions` refuses.
         duplicate_job = authored_factory.build_authored_job(downstream)
-        sensors = authored_factory.build_authored_dependency_sensor(
-            downstream, duplicate_job,
-        )
+        sensor = authored_factory.build_authored_dependency_sensor([duplicate_job], _cfg())
 
-        defs = Definitions(jobs=jobs, schedules=[], sensors=[sensors] if sensors else [])
+        defs = Definitions(jobs=jobs, schedules=[], sensors=[sensor])
         with self.assertRaises(DagsterInvalidDefinitionError) as ctx:
             defs.get_repository_def().load_all_definitions()
         message = str(ctx.exception)
         self.assertIn("Duplicate", message)
         self.assertIn("authored__pl_down_1", message)
+
+
+class BLD12FactoryHookTest(unittest.TestCase):
+    """The runnable payload's top-level `kind` and the op's `full_refresh`
+    config must both reach the writer; otherwise an incremental pipeline
+    silently degrades to a full rebuild on every run."""
+
+    def test_full_refresh_config_and_runnable_kind_reach_the_writer(self) -> None:
+        definition = {
+            "sourceZone": "silver", "sourceTable": "orders",
+            "targetZone": "serving", "targetTable": "orders_clean",
+            "incrementalColumn": "event_time",
+            "incrementalStrategy": "partition_replace",
+            "partitionGranularity": "day", "lookbackHours": 6,
+            "transforms": [], "fbicEnabled": False, "maxRetries": 2,
+        }
+        pipeline = {"id": "pl-bld12", "status": "ready", "kind": "incremental", "definition": definition}
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"sql": "SELECT id, event_time FROM silver.`orders`", "readsIceberg": False}
+        seen: dict[str, Any] = {}
+
+        def fake_prepare(*args: Any, **_kwargs: Any) -> Any:
+            # BLD-17 S1-T9: the output's config is the sixth argument of
+            # `prepare_write`.
+            seen["config"] = args[5]
+            return mock.Mock(zone="serving", table="orders_clean", rows=0, mode="full")
+
+        def fake_commit(*_args: Any, **_kwargs: Any) -> MaterializationResult:
+            return MaterializationResult(rows=0, materialization_mode="full", full_reason="requested")
+
+        with mock.patch.object(
+            authored_factory, "_compiled_sql", return_value=_compiled_run("SELECT 1")
+        ), mock.patch.object(
+            authored_factory, "prepare_write", side_effect=fake_prepare
+        ), mock.patch.object(
+            authored_factory, "commit_write", side_effect=fake_commit
+        ), mock.patch.object(
+            authored_factory, "_publish_check", return_value=None
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ), mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            run_fn = authored_factory._op_for_pipeline(pipeline)
+            run_fn(build_op_context(op_config={"full_refresh": True}))
+
+        config = seen["config"]
+        self.assertIsInstance(config, IncrementalConfig)
+        self.assertEqual(config.kind, "incremental")
+        self.assertEqual(config.strategy, "partition_replace")
+        self.assertTrue(config.full_refresh)
+
+
+class TestDependencySensorTagsAReupload:
+    """BLD-14 D5/D7 + BLD-24 D4b: `authored_dependency_sensor` tags a
+    standalone file-load run and steps aside when the re-upload chain owns the
+    pipeline."""
+
+    @staticmethod
+    def _pipeline(
+        pid: str,
+        depends_on: list[str],
+        *,
+        source_zone: str = "bronze",
+        source_table: str = "orders",
+        target_zone: str = "silver",
+        target_table: str = "orders_clean",
+        inputs: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": pid,
+            "tenantId": "t1",
+            "status": "ready",
+            "dependsOn": depends_on,
+            "definition": {
+                "sourceZone": source_zone,
+                "sourceTable": source_table,
+                "targetZone": target_zone,
+                "targetTable": target_table,
+                "inputs": inputs or [{"zone": source_zone, "table": source_table}],
+            },
+        }
+
+    @staticmethod
+    def _load_run() -> _FakeDagsterRun:
+        return _FakeDagsterRun(
+            job_name="file_ingest_job",
+            run_id="root-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=10.0,
+            end_time=20.0,
+            run_config={
+                "ops": {"ingest_uploaded_file": {"config": {"bronze_table_name": "orders"}}}
+            },
+        )
+
+    def test_a_file_load_run_request_carries_the_reupload_tags(self) -> None:
+        load = self._load_run()
+        instance = _StubInstance({"file_ingest_job": [load], "authored__pl_down_1": []})
+        # Untenanted pipeline is outside P1's re-upload chain, so
+        # `authored_dependency_sensor` launches it directly with reupload tags.
+        untenanted = {**self._pipeline("pl-down-1", ["file_ingest_job"]), "tenantId": None}
+        out, _, _ = _eval_dep_sensor([untenanted], instance)
+
+        assert len(out) == 1
+        request = out[0]
+        assert isinstance(request, RunRequest)
+        assert request.run_key == "authored-deps:pl-down-1:root-1"
+        assert request.tags == {
+            TRIGGER_TAG: DEPENDENCY_TRIGGER_VALUE,
+            REUPLOAD_ROOT_TAG: "root-1",
+            REUPLOAD_TABLE_TAG: "orders",
+        }
+
+        # Tenanted Bronze starter is owned by `authored_chain_sensor` (BLD-14 R2),
+        # so `authored_dependency_sensor` steps aside cleanly.
+        tenanted_out, _, _ = _eval_dep_sensor(
+            [self._pipeline("pl-down-1", ["file_ingest_job"])], instance
+        )
+        assert len(tenanted_out) == 1 and isinstance(tenanted_out[0], SkipReason)
+        assert "BLD-14" in tenanted_out[0].skip_message
+
+    def test_a_run_after_another_pipeline_carries_no_reupload_tags(self) -> None:
+        upstream = _FakeDagsterRun(
+            job_name="authored__pl_up_a",
+            run_id="manual-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=10.0,
+            end_time=20.0,
+        )
+        instance = _StubInstance({"authored__pl_up_a": [upstream], "authored__pl_down_1": []})
+        out, _, _ = _eval_dep_sensor([self._pipeline("pl-down-1", ["pl-up-a"])], instance)
+
+        assert len(out) == 1
+        assert isinstance(out[0], RunRequest)
+        assert out[0].tags == {TRIGGER_TAG: DEPENDENCY_TRIGGER_VALUE}
+
+    def test_a_pipeline_the_chain_owns_skips_the_file_load(self) -> None:
+        load = self._load_run()
+        silver = self._pipeline("pl-silver", ["file_ingest_job"])
+        downstream = self._pipeline(
+            "pl-down-1",
+            ["file_ingest_job"],
+            source_zone="bronze",
+            source_table="orders",
+            target_zone="serving",
+            target_table="orders_daily",
+            inputs=[
+                {"zone": "bronze", "table": "orders"},
+                {"zone": "silver", "table": "orders_clean"},
+            ],
+        )
+        instance = _StubInstance(
+            {"file_ingest_job": [load], "authored__pl_silver": [], "authored__pl_down_1": []}
+        )
+        out, _, checks = _eval_dep_sensor([silver, downstream], instance)
+
+        assert len(out) == 1
+        assert isinstance(out[0], SkipReason)
+        assert "BLD-14" in out[0].skip_message
+        assert "pl-silver" in out[0].skip_message
+        down_check = next(c for c in checks if c["pipelineId"] == "pl-down-1")
+        assert "BLD-14" in down_check["skipReason"]
+        assert "pl-silver" in down_check["skipReason"]
+
+    def test_a_tagged_run_of_a_chain_parent_is_skipped_with_bld_14_named(self) -> None:
+        parent = _FakeDagsterRun(
+            job_name="authored__pl_silver",
+            run_id="parent-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=10.0,
+            end_time=20.0,
+            tags={REUPLOAD_ROOT_TAG: "root-1", REUPLOAD_TABLE_TAG: "orders"},
+        )
+        silver = self._pipeline("pl-silver", ["file_ingest_job"])
+        downstream = self._pipeline(
+            "pl-down-1",
+            ["pl-silver"],
+            source_zone="silver",
+            source_table="orders_clean",
+            target_zone="serving",
+            target_table="orders_daily",
+            inputs=[{"zone": "silver", "table": "orders_clean"}],
+        )
+        instance = _StubInstance({"authored__pl_silver": [parent], "authored__pl_down_1": []})
+        out, _, _ = _eval_dep_sensor([silver, downstream], instance)
+
+        assert len(out) == 1
+        assert isinstance(out[0], SkipReason)
+        assert "BLD-14" in out[0].skip_message
+        assert "pl-silver" in out[0].skip_message
+
+    def test_an_untagged_manual_run_of_the_same_parent_still_triggers(self) -> None:
+        parent = _FakeDagsterRun(
+            job_name="authored__pl_silver",
+            run_id="manual-2",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=10.0,
+            end_time=20.0,
+        )
+        silver = self._pipeline("pl-silver", ["file_ingest_job"])
+        downstream = self._pipeline(
+            "pl-down-1",
+            ["pl-silver"],
+            source_zone="silver",
+            source_table="orders_clean",
+            target_zone="serving",
+            target_table="orders_daily",
+            inputs=[{"zone": "silver", "table": "orders_clean"}],
+        )
+        instance = _StubInstance({"authored__pl_silver": [parent], "authored__pl_down_1": []})
+        out, _, _ = _eval_dep_sensor([silver, downstream], instance)
+
+        assert len(out) == 1
+        assert isinstance(out[0], RunRequest)
+        assert out[0].job_name == "authored__pl_down_1"
+        assert out[0].tags == {TRIGGER_TAG: DEPENDENCY_TRIGGER_VALUE}
+
+
+class TestConsolidatedDependencyAndScaleSensors:
+    """BLD-24 D4b (`LH-EXTRA-16`): scale, allowlist security, telemetry, and
+    RunRequest/SkipReason separation invariants for the consolidated sensors."""
+
+    def test_constant_three_authored_sensors_for_zero_ten_and_one_thousand_pipelines(self) -> None:
+        from dagster import Definitions
+
+        for count in (0, 10, 1000):
+            jobs = [_placeholder_authored_job(f"pl-scale-{i}") for i in range(count)]
+            sensors = [
+                authored_factory.build_authored_lag_sensor(jobs, _cfg()),
+                authored_factory.build_authored_dependency_sensor(jobs, _cfg()),
+                reupload_chain.build_authored_chain_sensor(jobs, _cfg()),
+            ]
+            names = sorted(s.name for s in sensors)
+            assert names == [
+                "authored_chain_sensor",
+                "authored_dependency_sensor",
+                "authored_lag_sensor",
+            ], f"expected constant 3 authored sensors at N={count}, got {names}"
+            assert not any(
+                n.endswith("_after") or n.endswith("_chain") or n.endswith("_lag")
+                for n in names
+            )
+            if count <= 10:
+                defs = Definitions(jobs=jobs, sensors=sensors)
+                defs.get_repository_def().load_all_definitions()
+
+    def test_idle_tick_at_one_thousand_pipelines_makes_one_dagster_query(self) -> None:
+        pipelines = [
+            _dep_pipeline(f"pl-down-{i}", [f"pl-up-{i}"])
+            for i in range(1000)
+        ]
+        jobs = [_placeholder_authored_job(f"pl-down-{i}") for i in range(1000)]
+        instance = _StubInstance({})
+        out, ctx, checks = _eval_dep_sensor(pipelines, instance, jobs=jobs)
+
+        assert len(out) == 1 and isinstance(out[0], SkipReason)
+        assert len(instance.calls) == 1, (
+            f"idle tick at N=1000 must execute exactly 1 Dagster query, got {len(instance.calls)}"
+        )
+        assert len(checks) == 1000
+        assert all(c["sensorKind"] == "dependency" and c["status"] == "SKIPPED" for c in checks)
+        assert ctx.updated_cursor is not None
+
+    def test_unlisted_target_job_is_rejected_by_allowlist(self) -> None:
+        """BLD-2 R1 BLOCKER 2: a pipeline returned by `/triggers` whose job is
+        not in the loaded `allowed_jobs` allowlist must never emit a RunRequest."""
+        upstream = _FakeDagsterRun(
+            job_name="authored__pl_up_a",
+            run_id="up-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=10.0,
+            end_time=20.0,
+        )
+        instance = _StubInstance({"authored__pl_up_a": [upstream]})
+        pipelines = [_dep_pipeline("pl-not-loaded", ["pl-up-a"])]
+        # Pass an EMPTY allowlist of jobs.
+        out, ctx, checks = _eval_dep_sensor(pipelines, instance, jobs=[])
+
+        assert len(out) == 1 and isinstance(out[0], SkipReason)
+        assert "allowlist" in out[0].skip_message
+        assert any("allowlist" in msg for msg in ctx.warnings)
+        assert checks[0]["status"] == "SKIPPED"
+
+    def test_two_downstreams_sharing_upstream_get_distinct_run_keys_and_no_skip_mixing(
+        self,
+    ) -> None:
+        """Consolidated sensor never mixes RunRequest and SkipReason in a tick,
+        and scopes `run_key` by `pipeline_id` so two downstreams sharing the
+        same upstream run do not collide."""
+        upstream = _FakeDagsterRun(
+            job_name="authored__pl_up_a",
+            run_id="up-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=10.0,
+            end_time=20.0,
+        )
+        instance = _StubInstance(
+            {
+                "authored__pl_up_a": [upstream],
+                "authored__pl_down_a": [],
+                "authored__pl_down_b": [],
+                "authored__pl_down_skip": [],
+            }
+        )
+        pipelines = [
+            _dep_pipeline("pl-down-a", ["pl-up-a"]),
+            _dep_pipeline("pl-down-b", ["pl-up-a"]),
+            # Needs `pl-missing`, which has never succeeded -> skips in the same tick.
+            _dep_pipeline("pl-down-skip", ["pl-up-a", "pl-missing"]),
+        ]
+        out, _, checks = _eval_dep_sensor(pipelines, instance)
+
+        assert all(isinstance(item, RunRequest) for item in out), (
+            f"a launching tick must never mix RunRequest and SkipReason: {out}"
+        )
+        assert [r.run_key for r in out] == [
+            "authored-deps:pl-down-a:up-1",
+            "authored-deps:pl-down-b:up-1",
+        ]
+        assert {r.job_name for r in out} == {"authored__pl_down_a", "authored__pl_down_b"}
+        statuses = {c["pipelineId"]: c["status"] for c in checks}
+        assert statuses == {
+            "pl-down-a": "SUCCESS",
+            "pl-down-b": "SUCCESS",
+            "pl-down-skip": "SKIPPED",
+        }
+
+    def test_trigger_checks_post_failure_never_blocks_run_requests(self) -> None:
+        upstream = _FakeDagsterRun(
+            job_name="authored__pl_up_a",
+            run_id="up-1",
+            status=DagsterRunStatus.SUCCESS,
+            start_time=10.0,
+            end_time=20.0,
+        )
+        instance = _StubInstance({"authored__pl_up_a": [upstream], "authored__pl_down_1": []})
+        pipelines = [_dep_pipeline("pl-down-1", ["pl-up-a"])]
+        sensor = build_authored_dependency_sensor(
+            [_placeholder_authored_job("pl-down-1")], cfg=_cfg()
+        )
+        ctx = _StubContext(instance, cursor='{"floor": 0.0}')
+        with (
+            mock.patch.object(authored_factory, "_fetch_runnable_triggers", return_value=pipelines),
+            mock.patch.object(
+                authored_factory.requests,
+                "post",
+                side_effect=requests.ConnectionError("api briefly unavailable"),
+            ),
+        ):
+            out = list(sensor._raw_fn(ctx))
+
+        assert len(out) == 1 and isinstance(out[0], RunRequest)
+        assert out[0].job_name == "authored__pl_down_1"
+        assert any("trigger-check" in msg for msg in ctx.warnings)
+
+
+class PublishCheckTest(unittest.TestCase):
+    """BLD-17 S1-T9/P6: stage everything, check once, commit output first.
+
+    The ClickHouse and publish-check seams are patched; no test here touches
+    the network or an engine.
+    """
+
+    OUTPUT = "SELECT id, name FROM silver.`orders`"
+    PAID = "SELECT id FROM silver.`orders` WHERE paid"
+    REASON = (
+        "serving.orders_clean was not published: columns changed (added: note). "
+        "It keeps its last version. Change the steps, or allow the change under Output."
+    )
+
+    def _published(self) -> tuple[Any, ...]:
+        return (
+            authored_factory.PublishedSql(
+                step="paid",
+                zone="silver",
+                table="orders_paid",
+                sql=self.PAID,
+                reads_iceberg=False,
+            ),
+        )
+
+    @staticmethod
+    def _router(*, exists: int = 1, columns: list[dict] | None = None):
+        compiled = columns or [{"name": "id", "type": "UInt64"}]
+
+        def router(statement: str) -> list[dict]:
+            if "FROM system.tables" in statement and "partition_key" in statement:
+                return [{"partition_key": ""}]
+            if "FROM system.tables" in statement:
+                return [{"n": exists}]
+            if "DESCRIBE TABLE" in statement or "FROM system.columns" in statement:
+                return compiled
+            if "FROM system.parts" in statement:
+                return []
+            if "SELECT count() AS n, max(" in statement:
+                return [{"n": 10, "wm": "2026-01-02 05:00:00"}]
+            if "SELECT max(" in statement:
+                return [{"wm": "2026-01-02 05:00:00"}]
+            if "SELECT count() AS n FROM" in statement:
+                return [{"n": 3}] if "__staging_" in statement else [{"n": 0}]
+            raise AssertionError(f"unexpected query: {statement}")
+
+        return router
+
+    def _run(
+        self,
+        check: Any,
+        *,
+        published: tuple[Any, ...] = (),
+        kind: str = "batch",
+        definition: dict | None = None,
+        router: Any = None,
+    ) -> dict[str, Any]:
+        pipeline = _ready_pipeline(**(definition or {}))
+        pipeline["kind"] = kind
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        self.exec_calls: list[str] = []
+        self.publish = mock.Mock(side_effect=check)
+        self.sync = mock.Mock()
+        self.compiled = mock.Mock(
+            return_value=_compiled_run(self.OUTPUT, False, published=published)
+        )
+        self.router = router or self._router()
+        with mock.patch.object(authored_factory, "_compiled_sql", self.compiled), \
+             mock.patch.object(
+                 authored_factory,
+                 "_ch_exec",
+                 side_effect=lambda t, s: self.exec_calls.append(s),
+             ), mock.patch.object(
+                 authored_factory,
+                 "_ch_query_json",
+                 side_effect=lambda t, s: self.router(s),
+             ), mock.patch.object(
+                 authored_factory.ClickHouseTarget,
+                 "from_env",
+                 return_value=ClickHouseTarget("http://ch", "default", ""),
+             ), mock.patch.object(
+                 authored_factory, "_publish_check", self.publish
+             ), mock.patch.object(
+                 authored_factory, "request_iceberg_sync", self.sync
+             ):
+            result = run_fn(build_op_context())
+        return {"result": result, "publish": self.publish, "sync": self.sync}
+
+    def test_a_published_step_is_staged_checked_and_committed_after_the_output(self) -> None:
+        out = self._run(lambda *_: None, published=self._published())
+        self.assertEqual(out["publish"].call_count, 1)
+        exchanges = [s for s in self.exec_calls if s.startswith("EXCHANGE TABLES")]
+        self.assertEqual(len(exchanges), 2, self.exec_calls)
+        self.assertTrue(exchanges[0].startswith("EXCHANGE TABLES serving.`orders_clean`"))
+        self.assertTrue(exchanges[1].startswith("EXCHANGE TABLES silver.`orders_paid`"))
+        first_commit = self.exec_calls.index(exchanges[0])
+        self.assertTrue(
+            any(
+                "CREATE TABLE silver.`__staging_orders_paid`" in s
+                for s in self.exec_calls[:first_commit]
+            ),
+            f"the published step must be staged before the first commit: {self.exec_calls}",
+        )
+
+    def test_a_refused_check_commits_nothing_and_drops_every_staging_table(self) -> None:
+        from dagster import Failure
+
+        with self.assertRaises(Failure):
+            self._run(lambda *_: self.REASON, published=self._published())
+        self.assertFalse(any(s.startswith("EXCHANGE TABLES") for s in self.exec_calls))
+        self.assertFalse(
+            any(
+                s.startswith("INSERT INTO") and "__staging_" not in s
+                for s in self.exec_calls
+            ),
+            self.exec_calls,
+        )
+        drops = [s for s in self.exec_calls if s.startswith("DROP TABLE IF EXISTS")]
+        self.assertTrue(any("__staging_orders_clean" in s for s in drops), drops)
+        self.assertTrue(any("__staging_orders_paid" in s for s in drops), drops)
+
+    def test_a_refused_check_fails_without_retry_and_says_why(self) -> None:
+        from dagster import Failure
+
+        with self.assertRaises(Failure) as ctx:
+            self._run(lambda *_: self.REASON)
+        self.assertFalse(ctx.exception.allow_retries)
+        self.assertIn(f"not published: {self.REASON}", str(ctx.exception))
+
+    def test_a_refused_check_logs_the_reason_at_error_level_for_run_logs(self) -> None:
+        # PR #764 CI fix: `GET /api/pipelines/{id}/runs/{runId}/logs` reads
+        # Dagster `MessageEvent`s, where `ExecutionStepFailureEvent.message` is
+        # only `Execution of step "..." failed.`; logging the refusal sentence
+        # at ERROR level ensures the operator and `g7` see why it was refused.
+        from dagster import Failure
+
+        context = build_op_context()
+        error_messages: list[str] = []
+        with mock.patch.object(
+            context.log, "error", side_effect=lambda msg, *_a, **_kw: error_messages.append(str(msg))
+        ), mock.patch.object(
+            authored_factory, "_compiled_sql", return_value=_compiled_run(self.OUTPUT, False)
+        ), mock.patch.object(
+            authored_factory, "_ch_exec", return_value=None
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda _t, s: self._router()(s)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "_publish_check", return_value=self.REASON
+        ):
+            run_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+            with self.assertRaises(Failure):
+                run_fn(context)
+        self.assertTrue(
+            any(self.REASON in msg for msg in error_messages),
+            f"expected refusal reason in ERROR logs, got: {error_messages}",
+        )
+
+    def test_a_check_the_api_cannot_answer_is_left_retryable(self) -> None:
+        import requests as requests_module
+
+        def fail(*_args: Any, **_kwargs: Any) -> Any:
+            raise requests_module.ConnectionError("refused")
+
+        with self.assertRaises(requests_module.ConnectionError):
+            self._run(fail, published=self._published())
+        self.assertFalse(any(s.startswith("EXCHANGE TABLES") for s in self.exec_calls))
+
+    def test_the_check_is_sent_the_mode_and_rows_of_each_staged_table(self) -> None:
+        pipeline = _ready_pipeline()
+        pipeline["kind"] = "batch"
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        response = mock.Mock(status_code=200)
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"publish": True}
+        self.exec_calls = []
+        with mock.patch.object(
+            authored_factory,
+            "_compiled_sql",
+            return_value=_compiled_run(self.OUTPUT, False, published=self._published()),
+        ), mock.patch.object(
+            authored_factory, "_ch_exec", side_effect=lambda t, s: self.exec_calls.append(s)
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda t, s: self._router()(s)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ), mock.patch.object(
+            authored_factory.requests, "post", return_value=response
+        ) as mocked_post, mock.patch.object(
+            authored_factory, "request_iceberg_sync"
+        ):
+            run_fn(build_op_context())
+
+        body = mocked_post.call_args.kwargs["json"]
+        self.assertEqual(body["runId"], build_op_context().run_id)
+        staged = {entry["table"]: entry for entry in body["staged"]}
+        self.assertEqual(staged["orders_clean"], {
+            "zone": "serving", "table": "orders_clean", "mode": "full", "rows": 3,
+        })
+        self.assertEqual(staged["orders_paid"], {
+            "zone": "silver", "table": "orders_paid", "mode": "full", "rows": 3,
+        })
+
+    def test_an_incremental_output_with_a_published_step_appends_the_output_and_rebuilds_the_step(
+        self,
+    ) -> None:
+        router = self._router(columns=[{"name": "event_time", "type": "DateTime"}])
+        out = self._run(
+            lambda *_: None,
+            published=self._published(),
+            kind="incremental",
+            definition={
+                "incrementalColumn": "event_time",
+                "incrementalStrategy": "append",
+                "targetZone": "serving",
+                "targetTable": "orders_clean",
+            },
+            router=router,
+        )
+        self.assertEqual(out["result"]["rows"], 3)
+        live_inserts = [
+            s
+            for s in self.exec_calls
+            if s.startswith("INSERT INTO serving.`orders_clean`")
+            and "__staging_orders_clean` SELECT" not in s
+        ]
+        self.assertEqual(len(live_inserts), 1, self.exec_calls)
+        self.assertIn("SELECT * FROM serving.`__staging_orders_clean`", live_inserts[0])
+        exchanges = [s for s in self.exec_calls if s.startswith("EXCHANGE TABLES")]
+        self.assertEqual(exchanges, ["EXCHANGE TABLES silver.`orders_paid` AND silver.`__staging_orders_paid`"])
+
+    def test_each_committed_table_asks_for_its_iceberg_sync_and_a_refused_run_asks_for_none(
+        self,
+    ) -> None:
+        out = self._run(lambda *_: None, published=self._published())
+        asked = [call.args[:2] for call in out["sync"].call_args_list]
+        self.assertEqual(asked, [("serving", "orders_clean"), ("silver", "orders_paid")])
+
+        from dagster import Failure
+
+        with self.assertRaises(Failure):
+            self._run(lambda *_: self.REASON, published=self._published())
+        self.sync.assert_not_called()
+
+    def test_a_published_entry_with_an_unsafe_name_is_refused_before_any_sql(self) -> None:
+        from dagster import Failure
+
+        pipeline = _ready_pipeline()
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        response = mock.Mock(status_code=200)
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "sql": self.OUTPUT,
+            "readsIceberg": False,
+            "published": [
+                {
+                    "step": "paid",
+                    "zone": "silver",
+                    "table": "x; DROP TABLE y",
+                    "sql": self.PAID,
+                    "readsIceberg": False,
+                }
+            ],
+            "onColumnChange": "add",
+        }
+        with mock.patch.object(
+            authored_factory.requests, "post", return_value=response
+        ), mock.patch.object(
+            authored_factory, "_ch_exec"
+        ) as mocked_exec, mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ):
+            with self.assertRaises(Failure) as ctx:
+                run_fn(build_op_context())
+        self.assertFalse(ctx.exception.allow_retries)
+        mocked_exec.assert_not_called()
+
+    def test_an_api_without_published_writes_only_the_output(self) -> None:
+        pipeline = _ready_pipeline()
+        run_fn = authored_factory._op_for_pipeline(pipeline)
+        response = mock.Mock(status_code=200)
+        response.raise_for_status.return_value = None
+        # An API older than this change sends neither field.
+        response.json.return_value = {"sql": self.OUTPUT, "readsIceberg": False}
+        self.exec_calls = []
+        with mock.patch.object(
+            authored_factory.requests, "post", return_value=response
+        ), mock.patch.object(
+            authored_factory, "_publish_check", return_value=None
+        ), mock.patch.object(
+            authored_factory, "_ch_exec", side_effect=lambda t, s: self.exec_calls.append(s)
+        ), mock.patch.object(
+            authored_factory, "_ch_query_json", side_effect=lambda t, s: self._router()(s)
+        ), mock.patch.object(
+            authored_factory.ClickHouseTarget,
+            "from_env",
+            return_value=ClickHouseTarget("http://ch", "default", ""),
+        ), mock.patch.object(
+            authored_factory, "AuthoredPipelineConfig", return_value=_cfg()
+        ), mock.patch.object(
+            authored_factory, "request_iceberg_sync"
+        ) as sync:
+            run_fn(build_op_context())
+        self.assertEqual(
+            [call.args[:2] for call in sync.call_args_list],
+            [("serving", "orders_clean")],
+        )
+        self.assertEqual(
+            len([s for s in self.exec_calls if s.startswith("EXCHANGE TABLES")]), 1
+        )
+
+
+def test_a_downstream_lag_pipeline_follows_a_published_table() -> None:
+    """BLD-17 P8: a lag pipeline reading a PUBLISHED table attaches the
+    pipeline that publishes it, exactly as it would its target."""
+    consumer = {
+        "id": "pl-consumer",
+        "status": "ready",
+        "tenantId": "t1",
+        "source": "silver.orders_paid",
+        "target": "gold.paid_daily",
+        "targetLag": {"kind": "lag", "minutes": 10},
+    }
+    publisher = {
+        "id": "pl-publisher",
+        "status": "ready",
+        "tenantId": "t1",
+        "source": "bronze.orders",
+        "target": "silver.orders_clean",
+        "targetLag": {"kind": "downstream"},
+        "definition": {
+            "sourceZone": "bronze",
+            "sourceTable": "orders",
+            "targetZone": "silver",
+            "targetTable": "orders_clean",
+            "published": [
+                {"step": "paid", "zone": "silver", "table": "orders_paid"},
+            ],
+        },
+    }
+    unrelated = {
+        "id": "pl-unrelated",
+        "status": "ready",
+        "tenantId": "t1",
+        "source": "bronze.other",
+        "target": "silver.elsewhere",
+        "targetLag": {"kind": "downstream"},
+    }
+
+    @job(name="authored__pl_consumer")
+    def j_consumer() -> None:
+        pass
+
+    @job(name="authored__pl_publisher")
+    def j_publisher() -> None:
+        pass
+
+    @job(name="authored__pl_unrelated")
+    def j_unrelated() -> None:
+        pass
+
+    assert "silver.orders_paid" in authored_factory._pipeline_outputs(publisher), (
+        "the publisher's declared published table must be exposed as an output"
+    )
+    assert "silver.orders_paid" not in authored_factory._pipeline_outputs(unrelated)
+
+    cfg = authored_factory.AuthoredPipelineConfig(
+        api_url="http://lakehouse-api:8080",
+        run_token="test-token",
+    )
+    sensor = authored_factory.build_authored_lag_sensor(
+        [j_consumer, j_publisher, j_unrelated],
+        cfg=cfg,
+    )
+    attached = {j.name for j in sensor.jobs}
+    assert "authored__pl_publisher" in attached, (
+        "the consolidated lag sensor must attach every authored job so upstream publishers can launch"
+    )
+
+    resp = mock.Mock(status_code=200)
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {
+        "decisions": [
+            {
+                "pipelineId": "pl-consumer",
+                "decision": "run",
+                "jobName": "authored__pl_publisher",
+                "runKey": "lag:pl-consumer:up:pl-publisher:t1",
+                "tags": {
+                    "lakehouse/trigger": "lag",
+                    "lakehouse/pipeline_id": "pl-publisher",
+                    "lakehouse/for_downstream": "pl-consumer",
+                },
+            }
+        ],
+        "checked": 1,
+        "waiting": 0,
+    }
+    with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+        ctx = build_sensor_context()
+        results = list(sensor(ctx))
+    assert len(results) == 1
+    assert isinstance(results[0], RunRequest)
+    assert results[0].job_name == "authored__pl_publisher"
+    assert results[0].tags.get("lakehouse/trigger") == "lag"
+
+
+class CachedCatalogAndRuntimeTargetTest(unittest.TestCase):
+    """BLD-22 / LH-EXTRA-16: last-known-good catalog caching, corrupt-row
+    resilience, and live target verification on `compile_pipeline`."""
+
+    def test_fetch_failure_with_cached_file_loads_cache_and_logs_cached(self) -> None:
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = str(Path(tmpdir) / "authored_catalog.json")
+            cfg = authored_factory.AuthoredPipelineConfig(
+                api_url="http://lakehouse-api:8080",
+                run_token="a-real-token",
+                catalog_cache_path=cache_path,
+            )
+            good_pipeline = _ready_pipeline()
+            ok_resp = mock.Mock(status_code=200)
+            ok_resp.raise_for_status.return_value = None
+            ok_resp.json.return_value = {"pipelines": [good_pipeline], "skipped": []}
+
+            with (
+                mock.patch.object(authored_factory.requests, "get", return_value=ok_resp),
+                mock.patch.object(authored_factory.time, "sleep"),
+            ):
+                live = authored_factory._fetch_authored_pipelines(cfg)
+            self.assertEqual([p["id"] for p in live], [good_pipeline["id"]])
+            self.assertTrue(Path(cache_path).exists())
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    authored_factory.requests,
+                    "get",
+                    side_effect=requests.ConnectionError("api down"),
+                ) as mocked_get,
+                mock.patch.object(authored_factory.time, "sleep") as mocked_sleep,
+                redirect_stdout(buf),
+            ):
+                fallback = authored_factory._fetch_authored_pipelines(cfg)
+
+            self.assertEqual([p["id"] for p in fallback], [good_pipeline["id"]])
+            self.assertEqual(mocked_get.call_count, authored_factory._FETCH_MAX_ATTEMPTS)
+            self.assertEqual(mocked_sleep.call_count, authored_factory._FETCH_MAX_ATTEMPTS - 1)
+            self.assertIn("CATALOG=cached", buf.getvalue())
+            self.assertIn("count=1", buf.getvalue())
+
+    def test_fetch_failure_without_cached_file_logs_unavailable_and_returns_empty(self) -> None:
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = str(Path(tmpdir) / "missing_catalog.json")
+            cfg = authored_factory.AuthoredPipelineConfig(
+                api_url="http://lakehouse-api:8080",
+                run_token="a-real-token",
+                catalog_cache_path=cache_path,
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    authored_factory.requests,
+                    "get",
+                    side_effect=requests.ConnectionError("api down"),
+                ),
+                mock.patch.object(authored_factory.time, "sleep"),
+                redirect_stdout(buf),
+            ):
+                result = authored_factory._fetch_authored_pipelines(cfg)
+
+            self.assertEqual(result, [])
+            self.assertIn("CATALOG=unavailable", buf.getvalue())
+
+    def test_corrupt_row_in_runnable_payload_is_skipped_cleanly(self) -> None:
+        good_pipeline = _ready_pipeline()
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "pipelines": [
+                "not-a-dict",
+                {"id": "", "status": "ready", "definition": {"sourceZone": "silver"}},
+                {"id": "pl-bad-def", "status": "ready", "definition": "corrupt-string"},
+                good_pipeline,
+            ],
+            "skipped": [{"id": "pl-db-corrupt", "reason": "corrupt_definition"}],
+        }
+        with mock.patch.object(authored_factory.requests, "get", return_value=resp):
+            result = authored_factory._fetch_authored_pipelines(_cfg())
+        self.assertEqual([p["id"] for p in result], [good_pipeline["id"]])
+
+    def test_op_redirects_write_to_live_target_from_compile_pipeline(self) -> None:
+        from dagster import build_op_context
+
+        cached_pipeline = _ready_pipeline(targetZone="serving", targetTable="old_cached_table")
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id FROM silver.orders",
+            reads_iceberg=False,
+            target_zone="serving",
+            target_table="new_live_table",
+        )
+        fake_prepared = mock.Mock(zone="serving", table="new_live_table")
+        fake_mat = mock.Mock(rows=5)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(authored_factory, "prepare_write", return_value=fake_prepared) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync") as mocked_sync,
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 5)
+        # Must write to `new_live_table`, NOT `old_cached_table`!
+        prepare_args = mocked_prepare.call_args.args
+        self.assertEqual(prepare_args[1], "serving")
+        self.assertEqual(prepare_args[2], "new_live_table")
+        mocked_sync.assert_called_once_with("serving", "new_live_table", ctx.log)
+
+    def test_compiled_sql_parses_live_incremental_settings_and_explicit_null_column(self) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): `_compiled_sql` parses live
+        # incremental fields and distinguishes explicit `null` from omission.
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "sql": "SELECT id, updated_at FROM silver.orders",
+            "readsIceberg": False,
+            "kind": "incremental",
+            "incrementalColumn": "updated_at",
+            "incrementalStrategy": "partition_replace",
+            "partitionGranularity": "month",
+            "lookbackHours": 48,
+            "target": {"zone": "serving", "table": "orders_live"},
+        }
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            compiled = authored_factory._compiled_sql(_cfg(), "pl-s1")
+
+        self.assertEqual(compiled.kind, "incremental")
+        self.assertEqual(compiled.incremental_column, "updated_at")
+        self.assertTrue(compiled.incremental_column_present)
+        self.assertEqual(compiled.incremental_strategy, "partition_replace")
+        self.assertEqual(compiled.partition_granularity, "month")
+        self.assertEqual(compiled.lookback_hours, 48)
+
+        # Explicit JSON `null` sets `incremental_column_present = True`.
+        resp.json.return_value = {
+            "sql": "SELECT id FROM silver.orders",
+            "readsIceberg": False,
+            "kind": "batch",
+            "incrementalColumn": None,
+            "incrementalStrategy": "append",
+            "partitionGranularity": "day",
+            "lookbackHours": 0,
+        }
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            cleared = authored_factory._compiled_sql(_cfg(), "pl-s1")
+        self.assertEqual(cleared.kind, "batch")
+        self.assertIsNone(cleared.incremental_column)
+        self.assertTrue(cleared.incremental_column_present)
+
+    def test_compiled_sql_refuses_invalid_incremental_field_types_without_retry(self) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): malformed incremental field types
+        # raise `AuthoredEnforceRefused` (non-retryable).
+        for bad_field in (
+            {"kind": 123},
+            {"incrementalColumn": 42},
+            {"incrementalStrategy": ""},
+            {"partitionGranularity": ["day"]},
+            {"lookbackHours": True},
+            {"lookbackHours": "24"},
+        ):
+            resp = mock.Mock(status_code=200)
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {
+                "sql": "SELECT id FROM silver.orders",
+                "readsIceberg": False,
+                **bad_field,
+            }
+            with (
+                mock.patch.object(authored_factory.requests, "post", return_value=resp),
+                self.assertRaises(authored_factory.AuthoredEnforceRefused),
+            ):
+                authored_factory._compiled_sql(_cfg(), "pl-s1-bad")
+
+    def test_op_applies_live_incremental_settings_from_compile_pipeline_over_stale_cache(
+        self,
+    ) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): cached catalog says batch/append,
+        # live `compile_pipeline` says incremental/partition_replace/month/48h.
+        from dagster import build_op_context
+        from dispar_orchestrate.incremental_write import IncrementalConfig
+
+        cached_pipeline = _ready_pipeline(
+            incrementalColumn=None,
+            incrementalStrategy="append",
+            partitionGranularity="day",
+            lookbackHours=0,
+        )
+        cached_pipeline["kind"] = "batch"
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id, updated_at FROM silver.orders",
+            reads_iceberg=False,
+            target_zone="silver",
+            target_table="orders_clean",
+            kind="incremental",
+            incremental_column="updated_at",
+            incremental_column_present=True,
+            incremental_strategy="partition_replace",
+            partition_granularity="month",
+            lookback_hours=48,
+        )
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        fake_mat = mock.Mock(rows=7)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(
+                authored_factory, "prepare_write", return_value=fake_prepared
+            ) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 7)
+        passed_config = mocked_prepare.call_args.args[5]
+        self.assertEqual(
+            passed_config,
+            IncrementalConfig(
+                kind="incremental",
+                column="updated_at",
+                strategy="partition_replace",
+                partition_granularity="month",
+                lookback_hours=48,
+                full_refresh=False,
+            ),
+        )
+
+    def test_op_clears_cached_incremental_column_when_live_compile_switches_to_batch(
+        self,
+    ) -> None:
+        # BLD-22 review fix (SHOULD-FIX S1): cached catalog says incremental with
+        # `updated_at`, live `compile_pipeline` switched back to `batch` with
+        # `incrementalColumn: null`. The stale cached cursor column must be cleared.
+        from dagster import build_op_context
+        from dispar_orchestrate.incremental_write import IncrementalConfig
+
+        cached_pipeline = _ready_pipeline(
+            incrementalColumn="updated_at",
+            incrementalStrategy="partition_replace",
+            partitionGranularity="month",
+            lookbackHours=48,
+        )
+        cached_pipeline["kind"] = "incremental"
+        op_fn = authored_factory._op_for_pipeline(cached_pipeline)
+        ctx = build_op_context(op_config={"full_refresh": False})
+
+        live_run = authored_factory.CompiledRun(
+            sql="SELECT id FROM silver.orders",
+            reads_iceberg=False,
+            kind="batch",
+            incremental_column=None,
+            incremental_column_present=True,
+            incremental_strategy="append",
+            partition_granularity="day",
+            lookback_hours=0,
+        )
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        fake_mat = mock.Mock(rows=3)
+        fake_mat.metadata.return_value = {}
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=live_run),
+            mock.patch.object(
+                authored_factory, "prepare_write", return_value=fake_prepared
+            ) as mocked_prepare,
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", return_value=fake_mat),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(out["rows"], 3)
+        passed_config = mocked_prepare.call_args.args[5]
+        self.assertEqual(
+            passed_config,
+            IncrementalConfig(
+                kind="batch",
+                column=None,
+                strategy="append",
+                partition_granularity="day",
+                lookback_hours=0,
+                full_refresh=False,
+            ),
+        )
+
+
+class Bld26ErrorLoggingAndRowsTest(unittest.TestCase):
+    """BLD-26 (`LH-BLD-15-03` findings 1-2 & `LH-BLD-15-05`): uncaught
+    ClickHouse / transport errors must be logged via `context.log.error`
+    (sanitized, retryable) so `GET /api/pipelines/{id}/runs/{runId}/logs`
+    surfaces them, and full rebuilds must report actual rows written."""
+
+    def _ctx_with_logs(self):
+        from dagster import build_op_context
+
+        ctx = build_op_context(op_config={"full_refresh": False})
+        errors: list[str] = []
+        infos: list[str] = []
+        ctx.log.error = lambda msg, *a, **kw: errors.append(str(msg))
+        ctx.log.info = lambda msg, *a, **kw: infos.append(str(msg))
+        return ctx, errors, infos
+
+    def _live_run(self):
+        return authored_factory.CompiledRun(
+            sql="SELECT throwIf(1, 'QA forced failure NR-016') FROM bronze.orders",
+            reads_iceberg=False,
+            kind="batch",
+            incremental_column=None,
+            incremental_column_present=True,
+            incremental_strategy="append",
+            partition_granularity="day",
+            lookback_hours=0,
+        )
+
+    def test_uncaught_clickhouse_error_in_prepare_is_logged_sanitized_and_reraised_retryably(
+        self,
+    ) -> None:
+        import requests
+        from dagster import Failure
+
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx, errors, _ = self._ctx_with_logs()
+
+        fake_resp = mock.Mock(
+            status_code=500,
+            reason="Internal Server Error",
+            text=(
+                "Code: 395. DB::Exception: QA forced failure NR-016 "
+                "http://admin:topsecret@ch:8123/?token=tok999"
+            ),
+        )
+        ch_err = requests.HTTPError("500 Server Error for url: http://admin:topsecret@ch:8123/", response=fake_resp)
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch.object(authored_factory, "prepare_write", side_effect=ch_err),
+        ):
+            with self.assertRaises(requests.HTTPError) as raised:
+                op_fn(ctx)
+
+        self.assertIs(raised.exception, ch_err)
+        self.assertNotIsInstance(raised.exception, Failure)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("failed during prepare", errors[0])
+        self.assertIn("QA forced failure NR-016", errors[0])
+        self.assertNotIn("topsecret", errors[0])
+        self.assertNotIn("tok999", errors[0])
+
+    def test_uncaught_clickhouse_error_in_commit_is_logged_and_reraised_retryably(
+        self,
+    ) -> None:
+        import requests
+        from dagster import Failure
+
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx, errors, _ = self._ctx_with_logs()
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        ch_err = requests.HTTPError("ClickHouse HTTP 500 Internal Server Error: EXCHANGE failed")
+
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch.object(authored_factory, "prepare_write", return_value=fake_prepared),
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "commit_write", side_effect=ch_err),
+        ):
+            with self.assertRaises(requests.HTTPError) as raised:
+                op_fn(ctx)
+
+        self.assertIs(raised.exception, ch_err)
+        self.assertNotIsInstance(raised.exception, Failure)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("failed during commit", errors[0])
+        self.assertIn("EXCHANGE failed", errors[0])
+
+    def test_uncaught_transport_errors_in_compile_and_publish_check_are_logged_retryably(
+        self,
+    ) -> None:
+        import requests
+
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+
+        # 1) Compile transport error
+        ctx1, errors1, _ = self._ctx_with_logs()
+        with mock.patch.object(
+            authored_factory,
+            "_compiled_sql",
+            side_effect=requests.ConnectionError("compile socket reset"),
+        ):
+            with self.assertRaises(requests.ConnectionError):
+                op_fn(ctx1)
+        self.assertEqual(len(errors1), 1, errors1)
+        self.assertIn("failed during compile", errors1[0])
+        self.assertIn("compile socket reset", errors1[0])
+
+        # 2) Publish-check transport error still aborts staging and logs error
+        ctx2, errors2, _ = self._ctx_with_logs()
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch.object(authored_factory, "prepare_write", return_value=fake_prepared),
+            mock.patch.object(
+                authored_factory,
+                "_publish_check",
+                side_effect=requests.Timeout("publish check timed out"),
+            ),
+            mock.patch.object(authored_factory, "abort_write") as mocked_abort,
+        ):
+            with self.assertRaises(requests.Timeout):
+                op_fn(ctx2)
+        mocked_abort.assert_called_once()
+        self.assertEqual(len(errors2), 1, errors2)
+        self.assertIn("failed during publish-check", errors2[0])
+        self.assertIn("publish check timed out", errors2[0])
+
+    def test_full_rebuild_op_reports_honest_rows_when_table_size_is_unchanged(
+        self,
+    ) -> None:
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx, errors, infos = self._ctx_with_logs()
+        events: list[object] = []
+        ctx.log_event = lambda ev: events.append(ev)
+
+        # Existing table (exists=1), before: 5 rows, staged: 5 rows, after: 5 rows.
+        counts = iter([[{"n": "1"}], [{"n": "5"}], [{"n": "5"}], [{"n": "5"}]])
+        with (
+            mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
+            mock.patch("dispar_orchestrate.incremental_write._ch_exec"),
+            mock.patch(
+                "dispar_orchestrate.incremental_write._ch_query_json",
+                side_effect=lambda _t, _s: next(counts),
+            ),
+            mock.patch.object(authored_factory, "_publish_check", return_value=None),
+            mock.patch.object(authored_factory, "request_iceberg_sync"),
+        ):
+            out = op_fn(ctx)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(out["rows"], 5)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].metadata["rows"].value, 5)
+
+

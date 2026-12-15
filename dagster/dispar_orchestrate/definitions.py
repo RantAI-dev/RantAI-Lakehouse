@@ -13,10 +13,15 @@ from dispar_orchestrate.agent_runs import agent_run_job, agent_run_schedules
 from dispar_orchestrate.alerts_run import alerts_run_job, alerts_run_schedule
 from dispar_orchestrate.assets import bronze_ingest_job
 from dispar_orchestrate.authored_factory import (
-    authored_dependency_sensors,
+    authored_dependency_sensor,
     authored_jobs,
-    authored_lag_sensors,
+    authored_lag_sensor,
     authored_schedules,
+)
+from dispar_orchestrate.bronze_reconcile import (
+    bronze_registry_reconcile_job,
+    bronze_registry_reconcile_schedule,
+    bronze_registry_reconcile_sensor,
 )
 from dispar_orchestrate.capacity_snapshot import (
     capacity_snapshot_job,
@@ -26,11 +31,14 @@ from dispar_orchestrate.cdc_apply import cdc_apply_job, cdc_apply_sensor
 from dispar_orchestrate.discover import discover_job
 from dispar_orchestrate.file_ingest import file_ingest_job
 from dispar_orchestrate.gold_export import (
-    gold_export_after_authored_sensor,
     gold_export_job,
     gold_export_schedule,
 )
 from dispar_orchestrate.gold_latest_copy import gold_latest_copy_job
+from dispar_orchestrate.iceberg_sync import (
+    iceberg_sync_job,
+    iceberg_sync_sensor,
+)
 from dispar_orchestrate.ingest_factory import ingest_job, ingest_schedule_sensor
 from dispar_orchestrate.maintenance import (
     bronze_maintenance_job,
@@ -44,6 +52,7 @@ from dispar_orchestrate.replication_metrics import (
     replication_slot_check_job,
     replication_slot_check_schedule,
 )
+from dispar_orchestrate.reupload_chain import authored_chain_sensor
 from dispar_orchestrate.run_queue_sensor import run_queue_near_limit_sensor
 from dispar_orchestrate.storage_snapshot import (
     storage_snapshot_job,
@@ -104,6 +113,13 @@ from dispar_orchestrate.storage_snapshot import (
 # has no schedule and no sensor: there is no such thing as "the" uploaded
 # file to run it on.
 #
+# `iceberg_sync_job` (DATA-66) exports and trims ONE publication, given
+# by its run config; the API's after-write route and the
+# `iceberg_sync_sensor` launch it. It is deliberately NOT on
+# `SERIAL_JOB_NAMES`: `dagster.yaml` limits `lakehouse/iceberg-sync-target`
+# to one run per unique value, so two tables sync in parallel and two
+# syncs of one table queue. See `iceberg_sync.py`'s module doc.
+#
 # `discover_job` (SRC-13, docs/superpowers/plans/2026-10-15-src-13-table-discovery.md)
 # lists what a MongoDB, Kafka, SFTP or Oracle source holds, and previews the
 # columns of one object (also a REST endpoint), for the console's table picker. It
@@ -113,12 +129,18 @@ defs = Definitions(
     jobs=[
         bronze_ingest_job,
         bronze_maintenance_job,
+        # DATA-68 (LH-GOV-6-04 / LH-EXTRA-14): self-healing reconciliation of
+        # Lakekeeper bronze tables missing from ClickHouse bronze_meta.
+        bronze_registry_reconcile_job,
         replication_slot_check_job,
         gold_export_job,
         # DATA-6 (D6): launched only by `routes::gold::export`, with one
         # publish's run config — no schedule, no sensor, same reason as
         # `file_ingest_job` above.
         gold_latest_copy_job,
+        # DATA-66 (D6): one publication per run; launched by the API and
+        # by `iceberg_sync_sensor`, never scheduled directly.
+        iceberg_sync_job,
         agent_run_job,
         alerts_run_job,
         capacity_snapshot_job,
@@ -132,6 +154,8 @@ defs = Definitions(
     ],
     schedules=[
         bronze_maintenance_schedule,
+        # DATA-68: periodic backstop for Bronze catalog self-healing (RUNNING).
+        bronze_registry_reconcile_schedule,
         replication_slot_check_schedule,
         alerts_run_schedule,
         *agent_run_schedules,
@@ -149,23 +173,32 @@ defs = Definitions(
         cdc_apply_sensor,
         pipeline_run_failed_sensor,
         pipeline_run_finished_sensor,
-        gold_export_after_authored_sensor,
-        # R3 plan 2a: one `run_status_sensor` per authored pipeline with
-        # non-empty `depends_on`, named `authored__<safe_id>_after` (the
-        # same name the API layer fetches ticks for via
-        # `GET /api/pipelines/{id}/schedule-ticks`). Pipelines without
-        # `depends_on` contribute no entry, so the sensor list is empty
-        # until an author wires a chain. See `authored_factory.py`'s
-        # module doc for the ALL-semantics and run_key = upstream run id
-        # design choices.
-        *authored_dependency_sensors,
-        # BLD-2 D6: one lag sensor per authored pipeline with a time-based target lag
-        # (named authored__<safe_id>_lag, running every 30 seconds).
-        *authored_lag_sensors,
+        # DATA-66 D8: the per-table watcher, every 15 seconds.
+        iceberg_sync_sensor,
+        # BLD-24 D4b (`LH-EXTRA-16`): ONE consolidated dependency sensor for
+        # all ready authored pipelines with non-empty `dependsOn` (replacing N
+        # per-pipeline `_after` sensors). Fetches live triggers from
+        # `GET /api/pipelines/runnable/triggers` and records per-pipeline tick
+        # outcomes via `POST /api/pipelines/runnable/trigger-checks`.
+        authored_dependency_sensor,
+        # BLD-24 D4b (`LH-EXTRA-16`): ONE consolidated Bronze re-upload chain
+        # sensor (replacing N per-pipeline `_chain` sensors). Evaluates live
+        # chains from `GET /api/pipelines/runnable/triggers` (including BLD-26
+        # downstream target-lag pipelines).
+        authored_chain_sensor,
+        # BLD-24 D4a (`LH-BLD-1-12`): ONE consolidated target-lag sensor for
+        # all authored lag pipelines, polling `POST /api/pipelines/runnable/lag-checks`
+        # every 30 seconds instead of N per-pipeline `_lag` sensors.
+        # Total authored sensors across the entire fleet is constant 3!
+        authored_lag_sensor,
         # OPS-37: warns when the run queue stays one below its limit for
         # fifteen minutes. It starts no run — the warning is the skipped
         # tick's reason — see `run_queue_sensor.py`'s module doc for why
         # the console's System status page cannot show it instead.
         run_queue_near_limit_sensor,
+        # DATA-68: startup and 60s sensor that launches
+        # `bronze_registry_reconcile_job` when Lakekeeper holds Bronze tables
+        # missing from `lake.bronze_meta.dataset_catalog` (RUNNING).
+        bronze_registry_reconcile_sensor,
     ],
 )

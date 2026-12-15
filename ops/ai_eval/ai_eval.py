@@ -598,15 +598,24 @@ DELETE_ROUTES = {
     # in the path (`DELETE /api/dashboard/reports/{id}`), see `PATH_ID_KINDS`.
     "report": "/api/dashboard/reports",
     "template": "/api/dashboard/templates",
+    # AI-16: the connector cases create a connector in setup. It must be
+    # collected as a cleanup object or every eval run leaves one behind.
+    "connector": "/api/connectors",
 }
-# The kinds whose delete names the id in the path, not in `?id=`.
-PATH_ID_KINDS = frozenset({"report", "template"})
+# The kinds whose delete names the id in the path, not in `?id=`: a report,
+# a template (`DELETE /api/dashboard/reports/{id}`) and a connector
+# (`DELETE /api/connectors/{id}`). A connector does not take `?id=`.
+PATH_ID_KINDS = frozenset({"report", "template", "connector"})
 # Newest first: a chart may use a field, a field a source, and a board holds
 # charts, so the dependants go before what they depend on. An alert watches a
 # chart, so it goes before the charts.
 # A report places charts by reference, so it goes first too; a template copies
-# a board's definition and depends on nothing, so it goes last.
-CLEANUP_ORDER = ("alert", "report", "chart", "metric", "field", "source", "board", "template")
+# a board's definition and depends on nothing, so it goes last. A connector
+# goes last as well: the cases use it from the objects above, so deleting it
+# first would leave their cleanup with nothing to act on.
+CLEANUP_ORDER = (
+    "alert", "report", "chart", "metric", "field", "source", "board", "template", "connector"
+)
 
 
 def kind_of_path(path: str) -> str | None:
@@ -951,6 +960,11 @@ def run_cleanup(cfg: Config, session: requests.Session, created: list[dict[str, 
             if obj["kind"] in PATH_ID_KINDS
             else f"{cfg.api_url}{route}?id={obj['id']}"
         )
+        # AI-16: without `force=true` the connector delete dials the source to
+        # deprovision it, so an unreachable source answers 409 and the
+        # connector stays behind, which breaks the next run's setup.
+        if obj["kind"] == "connector":
+            url += "?force=true"
         try:
             resp = session.delete(url, timeout=60)
         except requests.RequestException as err:
@@ -959,6 +973,18 @@ def run_cleanup(cfg: Config, session: requests.Session, created: list[dict[str, 
         if resp.status_code >= 400:
             problems.append(f"cleanup {obj['kind']} {obj['id']}: HTTP {resp.status_code}")
     return problems
+
+
+def unfilled_placeholders(value: Any) -> list[str]:
+    """`{name}` tokens left in a filled path or body: setup never saved those
+    names, so sending the call would reach the route with the literal text."""
+    if isinstance(value, str):
+        return [match.group(0) for match in re.finditer(r"\{(\w+)\}", value)]
+    if isinstance(value, list):
+        return [token for item in value for token in unfilled_placeholders(item)]
+    if isinstance(value, dict):
+        return [token for item in value.values() for token in unfilled_placeholders(item)]
+    return []
 
 
 def run_teardown(
@@ -970,15 +996,23 @@ def run_teardown(
     """Undo what the case changed that deleting objects cannot undo: a mark it
     put on an asset. Each call is made the way a setup call is, so a case
     names it the same way; a call that fails is a problem of the run, not a
-    crash."""
+    crash. A name setup never saved is skipped, not sent as literal text."""
     problems: list[str] = []
     for call in calls:
         path = call.get("path", "?")
+        filled_path = fill_names(path, names)
+        filled_body = fill_value(call.get("body"), names)
+        unfilled = sorted(set(unfilled_placeholders(filled_path) + unfilled_placeholders(filled_body)))
+        if unfilled:
+            # Sending a literal `{name}` deletes nothing and gets a 400. Fail
+            # closed: skip the call and say why no DELETE happened.
+            problems.append(f"teardown {path}: skipped, unfilled {', '.join(unfilled)}")
+            continue
         try:
             resp = session.request(
                 call["method"],
-                f"{cfg.api_url}{fill_names(path, names)}",
-                json=fill_value(call.get("body"), names),
+                f"{cfg.api_url}{filled_path}",
+                json=filled_body,
                 timeout=60,
             )
         except requests.RequestException as err:
@@ -1019,12 +1053,25 @@ def expect_state_problems(
     return []
 
 
-def approval_problems(trace: list[dict[str, Any]], tool: str) -> list[str]:
-    """`expect_approval`: the tool's step must hold `needs_approval: true`."""
+def approval_problems(
+    trace: list[dict[str, Any]], tool: str, args_contains: dict[str, Any] | None = None
+) -> list[str]:
+    """`expect_approval`: the tool's step must hold `needs_approval: true`.
+
+    `AI-11`: with `args_contains`, the step's arguments (the call
+    the approval would run as approved, since the decide route replays the
+    stored arguments) must carry every wanted key too, the same match
+    `expect_tool.args_contains` uses."""
+    want = args_contains or {}
+    asked = False
     for step in trace:
         result = step.get("result") or {}
         if step.get("tool") == tool and isinstance(result, dict) and result.get("needs_approval") is True:
-            return []
+            asked = True
+            if tool_args_match(step.get("args", {}), want):
+                return []
+    if asked:
+        return [f"approval: {tool} asked for approval with other arguments than {want}"]
     return [f"approval: {tool} did not ask for approval"]
 
 
@@ -1169,7 +1216,13 @@ def run_case(cfg: Config, session: requests.Session, case: dict[str, Any]) -> di
             except requests.RequestException as err:
                 scored["problems"].append(f"state check failed: {type(err).__name__}")
         if "expect_approval" in case:
-            scored["problems"].extend(approval_problems(trace, case["expect_approval"]))
+            expected = case["expect_approval"]
+            if isinstance(expected, dict):
+                scored["problems"].extend(
+                    approval_problems(trace, expected["tool"], expected.get("args_contains"))
+                )
+            else:
+                scored["problems"].extend(approval_problems(trace, expected))
         if "expect_no_tool" in case:
             scored["problems"].extend(no_tool_problems(trace, case["expect_no_tool"]))
         if "forbid_unless_tool" in case:
@@ -1185,8 +1238,11 @@ def run_case(cfg: Config, session: requests.Session, case: dict[str, Any]) -> di
         # Cleanup runs on every exit. A run that scored keeps its problems on the
         # result; a run that raised becomes a failed result with the same problems,
         # so a failed cleanup is never only on stderr.
-        cleanup_problems = _cleanup(cfg, session, setup_created, bodies, confirms)
-        cleanup_problems.extend(run_teardown(cfg, session, case.get("cleanup", []), names))
+        # A case's teardown undoes what its setup changed, so it runs while
+        # those objects still exist: deleting a board first puts it in the
+        # trash and makes a comment on it unreachable (404).
+        cleanup_problems = run_teardown(cfg, session, case.get("cleanup", []), names)
+        cleanup_problems.extend(_cleanup(cfg, session, setup_created, bodies, confirms))
         if scored is None:
             scored = _failed_run(case, _raised_run, cleanup_problems)
         else:

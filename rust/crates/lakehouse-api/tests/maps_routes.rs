@@ -623,13 +623,15 @@ async fn a_public_link_reads_the_boundary_of_a_map_its_board_uses_and_refuses_th
     // (migration `0098`), and the map route reads it there, exactly as
     // `GET /api/public/dashboard/{token}` does. A board row's `public_token`
     // is not a credential any more, so the link is made through the store.
+    let creator =
+        create_principal_with_permissions(&app.pool, "dashboard:read,dashboard:write").await;
     links::replace(
         &app.pool,
         "b_shared",
         PUBLIC_TOKEN,
         OffsetDateTime::now_utc() + Duration::days(5),
         None,
-        None,
+        Some(creator),
         None,
     )
     .await
@@ -759,6 +761,7 @@ fn render_token(person: uuid::Uuid, board_id: &str) -> String {
             board: board_id.to_owned(),
             chart: None,
             principal: person.to_string(),
+            tenant: None,
             filters: None,
             params: None,
             grain: None,

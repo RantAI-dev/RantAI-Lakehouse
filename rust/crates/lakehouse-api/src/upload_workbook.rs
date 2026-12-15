@@ -72,12 +72,14 @@
 //! for `.xls` the library builds the sheet before this module sees it, and the
 //! format itself bounds it (65,536 rows by 256 columns).
 //!
-//! That cap is NOT the whole bound, and this module used to say it was: the
-//! reader of a workbook believes the counts the file declares, so a workbook
-//! can ask for more memory than the machine has BEFORE a single cell is read
-//! (the shared strings of an `.xlsx` are the worst case: the header of the
-//! part declares how many there are, and the reader reserves room for all of
-//! them). Rust ABORTS the process on an allocation failure, and
+//! That cap is NOT the whole bound, and this module used to say it was. A
+//! workbook is compressed, so its size on disk says little about the memory
+//! its reader needs: a small file can need far more memory than it occupies,
+//! and that memory can be needed BEFORE a single cell is read. Until `calamine`
+//! 0.39, the shared strings of an `.xlsx` were the worst case: the header of
+//! the part declares how many there are, and `calamine` before 0.39 reserved
+//! room for all of them. 0.39 caps that reservation (`SEC-87`), but the child's limit remains
+//! the bound. Rust ABORTS the process on an allocation failure, and
 //! `catch_unwind` cannot catch that, so the API must not be the process that
 //! opens a workbook somebody uploaded. `SEC-22` D1a: this module runs in the
 //! CHILD process (`crate::upload_convert`), which sets a memory limit on

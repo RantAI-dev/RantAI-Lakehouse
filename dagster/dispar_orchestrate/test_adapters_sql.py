@@ -173,6 +173,32 @@ def test_mssql_connection_string_refuses_a_control_character_in_database() -> No
         )
 
 
+# QA `LH-SEC-15-07` (`SEC-99`): the Rust hostname rule accepts an IP
+# literal and leaves "internal or not" to the SSRF guard, so this verbatim
+# port accepts it too. ODBC's `Server=tcp:<address>,<port>` needs an IPv6
+# literal in brackets because `:` is its own delimiter.
+def test_mssql_connection_string_accepts_ipv6_and_brackets_it_for_odbc() -> None:
+    conn_str = urllib.parse.unquote_plus(
+        _mssql_connection_string(
+            {"host": "2001:db8::1", "port": 1433, "database": "d", "user": "u"},
+            {"password": "p"},
+            ResolvedAddress(ip="2001:db8::1", port=1433, family=10),
+        )
+    )
+    assert "SERVER=tcp:[2001:db8::1],1433" in conn_str
+    assert "HostNameInCertificate=2001:db8::1" in conn_str
+    # The old shape rule refused the literal itself; the guard, not this
+    # function, decides whether an address is internal.
+    conn_str4 = urllib.parse.unquote_plus(
+        _mssql_connection_string(
+            {"host": "127.0.0.1", "port": 1433, "database": "d", "user": "u"},
+            {"password": "p"},
+            ResolvedAddress(ip="127.0.0.1", port=1433, family=2),
+        )
+    )
+    assert "SERVER=tcp:127.0.0.1,1433" in conn_str4
+
+
 # WS3 item 20 (the routing decision `adapters/sql.py`'s module docstring left
 # open): a Postgres dial routes to dlt_pipeline.py::BronzeIngestConfig.from_dial,
 # never here -- this module's own `_DRIVERNAMES` deliberately has no

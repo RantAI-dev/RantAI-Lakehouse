@@ -1,7 +1,8 @@
 # Hostile upload fixtures (`SEC-22`)
 
-Files that ask a reader for more than the machine has, so that the API's
-memory bound is a fact and not a hope. Rebuild them with:
+Files built to ask a reader for more memory than the machine has, so that the
+API's memory bound is a fact and not a hope. Since `calamine` 0.39 the
+workbook below is read normally (see its section). Rebuild them with:
 
 ```bash
 python3 ops/fixtures/uploads/hostile/make_hostile.py
@@ -15,15 +16,16 @@ byte.
 A real workbook (`../../workbooks/stock.xlsx`) with a shared-strings part
 whose header declares **two billion** strings and holds three.
 
-`calamine` 0.38 reads that header before it reads a single string and
-reserves room for all of them (`src/xlsx/mod.rs`, `read_shared_strings`:
-`self.strings.reserve(n)`), so the file asks for 48 GB — 2,000,000,000
-strings of 24 bytes — before any cell is looked at. The allocation fails and
-Rust aborts the process. `catch_unwind` cannot catch that: it catches a
-panic, and an allocation failure is not one.
+Before `calamine` 0.39, the reader read that header before it read a single
+string and reserved room for all of them (`src/xlsx/mod.rs`,
+`read_shared_strings`: `self.strings.reserve(n)`), so the file asked for
+48 GB — 2,000,000,000 strings of 24 bytes — before any cell was looked at.
+The allocation failed and Rust aborted the process. `catch_unwind` cannot
+catch that: it catches a panic, and an allocation failure is not one.
 
-Measured on 2026-10-28 (`SEC-22` T1, `rust/crates/lakehouse-api/tests/
-hostile_uploads.rs`), under `ulimit -v 524288`:
+Measured on 2026-10-28 with `calamine` 0.37 (`SEC-22` T1,
+`rust/crates/lakehouse-api/tests/hostile_uploads.rs`), under
+`ulimit -v 524288`:
 
 ```text
 [sec22] huge_shared_strings.xlsx: child status ExitStatus(unix_wait_status(134))
@@ -31,6 +33,12 @@ hostile_uploads.rs`), under `ulimit -v 524288`:
 ```
 
 134 is 128 + SIGABRT. The process that read it was the child, not the API.
+
+`calamine` 0.39 reserves at most 8192 strings up front
+(`self.strings.reserve(n.min(8192))`, `SEC-87`, RUSTSEC-2026-0628). Since the
+upgrade of 2026-12-04 the same file is read like any other workbook: the child
+exits 0 and reports the five sheets of `stock.xlsx`. The API's upload test
+asserts that the upload is accepted and that the API stays up afterwards.
 
 ## `huge_footer.parquet`
 
@@ -49,7 +57,8 @@ sentence and costs nothing:
 ```
 
 It is here as the counter-example: the Parquet reader bounds what the footer
-declares, and the workbook reader does not.
+declares. The workbook reader did not bound its declared shared-string count
+before `calamine` 0.39 (`SEC-87`).
 
 ## `huge_list_footer.parquet`
 
@@ -76,7 +85,7 @@ Aborted (exit 134)
 ## The `.xls` case needs no fixture
 
 `SEC-22`'s plan asks for an `.xls` whose shared string table declares a huge
-count, *if the reader reads that count*. `calamine` 0.38 does not:
+count, *if the reader reads that count*. `calamine` does not (still true in 0.39):
 `src/xls.rs`, `parse_sst`, skips the `cstTotal` and `cstUnique` headers and
 reads the strings to the end of the record, so the count is never turned
 into a reservation. A count that lies costs a lying count nothing, and there

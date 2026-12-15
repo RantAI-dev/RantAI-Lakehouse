@@ -496,9 +496,10 @@ mod recording {
     /// The read-only guard's fixed sentence.
     const READ_ONLY_REFUSAL: &str =
         "Only read queries (SELECT/SHOW/DESCRIBE/EXPLAIN) are allowed in Query Studio.";
-    /// The past-version refusal's fixed sentence (`DATA-16` F3).
-    const PAST_VERSION_REFUSAL: &str =
-        "Querying a past version of a table is available on the ClickHouse engine only.";
+    /// The past-version refusal's fixed sentence (`DATA-16` F3; QA
+    /// `LH-GOV-6-01` finding 1, GOV-24: a timestamp is refused on every
+    /// engine and the version-id form is named instead).
+    const PAST_VERSION_REFUSAL: &str = "A past version is selected by its version id (FOR VERSION AS OF); a timestamp is not supported on any engine.";
     /// The settings rule's fixed sentence (`SEC-21`).
     const SETTINGS_REFUSAL: &str =
         "Query Studio accepts only iceberg_snapshot_id in SETTINGS; the server sets the others.";
@@ -1042,8 +1043,11 @@ mod recording {
     }
 
     /// A past version by TIMESTAMP is still refused on `Trino` (`DATA-21`
-    /// D2/D4): no engine has a timestamp form, `ClickHouse` included. The
-    /// sentence the caller is told is the one they already know.
+    /// D2/D4): no engine has a timestamp form, `ClickHouse` included. QA
+    /// `LH-GOV-6-01` finding 1 (`GOV-24`): the sentence says that a
+    /// timestamp is not supported and names the version-id form to use,
+    /// instead of claiming past versions are `ClickHouse`-only (they run on
+    /// `Trino` by version id).
     #[tokio::test]
     async fn a_past_timestamp_clause_on_trino_is_refused_with_the_fixed_sentence() {
         let ch = MockServer::start().await;

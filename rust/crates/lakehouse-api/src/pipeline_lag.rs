@@ -904,6 +904,25 @@ pub async fn run_lag_check(
     let (target_seconds, downstream) = target_of(pipeline);
     let job_name = crate::routes::authored_pipelines::job_name(&pipeline.id);
 
+    // BLD-18: fail closed on a paused pipeline. The Python factory drops a
+    // `paused` row's freshness sensor on the next code-location reload, but
+    // a tick that already started before `stopSensor` landed can still ask
+    // this route for a decision. This is the choke point the sensor asks,
+    // so a pause must be honoured here even if that race happens. No state
+    // row is written: a paused pipeline is not measured while paused.
+    if pipeline.status == "paused" {
+        return Ok(LagCheckOutcome {
+            decision: Decision::Wait,
+            run_key: None,
+            job_name,
+            status: LagStatus::NotMeasured,
+            lag_seconds: None,
+            target_seconds: None,
+            behind_streak: 0,
+            reason: Some("pipeline is paused".to_owned()),
+        });
+    }
+
     // BLD-2 review R1 SHOULD-FIX 6: A pipeline with no target lag must not decide run / behind:
     // answer wait with not_measured and touch nothing.
     if target_seconds.is_none() && !downstream {
@@ -973,45 +992,74 @@ pub async fn run_lag_check(
         });
     }
 
-    // BLD-2 review R3 BLOCKER 2 / decisions R12 & R13:
-    // Open transaction, configure timeouts, and bound network calls under 8s timeout.
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|err| store_err(&pipeline.id, "transaction begin failed", err))?;
+    // BLD-22 / LH-EXTRA-16 (and BLD-22 review fix SHOULD-FIX S4): Split the lag
+    // check into three phases so a `PostgreSQL` pool connection and row locks
+    // are NEVER held across external network calls (`Dagster`, `ClickHouse`,
+    // `Iceberg`).
+    //
+    // Phase 1 — plain read-only transaction (no row locks, no placeholder
+    // inserts, no network calls): fetch the upstream chain, current lag-state
+    // snapshots via plain `SELECT`, and each non-paused upstream's inputs, then
+    // commit and drop the connection before any network I/O. Missing-row
+    // seeding and `FOR UPDATE` locking happen in Phase 3.
+    let (chain, all_ids, phase1_snapshot, upstream_inputs) = {
+        let mut read_tx = pool
+            .begin()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "transaction begin failed", err))?;
 
-    sqlx::query("SET LOCAL lock_timeout = '5s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| store_err(&pipeline.id, "set lock_timeout failed", err))?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *read_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set read-only transaction failed", err))?;
 
-    sqlx::query("SET LOCAL statement_timeout = '8s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| store_err(&pipeline.id, "set statement_timeout failed", err))?;
+        sqlx::query("SET LOCAL statement_timeout = '8s'")
+            .execute(&mut *read_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set statement_timeout failed", err))?;
 
-    let work = async {
-        // BLD-2 review R3 BLOCKER 2 / decision R13: use tx for reads inside the transaction
-        let chain = pipelines::upstream_downstream_chain_conn(&mut tx, pipeline)
+        let chain = pipelines::upstream_downstream_chain_conn(&mut read_tx, pipeline)
             .await
             .map_err(|err| store_err(&pipeline.id, "upstream chain failed", err))?;
 
-        // BLD-2 review R3 BLOCKER 2 / decision R12: lock P and every U in ONE statement.
-        // BLD-2 review R4 SHOULD-FIX 1: the id order is decided inside
-        // `lock_lag_states_ordered`, so no caller can lock in a
-        // different order and reintroduce a interleaving deadlock.
         let all_ids: Vec<String> = [pipeline.id.clone()]
             .into_iter()
             .chain(chain.iter().map(|u| u.id.clone()))
             .collect();
 
-        let mut locked_states =
-            pipelines::lock_lag_states_ordered(&mut tx, &all_ids, pipeline.tenant_id)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "ordered lock failed", err))?;
+        let initial_states = pipelines::read_lag_states_ordered_conn(&mut read_tx, &all_ids)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "lag state snapshot read failed", err))?;
 
-        let stored = locked_states.remove(&pipeline.id).flatten();
+        let mut upstream_inputs = std::collections::BTreeMap::new();
+        for u_pipe in &chain {
+            if u_pipe.status == "paused" {
+                continue;
+            }
+            let u_inputs = inputs_of_conn(&mut read_tx, u_pipe)
+                .await
+                .map_err(|err| store_err(&u_pipe.id, "upstream inputs unreadable", err))?;
+            upstream_inputs.insert(u_pipe.id.clone(), u_inputs);
+        }
+
+        read_tx
+            .commit()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "read transaction commit failed", err))?;
+
+        (chain, all_ids, initial_states, upstream_inputs)
+    };
+    // BLD-22 review fix (BLOCKER B1): keep `phase1_snapshot` intact for the
+    // Phase 3 compare-and-swap check; Phase 2 consumes a mutable working copy.
+    let mut initial_states = phase1_snapshot.clone();
+
+    // Phase 2 — external network calls and decision logic (NO `PostgreSQL`
+    // connection or row lock held). Still bounded by the 8s timeout so a
+    // slow upstream returns a classified 503.
+    let work = async {
+        let stored = initial_states.remove(&pipeline.id).flatten();
         let mut state = CheckState::from_stored(stored.as_ref());
+        let mut pending_writes: Vec<pipelines::LagStateUpdate> = Vec::new();
 
         let outstanding = settle_request(dagster, &mut state, &job_name, now)
             .await
@@ -1024,24 +1072,22 @@ pub async fn run_lag_check(
             })?;
 
         if let Some(early) = evaluate_upstream_chain(
-            &mut tx,
             dagster,
             reader,
             pipeline,
             &chain,
             &mut state,
             stored.as_ref(),
-            &mut locked_states,
+            &mut initial_states,
+            &upstream_inputs,
+            &mut pending_writes,
             target_seconds,
             &job_name,
             now,
         )
         .await?
         {
-            tx.commit()
-                .await
-                .map_err(|err| store_err(&pipeline.id, "transaction commit failed", err))?;
-            return Ok(early);
+            return Ok::<_, ApiError>((early, pending_writes));
         }
 
         let mut extra_budget = 0;
@@ -1070,43 +1116,116 @@ pub async fn run_lag_check(
             LagStatus::Behind => stored.as_ref().map_or(1, |row| row.behind_streak + 1),
             LagStatus::Met | LagStatus::NotMeasured => 0,
         };
-        let update = make_lag_update(
+        pending_writes.push(make_lag_update(
             pipeline,
             &state,
             now,
             outcome.status.as_str(),
             behind_streak,
-        );
-        pipelines::upsert_lag_state_conn(&mut tx, &update)
-            .await
-            .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
-        tx.commit()
-            .await
-            .map_err(|err| store_err(&pipeline.id, "transaction commit failed", err))?;
+        ));
 
-        Ok(LagCheckOutcome {
-            behind_streak,
-            ..outcome
-        })
+        Ok((
+            LagCheckOutcome {
+                behind_streak,
+                ..outcome
+            },
+            pending_writes,
+        ))
     };
 
-    if let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(8), work).await {
-        res
-    } else {
-        // BLD-2 review R3 BLOCKER 2 / decision R13: roll back and answer classified 503
-        tracing::warn!(
-            pipeline = %pipeline.id,
-            "target lag: check timed out while holding locks; transaction rolled back"
-        );
-        crate::upstream_error::report(
-            &crate::upstream_error::ORCHESTRATOR_UNREACHABLE,
-            crate::upstream_error::Class::Unavailable,
-            &"check timed out while holding locks",
-        );
-        Err(ApiError::Unavailable(
-            "the orchestrator is unavailable".to_owned(),
-        ))
+    let (outcome, pending_writes) =
+        if let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(8), work).await {
+            res?
+        } else {
+            tracing::warn!(
+                pipeline = %pipeline.id,
+                "target lag: network evaluation timed out after 8s"
+            );
+            crate::upstream_error::report(
+                &crate::upstream_error::ORCHESTRATOR_UNREACHABLE,
+                crate::upstream_error::Class::Unavailable,
+                &"lag check network evaluation timed out",
+            );
+            return Err(ApiError::Unavailable(
+                "the orchestrator is unavailable".to_owned(),
+            ));
+        };
+
+    // Phase 3 — short write transaction (no network calls): seed missing rows
+    // and lock rows in canonical id order (`BLD-2` R12) to serialize concurrent
+    // writers without deadlocks, verify nothing changed since Phase 1, apply
+    // staged state updates, and commit immediately.
+    if !pending_writes.is_empty() {
+        let mut write_tx = pool
+            .begin()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "write transaction begin failed", err))?;
+
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut *write_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set lock_timeout failed", err))?;
+
+        sqlx::query("SET LOCAL statement_timeout = '8s'")
+            .execute(&mut *write_tx)
+            .await
+            .map_err(|err| store_err(&pipeline.id, "set statement_timeout failed", err))?;
+
+        let current_states =
+            pipelines::lock_lag_states_ordered(&mut write_tx, &all_ids, pipeline.tenant_id)
+                .await
+                .map_err(|err| store_err(&pipeline.id, "ordered lock failed", err))?;
+
+        // BLD-22 review fix (BLOCKER B1): reject stale staged writes if ANY row
+        // in the chain was inserted, updated, or deleted between Phase 1 and
+        // Phase 3. Rolling back without writing `pending_writes` guarantees a
+        // newer concurrent update is never clobbered, and returning a
+        // classified `Wait` outcome lets the next tick re-evaluate cleanly.
+        if current_states != phase1_snapshot {
+            tracing::info!(
+                pipeline = %pipeline.id,
+                "target lag: lag state changed concurrently during network phase; skipping stale write"
+            );
+            write_tx
+                .rollback()
+                .await
+                .map_err(|err| store_err(&pipeline.id, "write transaction rollback failed", err))?;
+            let current_self = current_states.get(&pipeline.id).and_then(Option::as_ref);
+            let status = current_self.and_then(|s| s.last_status.as_deref()).map_or(
+                LagStatus::NotMeasured,
+                |st| match st {
+                    "met" => LagStatus::Met,
+                    "behind" => LagStatus::Behind,
+                    _ => LagStatus::NotMeasured,
+                },
+            );
+            return Ok(LagCheckOutcome {
+                decision: Decision::Wait,
+                run_key: None,
+                job_name,
+                status,
+                lag_seconds: None,
+                target_seconds,
+                behind_streak: 0,
+                reason: Some(
+                    "superseded by a concurrent lag state update; retry on next check".to_owned(),
+                ),
+            });
+        }
+
+        for update in &pending_writes {
+            pipelines::upsert_lag_state_conn(&mut write_tx, update)
+                .await
+                .map_err(|err| store_err(&update.pipeline_id, "state row unwritable", err))?;
+        }
+
+        write_tx
+            .commit()
+            .await
+            .map_err(|err| store_err(&pipeline.id, "transaction commit failed", err))?;
     }
+
+    Ok(outcome)
 }
 
 // BLD-2 review R2 BLOCKER 2: helper for resetting attempt on token change and checking max_retries
@@ -1150,21 +1269,28 @@ fn clock_start(
     reason = "evaluates chain of upstream downstream pipelines in one coherent loop"
 )]
 async fn evaluate_upstream_chain(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     dagster: &DgClient,
     reader: &impl LagTokenReader,
     pipeline: &Pipeline,
     chain: &[Pipeline],
     state: &mut CheckState,
     stored: Option<&pipelines::PipelineLagState>,
-    locked_states: &mut std::collections::BTreeMap<String, Option<pipelines::PipelineLagState>>,
+    initial_states: &mut std::collections::BTreeMap<String, Option<pipelines::PipelineLagState>>,
+    upstream_inputs: &std::collections::BTreeMap<String, Option<Vec<InputTable>>>,
+    pending_writes: &mut Vec<pipelines::LagStateUpdate>,
     target_seconds: Option<i32>,
     job_name: &str,
     now: OffsetDateTime,
 ) -> Result<Option<LagCheckOutcome>, ApiError> {
     for u_pipe in chain {
-        // BLD-2 review R3 BLOCKER 2 / decision R12: U row was locked in one ordered statement with P
-        let u_stored = locked_states.remove(&u_pipe.id).flatten();
+        // BLD-18: a paused downstream pipeline is not launched by a
+        // reading pipeline's check. It has no freshness sensor of its own
+        // (`targetLag.kind == "downstream"`), so stopping a sensor cannot
+        // silence this path; the chain walk has to skip it here.
+        if u_pipe.status == "paused" {
+            continue;
+        }
+        let u_stored = initial_states.remove(&u_pipe.id).flatten();
         let mut u_state = CheckState::from_stored(u_stored.as_ref());
         let u_job_name = crate::routes::authored_pipelines::job_name(&u_pipe.id);
         let u_outstanding = settle_request(dagster, &mut u_state, &u_job_name, now)
@@ -1180,11 +1306,13 @@ async fn evaluate_upstream_chain(
         if u_outstanding {
             // BLD-2 review R3 SHOULD-FIX 3: record U's check while its run is
             // outstanding, so a run over 90 s does not read "no check recorded".
-            let u_update =
-                make_lag_update(u_pipe, &u_state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                u_pipe,
+                &u_state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
             // BLD-11 F4/D5: P's own tokens are NOT read on this path (we are
             // waiting on U's outstanding run), so there is no commit time to
             // start from; the first check that sees the wait starts the clock.
@@ -1205,10 +1333,13 @@ async fn evaluate_upstream_chain(
                 LagStatus::Met | LagStatus::NotMeasured => 0,
             };
             // BLD-2 review R1 BLOCKER 5: keep P request
-            let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                status.as_str(),
+                behind_streak,
+            ));
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Wait,
                 run_key: state.requested_run_key.clone(),
@@ -1228,16 +1359,15 @@ async fn evaluate_upstream_chain(
         // source cannot be parsed is not measurable, so this branch writes
         // P not_measured instead of returning without a write (the page
         // would otherwise keep showing the old status).
-        // BLD-2 review R3 BLOCKER 2 / decision R13: read inputs on existing connection tx
-        let u_inputs_maybe = inputs_of_conn(tx, u_pipe)
-            .await
-            .map_err(|err| store_err(&u_pipe.id, "upstream inputs unreadable", err))?;
+        let u_inputs_maybe = upstream_inputs.get(&u_pipe.id).and_then(|v| v.as_deref());
         let Some(u_inputs) = u_inputs_maybe else {
-            let p_update =
-                make_lag_update(pipeline, state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Wait,
                 run_key: state.requested_run_key.clone(),
@@ -1255,14 +1385,16 @@ async fn evaluate_upstream_chain(
 
         // BLD-11 F4/D5: read U's commit times with its tokens so P's wait
         // clock can start when U's Bronze input was loaded, not on this tick.
-        let (u_tokens, u_times) = match reader.tokens_at(&u_inputs).await {
+        let (u_tokens, u_times) = match reader.tokens_at(u_inputs).await {
             Ok(pair) => pair,
             Err(err) => {
-                let p_update =
-                    make_lag_update(pipeline, state, now, LagStatus::NotMeasured.as_str(), 0);
-                pipelines::upsert_lag_state_conn(tx, &p_update)
-                    .await
-                    .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+                pending_writes.push(make_lag_update(
+                    pipeline,
+                    state,
+                    now,
+                    LagStatus::NotMeasured.as_str(),
+                    0,
+                ));
                 return Ok(Some(LagCheckOutcome {
                     decision: Decision::Wait,
                     run_key: state.requested_run_key.clone(),
@@ -1286,11 +1418,13 @@ async fn evaluate_upstream_chain(
             u_state.request_attempt = 0;
             // BLD-2 review R2 SHOULD-FIX 1: record check for unchanged U; never copy old status forward on settle
             // BLD-2 review R3 SHOULD-FIX 3: a U has no target, so it is never `met`.
-            let u_update =
-                make_lag_update(u_pipe, &u_state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                u_pipe,
+                &u_state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
             continue;
         }
 
@@ -1298,11 +1432,13 @@ async fn evaluate_upstream_chain(
             // BLD-2 review R2 BLOCKER 2: do not request U when retries exhausted
             // BLD-2 review R3 SHOULD-FIX 3: a chain U is `downstream`, it has no target,
             // so it is `not_measured` (the `u_target.is_some()` branch was unreachable).
-            let u_update =
-                make_lag_update(u_pipe, &u_state, now, LagStatus::NotMeasured.as_str(), 0);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                u_pipe,
+                &u_state,
+                now,
+                LagStatus::NotMeasured.as_str(),
+                0,
+            ));
 
             // BLD-11 F4/D5: P is waiting on U's changed input; start its
             // clock from that input's commit time (U's tokens/times), not now.
@@ -1319,10 +1455,13 @@ async fn evaluate_upstream_chain(
             // P is behind with a reason naming U whatever the lag.
             let status = LagStatus::Behind;
             let behind_streak = stored.map_or(1, |row| row.behind_streak + 1);
-            let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                status.as_str(),
+                behind_streak,
+            ));
 
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Wait,
@@ -1385,11 +1524,7 @@ async fn evaluate_upstream_chain(
             u_state.requested_tokens = Some(u_tokens);
             u_state.requested_at = Some(now);
 
-            // BLD-2 review R2 BLOCKER 3: write U update in tx
-            let u_update = make_lag_update(u_pipe, &u_state, now, u_status, u_streak);
-            pipelines::upsert_lag_state_conn(tx, &u_update)
-                .await
-                .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+            pending_writes.push(make_lag_update(u_pipe, &u_state, now, u_status, u_streak));
 
             let status = if never_consumed || lag_seconds > target {
                 LagStatus::Behind
@@ -1401,10 +1536,13 @@ async fn evaluate_upstream_chain(
                 LagStatus::Met | LagStatus::NotMeasured => 0,
             };
             // BLD-2 review R1 BLOCKER 5: keep P request
-            let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-            pipelines::upsert_lag_state_conn(tx, &p_update)
-                .await
-                .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+            pending_writes.push(make_lag_update(
+                pipeline,
+                state,
+                now,
+                status.as_str(),
+                behind_streak,
+            ));
 
             return Ok(Some(LagCheckOutcome {
                 decision: Decision::Run,
@@ -1418,10 +1556,7 @@ async fn evaluate_upstream_chain(
             }));
         }
 
-        let u_update = make_lag_update(u_pipe, &u_state, now, u_status, u_streak);
-        pipelines::upsert_lag_state_conn(tx, &u_update)
-            .await
-            .map_err(|err| store_err(&u_pipe.id, "upstream state row unwritable", err))?;
+        pending_writes.push(make_lag_update(u_pipe, &u_state, now, u_status, u_streak));
 
         let status = if never_consumed || lag_seconds > target {
             LagStatus::Behind
@@ -1433,10 +1568,13 @@ async fn evaluate_upstream_chain(
             LagStatus::Met | LagStatus::NotMeasured => 0,
         };
         // BLD-2 review R1 BLOCKER 5: keep P request
-        let p_update = make_lag_update(pipeline, state, now, status.as_str(), behind_streak);
-        pipelines::upsert_lag_state_conn(tx, &p_update)
-            .await
-            .map_err(|err| store_err(&pipeline.id, "state row unwritable", err))?;
+        pending_writes.push(make_lag_update(
+            pipeline,
+            state,
+            now,
+            status.as_str(),
+            behind_streak,
+        ));
 
         return Ok(Some(LagCheckOutcome {
             decision: Decision::Wait,
@@ -1941,6 +2079,323 @@ pub fn lag_json(
     })
 }
 
+/// Default maximum concurrent lag checks in one [`run_batch`] call (`BLD-24`
+/// D4a). Always clamped strictly below the `PostgreSQL` pool's
+/// `max_connections` (`min(4, max_conns / 2)`) so a batch tick can never
+/// starve interactive API requests of connections.
+pub const DEFAULT_BATCH_CONCURRENCY: usize = 4;
+
+/// Default wall-clock budget for one [`run_batch`] call (`BLD-24` D4a):
+/// comfortably below [`CHECK_INTERVAL_SECONDS`] (30 s) and the consolidated
+/// sensor's HTTP timeout so a tick finishes and returns launch decisions
+/// before the next interval starts.
+pub const DEFAULT_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Concurrency and wall-clock time budget for [`run_batch_with_config`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchConfig {
+    /// Maximum number of pipelines evaluated concurrently.
+    pub concurrency: usize,
+    /// Per-call wall-clock time budget.
+    pub budget: std::time::Duration,
+}
+
+impl BatchConfig {
+    /// Production defaults sized strictly below `pool`'s max connections.
+    #[must_use]
+    pub fn for_pool(pool: &PgPool) -> Self {
+        let max_conns = usize::try_from(pool.options().get_max_connections()).unwrap_or(1);
+        let concurrency = DEFAULT_BATCH_CONCURRENCY.min((max_conns / 2).max(1));
+        Self {
+            concurrency,
+            budget: DEFAULT_BATCH_BUDGET,
+        }
+    }
+}
+
+/// One pipeline launch decision returned by [`run_batch`] for the consolidated
+/// `authored_lag_sensor` (`BLD-24` D4a).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchLagDecision {
+    /// Authored pipeline id that produced this decision.
+    pub pipeline_id: String,
+    /// Wire decision word (`"run"`).
+    pub decision: &'static str,
+    /// `Dagster` job name to launch (`authored__<id>`, or an upstream
+    /// `authored__<id>` when a `downstream` upstream must refresh first).
+    pub job_name: String,
+    /// Deterministic `Dagster` run key (`lag:<id>:<hash>:<attempt>`).
+    pub run_key: Option<String>,
+    /// Tags to attach to the `Dagster` `RunRequest`, always including
+    /// `lakehouse/trigger = "lag"` so run trigger classification works with
+    /// the consolidated `authored_lag_sensor`.
+    pub tags: BTreeMap<String, String>,
+    /// Current lag status (`"met" | "behind" | "not_measured"`).
+    pub status: &'static str,
+    /// Measured lag in seconds, when available.
+    pub lag_seconds: Option<i64>,
+    /// Configured numeric target in seconds, when available.
+    pub target_seconds: Option<i32>,
+    /// Consecutive checks that ended `"behind"`.
+    pub behind_streak: i32,
+    /// Fixed classified reason string (never upstream error text).
+    pub reason: Option<String>,
+}
+
+impl BatchLagDecision {
+    fn from_outcome(pipeline_id: String, outcome: LagCheckOutcome) -> Self {
+        let mut tags = BTreeMap::new();
+        tags.insert("lakehouse/trigger".to_owned(), "lag".to_owned());
+        tags.insert("lakehouse/pipeline_id".to_owned(), pipeline_id.clone());
+        Self {
+            pipeline_id,
+            decision: match outcome.decision {
+                Decision::Run => "run",
+                Decision::Wait => "wait",
+            },
+            job_name: outcome.job_name,
+            run_key: outcome.run_key,
+            tags,
+            status: outcome.status.as_str(),
+            lag_seconds: outcome.lag_seconds,
+            target_seconds: outcome.target_seconds,
+            behind_streak: outcome.behind_streak,
+            reason: outcome.reason,
+        }
+    }
+}
+
+/// Result of one consolidated batch target-lag check cycle (`BLD-24` D4a).
+#[derive(Debug, Clone)]
+pub struct BatchLagResult {
+    /// Active lag pipelines whose check finished in this cycle.
+    pub checked: usize,
+    /// Active lag pipelines left unchecked when the per-call time budget
+    /// expired (`0` when the whole fleet fit inside the budget).
+    pub waiting: usize,
+    /// Active lag pipelines whose check failed transiently (not counted in
+    /// `checked` or `waiting`; retried on the next cycle).
+    pub errors: usize,
+    /// `true` when the cycle hit its wall-clock time budget before finishing
+    /// every active lag pipeline.
+    pub budget_exhausted: bool,
+    /// Launchable (`Decision::Run`) decisions for `authored_lag_sensor`.
+    pub decisions: Vec<BatchLagDecision>,
+    /// Outcomes whose `behind_streak` just hit [`pipelines::BEHIND_STREAK_ALERT_AFTER`]
+    /// so the route handler can evaluate behind-target alert rules best-effort.
+    pub alert_candidates: Vec<(String, LagCheckOutcome)>,
+}
+
+async fn evaluate_pipeline_for_batch(
+    pool: &PgPool,
+    dagster: &DgClient,
+    reader: &impl LagTokenReader,
+    pipeline: Pipeline,
+    now: OffsetDateTime,
+) -> Result<(String, LagCheckOutcome), String> {
+    let Some(inputs) = inputs_of(pool, &pipeline).await.map_err(|err| {
+        let _ = store_err(&pipeline.id, "inputs unreadable", err);
+        pipeline.id.clone()
+    })?
+    else {
+        let existing = pipelines::get_lag_state(pool, &pipeline.id)
+            .await
+            .map_err(|err| {
+                let _ = store_err(&pipeline.id, "lag state unreadable", err);
+                pipeline.id.clone()
+            })?;
+        let update = make_lag_update(
+            &pipeline,
+            &CheckState::from_stored(existing.as_ref()),
+            now,
+            LagStatus::NotMeasured.as_str(),
+            0,
+        );
+        pipelines::upsert_lag_state(pool, &update)
+            .await
+            .map_err(|err| {
+                let _ = store_err(&pipeline.id, "lag state unwritable", err);
+                pipeline.id.clone()
+            })?;
+        return Ok((
+            pipeline.id.clone(),
+            LagCheckOutcome {
+                decision: Decision::Wait,
+                run_key: None,
+                job_name: crate::routes::authored_pipelines::job_name(&pipeline.id),
+                status: LagStatus::NotMeasured,
+                lag_seconds: None,
+                target_seconds: None,
+                behind_streak: 0,
+                reason: Some("pipeline source is not a valid <zone>.<table> location".to_owned()),
+            },
+        ));
+    };
+
+    let outcome = run_lag_check(pool, dagster, reader, &pipeline, &inputs, now)
+        .await
+        .map_err(|_err| pipeline.id.clone())?;
+    Ok((pipeline.id, outcome))
+}
+
+/// Evaluate every active (`status = 'ready'`, time-based `target_lag`)
+/// authored pipeline oldest-checked first (`last_check_at ASC NULLS FIRST`)
+/// using [`BatchConfig::for_pool`], and record the cycle outcome in
+/// `pipeline_lag_check_cycle` (`BLD-24` D4a).
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] if listing active lag pipelines or recording
+/// the cycle row in `PostgreSQL` fails. Per-pipeline transient failures are
+/// logged and counted in [`BatchLagResult::errors`] rather than aborting the
+/// rest of the fleet.
+pub async fn run_batch(
+    pool: &PgPool,
+    dagster: &DgClient,
+    reader: &impl LagTokenReader,
+    now: OffsetDateTime,
+) -> Result<BatchLagResult, ApiError> {
+    run_batch_with_config(pool, dagster, reader, now, BatchConfig::for_pool(pool)).await
+}
+
+/// Configurable twin of [`run_batch`] so tests can pin concurrency `K` and the
+/// wall-clock time budget explicitly (`BLD-24` D4a).
+///
+/// Reuses the three-phase transaction-free [`run_lag_check`] (`BLD-22`), so no
+/// `PostgreSQL` connection is held across external network calls. Pull-based
+/// dispatch over `FuturesUnordered` preserves exact oldest-checked-first order
+/// and guarantees at most `config.concurrency.max(1)` evaluations run at once.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] if listing active lag pipelines or recording
+/// the cycle row in `PostgreSQL` fails.
+pub async fn run_batch_with_config(
+    pool: &PgPool,
+    dagster: &DgClient,
+    reader: &impl LagTokenReader,
+    now: OffsetDateTime,
+    config: BatchConfig,
+) -> Result<BatchLagResult, ApiError> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let pipelines = pipelines::list_active_lag_pipelines_ordered(pool)
+        .await
+        .map_err(|err| store_err("batch", "active lag pipelines unreadable", err))?;
+
+    let concurrency = config.concurrency.max(1);
+    let started_wall = tokio::time::Instant::now();
+    let deadline = started_wall + config.budget;
+
+    let mut iter = pipelines.into_iter().peekable();
+    let mut in_flight = FuturesUnordered::new();
+    let mut checked: usize = 0;
+    let mut errors: usize = 0;
+    let mut budget_exhausted = false;
+    let mut decisions: Vec<BatchLagDecision> = Vec::new();
+    let mut alert_candidates: Vec<(String, LagCheckOutcome)> = Vec::new();
+    let mut seen_run_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    loop {
+        while !budget_exhausted && in_flight.len() < concurrency && iter.peek().is_some() {
+            if tokio::time::Instant::now() >= deadline {
+                budget_exhausted = true;
+                break;
+            }
+            if let Some(pipeline) = iter.next() {
+                in_flight.push(evaluate_pipeline_for_batch(
+                    pool, dagster, reader, pipeline, now,
+                ));
+            }
+        }
+        if in_flight.is_empty() {
+            break;
+        }
+        let next_result = if budget_exhausted || iter.peek().is_none() {
+            // BLD-24 D4a Opus R1 S1: once the 20 s batch deadline expires (or
+            // no unstarted pipelines remain), stop starting new checks and
+            // drain every already-running future cleanly instead of dropping
+            // `in_flight` mid-commit and losing a `Run` decision whose
+            // `requested_run_key` was already committed in `PostgreSQL`.
+            in_flight.next().await
+        } else {
+            match tokio::time::timeout_at(deadline, in_flight.next()).await {
+                Ok(item) => item,
+                Err(_elapsed) => {
+                    // BLD-24 D4a Opus R1 S1: deadline reached with unstarted
+                    // pipelines left; stop starting new checks and drain
+                    // `in_flight` on subsequent iterations.
+                    budget_exhausted = true;
+                    continue;
+                }
+            }
+        };
+        match next_result {
+            Some(Ok((pipeline_id, outcome))) => {
+                checked += 1;
+                if behind_alert_due(outcome.behind_streak) {
+                    alert_candidates.push((pipeline_id.clone(), outcome.clone()));
+                }
+                if outcome.decision == Decision::Run {
+                    let is_new = outcome
+                        .run_key
+                        .as_ref()
+                        .is_none_or(|k| seen_run_keys.insert(k.clone()));
+                    if is_new {
+                        decisions.push(BatchLagDecision::from_outcome(pipeline_id, outcome));
+                    }
+                }
+            }
+            Some(Err(pipeline_id)) => {
+                errors += 1;
+                tracing::warn!(
+                    pipeline = %pipeline_id,
+                    "target lag batch: skipping pipeline whose check failed; next cycle will retry"
+                );
+            }
+            None => break,
+        }
+    }
+
+    let waiting = iter.count();
+
+    // BLD-24 D4a Opus R1 S2: re-filter `Decision::Run` pipeline IDs against
+    // `status = 'ready'` in one SQL query so a pipeline paused mid-batch never
+    // receives a stale lag launch.
+    if !decisions.is_empty() {
+        let decision_ids: Vec<String> = decisions.iter().map(|d| d.pipeline_id.clone()).collect();
+        let ready_ids = pipelines::filter_ready_pipeline_ids(pool, &decision_ids)
+            .await
+            .map_err(|err| store_err("batch", "ready status recheck failed", err))?;
+        decisions.retain(|d| ready_ids.contains(&d.pipeline_id));
+    }
+
+    let elapsed = time::Duration::try_from(started_wall.elapsed()).unwrap_or(time::Duration::ZERO);
+    let finished_at = now + elapsed;
+    let checked_i32 = i32::try_from(checked).unwrap_or(i32::MAX);
+    let waiting_i32 = i32::try_from(waiting).unwrap_or(i32::MAX);
+    pipelines::record_lag_check_cycle(
+        pool,
+        now,
+        finished_at,
+        checked_i32,
+        waiting_i32,
+        budget_exhausted,
+    )
+    .await
+    .map_err(|err| store_err("batch", "lag check cycle unwritable", err))?;
+
+    Ok(BatchLagResult {
+        checked,
+        waiting,
+        errors,
+        budget_exhausted,
+        decisions,
+        alert_candidates,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2125,6 +2580,11 @@ mod tests {
     /// An authored Bronze-to-Silver pipeline with a `minutes`-target lag.
     fn pipeline(id: &str, minutes: i32) -> Pipeline {
         Pipeline {
+            published_tables: Vec::new(),
+            incremental_column: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             id: id.to_owned(),
             name: id.to_owned(),
             kind: "batch".to_owned(),
@@ -2154,6 +2614,34 @@ mod tests {
 
     fn source_input() -> InputTable {
         input_of("bronze", "orders")
+    }
+
+    /// BLD-18: a freshness-sensor tick that already started when Pause
+    /// landed can still reach this route before the code-location reload
+    /// removes the sensor. The row's paused status must win here — no run,
+    /// no measurement, no state write — rather than relying on the reload
+    /// having finished first.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_paused_pipeline_answers_wait_without_a_run_or_a_state_write(pool: PgPool) {
+        let (dagster, _server) = dagster_with(&job_name("pl-paused"), None, &[]).await;
+        let mut p = pipeline("pl-paused", 10);
+        p.status = "paused".to_owned();
+        let reader = FakeTokens::new().with("bronze.orders", "iceberg:1");
+
+        let outcome = run_lag_check(&pool, &dagster, &reader, &p, &[source_input()], at(1_000))
+            .await
+            .expect("checking a paused pipeline is not an error");
+
+        assert_eq!(outcome.decision, Decision::Wait);
+        assert_eq!(outcome.run_key, None);
+        assert_eq!(outcome.reason.as_deref(), Some("pipeline is paused"));
+        assert!(
+            pipelines::get_lag_state(&pool, &p.id)
+                .await
+                .expect("read the lag state")
+                .is_none(),
+            "a paused pipeline is not measured"
+        );
     }
 
     /// A `Dagster` stub whose answers both queries the check can make: the
@@ -2243,6 +2731,11 @@ mod tests {
         let created = pipelines::create_pipeline(
             pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: id.to_owned(),
@@ -2567,6 +3060,11 @@ mod tests {
         let _u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -2597,6 +3095,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -2975,6 +3478,11 @@ mod tests {
         let upstream = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "upstream".to_owned(),
@@ -3135,6 +3643,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -3168,6 +3681,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -3239,6 +3757,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe2".to_owned(),
@@ -3271,6 +3794,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe2".to_owned(),
@@ -3357,6 +3885,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "lonely_downstream".to_owned(),
@@ -3690,6 +4223,11 @@ mod tests {
         let created_orphan = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "pl-orphan".to_owned(),
@@ -3721,6 +4259,11 @@ mod tests {
         let created_wanted = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "pl-wanted".to_owned(),
@@ -3754,6 +4297,11 @@ mod tests {
         pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "pl-consumer".to_owned(),
@@ -3933,6 +4481,11 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn failed_run_retries_with_real_derived_key_and_stops_at_max_retries(pool: PgPool) {
         let pipe_input = pipelines::CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             name: "pl-retry".to_owned(),
@@ -4031,6 +4584,11 @@ mod tests {
         let pipe_consumed = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "pl-retry-consumed".to_owned(),
@@ -4132,6 +4690,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -4162,6 +4725,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -4285,6 +4853,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -4315,6 +4888,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -4491,6 +5069,11 @@ mod tests {
         let _u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -4521,6 +5104,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -4607,6 +5195,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_dep_read".to_owned(),
@@ -4637,6 +5230,11 @@ mod tests {
         let _reader = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "reader_dep".to_owned(),
@@ -4681,6 +5279,11 @@ mod tests {
         let _u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -4711,6 +5314,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -4862,6 +5470,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -4892,6 +5505,11 @@ mod tests {
         let p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -5016,6 +5634,11 @@ mod tests {
         let u = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "u_pipe".to_owned(),
@@ -5046,6 +5669,11 @@ mod tests {
         let _p = pipelines::create_pipeline(
             &pool,
             &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "p_pipe".to_owned(),
@@ -5090,5 +5718,446 @@ mod tests {
             outcome.reason.as_deref(),
             Some("downstream pipelines are triggered by their readers")
         );
+    }
+
+    struct ConcurrentFakeTokens {
+        delay: std::time::Duration,
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LagTokenReader for ConcurrentFakeTokens {
+        async fn token(&self, input: &InputTable) -> Result<Option<String>, TokenError> {
+            Ok(self.token_at(input).await?.map(|(t, _)| t))
+        }
+
+        async fn token_at(
+            &self,
+            input: &InputTable,
+        ) -> Result<Option<(String, Option<OffsetDateTime>)>, TokenError> {
+            use std::sync::atomic::Ordering;
+            let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_seen.fetch_max(now_active, Ordering::SeqCst);
+            if let Ok(mut guard) = self.order.lock() {
+                guard.push(input.key());
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(("iceberg:1".to_owned(), None)))
+        }
+    }
+
+    async fn seed_batch_lag_pipeline(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        id: &str,
+        source_table: &str,
+        target_table: &str,
+    ) -> Pipeline {
+        let created = pipelines::create_pipeline(
+            pool,
+            &pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
+                inputs: Vec::new(),
+                steps: Vec::new(),
+                name: id.to_owned(),
+                kind: "batch".to_owned(),
+                source_zone: "bronze".to_owned(),
+                source_table: source_table.to_owned(),
+                incremental_column: None,
+                transforms: Vec::new(),
+                fbic_enabled: false,
+                target_zone: "silver".to_owned(),
+                target_table: target_table.to_owned(),
+                schedule: "manual".to_owned(),
+                owner: None,
+                description: None,
+                max_retries: None,
+                tenant_id: Some(tenant_id),
+                depends_on: Vec::new(),
+                connector_id: None,
+                id: Some(id.to_owned()),
+                target_lag: Some(TargetLag::Lag { minutes: 5 }),
+                run_as: None,
+            },
+            None,
+        )
+        .await
+        .expect("create batch lag pipeline");
+        pipelines::set_status(pool, &created.id, "ready")
+            .await
+            .expect("activate batch lag pipeline")
+            .expect("batch lag pipeline exists")
+    }
+
+    /// BLD-24 D4a (`LH-BLD-1-12`): 200 active lag pipelines finish in one
+    /// consolidated `run_batch_with_config` call with bounded concurrency `K <= 4`
+    /// and every pipeline's `last_check_at` updated, while recording a clean
+    /// cycle row (`waiting_count = 0`, `budget_exhausted = false`).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_evaluates_200_pipelines_with_bounded_concurrency(pool: PgPool) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (dagster, _server) = dagster_with(&job_name("pl-batch-000"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+
+        let mut ids = Vec::with_capacity(200);
+        for i in 0..200_usize {
+            let id = format!("pl-batch-{i:03}");
+            let src = format!("orders_{i:03}");
+            let dst = format!("silver_{i:03}");
+            seed_batch_lag_pipeline(&pool, tenant_id, &id, &src, &dst).await;
+            ids.push(id);
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::from_millis(2),
+            active: Arc::clone(&active),
+            max_seen: Arc::clone(&max_seen),
+            order: Arc::clone(&order),
+        };
+
+        let now = at(10_000);
+        let result = run_batch_with_config(
+            &pool,
+            &dagster,
+            &reader,
+            now,
+            BatchConfig {
+                concurrency: 4,
+                budget: std::time::Duration::from_secs(20),
+            },
+        )
+        .await
+        .expect("run_batch_with_config");
+
+        assert_eq!(result.checked, 200);
+        assert_eq!(result.waiting, 0);
+        assert_eq!(result.errors, 0);
+        assert!(!result.budget_exhausted);
+        assert_eq!(result.decisions.len(), 200);
+        assert!(
+            result
+                .decisions
+                .iter()
+                .all(|d| d.tags.get("lakehouse/trigger").map(String::as_str) == Some("lag")),
+            "every batch decision must carry lakehouse/trigger = lag"
+        );
+        let observed_max = max_seen.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&observed_max),
+            "expected bounded concurrency in 2..=4, saw {observed_max}"
+        );
+
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let states = pipelines::list_lag_states(&pool, &id_refs)
+            .await
+            .expect("list lag states");
+        assert_eq!(states.len(), 200);
+        for id in &ids {
+            assert_eq!(
+                states[id].last_check_at,
+                Some(now),
+                "pipeline {id} must have its last_check_at updated"
+            );
+        }
+
+        let cycle = pipelines::latest_lag_check_cycle(&pool)
+            .await
+            .expect("latest cycle")
+            .expect("cycle recorded");
+        assert_eq!(cycle.checked_count, 200);
+        assert_eq!(cycle.waiting_count, 0);
+        assert!(!cycle.budget_exhausted);
+    }
+
+    /// BLD-24 D4a: when the wall-clock budget expires mid-batch, the cycle
+    /// records `budget_exhausted = true` and `waiting > 0`, and the next cycle
+    /// evaluates the previously unchecked pipelines FIRST (`last_check_at ASC
+    /// NULLS FIRST`) so no pipeline ever starves.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_honors_budget_and_prevents_starvation_oldest_first(pool: PgPool) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let (dagster, _server) = dagster_with(&job_name("pl-starve-0"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+
+        let mut ids = Vec::new();
+        for i in 0..8_usize {
+            let id = format!("pl-starve-{i}");
+            seed_batch_lag_pipeline(
+                &pool,
+                tenant_id,
+                &id,
+                &format!("src_{i}"),
+                &format!("dst_{i}"),
+            )
+            .await;
+            ids.push(id);
+        }
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::from_millis(200),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            order: Arc::clone(&order),
+        };
+
+        let t1 = at(20_000);
+        let first = run_batch_with_config(
+            &pool,
+            &dagster,
+            &reader,
+            t1,
+            BatchConfig {
+                concurrency: 1,
+                budget: std::time::Duration::from_millis(550),
+            },
+        )
+        .await
+        .expect("first budgeted cycle");
+
+        assert!(
+            first.budget_exhausted,
+            "tight budget must exhaust mid-batch"
+        );
+        assert!(first.checked >= 1 && first.checked < 8);
+        assert_eq!(first.checked + first.waiting, 8);
+        assert!(first.waiting > 0);
+
+        let cycle1 = pipelines::latest_lag_check_cycle(&pool)
+            .await
+            .expect("latest cycle")
+            .expect("cycle recorded");
+        assert!(cycle1.budget_exhausted);
+        assert_eq!(
+            usize::try_from(cycle1.waiting_count).unwrap(),
+            first.waiting
+        );
+
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let states_after_first = pipelines::list_lag_states(&pool, &id_refs)
+            .await
+            .expect("states after first cycle");
+        let unchecked_in_first: std::collections::HashSet<String> = ids
+            .iter()
+            .filter(|id| !states_after_first.contains_key(id.as_str()))
+            .map(|id| format!("bronze.src_{}", id.trim_start_matches("pl-starve-")))
+            .collect();
+        assert_eq!(unchecked_in_first.len(), first.waiting);
+
+        order.lock().unwrap().clear();
+        let fast_reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::ZERO,
+            active: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            order: Arc::clone(&order),
+        };
+
+        let second = run_batch_with_config(
+            &pool,
+            &dagster,
+            &fast_reader,
+            t1 + time::Duration::seconds(30),
+            BatchConfig {
+                concurrency: 1,
+                budget: std::time::Duration::from_secs(10),
+            },
+        )
+        .await
+        .expect("second full cycle");
+
+        assert_eq!(second.checked, 8);
+        assert_eq!(second.waiting, 0);
+        assert!(!second.budget_exhausted);
+
+        let second_order = order.lock().unwrap().clone();
+        assert_eq!(second_order.len(), 8);
+        let first_slice: std::collections::HashSet<String> = second_order
+            .iter()
+            .take(unchecked_in_first.len())
+            .cloned()
+            .collect();
+        assert_eq!(
+            first_slice, unchecked_in_first,
+            "previously unchecked pipelines must run FIRST on the next cycle (NULLS FIRST)"
+        );
+    }
+
+    /// BLD-24 D4a: paused and draft pipelines are excluded by `run_batch` and
+    /// never receive a lag-state check row.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_skips_paused_and_draft_pipelines(pool: PgPool) {
+        let (dagster, _server) = dagster_with(&job_name("pl-ready"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-ready", "src_ready", "dst_ready").await;
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-paused", "src_paused", "dst_paused").await;
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-draft", "src_draft", "dst_draft").await;
+
+        sqlx::query("UPDATE pipeline_definition SET status = 'paused' WHERE id = 'pl-paused'")
+            .execute(&pool)
+            .await
+            .expect("pause pipeline");
+        sqlx::query("UPDATE pipeline_definition SET status = 'draft' WHERE id = 'pl-draft'")
+            .execute(&pool)
+            .await
+            .expect("draft pipeline");
+
+        let reader = FakeTokens::new()
+            .with("bronze.src_ready", "iceberg:1")
+            .with("bronze.src_paused", "iceberg:1")
+            .with("bronze.src_draft", "iceberg:1");
+
+        let res = run_batch(&pool, &dagster, &reader, at(30_000))
+            .await
+            .expect("run_batch");
+
+        assert_eq!(res.checked, 1);
+        assert_eq!(res.waiting, 0);
+        assert_eq!(res.decisions.len(), 1);
+        assert_eq!(res.decisions[0].pipeline_id, "pl-ready");
+        assert!(
+            pipelines::get_lag_state(&pool, "pl-ready")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            pipelines::get_lag_state(&pool, "pl-paused")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pipelines::get_lag_state(&pool, "pl-draft")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// BLD-24 D4a Opus R1 S1: when the batch deadline expires while an
+    /// in-flight check is already running, `run_batch_with_config` stops
+    /// starting NEW checks and drains the in-flight check cleanly so its
+    /// committed `Run` decision is returned instead of dropped mid-commit.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_drains_in_flight_check_on_deadline_and_keeps_its_run_decision(pool: PgPool) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let (dagster, _server) = dagster_with(&job_name("pl-s1-0"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+        for i in 0..3_usize {
+            seed_batch_lag_pipeline(
+                &pool,
+                tenant_id,
+                &format!("pl-s1-{i}"),
+                &format!("s1_src_{i}"),
+                &format!("s1_dst_{i}"),
+            )
+            .await;
+        }
+
+        let reader = ConcurrentFakeTokens {
+            delay: std::time::Duration::from_millis(250),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            order: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        // Budget (80 ms) expires while the 1st check (250 ms) is still in flight.
+        let res = run_batch_with_config(
+            &pool,
+            &dagster,
+            &reader,
+            at(40_000),
+            BatchConfig {
+                concurrency: 1,
+                budget: std::time::Duration::from_millis(80),
+            },
+        )
+        .await
+        .expect("run_batch_with_config");
+
+        assert!(res.budget_exhausted);
+        assert_eq!(res.checked, 1, "in-flight check must finish cleanly");
+        assert_eq!(res.waiting, 2, "only unstarted checks remain waiting");
+        assert_eq!(
+            res.decisions.len(),
+            1,
+            "the drained in-flight check's Run decision must be returned, never dropped"
+        );
+        let state = pipelines::get_lag_state(&pool, &res.decisions[0].pipeline_id)
+            .await
+            .expect("get_lag_state")
+            .expect("lag state written");
+        assert_eq!(state.requested_run_key, res.decisions[0].run_key);
+    }
+
+    /// BLD-24 D4a Opus R1 S2: a pipeline paused mid-batch (after the initial
+    /// `list_active_lag_pipelines_ordered` read but before `run_batch` returns)
+    /// is re-filtered out of `decisions` via `filter_ready_pipeline_ids`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn run_batch_excludes_pipeline_paused_mid_batch_from_run_decisions(pool: PgPool) {
+        struct PauseMidBatchReader {
+            pool: PgPool,
+            pause_id: String,
+        }
+
+        #[async_trait::async_trait]
+        impl LagTokenReader for PauseMidBatchReader {
+            async fn token(&self, input: &InputTable) -> Result<Option<String>, TokenError> {
+                if input.table == "s2_src_paused" {
+                    pipelines::set_status(&self.pool, &self.pause_id, "paused")
+                        .await
+                        .expect("pause mid-batch");
+                }
+                Ok(Some("iceberg:fresh".to_owned()))
+            }
+        }
+
+        let (dagster, _server) = dagster_with(&job_name("pl-s2-keep"), None, &[]).await;
+        let tenant_id = seed_tenant(&pool).await;
+        seed_batch_lag_pipeline(&pool, tenant_id, "pl-s2-keep", "s2_src_keep", "s2_dst_keep").await;
+        seed_batch_lag_pipeline(
+            &pool,
+            tenant_id,
+            "pl-s2-paused",
+            "s2_src_paused",
+            "s2_dst_paused",
+        )
+        .await;
+
+        let reader = PauseMidBatchReader {
+            pool: pool.clone(),
+            pause_id: "pl-s2-paused".to_owned(),
+        };
+
+        let res = run_batch(&pool, &dagster, &reader, at(50_000))
+            .await
+            .expect("run_batch");
+
+        assert_eq!(res.checked, 2);
+        assert_eq!(
+            res.decisions.len(),
+            1,
+            "mid-batch paused pipeline must be stripped from returned Run decisions"
+        );
+        assert_eq!(res.decisions[0].pipeline_id, "pl-s2-keep");
     }
 }

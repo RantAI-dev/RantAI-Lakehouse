@@ -323,6 +323,9 @@ async fn decide(app: &TestApp, cookie: &str, id: &str) -> (StatusCode, Value) {
 async fn deleting_a_template_through_the_assistant_needs_its_creator_or_an_administrator() {
     let (app, _ch) = app().await;
     let creator = create_assistant_principal(&app.pool, WRITER).await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, creator).await;
     let cookie = session_cookie_for_user(&app.pool, creator).await;
     let definition = json!({ "file": {}, "charts": {} });
     let saved = lakehouse_store::dashboard_templates::insert(
@@ -351,6 +354,9 @@ async fn deleting_a_template_through_the_assistant_needs_its_creator_or_an_admin
         "dashboard:read,dashboard:write,agent:approve",
     )
     .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, other).await;
     let other = session_cookie_for_user(&app.pool, other).await;
     let pending = call(&app, &cookie, "delete_template", ask.clone()).await;
     assert_eq!(pending["outcome"], "needs_approval", "{pending}");
@@ -377,6 +383,9 @@ async fn deleting_a_template_through_the_assistant_needs_its_creator_or_an_admin
         "dashboard:read,dashboard:write,agent:approve,identity:write",
     )
     .await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, admin).await;
     let admin = session_cookie_for_user(&app.pool, admin).await;
     let pending = call(&app, &cookie, "delete_template", ask.clone()).await;
     let approval = pending["result"]["approval_id"]

@@ -202,6 +202,13 @@ jobs:
           echo "::add-mask::$dagster_pw"
           sed -i '/^LAKEHOUSE_DB_DAGSTER_PASSWORD=/d' .env
           printf '\nLAKEHOUSE_DB_DAGSTER_PASSWORD=%s\n' "$dagster_pw" >> .env
+          # The same derivation for the read-only source role (SEC-84), with
+          # its own label. The code location runs pipeline code, so it gets
+          # this role's password and never the console's (`app_pw` above).
+          source_reader_pw="$(printf %s lakehouse_source_reader | python3 -c 'import base64, hashlib, hmac, os, sys; key = os.environ["STAGING_POSTGRES_PASSWORD"].encode(); print(base64.urlsafe_b64encode(hmac.new(key, sys.stdin.buffer.read(), hashlib.sha256).digest()).decode())')"
+          echo "::add-mask::$source_reader_pw"
+          sed -i '/^LAKEHOUSE_DB_SOURCE_READER_PASSWORD=/d' .env
+          printf '\nLAKEHOUSE_DB_SOURCE_READER_PASSWORD=%s\n' "$source_reader_pw" >> .env
           # TENANT_WAREHOUSE_S3_* are empty in the fresh-install template
           # (they used to fall back to the RustFS credentials, the same
           # value as the RustFS keys, ADR 0002 Addendum 2 "may equal, must
@@ -461,12 +468,18 @@ jobs:
       - name: Build & start backend stack (core + seaweedfs + dagster + trino + sso)
         working-directory: ${{ github.workspace }}
         env:
-          # The tag the CI-built image carries. When the artifact was not
-          # available this stays EMPTY, and the compose default
-          # (`${LAKEHOUSE_API_IMAGE:-rantai-lakehouse-api:local}`) takes
-          # over -- so the fallback path builds and runs the image the
-          # deploy has always built.
-          LAKEHOUSE_API_IMAGE: ${{ steps.api_image.outputs.available == 'true' && 'rantai-lakehouse-api:ci' || '' }}
+          # The tag this deploy runs, on BOTH paths, never left empty for the
+          # compose default to fill in.
+          #
+          # QA LH-EXTRA-11 (OPS-43): with an empty value here the deploy still
+          # ran `:local` when the CI-built image was missing, but "empty" and
+          # "the default" stopped being the same thing once `.env` began
+          # recording the tag the previous deploy ran (the step below): compose
+          # reads `.env` as its own env file, so an unset variable would mean
+          # "whatever the last deploy ran", not `:local`. Naming both tags
+          # explicitly keeps this step independent of the file it is about to
+          # write.
+          LAKEHOUSE_API_IMAGE: ${{ steps.api_image.outputs.available == 'true' && 'rantai-lakehouse-api:ci' || 'rantai-lakehouse-api:local' }}
         # Retry: transient registry/PyPI flakes fail the whole compose build;
         # each retry reuses BuildKit layer cache, so a re-attempt is cheap.
         #
@@ -494,6 +507,7 @@ jobs:
               --profile seaweedfs \
               --profile dagster \
               --profile trino \
+              --profile cdc \
               "$@"
           }
 
@@ -557,16 +571,72 @@ jobs:
 
           # Three attempts with the CI-built image failed. Fall back to
           # what this deploy did before this change: build the API image
-          # HERE as well. Unsetting the variable is what makes compose
-          # go back to its default image name, so the API is rebuilt
-          # rather than left pointing at an image that is there but
-          # broken.
-          if [ -n "${LAKEHOUSE_API_IMAGE:-}" ]; then
+          # HERE as well. Naming the default image is what makes compose
+          # go back to this VM's own build; an UNSET variable no longer
+          # does, because `.env` now records the tag the previous deploy
+          # ran (QA LH-EXTRA-11, OPS-43) and compose reads `.env` as its
+          # own env file -- unsetting would send this rebuild to `:ci`,
+          # the image that has just failed three times.
+          if [ "${LAKEHOUSE_API_IMAGE:-}" = "rantai-lakehouse-api:ci" ]; then
             echo "::warning::the CI-built API image path failed three times; building the API image on this VM instead"
-            unset LAKEHOUSE_API_IMAGE
+            LAKEHOUSE_API_IMAGE="rantai-lakehouse-api:local"
             compose up -d --build --remove-orphans
           fi
         timeout-minutes: 45
+
+      # QA LH-EXTRA-11 (OPS-43): record the image this deploy runs, so the
+      # next HAND restart starts the same one.
+      #
+      # The deploy passed `LAKEHOUSE_API_IMAGE` in ITS OWN environment only,
+      # and a plain `docker compose up -d` in this checkout does not: it
+      # reads `.env`, found no `LAKEHOUSE_API_IMAGE` line, and took compose's
+      # default `:local` (`docker-compose.yml`). On 29 Nov that was an
+      # eight-day-old image, its migrations older than the schema the
+      # deploy's CI-built image had already applied, so
+      # `lakehouse-db-migrate` died with "migration 145 was previously
+      # applied but is missing in the resolved migrations" and the API was
+      # down for about half an hour.
+      #
+      # The tag is read from the RUNNING container rather than from the value
+      # this workflow passed in: the fallback paths above build and tag an
+      # image of their own, and what a restart has to reuse is what actually
+      # runs.
+      #
+      # A second `lakehouse-api` container IN THIS PROJECT would make that
+      # answer ambiguous, and a wrong answer here is what took staging down, so
+      # it fails closed instead of guessing.
+      #
+      # The question is asked of THIS deploy's project, never of the host
+      # (`OPS-43 review 1, SHOULD-FIX 1`): the host also runs whatever a
+      # tester started, a project an earlier checkout left behind, or a future
+      # runner job, and a `docker ps` label filter finds all of them -- which
+      # would fail a deploy whose own stack is up and healthy. `compose ps`
+      # answers only for the project its files and directory name describe,
+      # the same way the rest of this job talks to the stack.
+      - name: Record the API image this deploy runs (for a hand restart)
+        run: |
+          set -uo pipefail
+          compose() {
+            scripts/compose.sh \
+              -f docker-compose.yml \
+              -f ops/sso/docker-compose.staging-keycloak.override.yml \
+              --profile sso \
+              --profile seaweedfs \
+              --profile dagster \
+              --profile trino \
+              --profile cdc \
+              "$@"
+          }
+          mapfile -t api_containers < <(compose ps -q lakehouse-api)
+          if [ "${#api_containers[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one running lakehouse-api container in this compose project, found ${#api_containers[@]} (${api_containers[*]}); cannot record the image a hand restart has to reuse"
+            exit 1
+          fi
+          # `{{.Config.Image}}`, not `docker ps`'s `.Image`: it is the
+          # reference the container was CREATED with, which is the one a
+          # restart will resolve again.
+          api_image="$(docker inspect --format '{{.Config.Image}}' "${api_containers[0]}")"
+          scripts/record-staging-api-image.sh "$api_image" .env
 
       # The cache this build just wrote is what makes the NEXT deploy fast,
       # so it is kept; what grows without bound is the cache of the builds
@@ -591,7 +661,15 @@ jobs:
       - name: Prune the build cache back to its budget
         run: |
           docker builder prune --all --max-used-space 8GB --reserved-space 4GB --force
-          docker system df
+          # The `df` line is informational only. On run 45550813927 the
+          # prune succeeded (freed 1.912 GB) and then `docker system df`
+          # exited 1 with `failed to retrieve container list: rw layer
+          # snapshot not found for container ...`, which failed the step
+          # and aborted the deploy before `Health-check lakehouse-api`
+          # could run. A diagnostic must never decide whether the deploy
+          # goes on: a missing containerd snapshot on the staging host is
+          # worth a warning, not a rollback of an otherwise good build.
+          docker system df || echo "::warning::docker system df failed (non-fatal; check for orphaned containerd snapshots on the staging host)"
 
       - name: Health-check lakehouse-api
         run: |
@@ -637,6 +715,7 @@ jobs:
               --profile seaweedfs \
               --profile dagster \
               --profile trino \
+              --profile cdc \
               "$@"
           }
           api_container="$(compose ps -q lakehouse-api | head -1)"
@@ -688,8 +767,10 @@ jobs:
       # ClickHouse has no equivalent - without this step every analytics
       # page (and the builtin BI dashboards) query tables that don't
       # exist yet, e.g. `serving.mart_wisman` -> UNKNOWN_TABLE.
-      # Idempotent: all objects are IF NOT EXISTS + TRUNCATE (demo data
-      # is refreshed on each deploy by design).
+      # Idempotent (OPS-41): all objects use IF NOT EXISTS; demo `serving.*`
+      # and `silver.*` tables are refreshed, while `bronze_meta` /
+      # `bronze_meta_sec` product registry tables are preserved and only
+      # missing demo rows are inserted.
       - name: Seed ClickHouse demo data
         working-directory: ${{ github.workspace }}
         run: scripts/seed-clickhouse.sh

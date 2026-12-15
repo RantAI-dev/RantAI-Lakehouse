@@ -1,8 +1,21 @@
 import type { Measured } from "@/lib/measured"
 import type { EntityStatus } from "@/lib/status"
 
-/** The kinds a pipeline can be authored as. */
+/** The kinds a pipeline can be authored as (BLD-12). Legacy rows may still carry `document` or `vector`, which is why `Pipeline.kind` widens with `| string`. */
 export type PipelineKind = "batch" | "incremental"
+
+/** How an incremental run materializes its output (BLD-12). */
+export type IncrementalStrategy = "append" | "partition_replace"
+
+/** The partition boundary of a `partition_replace` target (BLD-12). */
+export type PartitionGranularity = "day" | "month"
+
+/** The body of a manual full-refresh trigger (BLD-12). */
+export type TriggerPipelineOptions = {
+  /** Rebuild the whole target atomically instead of applying the incremental strategy. */
+  fullRefresh?: boolean
+  signal?: AbortSignal
+}
 
 /** Target lag setting (BLD-2 D2, widened with | string). */
 export type TargetLag =
@@ -43,6 +56,12 @@ export type Pipeline = {
   /** Null until WS2 derives freshness from Iceberg snapshot timestamps. */
   freshnessLagSeconds: Measured
   incrementalColumn?: string
+  /** BLD-12: how an incremental run materializes its output. */
+  incrementalStrategy?: IncrementalStrategy
+  /** BLD-12: the partition granularity of a `partition_replace` target. */
+  partitionGranularity?: PartitionGranularity
+  /** BLD-12: hours of lookback included in a replaced partition window. */
+  lookbackHours?: number
   transforms?: string[]
   fbicEnabled?: boolean
   targetLag?: TargetLag | null
@@ -71,6 +90,13 @@ export type Pipeline = {
    * no ordinary role holds.
    */
   runAsName?: string | null
+  /**
+   * BLD-17 D2: the `zone.table` of every step this pipeline publishes
+   * (`pipeline_definition.published_tables`, migration `0163`), the way
+   * `target` names the output. Optional: an API older than BLD-17 S1 sends
+   * none.
+   */
+  publishedTables?: string[]
   /**
    * The tenant this pipeline belongs to, absent when it has none
    * (`tenant_id` is NULL until one is assigned). Decides whose membership
@@ -260,6 +286,23 @@ export type PipelineStep =
   | PipelineOtherStep
 
 /**
+ * BLD-17 D2: a step published as its own table, so other pipelines can read
+ * it. Mirrors `lakehouse_store::pipelines::PublishedStep`. `step` names a
+ * step of the same pipeline exactly, never the last one (P1: that is the
+ * output already); `zone` is `silver` or `serving` (Gold, `BLD-19`), never
+ * Bronze (P2).
+ */
+export type PublishedStep = { step: string; zone: string; table: string }
+
+/**
+ * BLD-17 P9: what a run does when the columns of a table it writes change.
+ * `fail` stops on any change, `add` stops on a removed or retyped column,
+ * `replace` takes whatever the last step returns (the behaviour before
+ * BLD-17). Widened with `| string` because the API owns the list.
+ */
+export type OnColumnChange = "fail" | "add" | "replace" | string
+
+/**
  * An authored pipeline's stored definition, exactly the fields
  * `rust/crates/lakehouse-api/src/routes/pipelines.rs`'s `authored_detail`
  * persists and returns (WS4 item D-series).
@@ -277,11 +320,81 @@ export type AuthoredDefinition = {
   sourceZone: string
   sourceTable: string
   incrementalColumn: string | null
+  /** BLD-12: produced from `pipeline_definition.incremental_strategy` (migration 0156). Optional for a legacy fixture written before the column existed. */
+  incrementalStrategy?: IncrementalStrategy
+  /** BLD-12: produced from `pipeline_definition.partition_granularity`. */
+  partitionGranularity?: PartitionGranularity
+  /** BLD-12: produced from `pipeline_definition.lookback_hours`. */
+  lookbackHours?: number
   transforms: string[]
   fbicEnabled: boolean
   targetZone: string
   targetTable: string
   connectorId: string | null
+  /**
+   * BLD-17 D2 (`pipeline_definition.published`, migration `0163`). Optional:
+   * an API older than BLD-17 S1 sends neither this nor `onColumnChange`.
+   */
+  published?: PublishedStep[]
+  /** BLD-17 P9, P10: a pipeline stored before migration `0163` reads `replace`. */
+  onColumnChange?: OnColumnChange
+}
+
+/**
+ * One version row of an authored pipeline
+ * (`GET /api/pipelines/{id}/versions`, newest first). Mirrors
+ * `lakehouse_store::pipelines::PipelineVersionMeta`'s serde `camelCase`
+ * shape. No snapshot: the list stays small, and `getPipelineVersion`
+ * reads one version's definition.
+ */
+export type PipelineVersion = {
+  /** 1-based, gap-free per pipeline (`pipeline_definition_version.version`). */
+  version: number
+  /** `created`, `updated`, `restored`, `deleted`, or the `0071` backfill's `baseline`. Widened per `CODE-STANDARD.md` 4.2. */
+  event: string
+  /** The principal that wrote the row, `null` for rows with no recorded principal. */
+  changedBy: string | null
+  /** `pipeline_definition_version.changed_at`, ISO 8601 milliseconds. */
+  changedAt: string
+  /**
+   * BLD-30 (QA `LH-BLD-15-04` finding 2): for a `restored` row, the version
+   * whose definition was replayed. `null` for every other event and for a
+   * restore written before migration `0170` (not knowable).
+   */
+  restoredFromVersion: number | null
+  /** The tenant that owned the pipeline when the row was written. */
+  tenantId?: string
+}
+
+/**
+ * The editable state captured at one version
+ * (`GET /api/pipelines/{id}/versions/{version}`). Mirrors
+ * `lakehouse_store::pipelines::PipelineDefinitionSnapshot`; `name` and
+ * `status` are the post-write row's, and a restore does not replay them.
+ */
+export type PipelineDefinitionSnapshot = {
+  kind: PipelineKind | string
+  inputs: PipelineInput[]
+  steps: PipelineStep[]
+  published: PublishedStep[]
+  onColumnChange: OnColumnChange
+  sourceZone: string
+  sourceTable: string
+  incrementalColumn: string | null
+  incrementalStrategy: IncrementalStrategy | string
+  partitionGranularity: PartitionGranularity | string
+  lookbackHours: number
+  transforms: string[]
+  fbicEnabled: boolean
+  targetZone: string
+  targetTable: string
+  schedule: string
+  owner: string
+  description: string | null
+  maxRetries: number
+  dependsOn: string[]
+  name: string
+  status: string
 }
 
 export type PipelineDetail = Omit<Pipeline, "description"> & {
@@ -371,6 +484,12 @@ export type CreatePipelineInput = {
   /** BLD-1 part 1 / D1: 0 to 20 steps; none means a plain copy of the one input. */
   steps: PipelineStep[]
   incrementalColumn?: string
+  /** BLD-12: defaults to `append` when omitted. Required to be valid when `kind` is `incremental`. */
+  incrementalStrategy?: IncrementalStrategy
+  /** BLD-12: defaults to `day` when omitted; only read by `partition_replace`. */
+  partitionGranularity?: PartitionGranularity
+  /** BLD-12: 0..720, defaults to 0. */
+  lookbackHours?: number
   fbicEnabled?: boolean
   targetZone: string
   targetTable: string
@@ -389,6 +508,10 @@ export type CreatePipelineInput = {
   dependsOn?: string[]
   /** BLD-2: the freshness promise this pipeline is created with, if any. */
   targetLag?: TargetLag | null
+  /** BLD-17 D3: absent means no published step. */
+  published?: PublishedStep[]
+  /** BLD-17 D3, P10: absent means `add`. */
+  onColumnChange?: OnColumnChange
 }
 
 /**
@@ -419,6 +542,12 @@ export type UpdatePipelineInput = {
    * value back (BLD-1 part 1 S3 review R1-B1).
    */
   incrementalColumn?: string
+  /** BLD-12: a `batch` save resets this to `append` server-side. */
+  incrementalStrategy?: IncrementalStrategy
+  /** BLD-12: a `batch` save resets this to `day` server-side. */
+  partitionGranularity?: PartitionGranularity
+  /** BLD-12: a `batch` save resets this to 0 server-side. */
+  lookbackHours?: number
   fbicEnabled?: boolean
   targetZone: string
   targetTable: string
@@ -441,6 +570,14 @@ export type UpdatePipelineInput = {
    * names the tables to pick.
    */
   connectorId?: string | null
+  /**
+   * BLD-17 D3: absent keeps the stored list. The API still checks the
+   * stored list against the new steps, so a renamed published step is
+   * refused at `published[i].step`, never left dangling.
+   */
+  published?: PublishedStep[]
+  /** BLD-17 D3: absent keeps the stored choice. */
+  onColumnChange?: OnColumnChange
 }
 
 /**
@@ -499,12 +636,36 @@ export type ScheduleTicks = {
   unavailable: string | null
 }
 
+/**
+ * `GET /api/pipelines/{id}/reupload-chain` — the newest outcome recorded for
+ * a re-upload chain step (BLD-14 D8). The record holds codes and ids, never
+ * orchestrator or engine text; a cause's name is present only when that
+ * pipeline is in the same tenant.
+ */
+export type ReuploadChainStep = {
+  rootRunId: string
+  sourceTable: string
+  outcome: "started" | "not_run" | "superseded" | string
+  reason: "upstream_failed" | "upstream_cancelled" | "wait_expired" | string | null
+  runId: string | null
+  causePipelineId: string | null
+  causePipelineName: string | null
+  recordedAt: string
+}
+
 export interface PipelineService {
   listPipelines(signal?: AbortSignal): Promise<PipelineList>
   getPipeline(id: string, signal?: AbortSignal): Promise<PipelineDetail>
   listRuns(pipelineId: string, signal?: AbortSignal): Promise<PipelineRun[]>
   createPipeline(input: CreatePipelineInput, signal?: AbortSignal): Promise<Pipeline>
   triggerRun(id: string, signal?: AbortSignal): Promise<PipelineRun>
+  /**
+   * `POST /api/pipelines/{id}/trigger`. BLD-12 adds `fullRefresh`: for an
+   * incremental authored pipeline it launches the op with `full_refresh =
+   * true`, which rebuilds the whole target atomically instead of applying
+   * the configured incremental strategy.
+   */
+  triggerPipeline(id: string, options?: TriggerPipelineOptions): Promise<PipelineRun>
   cancelRun(runId: string, signal?: AbortSignal): Promise<PipelineRun>
   /** `POST /api/pipelines/runs/{runId}/retry`; `strategy` defaults to every step. */
   retryRun(runId: string, signal?: AbortSignal, strategy?: RetryStrategy): Promise<PipelineRun>
@@ -535,6 +696,8 @@ export interface PipelineService {
   deletePipeline(id: string, signal?: AbortSignal): Promise<void>
   /** `GET /api/pipelines/{id}/schedule-ticks` — the schedule's recent evaluations. */
   getScheduleTicks(id: string, signal?: AbortSignal): Promise<ScheduleTicks>
+  /** `GET /api/pipelines/{id}/reupload-chain` — the newest chain outcome (BLD-14 D8). */
+  getReuploadChain(id: string, signal?: AbortSignal): Promise<{ last: ReuploadChainStep | null }>
   /** `PUT /api/pipelines/{id}/target-lag` — set or clear an authored pipeline's target lag (BLD-2 D8). */
   setTargetLag(id: string, targetLag: TargetLag | null, signal?: AbortSignal): Promise<Pipeline>
   /**
@@ -566,4 +729,18 @@ export interface PipelineService {
    * `steps[i].<field>[j]` (D7).
    */
   stepSql(input: PipelineStepSqlInput, signal?: AbortSignal): Promise<{ sql: string }>
+  /**
+   * `GET /api/pipelines/{id}/versions` — the definition's version rows,
+   * newest first (BLD-30, QA `LH-BLD-15-04`). Metadata only: the snapshot
+   * of one version is `getPipelineVersion`.
+   */
+  listPipelineVersions(id: string, signal?: AbortSignal): Promise<PipelineVersion[]>
+  /** `GET /api/pipelines/{id}/versions/{version}` — one version's editable definition. */
+  getPipelineVersion(id: string, version: number, signal?: AbortSignal): Promise<PipelineDefinitionSnapshot>
+  /**
+   * `POST /api/pipelines/{id}/versions/{version}/restore` — replay that
+   * version's definition (BLD-30). The restore writes a new `restored`
+   * version row, so it can itself be undone by restoring an older one.
+   */
+  restorePipelineVersion(id: string, version: number, signal?: AbortSignal): Promise<Pipeline>
 }

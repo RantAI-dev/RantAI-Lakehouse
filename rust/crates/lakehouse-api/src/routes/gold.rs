@@ -68,6 +68,9 @@ use lakehouse_clickhouse::{ChClient, ChError};
 use lakehouse_core::ApiError;
 use lakehouse_core::ident::Ident;
 use lakehouse_core::secret::SecretValue;
+use lakehouse_iceberg::gold::PublishZone;
+use lakehouse_store::gold_publication::{GoldPublication, SyncMode, SyncSchedule, SyncSetting};
+use lakehouse_store::report_schedule::{Schedule, zone_is_known};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -141,6 +144,41 @@ pub struct ExportQuery {
     /// trigger — which sends nothing — can never accidentally skip.
     #[serde(rename = "ifChanged")]
     if_changed: Option<String>,
+    /// DATA-65: which publication zone this request addresses. `None`
+    /// means Gold, so every pre-DATA-65 URL is unchanged.
+    zone: Option<String>,
+    /// DATA-66 (PR #742 CI fix): `?requireEnabled=true` is sent by
+    /// `iceberg_sync_job` so a run that waited in the queue after an
+    /// administrator switched publishing off — or moved the table to
+    /// `manual` — skips honestly instead of publishing behind that choice's
+    /// back. Manual "Publish now" and `GOLD_EXPORT_MARTS` runs omit it.
+    #[serde(rename = "requireEnabled")]
+    require_enabled: Option<String>,
+}
+
+/// DATA-65: parse an optional `?zone=` into a [`PublishZone`], with a
+/// fixed, non-echoing `400` for anything else (AGENTS.md rule 4: an
+/// upstream or caller-supplied string never reaches a response). The
+/// `serving` alias is accepted for consistency with BLD-19.
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] with a fixed sentence for an
+/// unrecognised zone.
+fn parse_zone(raw: Option<&str>) -> Result<PublishZone, ApiError> {
+    match raw {
+        None => Ok(PublishZone::Gold),
+        Some(value) => PublishZone::parse(value).ok_or_else(|| {
+            ApiError::BadRequest("invalid zone: expected one of silver, gold or serving".to_owned())
+        }),
+    }
+}
+
+/// DATA-65: the single-flight key for one publication. Silver and Gold
+/// marts with the same bare name are different publications and publish
+/// concurrently; two exports of the same pair still collide.
+fn zone_lock_key(zone: PublishZone, mart: &str) -> String {
+    format!("{}:{mart}", zone.namespace_name())
 }
 
 /// DATA-10 review SHOULD-FIX 2 / DATA-10 / DATA-1: `?ifChanged=true` skip decision.
@@ -197,18 +235,21 @@ fn skipped_body(reason: &str) -> Value {
 async fn unchanged_since_last_export_reason(
     state: &AppState,
     mart: &str,
+    zone: PublishZone,
     current_fingerprint: Option<&str>,
 ) -> Result<Option<String>, ApiError> {
-    let newest = gold_export_history::last_export_run(&state.clickhouse, mart)
+    let zone_name = zone.namespace_name();
+    let newest = gold_export_history::last_export_run_for_zone(&state.clickhouse, mart, zone_name)
         .await
         .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
     let newest_failed = newest.as_ref().is_some_and(|run| run.status == "failed");
     if newest_failed {
         return Ok(None);
     }
-    let last_export = gold_export_history::last_success_export(&state.clickhouse, mart)
-        .await
-        .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+    let last_export =
+        gold_export_history::last_success_export_for_zone(&state.clickhouse, mart, zone_name)
+            .await
+            .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
     let last_fp = last_export.as_ref().map(|e| e.content_fingerprint.as_str());
     let last_started_ms = last_export.as_ref().and_then(|e| e.started_at_ms);
     Ok(if_changed_skip_reason(
@@ -287,6 +328,24 @@ fn check_export_token(
                 .to_owned(),
         )),
     }
+}
+
+/// `SEC-66`: the read-only Gold routes accept `gold:read` where
+/// [`check_export_token`] used to demand `gold:export`. The shared-token
+/// match and the service-identity fallback are delegated to that guard
+/// unchanged, so the scheduler's `x-run-token` path and the no-token
+/// service path behave exactly as before. The WRITE route still calls
+/// [`check_export_token`] directly: `gold:read` must never open an export.
+fn check_gold_read_token(
+    configured: Option<&str>,
+    header_token: Option<&str>,
+    query_token: Option<&str>,
+    principal: Option<&Principal>,
+) -> Result<(), ApiError> {
+    if principal.is_some_and(|p| p.has("gold:read")) {
+        return Ok(());
+    }
+    check_export_token(configured, header_token, query_token, principal)
 }
 
 /// Reads the `gold-export` principal's Lakekeeper bearer token from
@@ -376,8 +435,13 @@ async fn gated_source_table(
     state: &AppState,
     mart: &str,
     actor: crate::routes::query::GateActor<'_>,
+    zone: PublishZone,
 ) -> Result<String, ApiError> {
-    let source_table = format!("{}.`{}`", state.config.gold_source_schema, mart);
+    let source_table = format!(
+        "{}.`{}`",
+        zone.source_ch_schema(&state.config.gold_source_schema),
+        mart
+    );
     crate::routes::query::gate_statement(
         state,
         &gold_export::mart_count_sql(&source_table),
@@ -386,6 +450,36 @@ async fn gated_source_table(
     )
     .await?;
     Ok(source_table)
+}
+
+/// DATA-66 (PR #742 CI fix): when an automatic `iceberg_sync_job` run sends
+/// `?requireEnabled=true`, verify the live publication row is still enabled
+/// and not `manual` so a run queued before publishing was turned off exits
+/// as a clean skip instead of publishing behind that choice's back.
+///
+/// # Errors
+///
+/// Returns `503` if `Postgres` is not configured or a classified database
+/// error if the publication lookup fails.
+async fn automatic_export_skip(
+    state: &AppState,
+    query: &ExportQuery,
+    zone: PublishZone,
+    mart: &Ident,
+) -> Result<Option<Value>, ApiError> {
+    if query.require_enabled.as_deref() != Some("true") {
+        return Ok(None);
+    }
+    let pool = pool(state)?;
+    let publication =
+        lakehouse_store::gold_publication::get_in_zone(pool, zone.namespace_name(), mart.as_str())
+            .await?;
+    let reason = match publication.as_ref() {
+        None | Some(GoldPublication { enabled: false, .. }) => Some("publishing_off"),
+        Some(row) if row.sync_mode == SyncMode::Manual => Some("manual"),
+        Some(_) => None,
+    };
+    Ok(reason.map(|r| json!({ "skipped": true, "reason": r })))
 }
 
 /// `POST /api/gold/export/{mart}` — run the export.
@@ -471,6 +565,7 @@ pub async fn export(
         principal.as_ref().map(|Extension(p)| p),
     )?;
 
+    let zone = parse_zone(query.zone.as_deref())?;
     let mart_ident =
         Ident::new(&mart).map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
 
@@ -480,21 +575,26 @@ pub async fn export(
     // BEFORE the first read of the mart — the fingerprint below is that
     // read — so a deployment that holds several tenants and names no
     // catalog tenant refuses the export before anything reaches
-    // `ClickHouse`.
+    // `ClickHouse`. DATA-65: the statement names the zone's source table
+    // (`silver.<mart>` for Silver), so the gate measures the same table
+    // the export actually reads.
     let actor = gold_export_gate_actor(principal.as_ref().map(|Extension(p)| p), &headers);
-    let source_table = gated_source_table(&state, mart_ident.as_str(), actor).await?;
+    let source_table = gated_source_table(&state, mart_ident.as_str(), actor, zone).await?;
+
+    if let Some(body) = automatic_export_skip(&state, &query, zone, &mart_ident).await? {
+        return Ok(ApiJson(body));
+    }
 
     let triggered_by = triggered_by(principal.as_ref().map(|Extension(p)| p));
 
     // #484 review R4 (DATA-56): from here on the caller is
     // authenticated and allowed and the mart is shown to be theirs, so every
     // failure below is a failed publish and is recorded as one.
-    let attempt = Attempt::open(&state, mart_ident.as_str(), &triggered_by).await?;
+    let attempt = Attempt::open(&state, mart_ident.as_str(), &triggered_by, zone).await?;
 
     // DATA-10 review SHOULD-FIX 1 / DATA-10 D2: The fingerprint is computed before
     // the export reads rows, and written on the history row of that export.
-    let current_fingerprint =
-        read_content_fingerprint(&attempt, &state.config.gold_source_schema).await?;
+    let current_fingerprint = read_content_fingerprint(&attempt).await?;
 
     // DATA-10 / DATA-1 task 4 — `?ifChanged=true`: a proven-unchanged mart is
     // skipped BEFORE the single-flight lock is taken (a skip holds
@@ -514,9 +614,13 @@ pub async fn export(
     // (DATA-56): the publish that holds the lock records its own row, and
     // a row written by the call it turned away would be newer and hide
     // that result.
+    // DATA-65: the lock is keyed by (zone, mart), so `silver.orders` and
+    // `serving.orders` can publish concurrently, while two exports of the
+    // same publication still answer 409.
+    let lock_key = zone_lock_key(zone, mart_ident.as_str());
     let export_guard = state
         .gold_export_locks
-        .try_acquire(mart_ident.as_str())
+        .try_acquire(&lock_key)
         .await
         .map_err(|_| {
             ApiError::Conflict(format!(
@@ -560,7 +664,7 @@ pub async fn export(
     let obligations = crate::policy_engine::PolicyEngineObligations::from_state(&state);
 
     let started_at = time::OffsetDateTime::now_utc();
-    let export_result = gold_export::export_mart(
+    let export_result = gold_export::export_mart_for_zone(
         &state,
         actor,
         &state.clickhouse,
@@ -572,6 +676,7 @@ pub async fn export(
         &roles,
         &placeholders,
         &obligations,
+        zone,
     )
     .await;
     let finished_at = time::OffsetDateTime::now_utc();
@@ -583,6 +688,7 @@ pub async fn export(
     record_export_history(
         &state,
         mart_ident.as_str(),
+        zone,
         &triggered_by,
         started_at,
         finished_at,
@@ -613,8 +719,146 @@ pub async fn export(
         "copyExportedAt": result
             .copy_exported_at_micros
             .and_then(crate::gold_latest_copy::micros_to_rfc3339),
-        "latestCopy": latest_copy_answer(&state, mart_ident.as_str(), &result).await,
+        // DATA-65: the explicit zone alongside the namespace, so a
+        // caller never has to infer it from a string that used to be
+        // hardcoded to "gold".
+        "zone": zone.namespace_name(),
+        "latestCopy": latest_copy_answer(&state, mart_ident.as_str(), zone, &result).await,
     })))
+}
+
+/// `POST /api/gold/export/{mart}/after-write?zone=` — the authored
+/// pipeline's ask (`DATA-66` D7): its write is done, so sync this one
+/// publication now if its mode says so.
+///
+/// The answer is always `200`, with `launched`/`reason`/`runId`, because
+/// nothing here may fail the pipeline that asked (`DATA-66` D3): the
+/// `ClickHouse` write already happened, and the watcher's `change` key
+/// will sync it if this launch does not. `reason` is `publishing_off`
+/// (no row, or switched off), `scheduled`, `manual`, or `not_started`
+/// (the orchestrator refused or could not be reached — the upstream text
+/// goes to the log under a reference id, never into the body; D11).
+///
+/// The launch is the per-table [`crate::iceberg_sync::ICEBERG_SYNC_JOB`]
+/// with the `pipeline` trigger, so it exports and trims one `(zone, mart)`
+/// and carries the tag `dagster.yaml` limits to one run per table (D6).
+///
+/// The pair is `RequiresAuth` in `POLICY_TABLE` plus
+/// [`check_export_token`] here — the same two layers as the export WRITE
+/// it stands beside (D10).
+///
+/// # Errors
+///
+/// Returns 401/503 from [`check_export_token`], 400 for an invalid zone
+/// or mart, the tenant gate's own 404/422/503 (`SEC-50`), or a classified
+/// store failure. A launch failure is never an error status (D11).
+pub async fn after_write(
+    State(state): State<AppState>,
+    Path(mart): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
+    principal: Option<Extension<Principal>>,
+) -> ApiResult<ApiJson<Value>> {
+    let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
+    check_export_token(
+        state.config.gold_export_run_token.as_deref(),
+        header_token,
+        query.token.as_deref(),
+        principal.as_ref().map(|Extension(p)| p),
+    )?;
+
+    let zone = parse_zone(query.zone.as_deref())?;
+    let mart_ident =
+        Ident::new(&mart).map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
+
+    // The same tenant gate the export makes, so a caller that may not
+    // read the mart cannot ask for its publish either (`SEC-50` R4).
+    let actor = gold_export_gate_actor(principal.as_ref().map(|Extension(p)| p), &headers);
+    gated_source_table(&state, mart_ident.as_str(), actor, zone).await?;
+
+    let pool = pool(&state)?;
+    let publication = lakehouse_store::gold_publication::get_in_zone(
+        pool,
+        zone.namespace_name(),
+        mart_ident.as_str(),
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let reason = match publication.as_ref() {
+        None | Some(GoldPublication { enabled: false, .. }) => Some("publishing_off"),
+        Some(row) => match row.sync_mode {
+            SyncMode::Scheduled => Some("scheduled"),
+            SyncMode::Manual => Some("manual"),
+            SyncMode::OnUpdate => None,
+        },
+    };
+    if let Some(reason) = reason {
+        return Ok(ApiJson(json!({
+            "launched": false,
+            "reason": reason,
+            "runId": null,
+        })));
+    }
+
+    let config = crate::iceberg_sync::run_config(
+        zone,
+        mart_ident.as_str(),
+        crate::iceberg_sync::TRIGGER_PIPELINE,
+    );
+    let target = crate::iceberg_sync::target_tag_value(zone, mart_ident.as_str());
+    let tags = [
+        (
+            crate::iceberg_sync::ICEBERG_SYNC_TARGET_TAG,
+            target.as_str(),
+        ),
+        (
+            crate::iceberg_sync::ICEBERG_SYNC_TRIGGER_TAG,
+            crate::iceberg_sync::TRIGGER_PIPELINE,
+        ),
+    ];
+    match state
+        .dagster
+        .launch_run_with_config_and_tags(crate::iceberg_sync::ICEBERG_SYNC_JOB, &config, &tags)
+        .await
+    {
+        Ok(outcome) if outcome.failure.is_none() => Ok(ApiJson(json!({
+            "launched": true,
+            "reason": null,
+            "runId": outcome.run_id,
+        }))),
+        Ok(outcome) => {
+            // The typed outcome carries no upstream text (the Dagster
+            // client logs that at its boundary), so the fixed label is
+            // the honest whole of what this site knows.
+            tracing::warn!(
+                mart = mart_ident.as_str(),
+                job = crate::iceberg_sync::ICEBERG_SYNC_JOB,
+                failure = outcome
+                    .failure
+                    .map_or("refused", lakehouse_dagster::LaunchFailure::as_str),
+                "DATA-66: the orchestrator refused the sync launch; the watcher retries"
+            );
+            Ok(ApiJson(json!({
+                "launched": false,
+                "reason": "not_started",
+                "runId": null,
+            })))
+        }
+        Err(err) => {
+            // D11: the raw transport text goes to the log under a
+            // reference id, never into the answer (`SEC-11`).
+            crate::upstream_error::report(
+                &crate::upstream_error::SERVICE,
+                crate::upstream_error::Class::Failed,
+                &err,
+            );
+            Ok(ApiJson(json!({
+                "launched": false,
+                "reason": "not_started",
+                "runId": null,
+            })))
+        }
+    }
 }
 
 /// The `latestCopy` field of [`export`]'s answer (D6, D13): the launched
@@ -626,6 +870,7 @@ pub async fn export(
 async fn latest_copy_answer(
     state: &AppState,
     mart: &str,
+    zone: PublishZone,
     result: &gold_export::GoldExportResult,
 ) -> Value {
     let (true, Some(copy_micros)) = (result.rows_exported > 0, result.copy_exported_at_micros)
@@ -633,6 +878,7 @@ async fn latest_copy_answer(
         return Value::Null;
     };
     let request = crate::gold_latest_copy::LatestCopyRequest {
+        zone,
         mart,
         table: &result.table,
         copy_exported_at_micros: copy_micros,
@@ -640,7 +886,11 @@ async fn latest_copy_answer(
     };
     let status = crate::gold_latest_copy::launch(&state.dagster, &state.clickhouse, &request).await;
     json!({
-        "table": format!("gold.{}", lakehouse_iceberg::gold::latest_table_name(&result.table)),
+        "table": format!(
+            "{}.{}",
+            zone.namespace_name(),
+            lakehouse_iceberg::gold::latest_table_name(&result.table)
+        ),
         "status": status,
     })
 }
@@ -668,6 +918,7 @@ async fn latest_copy_answer(
 async fn record_export_history(
     state: &AppState,
     mart: &str,
+    zone: PublishZone,
     triggered_by: &str,
     started_at: time::OffsetDateTime,
     finished_at: time::OffsetDateTime,
@@ -691,7 +942,12 @@ async fn record_export_history(
         started_at_ms: started_at.unix_timestamp() * 1000,
         finished_at_ms: finished_at.unix_timestamp() * 1000,
     };
-    if let Err(err) = gold_export_history::record_export_run(&state.clickhouse, &history_row).await
+    if let Err(err) = gold_export_history::record_export_run_for_zone(
+        &state.clickhouse,
+        &history_row,
+        zone.namespace_name(),
+    )
+    .await
     {
         tracing::error!(%err, mart, "failed to record gold export history");
     }
@@ -720,6 +976,9 @@ struct Attempt<'a> {
     /// Whether `system.tables` lists the mart. The one answer that is never
     /// recorded with a failed run (see [`early_failure`]).
     exists: bool,
+    /// DATA-65: the zone whose source schema was checked and whose
+    /// history this attempt writes.
+    zone: PublishZone,
     mart: &'a str,
     triggered_by: &'a str,
     /// When this attempt's row starts: the moment the mart was found to exist.
@@ -740,13 +999,19 @@ impl<'a> Attempt<'a> {
         state: &'a AppState,
         mart: &'a str,
         triggered_by: &'a str,
+        zone: PublishZone,
     ) -> Result<Self, ApiError> {
-        let exists = mart_exists(&state.clickhouse, &state.config.gold_source_schema, mart)
-            .await
-            .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+        let exists = mart_exists(
+            &state.clickhouse,
+            zone.source_ch_schema(&state.config.gold_source_schema),
+            mart,
+        )
+        .await
+        .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
         Ok(Self {
             state,
             exists,
+            zone,
             mart,
             triggered_by,
             started_at: time::OffsetDateTime::now_utc(),
@@ -763,7 +1028,9 @@ impl<'a> Attempt<'a> {
     /// Returns the classified history-read failure, after [`early_failure`] has
     /// recorded it for a mart that exists.
     async fn skip_body(&self, fingerprint: Option<&str>) -> Result<Option<Value>, ApiError> {
-        match unchanged_since_last_export_reason(self.state, self.mart, fingerprint).await {
+        match unchanged_since_last_export_reason(self.state, self.mart, self.zone, fingerprint)
+            .await
+        {
             Ok(Some(reason)) => Ok(Some(skipped_body(&reason))),
             Ok(None) => Ok(None),
             Err(err) => Err(early_failure(self, fingerprint.unwrap_or(""), err).await),
@@ -796,10 +1063,7 @@ impl<'a> Attempt<'a> {
 ///
 /// Returns the classified `ClickHouse` failure (`422`/`503` with a reference),
 /// after [`early_failure`] has recorded it for a mart that exists.
-async fn read_content_fingerprint(
-    attempt: &Attempt<'_>,
-    schema: &str,
-) -> Result<Option<String>, ApiError> {
+async fn read_content_fingerprint(attempt: &Attempt<'_>) -> Result<Option<String>, ApiError> {
     if !attempt.exists {
         // DATA-56 D23: a name that is not a table goes on as it did before —
         // it is not refused here and no early failure is recorded for it.
@@ -807,7 +1071,9 @@ async fn read_content_fingerprint(
     }
     match gold_export_history::mart_content_fingerprint(
         &attempt.state.clickhouse,
-        schema,
+        attempt
+            .zone
+            .source_ch_schema(&attempt.state.config.gold_source_schema),
         attempt.mart,
     )
     .await
@@ -852,12 +1118,8 @@ async fn early_failure(
     content_fingerprint: &str,
     err: ApiError,
 ) -> ApiError {
-    if let Ok(_guard) = attempt
-        .state
-        .gold_export_locks
-        .try_acquire(attempt.mart)
-        .await
-    {
+    let lock_key = zone_lock_key(attempt.zone, attempt.mart);
+    if let Ok(_guard) = attempt.state.gold_export_locks.try_acquire(&lock_key).await {
         record_early_failure(attempt, content_fingerprint, &err).await;
     }
     err
@@ -883,6 +1145,7 @@ async fn record_early_failure(attempt: &Attempt<'_>, content_fingerprint: &str, 
         record_export_history(
             attempt.state,
             attempt.mart,
+            attempt.zone,
             attempt.triggered_by,
             attempt.started_at,
             time::OffsetDateTime::now_utc(),
@@ -929,10 +1192,20 @@ fn millis_to_rfc3339(ms: i64) -> Option<String> {
 ///
 /// # Errors
 ///
-/// Returns 401/503 from [`check_export_token`] (same guard as `POST` —
-/// this still reveals row counts, not public data), 503 if the Lakekeeper
-/// token cannot be read, or 500 if the catalog refuses or fails the call
-/// for any reason other than "table not found", or the Iceberg read fails.
+/// Returns 401/503 from [`check_gold_read_token`] (`SEC-66`: the read-side
+/// guard also accepts `gold:read`; this still reveals row counts, not
+/// public data), 422 with the tenant gate's fixed sentence when the
+/// deployment holds several tenants and names no catalog tenant
+/// (`DATA-64`/`SEC-50`), 404 with the gate's own table sentence for a
+/// signed-in person whose tenant does not own the shared catalog
+/// (`DATA-64`/`SEC-50`), 503 with the shared catalog's own sentence when
+/// the deployment cannot count its tenants (`SEC-50` R5), 503 if the
+/// Lakekeeper token cannot be read, or 500 if the catalog refuses or fails
+/// the call for any reason other than "table not found", or the Iceberg
+/// read fails. The `DATA-64` tenant gate runs right after the mart name is
+/// validated and BEFORE the Lakekeeper token file or Iceberg is touched,
+/// so a caller whose reach does not cover the shared catalog learns
+/// nothing about the mart.
 pub async fn read_back(
     State(state): State<AppState>,
     Path(mart): Path<String>,
@@ -941,15 +1214,25 @@ pub async fn read_back(
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
-    check_export_token(
+    check_gold_read_token(
         state.config.gold_export_run_token.as_deref(),
         header_token,
         query.token.as_deref(),
         principal.as_ref().map(|Extension(p)| p),
     )?;
 
+    let zone = parse_zone(query.zone.as_deref())?;
     let mart_ident =
         Ident::new(&mart).map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
+
+    // DATA-64 / SEC-50: read-back reads the SHARED catalog, so the gate
+    // asks whose reach covers it — a signed-in person's own tenant, or the
+    // catalog's own tenant for a job with no user (`export`'s own rule,
+    // R4/D3). It runs BEFORE the Lakekeeper token file and the Iceberg read
+    // below, so a caller whose reach does not cover the shared catalog is
+    // refused with the gate's 404/422/503 and learns nothing about the mart.
+    let actor = gold_export_gate_actor(principal.as_ref().map(|Extension(p)| p), &headers);
+    let _ = gated_source_table(&state, mart_ident.as_str(), actor, zone).await?;
 
     let token = read_catalog_token(&state.config.lakekeeper_gold_export_token_file).await?;
     let iceberg_config = gold_export::iceberg_config(
@@ -958,13 +1241,15 @@ pub async fn read_back(
         Some(token),
     );
 
-    let readback = gold_export::read_back_row_count(&iceberg_config, mart_ident.as_str())
-        .await
-        .map_err(ApiError::from)?;
+    let readback =
+        gold_export::read_back_row_count_for_zone(&iceberg_config, mart_ident.as_str(), zone)
+            .await
+            .map_err(ApiError::from)?;
 
-    Ok(ApiJson(read_back_body(
+    Ok(ApiJson(read_back_body_for_zone(
         mart_ident.as_str(),
         readback.as_ref(),
+        zone,
     )))
 }
 
@@ -976,10 +1261,26 @@ pub async fn read_back(
 /// other fact `null`, never an error and never an invented number: the
 /// console treats "no export" as a normal state, and a 404 would make it a
 /// failed request in the browser for something that is not an error.
+#[allow(
+    dead_code,
+    reason = "the Gold-only read-back body is kept for pre-DATA-65 callers and pinned by tests; \
+              production callers now go through read_back_body_for_zone"
+)]
 pub(crate) fn read_back_body(mart: &str, readback: Option<&gold_export::GoldReadBack>) -> Value {
+    read_back_body_for_zone(mart, readback, PublishZone::Gold)
+}
+
+/// DATA-65: zone-aware read-back body. `zone` is added to the response;
+/// every pre-existing field keeps its name and shape.
+pub(crate) fn read_back_body_for_zone(
+    mart: &str,
+    readback: Option<&gold_export::GoldReadBack>,
+    zone: PublishZone,
+) -> Value {
     match readback {
         None => json!({
-            "namespace": lakehouse_iceberg::gold::GOLD_NAMESPACE,
+            "zone": zone.namespace_name(),
+            "namespace": zone.namespace_name(),
             "table": mart,
             "published": false,
             "formatVersion": Value::Null,
@@ -988,7 +1289,8 @@ pub(crate) fn read_back_body(mart: &str, readback: Option<&gold_export::GoldRead
             "exportedAt": Value::Null,
         }),
         Some(readback) => json!({
-            "namespace": lakehouse_iceberg::gold::GOLD_NAMESPACE,
+            "zone": zone.namespace_name(),
+            "namespace": zone.namespace_name(),
             "table": mart,
             "published": true,
             "formatVersion": readback.format_version,
@@ -1003,9 +1305,11 @@ pub(crate) fn read_back_body(mart: &str, readback: Option<&gold_export::GoldRead
 #[derive(Debug, Deserialize)]
 pub struct ExportsQuery {
     mart: String,
-    /// Same shared-token/permission gate as `export`/`read_back` — see
-    /// [`check_export_token`].
+    /// Same shared-token/permission gate as `read_back` — see
+    /// [`check_gold_read_token`].
     token: Option<String>,
+    /// DATA-65: the publication zone whose runs are listed.
+    zone: Option<String>,
 }
 
 /// `GET /api/gold/exports?mart=` — the most recent export attempts for one
@@ -1016,8 +1320,16 @@ pub struct ExportsQuery {
 /// # Errors
 ///
 /// Returns 400 if `mart` is missing/blank or not a valid identifier,
-/// 401/503 from [`check_export_token`], or 500 if the `ClickHouse` query
-/// fails.
+/// 401/503 from [`check_gold_read_token`] (`SEC-66`: the read-side guard
+/// also accepts `gold:read`), 422 with the tenant gate's fixed sentence
+/// when the deployment holds several tenants and names no catalog tenant
+/// (`DATA-64`/`SEC-50`), 404 with the gate's own table sentence for a
+/// signed-in person whose tenant does not own the shared catalog
+/// (`DATA-64`/`SEC-50`), 503 with the shared catalog's own sentence when
+/// the deployment cannot count its tenants (`SEC-50` R5), or 500 if the
+/// `ClickHouse` query fails. The `DATA-64` tenant gate runs right after
+/// the mart name is validated and BEFORE `ClickHouse` is touched, so
+/// history the caller may not read is never queried.
 pub async fn exports(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1025,23 +1337,40 @@ pub async fn exports(
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
-    check_export_token(
+    check_gold_read_token(
         state.config.gold_export_run_token.as_deref(),
         header_token,
         query.token.as_deref(),
         principal.as_ref().map(|Extension(p)| p),
     )?;
 
+    let zone = parse_zone(query.zone.as_deref())?;
     let mart_ident = Ident::new(query.mart.trim())
         .map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
 
-    let runs = gold_export_history::list_export_runs(&state.clickhouse, mart_ident.as_str(), 50)
-        .await
-        .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+    // DATA-64 / SEC-50: the history reveals the shared catalog mart's row
+    // counts and timing, so it is gated exactly as `read_back` is — the
+    // signed-in person as themselves, a job with no user as the catalog's
+    // own tenant (R4, D3). The gate runs BEFORE `ClickHouse` is read, so a
+    // caller whose reach does not cover the shared catalog gets the gate's
+    // 404/422/503 and no history query is issued.
+    let actor = gold_export_gate_actor(principal.as_ref().map(|Extension(p)| p), &headers);
+    let _ = gated_source_table(&state, mart_ident.as_str(), actor, zone).await?;
 
-    Ok(ApiJson(
-        json!({ "mart": mart_ident.as_str(), "runs": runs }),
-    ))
+    let runs = gold_export_history::list_export_runs_for_zone(
+        &state.clickhouse,
+        mart_ident.as_str(),
+        50,
+        zone.namespace_name(),
+    )
+    .await
+    .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+
+    Ok(ApiJson(json!({
+        "mart": mart_ident.as_str(),
+        "zone": zone.namespace_name(),
+        "runs": runs,
+    })))
 }
 
 /// `GET /api/gold/export/{mart}/consumers` — who read this mart's
@@ -1061,9 +1390,10 @@ pub async fn exports(
 ///   Never a count of zero: "not measured" and "measured, and nobody
 ///   read it" are different answers (principle 2).
 ///
-/// The mart is looked up under the name the EXPORT gave its table in the
-/// `gold` namespace (`lakehouse_iceberg::gold::sanitize_mart_name`), so
-/// the count is found under exactly that name.
+/// The table is looked up under the name the EXPORT gave it in `zone`'s
+/// namespace (`gold` or `silver`, via
+/// `lakehouse_iceberg::gold::sanitize_mart_name`), so the count is found
+/// under exactly that namespace and table name.
 ///
 /// # Errors
 ///
@@ -1072,10 +1402,20 @@ pub async fn exports(
 pub async fn consumers(
     State(state): State<AppState>,
     Path(mart): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
+    principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    let zone = parse_zone(query.zone.as_deref())?;
     let mart_ident =
         Ident::new(&mart).map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
     let mart_name = mart_ident.as_str();
+
+    // DATA-64 follow-up / SEC-50: this route reveals a mart's read
+    // counts, so it is gated on the zone's source table exactly as the
+    // export and read-back are — before the door or the engine is touched.
+    let actor = gold_export_gate_actor(principal.as_ref().map(|Extension(p)| p), &headers);
+    let _ = gated_source_table(&state, mart_name, actor, zone).await?;
 
     // The door's own readiness decides whether the count is measured at
     // all (D4, D7). Its refusal text is the door's own, so the console
@@ -1083,15 +1423,16 @@ pub async fn consumers(
     if let Err(problem) = crate::routes::iceberg_door::setup(&state).await {
         return Ok(ApiJson(json!({
             "mart": mart_name,
+            "zone": zone.namespace_name(),
             "supported": false,
             "consumers": Value::Null,
             "reason": problem.reason(),
         })));
     }
 
-    // The published table's name in the `gold` namespace — the export
-    // names it this way (`gold::sanitize_mart_name`), so the count is
-    // looked up under exactly that name.
+    // The published table's name in `zone`'s namespace (`gold` or `silver`)
+    // — the export names it this way (`gold::sanitize_mart_name`), so the
+    // count is looked up under exactly that name.
     let table = lakehouse_iceberg::gold::sanitize_mart_name(mart_name)
         .map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
 
@@ -1100,7 +1441,7 @@ pub async fn consumers(
     let since = time::OffsetDateTime::now_utc().date() - time::Duration::days(WINDOW_DAYS - 1);
     let consumers = lakehouse_store::outside_reads::outside_readers_of(
         pool,
-        crate::routes::iceberg_door::GOLD_NAMESPACE,
+        zone.namespace_name(),
         &table,
         since,
     )
@@ -1109,6 +1450,7 @@ pub async fn consumers(
 
     Ok(ApiJson(json!({
         "mart": mart_name,
+        "zone": zone.namespace_name(),
         "supported": true,
         "windowDays": WINDOW_DAYS,
         "consumers": consumers,
@@ -1221,31 +1563,39 @@ pub fn compute_changed_since_export(
 async fn publication_body(
     state: &AppState,
     mart: &str,
-    enabled: bool,
-    updated_at: Option<String>,
+    zone: PublishZone,
+    stored: Option<&GoldPublication>,
     can_edit: bool,
     actor: crate::routes::query::GateActor<'_>,
 ) -> Result<Value, ApiError> {
+    // DATA-66 D4: a mart with no row answers `on_update` — the mode a
+    // table gets when it is switched on — and an honest `null` for a
+    // schedule it does not have.
+    let enabled = stored.is_some_and(|row| row.enabled);
+    let updated_at = stored.map(|row| row.updated_at.clone());
+    let sync = PublicationSync::from_publication(stored);
+    // DATA-66 D8: "the next time this schedule runs" is a fact of the
+    // schedule, not of a run, so it is read here rather than stored.
+    let now = time::OffsetDateTime::now_utc();
     // `SEC-50` slice 2 T8 (M12): the gate is the export's own, so the two
     // paths cannot drift. Its answer is the table name the export reads;
     // this body reads through the fingerprint helpers, which take the
     // schema and the mart, so only the refusal is used here.
-    gated_source_table(state, mart, actor).await?;
-    let last_changed_at =
-        mart_last_changed_at(&state.clickhouse, &state.config.gold_source_schema, mart)
-            .await
-            .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
-    let last_export = gold_export_history::last_success_export(&state.clickhouse, mart)
+    gated_source_table(state, mart, actor, zone).await?;
+    let source_schema = zone.source_ch_schema(&state.config.gold_source_schema);
+    let zone_name = zone.namespace_name();
+    let last_changed_at = mart_last_changed_at(&state.clickhouse, source_schema, mart)
         .await
         .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+    let last_export =
+        gold_export_history::last_success_export_for_zone(&state.clickhouse, mart, zone_name)
+            .await
+            .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
     // DATA-10 review SHOULD-FIX 1: mart_content_fingerprint moved to gold_export_history
-    let current_fingerprint = gold_export_history::mart_content_fingerprint(
-        &state.clickhouse,
-        &state.config.gold_source_schema,
-        mart,
-    )
-    .await
-    .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+    let current_fingerprint =
+        gold_export_history::mart_content_fingerprint(&state.clickhouse, source_schema, mart)
+            .await
+            .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
     let changed_since_export = compute_changed_since_export(
         current_fingerprint.as_deref(),
         last_export.as_ref().map(|e| e.content_fingerprint.as_str()),
@@ -1254,11 +1604,12 @@ async fn publication_body(
     // `DATA-49` (QA `LH-DATA-1-01`): the newest run of any status, so the card
     // can say the last publish failed instead of reading "Up to date" through
     // five failed runs. A failed read here is classified like its neighbours.
-    let newest_run = gold_export_history::last_export_run(&state.clickhouse, mart)
-        .await
-        .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+    let newest_run =
+        gold_export_history::last_export_run_for_zone(&state.clickhouse, mart, zone_name)
+            .await
+            .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
     // PR #105 removed From<ChError>; classify, never surface ClickHouse text.
-    let last_trim = gold_export_history::last_trim(&state.clickhouse, mart)
+    let last_trim = gold_export_history::last_trim_for_zone(&state.clickhouse, mart, zone_name)
         .await
         .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
     // DATA-6 D4: the latest-copy table's name, what it holds, and the
@@ -1268,11 +1619,12 @@ async fn publication_body(
     let sanitized_mart = lakehouse_iceberg::gold::sanitize_mart_name(mart)
         .map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
     let (latest_holds, latest_run) =
-        crate::gold_latest_copy::latest_copy_state(&state.clickhouse, mart)
+        crate::gold_latest_copy::latest_copy_state_for_zone(&state.clickhouse, mart, zone)
             .await
             .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
-    Ok(json!({
+    let mut body = json!({
         "mart": mart,
+        "zone": zone_name,
         "enabled": enabled,
         "updatedAt": updated_at,
         "lastChangedAt": last_changed_at.and_then(millis_to_rfc3339),
@@ -1282,11 +1634,164 @@ async fn publication_body(
         "canEdit": can_edit,
         "trim": last_trim,
         "latestCopy": {
-            "table": format!("gold.{}", lakehouse_iceberg::gold::latest_table_name(&sanitized_mart)),
+            "table": format!(
+                "{}.{}",
+                zone_name,
+                lakehouse_iceberg::gold::latest_table_name(&sanitized_mart)
+            ),
             "holds": latest_holds,
             "lastRun": latest_run,
         },
-    }))
+    });
+    if let Value::Object(map) = &mut body {
+        map.extend(sync.json_fields(enabled, now));
+    }
+    Ok(body)
+}
+
+/// DATA-66: the sync part of [`publication_body`] and of the scheduler's
+/// `GET /api/gold/publications` items, plus the `nextSyncAt` derived from
+/// it (D5, D8). One helper for both, so a mode, a schedule and a time
+/// zone cannot mean one thing on the card and another to the scheduler
+/// (AGENTS.md rule 4).
+struct PublicationSync {
+    mode: SyncMode,
+    schedule: Option<SyncSchedule>,
+    time_zone: Option<String>,
+}
+
+impl PublicationSync {
+    /// The setting a missing row answers (D4: `on_update`, no schedule).
+    fn from_publication(publication: Option<&GoldPublication>) -> Self {
+        publication.map_or_else(
+            || Self {
+                mode: SyncMode::OnUpdate,
+                schedule: None,
+                time_zone: None,
+            },
+            |row| Self {
+                mode: row.sync_mode,
+                schedule: row.schedule,
+                time_zone: row.time_zone.clone(),
+            },
+        )
+    }
+
+    /// The `syncMode`/`schedule`/`timeZone`/`nextSyncAt` keys both
+    /// responses carry. `schedule` and `timeZone` are `null` unless the
+    /// mode is `scheduled`; `nextSyncAt` is `null` unless the mode is
+    /// `scheduled` AND publishing is on (a switched-off row will not
+    /// sync). A next time that cannot be worked out is `null`, never a
+    /// guessed instant.
+    fn json_fields(
+        &self,
+        enabled: bool,
+        now: time::OffsetDateTime,
+    ) -> serde_json::Map<String, Value> {
+        let scheduled = self.mode == SyncMode::Scheduled;
+        let mut fields = serde_json::Map::new();
+        fields.insert("syncMode".to_owned(), json!(self.mode.as_str()));
+        fields.insert(
+            "schedule".to_owned(),
+            json!(if scheduled { self.schedule } else { None }),
+        );
+        fields.insert(
+            "timeZone".to_owned(),
+            json!(if scheduled {
+                self.time_zone.as_deref()
+            } else {
+                None
+            }),
+        );
+        fields.insert(
+            "nextSyncAt".to_owned(),
+            json!(self.next_sync_at(enabled, now)),
+        );
+        fields
+    }
+
+    /// `next_run_after(zone, now)` as RFC 3339, or `None` (D8).
+    fn next_sync_at(&self, enabled: bool, now: time::OffsetDateTime) -> Option<String> {
+        let (true, SyncMode::Scheduled, Some(schedule), Some(time_zone)) =
+            (enabled, self.mode, self.schedule, self.time_zone.as_deref())
+        else {
+            return None;
+        };
+        schedule
+            .to_schedule()
+            .next_run_after(time_zone, now)
+            .ok()
+            .and_then(|at| {
+                at.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+    }
+}
+
+/// DATA-66 D5/D10: read the `syncMode`/`schedule`/`timeZone` of a `PUT`
+/// body into a [`SyncSetting`], with the fixed 400 sentences the feature
+/// page promises. Absent `syncMode` means "leave the stored setting
+/// alone" and is not parsed here.
+fn parse_sync_setting(body: &PublicationBody, raw_mode: &str) -> Result<SyncSetting, ApiError> {
+    let mode = SyncMode::parse(raw_mode).ok_or_else(|| {
+        ApiError::BadRequest(
+            "unknown sync mode: expected on_update, scheduled or manual".to_owned(),
+        )
+    })?;
+    match mode {
+        SyncMode::Scheduled => {
+            let Some(schedule) = body.schedule.as_ref() else {
+                return Err(ApiError::BadRequest(
+                    "a scheduled sync needs a schedule and a time zone".to_owned(),
+                ));
+            };
+            let part = |value: Option<i64>| {
+                value
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| ApiError::BadRequest("that schedule is not valid".to_owned()))
+            };
+            let schedule = match schedule.kind.as_str() {
+                "hourly" => Schedule::Hourly {
+                    minute: part(schedule.minute)?,
+                },
+                "daily" => Schedule::Daily {
+                    hour: part(schedule.hour)?,
+                    minute: part(schedule.minute)?,
+                },
+                _ => {
+                    return Err(ApiError::BadRequest(
+                        "schedule kind must be hourly or daily".to_owned(),
+                    ));
+                }
+            };
+            schedule
+                .validate()
+                .map_err(|_| ApiError::BadRequest("that schedule is not valid".to_owned()))?;
+            let time_zone = body.time_zone.as_deref().ok_or_else(|| {
+                ApiError::BadRequest("a scheduled sync needs a schedule and a time zone".to_owned())
+            })?;
+            if !zone_is_known(time_zone) {
+                return Err(ApiError::BadRequest("unknown time zone".to_owned()));
+            }
+            Ok(SyncSetting {
+                mode,
+                schedule: Some(schedule),
+                time_zone: Some(time_zone.to_owned()),
+            })
+        }
+        SyncMode::OnUpdate | SyncMode::Manual => {
+            if body.schedule.is_some() || body.time_zone.is_some() {
+                return Err(ApiError::BadRequest(
+                    "only a scheduled sync has a schedule and a time zone".to_owned(),
+                ));
+            }
+            Ok(SyncSetting {
+                mode,
+                schedule: None,
+                time_zone: None,
+            })
+        }
+    }
 }
 
 /// The `lastFailure` field of [`publication_body`] (`DATA-49`, QA
@@ -1329,21 +1834,83 @@ fn pool(state: &AppState) -> Result<&sqlx::PgPool, ApiError> {
 /// deployment publishes exactly this list, which is empty until a
 /// `gold:export` principal switches a mart on.
 ///
-/// The floor is `RequiresAuth` (see `POLICY_TABLE`) PLUS
-/// [`check_export_token`] in the handler, same two-layer shape as the
-/// export routes: the scheduler authenticates with its run token or
-/// service identity; a human session needs `gold:export`. A publication
-/// list is not secret the way row data is, but it does reveal what a
-/// deployment considers its "open format" copy — same posture as
-/// `GET /api/gold/exports`.
+/// The floor is the SEC-66 read grant (`gold:read`, or the wider
+/// `gold:export`) in `POLICY_TABLE` PLUS [`check_gold_read_token`] in the
+/// handler, same two-layer shape as the other Gold GETs: the scheduler
+/// authenticates with its run token or service identity; a human session
+/// needs one of the two Gold grants. A publication list is not secret the
+/// way row data is, but it does reveal what a deployment considers its
+/// "open format" copy — same posture as `GET /api/gold/exports`.
 ///
 /// # Errors
 ///
-/// Returns 401/503 from [`check_export_token`], 503 when Postgres is not
+/// Returns 401/503 from [`check_gold_read_token`], 503 when Postgres is not
 /// configured ([`pool`]; this feature is Postgres-backed, unlike the
 /// export routes), or 500 for a store failure (classified, never raw
 /// upstream text).
 pub async fn publications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
+    principal: Option<Extension<Principal>>,
+) -> ApiResult<ApiJson<Value>> {
+    let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
+    check_gold_read_token(
+        state.config.gold_export_run_token.as_deref(),
+        header_token,
+        query.token.as_deref(),
+        principal.as_ref().map(|Extension(p)| p),
+    )?;
+
+    let pool = pool(&state)?;
+    let enabled = lakehouse_store::gold_publication::list_enabled(pool)
+        .await
+        .map_err(ApiError::from)?;
+    // DATA-66: each item carries how that publication syncs, so the
+    // scheduler can log it and the console's all-marts page can show it
+    // from one read. `nextSyncAt` is measured here, never stored.
+    let now = time::OffsetDateTime::now_utc();
+    let publications: Vec<Value> = enabled
+        .iter()
+        .map(|p| {
+            let mut item = json!({
+                "zone": p.zone,
+                "mart": p.mart,
+                "enabled": p.enabled,
+                "updatedAt": p.updated_at
+            });
+            if let Value::Object(map) = &mut item {
+                map.extend(PublicationSync::from_publication(Some(p)).json_fields(p.enabled, now));
+            }
+            item
+        })
+        .collect();
+    Ok(ApiJson(json!({ "publications": publications })))
+}
+
+/// `GET /api/gold/sync-due` — the watcher's door (`DATA-66` D8): which
+/// enabled publications should sync now, each with the deterministic
+/// `runKey` Dagster's `iceberg_sync_sensor` turns into one `RunRequest`.
+///
+/// The rules live in [`crate::iceberg_sync::due_syncs`], not here: this
+/// handler only reads the enabled rows (Postgres), one `system.parts`
+/// change signal and one newest-run read (`ClickHouse`), and passes them
+/// on. The part read is the cheap M4 signal; the run the sensor starts
+/// still sends `ifChanged=true`, so the content fingerprint makes the
+/// exact decision.
+///
+/// The floor is the SEC-66 read grant (`gold:read`, or the wider
+/// `gold:export`) in `POLICY_TABLE` PLUS [`check_export_token`] in the
+/// handler (`DATA-66` D10): the same two-layer shape as `publications`,
+/// through the same shared-token and service-identity paths the
+/// scheduler uses.
+///
+/// # Errors
+///
+/// Returns 401/503 from [`check_export_token`], 503 when Postgres is not
+/// configured ([`pool`]), or a classified store/`ClickHouse` failure
+/// (`SEC-11`: never the upstream text).
+pub async fn sync_due(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ExportQuery>,
@@ -1361,11 +1928,22 @@ pub async fn publications(
     let enabled = lakehouse_store::gold_publication::list_enabled(pool)
         .await
         .map_err(ApiError::from)?;
-    let publications: Vec<Value> = enabled
+    let publications: Vec<crate::iceberg_sync::DuePublication> = enabled
         .iter()
-        .map(|p| json!({ "mart": p.mart, "enabled": p.enabled, "updatedAt": p.updated_at }))
+        .map(crate::iceberg_sync::DuePublication::from_publication)
         .collect();
-    Ok(ApiJson(json!({ "publications": publications })))
+    let now = time::OffsetDateTime::now_utc();
+    let changes = crate::iceberg_sync::active_part_changes(
+        &state.clickhouse,
+        &state.config.gold_source_schema,
+    )
+    .await
+    .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+    let newest_runs = crate::iceberg_sync::newest_runs(&state.clickhouse)
+        .await
+        .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
+    let due = crate::iceberg_sync::due_syncs(now, &publications, &changes, &newest_runs);
+    Ok(ApiJson(json!({ "due": due })))
 }
 
 /// `GET /api/gold/export/{mart}/publication` — one mart's publication
@@ -1391,15 +1969,20 @@ pub async fn publication(
     State(state): State<AppState>,
     Path(mart): Path<String>,
     headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    let zone = parse_zone(query.zone.as_deref())?;
     let mart_ident =
         Ident::new(&mart).map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
     let pool = pool(&state)?;
-    let stored = lakehouse_store::gold_publication::get(pool, mart_ident.as_str())
-        .await
-        .map_err(ApiError::from)?;
-    let (enabled, updated_at) = stored.map_or((false, None), |p| (p.enabled, Some(p.updated_at)));
+    let stored = lakehouse_store::gold_publication::get_in_zone(
+        pool,
+        zone.namespace_name(),
+        mart_ident.as_str(),
+    )
+    .await
+    .map_err(ApiError::from)?;
     let can_edit = principal
         .as_ref()
         .is_some_and(|Extension(p)| p.has("gold:export"));
@@ -1410,8 +1993,8 @@ pub async fn publication(
     let body = publication_body(
         &state,
         mart_ident.as_str(),
-        enabled,
-        updated_at,
+        zone,
+        stored.as_ref(),
         can_edit,
         actor,
     )
@@ -1421,11 +2004,35 @@ pub async fn publication(
 
 /// Body of `PUT /api/gold/export/{mart}/publication`.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublicationBody {
     /// Whether the scheduler should keep this mart's Iceberg copy fresh.
     /// `false` only flips the flag — the existing Iceberg table is never
     /// dropped by this feature (DATA-1 decision table).
     enabled: bool,
+    /// DATA-66 D2: `on_update`, `scheduled` or `manual`. Absent means
+    /// "leave the stored setting alone", so a pre-DATA-66 console that
+    /// sends only `enabled` cannot reset a schedule.
+    sync_mode: Option<String>,
+    /// DATA-66 D5: the slot, required when `syncMode` is `scheduled`.
+    schedule: Option<ScheduleBody>,
+    /// DATA-66 D5: the IANA zone the slot is read in, required when
+    /// `syncMode` is `scheduled`.
+    time_zone: Option<String>,
+}
+
+/// The `schedule` object of a `PUT` body (DATA-66 D5):
+/// `{"kind":"hourly","minute":15}` or
+/// `{"kind":"daily","hour":4,"minute":0}`. Kept loose (strings and
+/// `i64`s) so an unknown kind or an out-of-range value is this module's
+/// fixed 400 sentence, not a serde 422.
+#[derive(Debug, Deserialize)]
+pub struct ScheduleBody {
+    kind: String,
+    #[serde(default)]
+    hour: Option<i64>,
+    #[serde(default)]
+    minute: Option<i64>,
 }
 
 /// Best-effort audit row for a successful toggle, following
@@ -1436,7 +2043,7 @@ async fn record_publication_audit(
     state: &AppState,
     principal: &Principal,
     mart: &str,
-    enabled: bool,
+    publication: &GoldPublication,
 ) {
     let event = NewAuditEvent {
         principal_id: Some(principal.id.uuid().to_string()),
@@ -1445,7 +2052,15 @@ async fn record_publication_audit(
         action: "gold.publication_set".to_owned(),
         resource_kind: Some("gold_mart".to_owned()),
         resource_id: Some(mart.to_owned()),
-        args: Some(json!({ "enabled": enabled })),
+        // DATA-66: the audit row records the mode and the schedule the
+        // PUT left behind, so a schedule change is as visible as an
+        // on/off flip (the read responses' shape, camelCase).
+        args: Some(json!({
+            "enabled": publication.enabled,
+            "syncMode": publication.sync_mode.as_str(),
+            "schedule": publication.schedule,
+            "timeZone": &publication.time_zone,
+        })),
         outcome: "executed".to_owned(),
         detail: None,
         run_id: None,
@@ -1456,10 +2071,18 @@ async fn record_publication_audit(
 }
 
 /// `PUT /api/gold/export/{mart}/publication` — switch one mart's
-/// publishing on or off. `POLICY_TABLE` floors this route at
+/// publishing on or off, and (DATA-66) choose how closely it follows
+/// `ClickHouse`. `POLICY_TABLE` floors this route at
 /// `RequiresPermission("gold:export")`, so the handler never re-checks
 /// the permission (fail closed at the gate); it needs the principal only
 /// to record who flipped the switch.
+///
+/// DATA-66 D2/D4: `syncMode` is optional. Absent, the stored mode and
+/// schedule are left alone, so an old console's `{enabled: true}` can
+/// never reset a schedule. Present, it replaces the whole setting:
+/// `scheduled` needs a `schedule` and a known `timeZone`, and
+/// `on_update`/`manual` must send neither. The audit row records the
+/// mode and the schedule the write left behind.
 ///
 /// Returns 404 when `serving.{mart}` does not exist — measured against
 /// `system.tables`, not assumed — so a typo cannot silently enable
@@ -1475,12 +2098,14 @@ pub async fn set_publication(
     State(state): State<AppState>,
     Path(mart): Path<String>,
     headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
     // The body extractor is deliberately LAST: axum requires consuming
     // extractors at the end of the argument list (every sibling handler
     // here follows the same order).
     Json(body): Json<PublicationBody>,
 ) -> ApiResult<ApiJson<Value>> {
+    let zone = parse_zone(query.zone.as_deref())?;
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -1489,7 +2114,7 @@ pub async fn set_publication(
     let pool = pool(&state)?;
     let exists = mart_exists(
         &state.clickhouse,
-        &state.config.gold_source_schema,
+        zone.source_ch_schema(&state.config.gold_source_schema),
         mart_ident.as_str(),
     )
     .await
@@ -1503,21 +2128,60 @@ pub async fn set_publication(
         .into());
     }
 
-    let updated = lakehouse_store::gold_publication::upsert(
+    // DATA-66 review R1: the whole body is validated BEFORE the first
+    // write. The upsert used to run first, so a PUT refused on its sync
+    // body (`scheduled` with no time zone) answered 400 after `enabled`
+    // was already stored — a refused request that half-succeeded. Parsing
+    // here means every 400 below leaves the stored row exactly as it was.
+    //
+    // DATA-66: a body WITHOUT `syncMode` leaves the stored setting alone
+    // (an old console sends only `enabled`); a body WITH it replaces the
+    // mode and the schedule together, so a mode can never be left with a
+    // schedule that belongs to another one.
+    let setting = body
+        .sync_mode
+        .as_deref()
+        .map(|raw_mode| parse_sync_setting(&body, raw_mode))
+        .transpose()?;
+    let mut updated = lakehouse_store::gold_publication::upsert_in_zone(
         pool,
+        zone.namespace_name(),
         mart_ident.as_str(),
         body.enabled,
         principal.id.uuid(),
     )
     .await
     .map_err(ApiError::from)?;
-    record_publication_audit(&state, &principal, mart_ident.as_str(), body.enabled).await;
+    if let Some(setting) = setting {
+        let Some(with_sync) = lakehouse_store::gold_publication::set_sync_in_zone(
+            pool,
+            zone.namespace_name(),
+            mart_ident.as_str(),
+            &setting,
+            principal.id.uuid(),
+        )
+        .await
+        .map_err(ApiError::from)?
+        else {
+            // The upsert above wrote the row, so this is unreachable; a
+            // 404 keeps the route honest rather than pretending a setting
+            // was stored somewhere.
+            return Err(ApiError::NotFound(format!(
+                "mart {:?} does not exist in {}",
+                mart_ident.as_str(),
+                zone.source_ch_schema(&state.config.gold_source_schema)
+            ))
+            .into());
+        };
+        updated = with_sync;
+    }
+    record_publication_audit(&state, &principal, mart_ident.as_str(), &updated).await;
 
     let body = publication_body(
         &state,
         mart_ident.as_str(),
-        updated.enabled,
-        Some(updated.updated_at),
+        zone,
+        Some(&updated),
         true,
         // `SEC-50` slice 2 T8: the response body reads the mart, so it is
         // gated as the person who flipped the switch (the handler holds
@@ -1630,6 +2294,55 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// `SEC-66`: a person holding the read grant can open the Gold GETs
+    /// whether or not a run token is configured, without presenting one —
+    /// the policy gate admits them and this handler guard must not undo it.
+    #[test]
+    fn gold_read_permission_passes_the_read_guard_with_or_without_a_configured_token() {
+        assert!(
+            check_gold_read_token(None, None, None, Some(&human_principal_with("gold:read")))
+                .is_ok()
+        );
+        assert!(
+            check_gold_read_token(
+                Some("secret"),
+                None,
+                None,
+                Some(&human_principal_with("gold:read")),
+            )
+            .is_ok()
+        );
+    }
+
+    /// `SEC-66`: the read grant stays read-only — the export WRITE still
+    /// calls `check_export_token` directly and must refuse it.
+    #[test]
+    fn gold_read_permission_does_not_pass_the_write_guard() {
+        assert!(
+            check_export_token(None, None, None, Some(&human_principal_with("gold:read"))).is_err()
+        );
+        assert!(
+            check_export_token(
+                Some("secret"),
+                None,
+                None,
+                Some(&human_principal_with("gold:read")),
+            )
+            .is_err()
+        );
+    }
+
+    /// `SEC-66`: the scheduler's two token paths are unchanged by the new
+    /// read guard — the shared token and an unscoped service principal
+    /// still pass exactly as they did through `check_export_token`.
+    #[test]
+    fn read_guard_still_accepts_the_shared_token_and_an_unscoped_service_principal() {
+        assert!(check_gold_read_token(Some("secret"), Some("secret"), None, None).is_ok());
+        let mut service = service_principal();
+        service.permissions = PermissionSet::parse("");
+        assert!(check_gold_read_token(None, None, None, Some(&service)).is_ok());
     }
 
     #[test]
@@ -2006,6 +2719,7 @@ mod tests {
             State(state),
             Path("orders_rollup".to_owned()),
             HeaderMap::new(),
+            Query(ExportQuery::default()),
             Some(Extension(person)),
         )
         .await;
@@ -2070,6 +2784,7 @@ mod tests {
         let attempt = Attempt {
             state: &state,
             exists: true,
+            zone: PublishZone::Gold,
             mart: "orders_rollup",
             triggered_by: "user:operator",
             started_at: time::OffsetDateTime::now_utc(),
@@ -2109,12 +2824,13 @@ mod tests {
         let state = state_with_clickhouse(&server.uri());
         let _in_flight = state
             .gold_export_locks
-            .try_acquire("orders_rollup")
+            .try_acquire(&zone_lock_key(PublishZone::Gold, "orders_rollup"))
             .await
             .expect("no publish of the mart is running yet");
         let attempt = Attempt {
             state: &state,
             exists: true,
+            zone: PublishZone::Gold,
             mart: "orders_rollup",
             triggered_by: "user:operator",
             started_at: time::OffsetDateTime::now_utc(),
@@ -2143,7 +2859,9 @@ mod tests {
         env.insert("DATABASE_URL".to_owned(), "not a postgres url".to_owned());
         env.insert("CLICKHOUSE_URL".to_owned(), "http://127.0.0.1:1".to_owned());
         let state = AppState::new(Config::from_map(&env).unwrap());
-        let result = unchanged_since_last_export_reason(&state, "orders", Some("10:1:2")).await;
+        let result =
+            unchanged_since_last_export_reason(&state, "orders", PublishZone::Gold, Some("10:1:2"))
+                .await;
         assert!(
             result.is_err(),
             "ClickHouse failure must surface as an error, never a silent skip"
@@ -2154,5 +2872,80 @@ mod tests {
             matches!(result.unwrap_err(), ApiError::Unavailable(_)),
             "an unreachable ClickHouse is classified as Unavailable"
         );
+    }
+}
+
+#[cfg(test)]
+mod zone_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn an_absent_or_gold_zone_is_gold() {
+        assert_eq!(parse_zone(None).unwrap(), PublishZone::Gold);
+        assert_eq!(parse_zone(Some("gold")).unwrap(), PublishZone::Gold);
+        assert_eq!(parse_zone(Some("serving")).unwrap(), PublishZone::Gold);
+        assert_eq!(parse_zone(Some("silver")).unwrap(), PublishZone::Silver);
+    }
+
+    #[test]
+    fn an_unknown_zone_answers_a_fixed_message_that_does_not_echo_it() {
+        let err = parse_zone(Some("<script>alert(1)</script>")).unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        let text = err.to_string();
+        assert_eq!(
+            text,
+            "invalid zone: expected one of silver, gold or serving"
+        );
+        assert!(!text.contains("script"), "{text}");
+    }
+
+    #[test]
+    fn the_single_flight_lock_is_scoped_by_zone_and_mart() {
+        assert_eq!(zone_lock_key(PublishZone::Gold, "orders"), "gold:orders");
+        assert_eq!(
+            zone_lock_key(PublishZone::Silver, "orders"),
+            "silver:orders"
+        );
+        assert_ne!(
+            zone_lock_key(PublishZone::Silver, "orders"),
+            zone_lock_key(PublishZone::Gold, "orders")
+        );
+    }
+
+    #[test]
+    fn the_read_back_body_names_the_requested_zone_and_namespace() {
+        let silver = read_back_body_for_zone("orders", None, PublishZone::Silver);
+        assert_eq!(silver["zone"], "silver");
+        assert_eq!(silver["namespace"], "silver");
+        assert!(!silver.is_null());
+        assert_eq!(silver["published"], false);
+
+        let gold = read_back_body("orders", None);
+        assert_eq!(gold["zone"], "gold");
+        assert_eq!(gold["namespace"], lakehouse_iceberg::gold::GOLD_NAMESPACE);
+    }
+
+    #[tokio::test]
+    async fn silver_and_gold_exports_of_the_same_mart_can_run_concurrently() {
+        let locks = crate::gold_lock::MartLocks::default();
+        let silver = locks
+            .try_acquire(&zone_lock_key(PublishZone::Silver, "orders"))
+            .await
+            .expect("the Silver export takes its own lock");
+        let gold = locks
+            .try_acquire(&zone_lock_key(PublishZone::Gold, "orders"))
+            .await
+            .expect("the Gold export is not blocked by the Silver one");
+        assert!(
+            locks
+                .try_acquire(&zone_lock_key(PublishZone::Gold, "orders"))
+                .await
+                .is_err(),
+            "a second Gold export still conflicts"
+        );
+        drop(silver);
+        drop(gold);
     }
 }

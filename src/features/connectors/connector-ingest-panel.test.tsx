@@ -1219,6 +1219,20 @@ describe("ConnectorIngestPanel run log", () => {
     expect(screen.getByText("The account lacks a permission at the source")).toBeDefined()
   })
 
+  it("words a run that found the connector signed out as that, not as the provider's refusal (SRC-50)", async () => {
+    const log = {
+      ...LOG,
+      attempts: [
+        { table: "tickets", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "not_signed_in", waitSeconds: null },
+      ],
+    }
+    stubFetch(SPEC, { runs: [LOG.run], logs: { "run-log-000001": log } })
+    panel()
+    fireEvent.click(await screen.findByRole("button", { name: "Show log" }))
+    expect(await screen.findByText("The connector is not signed in")).toBeDefined()
+    expect(screen.queryByText("The source refused the sign-in")).toBeNull()
+  })
+
   it("downloads the same log as text from the same route with ?format=text", async () => {
     const calls = stubFetch(SPEC, { runs: [LOG.run], logs: { "run-log-000001": LOG } })
     const created: Blob[] = []

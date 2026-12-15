@@ -1,0 +1,42 @@
+[
+  {
+    "table_name": "orders",
+    "expected_slug": "orders"
+  },
+  {
+    "table_name": "daily_sales",
+    "expected_slug": "daily-sales"
+  },
+  {
+    "table_name": "bps_kunjungan_wisatawan_2025",
+    "expected_slug": "bps-kunjungan-wisatawan-2025"
+  },
+  {
+    "table_name": "g9_upload_0a1b2c3d",
+    "expected_slug": "g9-upload-0a1b2c3d"
+  },
+  {
+    "table_name": "sales_2026_q1",
+    "expected_slug": "sales-2026-q1"
+  },
+  {
+    "table_name": "t1_2_3",
+    "expected_slug": "t1-2-3"
+  },
+  {
+    "table_name": "raw__events",
+    "expected_slug": "raw--events"
+  },
+  {
+    "table_name": "foo-bar_baz",
+    "expected_slug": "foo-bar-baz"
+  },
+  {
+    "table_name": "_tmp_export_",
+    "expected_slug": "-tmp-export-"
+  },
+  {
+    "table_name": "a",
+    "expected_slug": "a"
+  }
+]

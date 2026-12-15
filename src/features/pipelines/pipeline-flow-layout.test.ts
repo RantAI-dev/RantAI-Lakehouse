@@ -342,4 +342,30 @@ describe("authoredFlow: the form kinds (BLD-16)", () => {
       sublabel: "group by country · keep groups where 1 condition",
     })
   })
+
+  // BLD-17 S2-T6 (P8): a published step's table is a second output node,
+  // one column right of its step, with an edge from it.
+  test("a published step draws a second output node with an edge from its step", () => {
+    const { nodes, edges } = authoredFlow(
+      {
+        ...base,
+        inputs: [{ name: "orders", zone: "bronze", table: "orders_raw" }],
+        steps: [
+          { name: "paid", kind: "filter", reads: "orders", match: "all", conditions: [{ column: "status", operator: "=", value: "paid" }] },
+          { name: "by_country", kind: "sql", sql: "SELECT country, count() FROM paid GROUP BY country" },
+        ],
+        published: [
+          { step: "paid", zone: "silver", table: "orders_paid" },
+          { step: "gone", zone: "silver", table: "orders_gone" },
+        ],
+      },
+      describeTransform
+    )
+    expect(nodes.filter((n) => n.kind === "sink").map((n) => [n.id, n.column, n.label, n.sublabel])).toEqual([
+      ["target", 3, "silver.sales_by_country", undefined],
+      ["published:0", 2, "silver.orders_paid", "published from paid"],
+    ])
+    expect(edges.map((e) => `${e.from}>${e.to}`)).toContain("step:0>published:0")
+    expect(edges.some((e) => e.to === "published:1")).toBe(false)
+  })
 })

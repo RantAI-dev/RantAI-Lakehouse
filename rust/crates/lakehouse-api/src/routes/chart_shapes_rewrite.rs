@@ -597,12 +597,13 @@ async fn the_preview_rows_are_read_past_the_charts_limit_and_say_when_they_are_c
     let shown_tile = serde_json::json!({ "columns": ["provinsi", "visitors"], "rows": [{"provinsi": "a", "visitors": 1}] });
     let state = crate::state::AppState::without_a_database();
     let gate = crate::routes::query::StatementGate::unrestricted(&state);
+    let read_as = crate::policy_engine::ReadAs::for_roles(&[], PlaceholderValues::none());
     let shown = crate::routes::support::preview_rows(
         &ch,
         &gate,
         &stepped,
         &shown_tile,
-        (&[], &PlaceholderValues::none(), &obligations),
+        (&read_as, &obligations),
     )
     .await
     .unwrap();
@@ -629,7 +630,7 @@ async fn the_preview_rows_are_read_past_the_charts_limit_and_say_when_they_are_c
         &gate,
         &plain,
         &shown_tile,
-        (&[], &PlaceholderValues::none(), &obligations),
+        (&read_as, &obligations),
     )
     .await
     .unwrap();
@@ -643,7 +644,7 @@ async fn the_preview_rows_are_read_past_the_charts_limit_and_say_when_they_are_c
             &gate,
             &plain,
             &serde_json::json!({ "error": "x" }),
-            (&[], &PlaceholderValues::none(), &obligations),
+            (&read_as, &obligations),
         )
         .await
         .is_none()

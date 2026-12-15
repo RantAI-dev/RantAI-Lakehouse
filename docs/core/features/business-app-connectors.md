@@ -80,10 +80,44 @@ Checked against the vendors and dlt on 2026-10-19 (sources in the plan):
 
 ## Asking the assistant
 
-Not part of the dashboards assistant. AI work for the Data module is handed
-to the AI team in `AI-16`. The assistant's connector tools list adapters; the
-new one is added there and `tests/fixtures/tool_schemas.json` regenerated, as
-for any adapter.
+The Build chat can build a connector from start to end. In order, it calls
+`create_connector`, sets the ingest spec with `sourceObjects`, calls
+`discover_source` to check that the tables exist, calls `get_ingest_spec` and
+then calls `run_ingest`.
+
+`create_connector` returns the credential reference names once. The person
+enters the values in the console, and no secret value is ever sent in the
+chat (SEC-14).
+
+`set_ingest_spec` replaces the source list rather than adding to it. To add
+a table, the assistant reads `get_ingest_spec` first and sends the objects
+already there with the new one, keeping each object's `loadMode`,
+`primaryKey` and `excludedColumns` unchanged from what `get_ingest_spec`
+returned.
+
+For a `sql` or `cdc` connector the assistant leaves the host out, and the
+server fills it in from the connector. A different host is refused before
+anything is saved. The host is left out of what `get_ingest_spec`,
+`set_ingest_spec` and `discover_source` return.
+
+The assistant accepts a connector's name or its id. An approval for a connector
+delete or rotation always names the real connector. An unknown or ambiguous
+name is refused, and no approval is created.
+
+Connector names are unique ignoring case: creating or renaming a connector to
+a name that differs from an existing one only in case is refused, so an
+assistant's name lookup can never match two. On a database that already held
+such a pair, the migration (`0164`, backlog `AI-16`) renamed the newer row to
+`<name> (<last 8 characters of its id>)` and kept the oldest row's name;
+nothing was deleted.
+
+On the eval stack the flow stops before a load. The reserved test host
+`pg-src.test` does not resolve, so `discover_source` reports a dial refusal.
+There is no Dagster there either, so `run_ingest` cannot launch. The eval
+checks that the answer says what happened, not that a load finished or that
+a table holds rows.
+
+The eval stack has no source database, so the saved-spec check is left to the Auditor's staging check.
 
 ## Decisions
 
@@ -141,6 +175,11 @@ As built in #216; every point is from documentation and mock vendors, none was t
   change. A record removed from the recycle bin is not reported as deleted, and a used-up
   daily API limit fails the run as "the vendor limited the rate" without retrying it the
   same day.
+- Salesforce takes the My Domain name with its edition word where the org has one:
+  `develop` (Developer Edition, `acme-dev-ed.develop`), `sandbox`, `scratch`, `demo`,
+  `patch` and `trailblaze`. The host stays under `.my.salesforce.com`; no other word is
+  accepted. Only `develop` is proven on a real org; the other five come from Salesforce's
+  "My Domain URL Formats" help article and are *not verified* (QA kit row `SF-F1`).
 - Google Analytics: a report's last three days are read again on every run, because Google
   may still change them for 24 to 48 hours; the dates are in the property's reporting time
   zone.

@@ -94,6 +94,9 @@ OTHER = "other"
 # rate (retried like `source_busy`), or the account lacks a permission there.
 PERMISSION_MISSING = "permission_missing"
 RATE_LIMITED = "rate_limited"
+# SRC-50 (migration 0165): an authorization-code connector with no refresh
+# token. Not `sign_in_refused`: no token was sent, so the provider refused nothing.
+NOT_SIGNED_IN = "not_signed_in"
 
 RETRIED_CLASSES = frozenset({UNREACHABLE, TIMEOUT, SOURCE_BUSY, API_UNREACHABLE, RATE_LIMITED})
 ERROR_CLASSES = RETRIED_CLASSES | {
@@ -104,6 +107,7 @@ ERROR_CLASSES = RETRIED_CLASSES | {
     SCHEMA_DECISION_PENDING,
     OTHER,
     PERMISSION_MISSING,
+    NOT_SIGNED_IN,
 }
 
 # The fixed phrase for each class, for a Dagster `Failure` description. The
@@ -113,7 +117,7 @@ CLASS_PHRASES = {
     UNREACHABLE: "the source could not be reached",
     TIMEOUT: "the source did not answer in time",
     SOURCE_BUSY: "the source was busy or failed",
-    API_UNREACHABLE: "the product's own API could not be reached",
+    API_UNREACHABLE: "one of the product's own services could not be reached",
     SIGN_IN_REFUSED: "the source refused the connector's credential",
     ADDRESS_REFUSED: "the source's address was refused",
     UNSUPPORTED: "the table or load mode is not supported",
@@ -122,6 +126,7 @@ CLASS_PHRASES = {
     OTHER: "the load failed",
     PERMISSION_MISSING: "the account lacks a permission at the source",
     RATE_LIMITED: "the source limited the rate of requests",
+    NOT_SIGNED_IN: "the connector is not signed in",
 }
 
 
@@ -150,6 +155,15 @@ class KafkaTargetMissing(Exception):
 class ApiUnreachable(Exception):
     """The product's own API could not be asked for the connector (a
     connection error or a 5xx). Transient. The message is fixed."""
+
+
+class StoreUnreachable(Exception):
+    """The product's own store (ClickHouse) did not answer (a connection error,
+    a timeout or a 5xx) where a run needs it before it may read the source
+    (`SRC-58`: the Kafka offset record). Transient, and classified
+    `api_unreachable`, whose phrase is "one of the product's own services".
+    The message is fixed. A schema drift or a refused query is NOT this: it
+    keeps its own class."""
 
 
 class ApiRefused(Exception):
@@ -447,7 +461,7 @@ def _classify_one(exc: BaseException) -> str | None:
     # The product's own types first: they say exactly what happened. The
     # specific ones before `ValueError` (`DedupRefused` and
     # `UnsupportedLoadMode` are `ValueError`s).
-    if isinstance(exc, (schema_observer.ObservationUnreachable, ApiUnreachable)):
+    if isinstance(exc, (schema_observer.ObservationUnreachable, ApiUnreachable, StoreUnreachable)):
         return API_UNREACHABLE
     if isinstance(exc, (schema_observer.ObservationRefused, ApiRefused)):
         return SETTING_REJECTED
@@ -458,6 +472,9 @@ def _classify_one(exc: BaseException) -> str | None:
     # connector page offers Sign in.
     if isinstance(exc, rest_adapter.OAuthSignInRefused):
         return SIGN_IN_REFUSED
+    # SRC-50: no refresh token was stored, so none was sent: not the provider's refusal.
+    if isinstance(exc, rest_adapter.OAuthNotSignedIn):
+        return NOT_SIGNED_IN
     # SRC-3 (business-app vendors), slice 1 review BLOCKER 1: each failure has
     # its own word, so the run says "the vendor limited the rate" and "the
     # account lacks a permission", not "busy" and "sign-in refused" (decision

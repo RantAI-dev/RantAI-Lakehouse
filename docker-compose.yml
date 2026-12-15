@@ -2,7 +2,9 @@
 # compose refuses to start without them (`${X:?}`): POSTGRES_PASSWORD,
 # RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY, LAKEKEEPER_ENCRYPTION_KEY,
 # LAKEHOUSE_DB_APP_PASSWORD (SEC-78: the console's runtime role's own
-# password; it is NOT the owner's).
+# password; it is NOT the owner's), LAKEHOUSE_DB_SOURCE_READER_PASSWORD
+# (SEC-84: the read-only role Dagster reads its sources as; it is NOT the
+# console's).
 # `CONNECTOR_PG_PASSWORD` / `CONNECTOR_S3_*` fall back to those, never to a
 # literal. `ops/init-env.sh` writes a local `.env` with generated values;
 # docs/OPERATIONS.md has the upgrade note. Compose interpolates the whole
@@ -211,6 +213,10 @@ services:
       # The runtime role's password. Set on every run, so a rotation
       # applies on the next deploy. MUST SET, never a default (SEC-18).
       LAKEHOUSE_DB_APP_PASSWORD: ${LAKEHOUSE_DB_APP_PASSWORD:?LAKEHOUSE_DB_APP_PASSWORD is required (the console's database role password; run ops/init-env.sh or see docs/OPERATIONS.md)}
+      # SEC-84: the read-only source role's password. The migrate step
+      # creates that role and sets its password on every run, as it does for
+      # the runtime role. MUST SET, never a default (SEC-18).
+      LAKEHOUSE_DB_SOURCE_READER_PASSWORD: ${LAKEHOUSE_DB_SOURCE_READER_PASSWORD:?LAKEHOUSE_DB_SOURCE_READER_PASSWORD is required (the read-only source role's password; run ops/init-env.sh or see docs/OPERATIONS.md)}
 
   lakehouse-api:
     # CI-SPEED-PLAN §4.2: a name for the image, so the `images` job in
@@ -522,6 +528,17 @@ services:
       GOTENBERG_URL: ${GOTENBERG_URL:-http://gotenberg:3000}
       CONSOLE_INTERNAL_URL: ${CONSOLE_INTERNAL_URL:-http://console:3000}
       RENDER_TOKEN_SECRET: ${RENDER_TOKEN_SECRET:-}
+      # SEC-75 decision B: the proxies whose `X-Forwarded-For` the API reads.
+      # Empty by default: no header is trusted, the peer is the source, and
+      # the per-source 429 is off (counts and audit compaction still run).
+      # List only an edge proxy that OVERWRITES `X-Forwarded-For` with the
+      # address it saw: then the 429 applies, and every path to the API must
+      # go through that edge. Never list the console: its Next.js `/api`
+      # rewrite forwards a client-supplied header verbatim without appending
+      # the browser's address, so a caller could choose its own source. An
+      # entry that is not a network, address or service name stops the API at
+      # start (fail closed).
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       # RPT-1: the console as people open it, for the link in a scheduled
       # report's email (`<this>/dashboards/<id>`). An address, not a credential;
       # empty means the email carries no link.
@@ -600,12 +617,13 @@ services:
       # separate NAMES, not necessarily separate values. Point them at
       # least-privilege credentials in any deployment that accepts connector
       # definitions from callers you do not fully trust.
-      # SEC-78: the console's own runtime role's password, not the OWNER's.
-      # The seeded `conn-pg-lakehouse` connector dials the console database
-      # as `lakehouse_app` from now on (a migration moves the seeded row's
-      # user), so a connector can never authenticate with the owner's
-      # credentials.
-      CONNECTOR_PG_PASSWORD: ${CONNECTOR_PG_PASSWORD:-${LAKEHOUSE_DB_APP_PASSWORD:?LAKEHOUSE_DB_APP_PASSWORD is required (the console's database role password; run ops/init-env.sh or see docs/OPERATIONS.md)}}
+      # SEC-84: the read-only source role's password, not the OWNER's and
+      # not the console's runtime role's. The seeded `conn-pg-lakehouse`
+      # connector dials the console database as `lakehouse_source_reader`
+      # (migration SEC-84 moves the seeded row's user), so this value must be
+      # that role's password. The API's own pool still connects as
+      # `lakehouse_app` (`DATABASE_URL` above).
+      CONNECTOR_PG_PASSWORD: ${CONNECTOR_PG_PASSWORD:-${LAKEHOUSE_DB_SOURCE_READER_PASSWORD:?LAKEHOUSE_DB_SOURCE_READER_PASSWORD is required (the read-only source role's password; run ops/init-env.sh or see docs/OPERATIONS.md)}}
       CONNECTOR_S3_ACCESS_KEY: ${CONNECTOR_S3_ACCESS_KEY:-${RUSTFS_ACCESS_KEY:?RUSTFS_ACCESS_KEY is required (object store access key; run ops/init-env.sh or see docs/OPERATIONS.md)}}
       CONNECTOR_S3_SECRET_KEY: ${CONNECTOR_S3_SECRET_KEY:-${RUSTFS_SECRET_KEY:?RUSTFS_SECRET_KEY is required (object store secret key; run ops/init-env.sh or see docs/OPERATIONS.md)}}
       # SEC-14 part B (D5/D7): CA certificate for connector dials. Mounted
@@ -861,15 +879,17 @@ services:
       TENANT_SITE: ${TENANT_SITE:-}
       BRONZE_CURATED_SLUGS: ${BRONZE_CURATED_SLUGS:-}
       CATALOG_NAMESPACE_META: ${CATALOG_NAMESPACE_META:-}
-      # README.md "Environment variables" + docs/OPERATIONS.md "Upgrade
-      # note": UUID of the tenant owning this deployment's single shared
-      # catalog and its Dagster-job list. Both are no-tenant-column
-      # surfaces, so with >1 seeded tenant and this unset they are refused
-      # (fail closed) for every principal without the unrestricted grant —
-      # i.e. setting the value in .env alone does nothing, this service's
-      # block must forward it to the process (config.rs reads it from env
-      # only). Empty default: an unset value degrades to the documented
-      # refusal, not a boot failure.
+      # docs/OPERATIONS.md "Upgrade note": UUID of the tenant owning this
+      # deployment's single shared catalog and its Dagster-job list. With
+      # the four seeded tenants and this unset, every principal without
+      # the unrestricted `*:*` grant is refused not only those two lists
+      # but EVERY Silver and Gold query (dashboards, Query Studio,
+      # assistant): an unclaimed shared table is readable only by the
+      # catalog tenant. Scheduled jobs (no user) get a 422 naming this
+      # setting. Setting the value in .env alone does nothing, this
+      # service's block must forward it to the process (config.rs reads
+      # it from env only). Empty default: an unset value degrades to the
+      # documented refusal, not a boot failure.
       CATALOG_TENANT_ID: ${CATALOG_TENANT_ID:-}
       # Built-in "Main" dashboard tile catalog (Task 6, lakehouse-bi::specs):
       # this compose file's default tenant has the Dispar marts, so it points
@@ -1459,7 +1479,14 @@ services:
   # no separate self-registration call is needed for `admin` here (unlike
   # the other principals, see `lakekeeper-authz-init` below).
   lakekeeper-warehouse-init:
-    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    # REL-16: curl and jq are baked into this image at build time (see
+    # ops/init/Dockerfile), so starting the job on an air-gapped host needs
+    # no Alpine package mirror. Both `image:` and `build:` are set the same
+    # way as the other first-party images: local/CI compose builds it,
+    # `render_compose.py` replaces it with the published digest in a release.
+    image: ${LAKEHOUSE_INIT_IMAGE:-rantai-lakehouse-init:local}
+    build:
+      context: ./ops/init
     depends_on:
       lakekeeper:
         condition: service_healthy
@@ -1490,7 +1517,7 @@ services:
     command:
       - |
         set -eu
-        apk add --no-cache curl jq >/dev/null
+        # REL-16: curl and jq are in the image; no apk at start.
         base="http://lakekeeper:8181"
         admin_token="$$(cat /tokens/admin.jwt)"
         auth="Authorization: Bearer $$admin_token"
@@ -1622,7 +1649,10 @@ services:
   #   - `unauthorized-test`: registered (Lakekeeper knows who it is) but
   #     NEVER granted anything — the negative-test principal.
   lakekeeper-authz-init:
-    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    # REL-16: same offline init image as lakekeeper-warehouse-init.
+    image: ${LAKEHOUSE_INIT_IMAGE:-rantai-lakehouse-init:local}
+    build:
+      context: ./ops/init
     depends_on:
       lakekeeper-warehouse-init:
         condition: service_completed_successfully
@@ -1697,7 +1727,7 @@ services:
     command:
       - |
         set -eu
-        apk add --no-cache curl jq >/dev/null
+        # REL-16: curl and jq are in the image; no apk at start.
         base="http://lakekeeper:8181"
         admin_token="$$(cat /tokens/admin.jwt)"
         admin_auth="Authorization: Bearer $$admin_token"
@@ -2162,7 +2192,10 @@ services:
   # and warehouse name baked into the JSON body.
   lakekeeper-warehouse-init-seaweedfs:
     profiles: ["seaweedfs"]
-    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    # REL-16: same offline init image as lakekeeper-warehouse-init.
+    image: ${LAKEHOUSE_INIT_IMAGE:-rantai-lakehouse-init:local}
+    build:
+      context: ./ops/init
     depends_on:
       lakekeeper:
         condition: service_healthy
@@ -2188,7 +2221,7 @@ services:
     command:
       - |
         set -eu
-        apk add --no-cache curl jq >/dev/null
+        # REL-16: curl and jq are in the image; no apk at start.
         base="http://lakekeeper:8181"
         admin_token="$$(cat /tokens/admin.jwt)"
         auth="Authorization: Bearer $$admin_token"
@@ -2247,7 +2280,10 @@ services:
   # per-warehouse); this job only grants.
   lakekeeper-authz-init-seaweedfs:
     profiles: ["seaweedfs"]
-    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    # REL-16: same offline init image as lakekeeper-warehouse-init.
+    image: ${LAKEHOUSE_INIT_IMAGE:-rantai-lakehouse-init:local}
+    build:
+      context: ./ops/init
     depends_on:
       lakekeeper-warehouse-init-seaweedfs:
         condition: service_completed_successfully
@@ -2267,7 +2303,7 @@ services:
     command:
       - |
         set -eu
-        apk add --no-cache curl jq >/dev/null
+        # REL-16: curl and jq are in the image; no apk at start.
         base="http://lakekeeper:8181"
         admin_token="$$(cat /tokens/admin.jwt)"
         admin_auth="Authorization: Bearer $$admin_token"
@@ -2492,6 +2528,12 @@ services:
         volume:
           subpath: gold-export.jwt
         read_only: true
+      # BLD-22 / LH-EXTRA-16: persistent last-known-good runnable pipeline
+      # catalog cache so a transient API outage during code-location reload
+      # never wipes authored jobs to `[]`.
+      - type: volume
+        source: lakehouse_dagster_catalog_cache
+        target: /var/lib/dispar/catalog-cache
     environment:
       # How many steps the multiprocess executor of THIS code location may
       # run at the same time.
@@ -2639,12 +2681,10 @@ services:
       AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
       AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
       AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
-      # SEC-78: the OWNER's password still reaches this container for
-      # Dagster's OWN instance database (`DAGSTER_PG_*` below). That database
-      # gets its own role in the second change of SEC-78. Until it lands, this
-      # container holds the owner's password; the gap is written down here
-      # instead of hidden
-      # (principle 2: state the gap where the reader looks).
+      # Dagster's OWN instance database (`DAGSTER_PG_*` below) has its own
+      # role, `lakehouse_dagster`, which `dagster-db-init` creates. This
+      # container never receives the owner's password (SEC-78) and never the
+      # console's runtime role's password (SEC-84).
       DAGSTER_PG_HOST: postgres
       DAGSTER_PG_PORT: "5432"
       DAGSTER_PG_USER: lakehouse_dagster
@@ -2681,16 +2721,16 @@ services:
       # recognize the `postgres://` scheme alias.
       BRONZE_SOURCE_DB_HOST: postgres
       BRONZE_SOURCE_DB_PORT: "5432"
-      # SEC-78: the demo pipeline reads the console
-      # database as a SOURCE, so it connects as the console's RUNTIME
-      # role, not the owner: the owner's password must not reach this
-      # container for that. The default below is that role
-      # (`lakehouse_app`), overridable for a source role that needs
-      # more than the runtime role has — a CDC source needs
-      # `REPLICATION`, which the runtime role deliberately lacks (see
+      # SEC-84: the demo pipeline reads the console database as a SOURCE,
+      # so it connects as `lakehouse_source_reader`: a login role with
+      # SELECT on the source schemas and nothing else. It holds no right on
+      # `public` or `bronze_meta`, so the console's runtime role's password
+      # must not reach this container either (SEC-78 decision 4). The
+      # default below is that role, overridable for a source role that
+      # needs more, such as a CDC source that needs `REPLICATION` (see
       # docs/OPERATIONS.md, "Database roles").
-      BRONZE_SOURCE_DB_USER: ${BRONZE_SOURCE_DB_USER:-lakehouse_app}
-      BRONZE_SOURCE_DB_PASSWORD: ${LAKEHOUSE_DB_APP_PASSWORD:?LAKEHOUSE_DB_APP_PASSWORD is required (the console's database role password; run ops/init-env.sh or see docs/OPERATIONS.md)}
+      BRONZE_SOURCE_DB_USER: ${BRONZE_SOURCE_DB_USER:-lakehouse_source_reader}
+      BRONZE_SOURCE_DB_PASSWORD: ${LAKEHOUSE_DB_SOURCE_READER_PASSWORD:?LAKEHOUSE_DB_SOURCE_READER_PASSWORD is required (the read-only source role's password; run ops/init-env.sh or see docs/OPERATIONS.md)}
       # Verification correction: `BRONZE_SOURCE_DB_PASSWORD` above
       # only ever fed the g3a demo pipeline's OWN hardcoded credential
       # assembly (`dlt_pipeline.py`). The SEEDED `conn-pg-lakehouse`
@@ -2705,16 +2745,13 @@ services:
       # deployment of this compose file, not just the gate. Exported here
       # under its own name, same value as above, so both readers resolve
       # it.
-      # SEC-78: the seeded connector's row now dials the
-      # console database as the role `lakehouse_app` (the seeded row's
-      # user moves to that role in the same PR), so the secret its
-      # `secretRef` resolves to must be the ROLE's password: the default
-      # below is the role's password, not the owner's. It is the same
-      # value `BRONZE_SOURCE_DB_PASSWORD` above carries — the two readers
-      # still resolve one value — unless the operator sets
-      # `CONNECTOR_PG_PASSWORD` in the environment, which overrides this
-      # default and must then hold the role's password too.
-      CONNECTOR_PG_PASSWORD: ${CONNECTOR_PG_PASSWORD:-${LAKEHOUSE_DB_APP_PASSWORD:?LAKEHOUSE_DB_APP_PASSWORD is required (the console's database role password; run ops/init-env.sh or see docs/OPERATIONS.md)}}
+      # SEC-84: the seeded connector's row dials the console database as
+      # `lakehouse_source_reader`, so the secret its `secretRef` resolves to
+      # must be that role's password. The default below is that password,
+      # the same value `BRONZE_SOURCE_DB_PASSWORD` above carries. An operator
+      # who sets `CONNECTOR_PG_PASSWORD` in the environment must give the
+      # reader's password too.
+      CONNECTOR_PG_PASSWORD: ${CONNECTOR_PG_PASSWORD:-${LAKEHOUSE_DB_SOURCE_READER_PASSWORD:?LAKEHOUSE_DB_SOURCE_READER_PASSWORD is required (the read-only source role's password; run ops/init-env.sh or see docs/OPERATIONS.md)}}
       BRONZE_SOURCE_DB_NAME: ${POSTGRES_DB:-lakehouse}
       BRONZE_SOURCE_SCHEMA: ${BRONZE_SOURCE_SCHEMA:-ingest_demo}
       BRONZE_SOURCE_TABLE: ${BRONZE_SOURCE_TABLE:-orders}
@@ -2832,6 +2869,10 @@ services:
       # ever became a job. Unset: no identity is seeded and the factory
       # loads zero authored jobs, saying so in its log.
       PIPELINE_RUN_TOKEN: ${PIPELINE_RUN_TOKEN:-}
+      # BLD-22 / LH-EXTRA-16: path inside `lakehouse_dagster_catalog_cache`
+      # where `authored_factory.py` atomically persists the last-known-good
+      # runnable pipeline catalog across reloads and container restarts.
+      AUTHORED_CATALOG_CACHE_PATH: ${AUTHORED_CATALOG_CACHE_PATH:-/var/lib/dispar/catalog-cache/authored_catalog.json}
       # BLD-1 / D5: the API's own `DataLakeCatalog` database, which a
       # Bronze-sourced authored pipeline reads its table through -- named
       # here because the API's policy rewriter only recognises a governed
@@ -3118,7 +3159,11 @@ services:
     # those to the role. This fixture OWNS `ingest_demo` (it creates it, as
     # the owner), so it grants the role on it here — the demo pipeline and
     # the seeded `conn-pg-lakehouse` connector both read these tables as
-    # `lakehouse_app` (SEC-78), not as the owner.
+    # `lakehouse_source_reader` (SEC-84), not as the owner. The reader gets
+    # SELECT and REFERENCES only: REFERENCES is needed for information_schema
+    # to show constraints, and it opens no write path (no CREATE).
+    # `lakehouse_app` keeps its grants above for the console's
+    # own pool (SEC-78).
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >
@@ -3146,6 +3191,8 @@ services:
         WHERE NOT EXISTS (SELECT 1 FROM ingest_demo.customers);
         GRANT USAGE ON SCHEMA ingest_demo TO lakehouse_app;
         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ingest_demo TO lakehouse_app;
+        GRANT USAGE ON SCHEMA ingest_demo TO lakehouse_source_reader;
+        GRANT SELECT, REFERENCES ON ALL TABLES IN SCHEMA ingest_demo TO lakehouse_source_reader;
         "
     restart: "no"
 
@@ -4223,7 +4270,13 @@ services:
   # dial in this gate connects by) so the real, unrelaxed verification
   # path is what gets exercised end-to-end, not a weakened one.
   mssql-g6-cert-init:
-    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    # REL-16: openssl is baked into this image at build time, so this job
+    # (and the G6 gate that depends on it) no longer needs the Alpine CDN
+    # at start. Gate-only, so `render_compose.py` drops it from a release;
+    # the local/CI compose file still builds it from ops/init.
+    image: ${LAKEHOUSE_INIT_IMAGE:-rantai-lakehouse-init:local}
+    build:
+      context: ./ops/init
     profiles: ["g6", "g6-sql"]
     restart: "no"
     volumes:
@@ -4240,7 +4293,9 @@ services:
     # NOT a real security gap, an artifact of regenerating the file out
     # from under an already-running server). Skips regeneration when a
     # cert already exists in the volume.
-    # `apk add` is retried: a one-off package-mirror error failed this
+    # REL-16: openssl comes from the init image. There is no runtime
+    # package-install retry loop here any more: an offline start has no
+    # mirror to retry against, and a runtime install was what failed this
     # job and, through `depends_on`, the whole gate stack.
     # PR #192 review BLOCKER 11: mint CA cert (`ca.crt`) and server pair
     # (`mssql-g6.pem`, `mssql-g6.key`) signed by CA with basicConstraints=CA:FALSE,
@@ -4249,8 +4304,7 @@ services:
     command:
       - >
         test -f /out/ca.crt && test -f /out/mssql-g6.pem && test -f /out/mssql-g6.key ||
-        { for i in 1 2 3 4 5; do apk add --no-cache openssl >/dev/null && break; sleep 3; done;
-        command -v openssl >/dev/null &&
+        {
         openssl req -x509 -newkey rsa:2048 -nodes -days 3650
         -keyout /out/ca.key -out /out/ca.crt
         -subj "/CN=mssql-g6-ca"
@@ -4582,3 +4636,7 @@ volumes:
       o: "size=1m,mode=1777"
   lakehouse_oidc_data:
   lakehouse_oidc_tokens:
+  # BLD-22 / LH-EXTRA-16: persists `authored_factory.py`'s last-known-good
+  # runnable pipeline catalog so a transient API outage during reload never
+  # wipes authored jobs to `[]`.
+  lakehouse_dagster_catalog_cache:

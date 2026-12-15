@@ -87,7 +87,7 @@ The modules are the groups in the console's navigation
 | --- | --- | --- |
 | **Home** | Starts work: ask, instruct, see what needs attention | Built |
 | **History (Ask AI)** | Returns to past conversations with the assistant, which answers questions and performs actions; a conversation starts on Home (PR #68) | Built; needs a model endpoint |
-| **Dashboards** | Builds and views dashboards; filters, drills, shares, embeds | Built; behind Metabase on filters, calculations, formatting and delivery (BI matrix: 39 have, 39 partial, 68 missing) |
+| **Dashboards** | Builds and views dashboards; filters, drills, shares, embeds | Built; the base (create, browse, every chart kind, threshold alerts, viewer access, phone width) accepted by the product owner 2026-11-21 (`BI-56`, `features/dashboards-basics.md`); behind Metabase on filters, calculations, formatting and delivery (BI matrix: 39 have, 39 partial, 68 missing) |
 | **Data** | Browses the catalog and assets; registers sources; uploads a file; switches a Gold table's open-format publishing on or off from its page | Built; publishing (PR #64) and file upload (PR #71) are merged but not yet accepted |
 | **Query Studio** | Writes SQL or asks in plain language; saves queries; downloads results; explains a query in plain words and, for a failed ClickHouse query, proposes a fix as a diff to accept or reject | Built; in the Data menu today. A main module of its own, shared by BI and the lakehouse (product owner, 2026-10-07). Matrix: 4 have, 11 partial, 11 missing |
 | **Build** | Creates, schedules and operates pipelines | Built |
@@ -97,8 +97,9 @@ The modules are the groups in the console's navigation
 | **Administration** | Manages users, roles, tenants, service identities, sign-in | Built |
 
 "Built" means the page exists and is backed by the real API. It does not
-mean accepted: no feature has been formally accepted by the product owner
-yet. That is the first blocker in section 4.
+mean accepted: most features are not yet accepted by the product owner,
+and the ones that are say so with their date. That is the first blocker
+in section 4.
 
 ### Coverage against competitors
 
@@ -145,8 +146,8 @@ hands-on testing.
 
 | Capability | Ours | Competitors | Gap |
 | --- | --- | --- | --- |
-| SQL editor, saved queries, result download | **Partial.** The schema browser and autocomplete list the tables the catalog shows, with their columns; several statements per tab, each with its own result tab; up to 64,000 rows or 10 MB shown, with filters and column statistics; a full download of up to 5 GB as CSV, TSV, Excel or Parquet, on ClickHouse only; saved queries in folders, shared at three levels, with 15 versions and a 30-day trash; a History page of your own runs for 14 days; `{{name}}` parameters. Not yet: a dashboard cannot drive a query's parameters; a Trino tab has no estimate and no download | Yes: Databricks shows 64,000 rows and downloads up to 5 GB | `QS-5` part 2; `QS-10` to `QS-12` |
-| Ask in plain language, get SQL | **Partial.** The chat's SQL runs inside the user's permissions with masking and row filters. It learns what a table means from the source's registry and from drafted descriptions a person can correct in Data Explorer's Schema tab. | Yes, inside the user's permissions | `AI-16` |
+| SQL editor, saved queries, result download | **Partial.** The schema browser and autocomplete list the tables the catalog shows, with their columns; several statements per tab, each with its own result tab; up to 64,000 rows or 10 MB shown, with filters and column statistics; a full download of up to 5 GB as CSV, TSV, Excel or Parquet, on ClickHouse only; saved queries in folders, shared at three levels, with 15 versions and a 30-day trash; a History page of your own runs for 14 days; `{{name}}` parameters. Not yet: a dashboard cannot drive a query's parameters; a Trino tab has no estimate and no download. Trino runs as a second query engine with masking applied, accepted by the product owner on 2026-12-03 (`QS-13`) | Yes: Databricks shows 64,000 rows and downloads up to 5 GB | `QS-5` part 2; `QS-10` to `QS-12` |
+| Ask in plain language, get SQL | **Partial.** The chat's SQL runs inside the user's permissions with masking and row filters. It learns what a table means from the source's registry and from drafted descriptions a person can correct in Data Explorer's Schema tab. Accepted by the product owner on 2026-12-03 (`GOV-14`) | Yes, inside the user's permissions | `AI-16` |
 | Scale out across servers | **Missing.** One server | Yes: elastic | Wanted later (product owner, 2026-11-04; `OPS-3`) |
 | Query other systems in place, without loading | **Missing** | Yes | Yes |
 
@@ -160,7 +161,7 @@ hands-on testing.
 | Row-level rules | **Partial.** The policy engine applies row filters and masks on read; masking is proven end to end (gate `ops/g8`), row filters are not gate-tested | Yes | Prove row filters |
 | Catalog and search | **Partial.** Search finds a table by its name, columns, tags, description or owner, forgives a typo and ranks (`DATA-11`, accepted 2026-10-23; speed on 10,000 tables not measured, and a typo that matches only a table's name carries no "approximate match" label, `DATA-24`, `DATA-32`). Certified and deprecated marks, governed tags, and the marks in the chart builder and Query Studio are built and accepted (`DATA-12`, 2026-10-23); per-user table visibility is not built | Yes: columns, tags, certification | `DATA-12`, `DATA-20`, `DATA-24` |
 | Lineage | **Partial** | Yes, including outside systems | Depth |
-| Data quality checks | **Partial.** Hand-written rules; freshness against a set target | Yes: ready check libraries, anomaly detection | `DATA-14` |
+| Data quality checks | **Have.** A library of ready checks, freshness and volume anomaly detection, incidents, and alerts on a failed check (`DATA-14`, released 2026-12-13) | Yes: ready check libraries, anomaly detection | — |
 | Audit trail | **Partial.** 182 of the 224 routes that change something record an audit row (identity, policies, governance, connectors, pipelines, sharing, the assistant's actions, and now dashboards, saved queries, alerts, report subscriptions and the settings); the other 42 are excluded, each with a listed reason. `GOV-1` closes it. | Yes | Full coverage |
 | Single sign-on | **Partial.** The sign-in start, callback and provider-list routes exist in the API; not tested against a real identity provider. | Yes | Test it |
 
@@ -172,9 +173,9 @@ hands-on testing.
 | Calculated fields | **Missing** | Yes: Metabase about 100 functions | `BI-8` |
 | Chart types | **Partial.** About two dozen, including maps, sankey, sunburst, box plot, calendar; no pivot table, KPI comparison, raw-row table or Gantt | Yes | `BI-16` |
 | Chart formatting | **Partial.** The saved number format is ignored; one palette | Yes | `BI-17` |
-| Share by link and embed in other sites | **Partial.** Public links never expire; embed tokens can lack an expiry | Yes; often a paid extra | `BI-19`, `BI-26`, `SEC-12` |
+| Share by link and embed in other sites | **Partial.** Embed tokens need an expiry, can be withdrawn, and open only on the sites a dashboard lists (`SEC-12`, released 2026-12-13). Expiry and passwords for public links are built and in acceptance (`BI-19`) | Yes; often a paid extra | `BI-19`, `BI-26` |
 | Alerts on a threshold | **Partial.** Email and webhook; one aggregate per table, re-fires every check | Yes | `BI-19` |
-| Scheduled reports with PDF or spreadsheet attached | **Built, in acceptance** (#204, 2026-10-26). Email on a schedule with the dashboard as PDF and charts as Excel or CSV; needs SMTP and the PDF settings below. The assistant can set one up (`AI-10`) | Yes, all three BI tools | `RPT-1`, `BI-35` |
+| Scheduled reports with PDF or spreadsheet attached | **Released** (#204, 2026-10-26; released by the product owner 2026-11-21 on the planner's run, since the owner does not check e-mail in the dev setup). Email on a schedule with the dashboard as PDF and charts as Excel or CSV; needs SMTP and the PDF settings below. The assistant can set one up (`AI-10`) | Yes, all three BI tools | `RPT-1`, `BI-35` |
 | Export to PDF or spreadsheet | **Released** (#204, 2026-10-26; accepted by the product owner 2026-11-16). A server-made PDF of every tab (Gotenberg), chart data as Excel or CSV up to 1,000,000 rows, a chart as PNG (`BI-37`); the assistant gives the same links (`AI-10`). Off until `CONSOLE_INTERNAL_URL` is set (`docs/OPERATIONS.md`, `REL-18`); image cards print from the content sites; web cards do not (`BI-42`) | Yes | `BI-1`, `BI-36`, `BI-42`, `REL-18` |
 | Shared business definitions (a governed metrics layer) | **Partial.** Built-in dashboard cards are defined once in code; users cannot define and reuse their own metrics | Yes, all three BI tools | User-defined metrics |
 | Mobile app | **Missing** | Tableau and Power BI | Decide if wanted |
@@ -185,9 +186,9 @@ hands-on testing.
 | Capability | Ours | Competitors | Gap |
 | --- | --- | --- | --- |
 | Assistant that performs actions, not only answers | **Have** | Yes, recently | — |
-| Human approval before a risky AI action | **Have**, built in | Varies | A strength |
+| Human approval before a risky AI action | **Have**, built in. Accepted by the product owner on 2026-12-03 (`GOV-13`) | Varies | A strength |
 | Assistant builds charts and dashboards | **Partial.** Builds them; cannot rename, arrange or delete them | Yes | `AI-1`, then one assistant item per BI item |
-| Assistant aware of the page you are on | **Have** | Yes | — |
+| Assistant aware of the page you are on | **Have**. Accepted by the product owner on 2026-12-03 (`AI-14`) | Yes | — |
 | AI functions inside SQL | **Missing** | Yes | Decide if wanted |
 | Search over documents | **Missing** | Yes | Yes |
 | Build and run your own agents | **Parked** (digital employees) | Yes | Parked on purpose |
@@ -268,7 +269,7 @@ in `docs/KNOWN-LIMITATIONS.md` (moved from the README, 2026-11-05).
   whichever comes first, and the banner says which limit cut the result. The
   administrator's row limit ranges from 100 to 100,000. A chart built on a
   saved query is limited to 2,000 rows and 30 seconds.
-- PDF export is released and scheduled reports are built but in acceptance; both are off on a
+- PDF export and scheduled reports are released; both are off on a
   fresh install until `CONSOLE_INTERNAL_URL` is set (`REL-18`). A PDF has no
   web cards (`BI-42`).
 
@@ -311,7 +312,7 @@ run without the product owner fixing things by hand.
 
 | # | Blocker | What clears it |
 | --- | --- | --- |
-| 1 | No feature has been accepted. "Built" means merged, not checked by a person | Run the acceptance checklist for each feature, starting with what a demo shows |
+| 1 | Most features are not accepted yet. "Built" means merged, not checked by a person | Run the acceptance checklist for each feature, starting with what a demo shows |
 | 2 | A leaked key is in the public git history | Confirm it was rotated; decide whether to rewrite history |
 | 3 | ~~No human security review~~ | Not a blocker: the product owner dropped it on 2026-10-30 (`SEC-4`) |
 | 4 | ~~The main branch can be changed without review~~ | Cleared 2026-10-30: `main` requires five checks and blocks force-pushes (`REL-1`, `docs/CI.md`) |
@@ -353,7 +354,7 @@ customer would hit first, not matching every feature.
 
 | Item | Why |
 | --- | --- |
-| Accept the merged features: login protection (`SEC-2`, `SEC-5`), file upload (`DATA-9`). Gold publishing (`DATA-1`), result caching (`BI-4`), upload formats (`DATA-17`) and upload folders (`DATA-35`) were accepted on 2026-11-20 | Blocker 1; merged is not accepted |
+| Accept the merged features: session cleanup (`SEC-5`), file upload (`DATA-9`). Gold publishing (`DATA-1`), result caching (`BI-4`), upload formats (`DATA-17`) and upload folders (`DATA-35`) were accepted on 2026-11-20; login lockout (`SEC-2`) and connector credential protection (`SEC-14`) released on 2026-12-07; the dashboard reader (`BI-61`), data quality (`DATA-14`), Kafka and REST sources (`DATA-60`) and embed tokens (`SEC-12`) on 2026-12-13 | Blocker 1; merged is not accepted |
 | Fix the security findings under Now: `SEC-10`, `SEC-11`, `SEC-13`, `SEC-14`, `SEC-15` | Blocker 6; they come before feature work |
 | Clear blockers 2 and 4 | Small, and they are embarrassing if found |
 
@@ -368,7 +369,7 @@ an order in its roadmap phase.
 | Assistant for dashboards | `AI-1`, `AI-12`, `AI-15` now; each other `AI-` item ships with its BI item | Agentic-first: what a user can click, they can ask for (`AGENTS.md`) |
 | Data | Fix and test every connector (`SRC-6`, `SRC-9`), failure alerts and schema changes (`SRC-7`, `SRC-8`), then the catalog (`DATA-11` to `DATA-16`) and upload depth (`DATA-17` to `DATA-19`) | Make what we advertise work before adding more |
 | Query Studio | Its security fixes (`SEC-19` to `SEC-21`); ~~editor, results, saved queries and history (`QS-1` to `QS-4`)~~ accepted 2026-11-14 | Every SQL user expects these |
-| Security and platform | `SEC-12`, `SEC-16` to `SEC-18`, single sign-on (`SEC-3`), audit coverage (`GOV-1`), row filters (`VER-1`), table cleanup (`OPS-1`), usage view (`OPS-8`) | Found in every evaluation |
+| Security and platform | `SEC-16` to `SEC-18`, single sign-on (`SEC-3`), audit coverage (`GOV-1`), row filters (`VER-1`), table cleanup (`OPS-1`), usage view (`OPS-8`) | Found in every evaluation |
 | Pipelines | Pipelines built from steps: SQL steps first, then joins and aggregations as forms (`BLD-1`) | Today a pipeline reads one table and has five operations; anything else needs SQL written outside the builder |
 
 ### Later
@@ -379,7 +380,6 @@ an order in its roadmap phase.
 | Business-app connectors, the rest (`SRC-3` follow-ups `SRC-26` to `SRC-31`): the second wave by customer demand, real-account tests | The first ten are built in #216 (eight supported); the second wave of about 45 waits for demand |
 | Snippets, charts from SQL results, and dashboard filters and dropdowns from parameters (`QS-5` part 2 and later) | The bridge from Query Studio to dashboards, after the basics. Part 1 (parameters in SQL) accepted 2026-11-14 |
 | Instant copies of a table; self-refreshing tables | Expected by Snowflake users |
-| Open-first Gold: store curated data in Iceberg, serve from a fast copy | Removes publishing entirely; needs a fresh measurement |
 | Import dashboards from other BI tools | Eases switching |
 | Search over documents | Needs a vector store |
 | Hosted cloud version; enterprise edition | Business decisions |

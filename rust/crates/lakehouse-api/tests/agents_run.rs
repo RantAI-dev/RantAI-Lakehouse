@@ -30,10 +30,17 @@ use common::{
     session_cookie_for_seeded_user, session_cookie_for_user, spin_up_with_env,
 };
 
+/// The seeded organisation `Meridian Retail` (`0002_seed_identity.sql`).
+/// Every test agent here works in it, and `sari` and `fajar` belong to it.
+const RETAIL_TENANT: &str = "11111111-1111-4111-8111-000000000002";
+
 /// Insert a digital employee row directly (bypassing `POST
 /// /api/agents/employees`, so a test can set an arbitrary
 /// mode/permissions/prompt/status combination in one call without also
 /// exercising the create route). Test-only fixture helper.
+///
+/// The agent works in [`RETAIL_TENANT`] (`SEC-76`): a run of an agent with no
+/// organisation is refused with 409, so these fixtures set one.
 async fn insert_employee(
     pool: &PgPool,
     id: &str,
@@ -45,7 +52,7 @@ async fn insert_employee(
 ) {
     sqlx::query(
         "INSERT INTO agent_employee (id, name, purpose, autonomy, status, prompt, mode, \
-         permissions) VALUES ($1, $2, 'test purpose', 'L1', $3, $4, $5, $6)",
+         permissions, tenant_id) VALUES ($1, $2, 'test purpose', 'L1', $3, $4, $5, $6, $7::uuid)",
     )
     .bind(id)
     .bind(name)
@@ -53,6 +60,7 @@ async fn insert_employee(
     .bind(prompt)
     .bind(mode)
     .bind(permissions)
+    .bind(RETAIL_TENANT)
     .execute(pool)
     .await
     .expect("insert a test employee");
@@ -610,40 +618,8 @@ async fn llm_unavailable_ends_the_run_failed_without_a_panic() {
     assert_eq!(steps[0]["status"], json!("failed"));
 }
 
-/// D (T3.2's fix): `POST /api/agents/employees` with an invalid `mode`
-/// returns a clean 400, not a raw database `CHECK`-violation error.
-#[tokio::test]
-async fn create_employee_with_invalid_mode_is_bad_request() {
-    let mock = MockServer::start().await;
-    let app = spin_up_with_llm(&mock.uri(), None).await;
-    let cookie = session_cookie_for_seeded_user(&app.pool, "fajar@meridian.example").await;
-
-    let resp = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/agents/employees")
-                .header("content-type", "application/json")
-                .header("cookie", cookie)
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "name": "bad-mode-employee-http",
-                        "purpose": "p",
-                        "autonomy": "L1",
-                        "dataScope": "d",
-                        "budgetLimit": 0,
-                        "mode": "sleep",
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
+// WEB-4 retired `POST /api/agents/employees`; the test that checked its
+// invalid-`mode` 400 went with the route (route_auth.rs pins the new 404).
 
 /// SEC-57: a SCHEDULED run's approval names NO requester — the schedule
 /// asked, not a person — so anybody holding `agent:approve` may decide
@@ -704,6 +680,9 @@ async fn a_scheduled_runs_approval_has_no_requester_and_any_approver_may_decide_
         "dashboard:write, dashboard:read, agent:approve",
     )
     .await;
+    // SEC-76, decision 3: an approver outside the agent's organisation gets 404,
+    // so the approver belongs to it. The intent above is unchanged.
+    common::in_tenant(&app.pool, approver_id, RETAIL_TENANT).await;
     let cookie = session_cookie_for_user(&app.pool, approver_id).await;
     let decided = decide_approval(
         &app.router,
@@ -749,6 +728,35 @@ fn engine_is_not_answering() -> ResponseTemplate {
     ResponseTemplate::new(502).set_body_string("<html><body>502 Bad Gateway</body></html>")
 }
 
+/// `SEC-68`: give an employee an EXPLICIT grant for `silver.orders` so its
+/// run may reach that table. These tests are about tool-result text, not
+/// about table access; an ungranted agent now reads ZERO tables by design,
+/// so the minimum grant is the one that lets the statement through.
+async fn grant_silver_orders(pool: &sqlx::PgPool, employee_id: &str) {
+    let role_name = format!("sec68-sql-test-{}", uuid::Uuid::new_v4());
+    let role_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO role (name, permissions, read_scope) VALUES ($1, 'query:read', 'listed') \
+         RETURNING id",
+    )
+    .bind(&role_name)
+    .fetch_one(pool)
+    .await
+    .expect("seed a narrowed test role");
+    sqlx::query(
+        "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, 'silver', 'orders')",
+    )
+    .bind(role_id)
+    .execute(pool)
+    .await
+    .expect("grant silver.orders to the test role");
+    sqlx::query("UPDATE agent_employee SET read_roles = ARRAY[$2]::text[] WHERE id = $1")
+        .bind(employee_id)
+        .bind(&role_name)
+        .execute(pool)
+        .await
+        .expect("assign the grant to the test employee");
+}
+
 /// Runs an employee holding `query:read` whose model calls `run_sql` once
 /// with `sql`, against a `ClickHouse` that refuses `FAILING_SQL` with
 /// `answer`, then ends the run. Returns the run's `run_sql` step and the
@@ -787,6 +795,7 @@ async fn run_one_sql_step(sql: &str, answer: ResponseTemplate) -> (Value, MockSe
         Some("Cek kunjungan harian."),
     )
     .await;
+    grant_silver_orders(&app.pool, "emp-headless-sql").await;
     let cookie = session_cookie_for_seeded_user(&app.pool, "fajar@meridian.example").await;
 
     let resp = run_employee(
@@ -896,6 +905,11 @@ async fn approve_a_pending_run_sql(sql: &str, answer: ResponseTemplate) -> (Valu
     );
     let app = spin_up_with_env(&env).await;
     let args = json!({ "sql": sql });
+    // SEC-86: a copilot approval replays in the organisations the approver and
+    // the requester share, so the requester is a person in the catalog tenant,
+    // like the approver below.
+    let requester = create_principal_with_permissions(&app.pool, "query:read").await;
+    common::in_the_catalog_tenant(&app.pool, requester).await;
     let created = lakehouse_store::agents::create_pending_approval(
         &app.pool,
         lakehouse_store::agents::NewApprovalRequest {
@@ -905,7 +919,7 @@ async fn approve_a_pending_run_sql(sql: &str, answer: ResponseTemplate) -> (Valu
             reason: "test",
             risk: "test",
             redacted_args: &args,
-            requested_by: None,
+            requested_by: Some(requester),
         },
     )
     .await

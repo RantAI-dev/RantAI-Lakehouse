@@ -66,8 +66,10 @@ query, so it goes through `run_saved_query`, which uses the query's stored
 definitions plus the values the model gives. When `run_saved_query` misses a
 required value, it returns "Fill in {{name}} to run this query." as the
 tool's error, and the assistant asks the person for the value instead of
-guessing. A refusal inside a tool is not written to History; the HTTP run
-records it as blocked. `save_query` refuses SQL that holds a `{{name}}`
+guessing. The step that runs a saved query shows the parameter values the run
+used, and a title given in place of an id is matched by exact title among the
+queries the caller may see. A refusal inside a tool is not written to History;
+the HTTP run records it as blocked. `save_query` refuses SQL that holds a `{{name}}`
 placeholder, because the tool cannot give definitions. The person saves such
 a query in Query Studio. The AI team reviews this part.
 

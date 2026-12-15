@@ -108,38 +108,89 @@ fn all_queries(stmt: &sqlparser::ast::Statement) -> Vec<Query> {
 ///
 /// A bare, unqualified table name is excluded here whenever it matches
 /// a CTE alias declared ANYWHERE in `sql` (not lexically scoped to the
-/// exact position) — safe because every table this module's caller
-/// ever governs is authored fully qualified (`policy_engine::
-/// PolicyCondition::table`, e.g. `"serving.mart_x"`), so a bare 1-part
-/// name can never collide with a governed table's canonical key
-/// regardless of CTE scoping precision; excluding it too eagerly only
-/// ever affects this function's own "is this a CTE" cosmetics, never
-/// which tables get substituted.
+/// exact position), compared AS WRITTEN — exact case, never case-folded.
+/// `ClickHouse` matches a `WITH` name by exact case (BLD-1 part 1 D6a /
+/// review R2-B1), so `WITH T AS (SELECT 1) SELECT * FROM t` reads a REAL
+/// table `t` in the connection's database, not the CTE. Folding both
+/// sides (the old behaviour, SEC-73) silently dropped that `t` from this
+/// result — and therefore from the tenant gate, which reads this same
+/// collector through [`gate_targets`]. Governing policy keys are authored
+/// fully qualified (`policy_engine::PolicyCondition::table`, e.g.
+/// `"serving.mart_x"`), so a bare 1-part name is never a governed key
+/// itself; it must nonetheless reach the gate, which is why the
+/// comparison here is exact.
 pub fn referenced_tables(sql: &str, dialect: &dyn Dialect) -> Option<Vec<String>> {
+    let statements = Parser::parse_sql(dialect, sql).ok()?;
+    Some(
+        referenced_tables_of(&statements)
+            .into_iter()
+            .map(|key| key.short)
+            .collect(),
+    )
+}
+
+/// Every real table in `sql` with both its short and its full key — the
+/// three-part-aware counterpart of [`referenced_tables`]. `None` when the
+/// statement does not parse, which the fail-closed rewrite treats as
+/// "cannot prove no governed table is touched".
+#[must_use]
+pub fn referenced_table_keys(sql: &str, dialect: &dyn Dialect) -> Option<Vec<TableKeys>> {
     let statements = Parser::parse_sql(dialect, sql).ok()?;
     Some(referenced_tables_of(&statements).into_iter().collect())
 }
 
-/// Every real table the queries in `statements` reference — the
-/// collection [`referenced_tables`] performs, over an already parsed
-/// statement list, so both share ONE collector (`AGENTS.md` rule 4).
-fn referenced_tables_of(statements: &[Statement]) -> HashSet<String> {
+/// Both keys of one table reference, used to bind policies authored with
+/// three parts (`erp_pg.public.customers`) to that catalog and no other,
+/// while a two-part policy (`public.customers`) still binds to every
+/// catalog's table of that name (`BI-44` slice 2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableKeys {
+    /// The historical `"schema.table"` key. A three-part name drops its
+    /// leading catalog, exactly as [`canonicalize`] always did.
+    pub short: String,
+    /// The full lowercased dotted name, including the catalog when the
+    /// query wrote one. Equals `short` for one- and two-part names.
+    pub full: String,
+}
+
+impl TableKeys {
+    /// Derives both keys from the already-lowercased parts of an identifier.
+    fn from_parts(parts: &[String]) -> Self {
+        Self {
+            short: canonicalize(parts),
+            full: canonicalize_full(parts),
+        }
+    }
+}
+
+/// Every real table the queries in `statements` reference, with BOTH keys,
+/// so a caller that needs catalog-scoped policy lookup sees the full name
+/// as well as the historical short one. The one collector behind
+/// [`referenced_tables`], [`referenced_table_keys`] and the tenant gate
+/// (`AGENTS.md` rule 4).
+fn referenced_tables_of(statements: &[Statement]) -> HashSet<TableKeys> {
     let mut queries = Vec::new();
     for stmt in statements {
         queries.extend(all_queries(stmt));
     }
+    // SEC-73: keep the names AS WRITTEN. ClickHouse matches a `WITH` name
+    // by exact case, so a bare reference that differs only in case is a
+    // real table in the connection's database, not the CTE — it must not
+    // be dropped from the gate's targets or the rewrite's substitution
+    // set. `object_name_parts` lowercases for canonical table keys and is
+    // deliberately not used here.
     let ctes: HashSet<String> = queries
         .iter()
         .flat_map(|q| q.with.iter())
         .flat_map(|with| with.cte_tables.iter())
-        .map(|cte| cte.alias.name.value.to_ascii_lowercase())
+        .map(|cte| cte.alias.name.value.clone())
         .collect();
     let mut out = HashSet::new();
     for query in &queries {
         for twj in top_level_table_with_joins(query) {
-            collect_table_factor_name(&twj.relation, &ctes, &mut out);
+            collect_table_factor_keys(&twj.relation, &ctes, &mut out);
             for join in &twj.joins {
-                collect_table_factor_name(&join.relation, &ctes, &mut out);
+                collect_table_factor_keys(&join.relation, &ctes, &mut out);
             }
         }
     }
@@ -156,10 +207,37 @@ pub enum GateTargets {
     /// The tables the statement names, canonicalised (see [`canonicalize`])
     /// and sorted, so the same statement always hands the gate the same
     /// list.
+    ///
+    /// An Iceberg metadata table is named as its base table: a statement
+    /// reading `bronze.orders$files` (or `"bronze"."orders$partitions"`)
+    /// hands the gate `bronze.orders`, the table whose access decides it
+    /// (`SEC-98`, QA `LH-ADM-18-01`). Reading a table's metadata is reading
+    /// that table.
     Tables(Vec<String>),
     /// The statement lists objects (`SHOW TABLES`, `SHOW DATABASES`, ...)
     /// without naming one table to gate.
     ListsObjects,
+    /// The statement reads a catalog's own metadata (`information_schema`,
+    /// Trino's `system`/`jmx` catalogs, or a catalog's `system` schema).
+    ///
+    /// Such a read lists every tenant's schemas, tables and columns, so a
+    /// narrowed caller is refused it; the catalog's own tenant is one of
+    /// those callers in a deployment that holds several (`SEC-98`, QA
+    /// `LH-ADM-18-01`). The caller decides, because only the caller knows
+    /// the caller's reach.
+    CatalogMetadata {
+        /// The metadata object as the statement named it — the fixed
+        /// refusal sentence names it and nothing upstream does.
+        table: String,
+    },
+    /// A table reference with a `$` metadata suffix this guard does not
+    /// know. Refused for every caller (`SEC-98`): the guard cannot prove
+    /// what such a name reads, so it does not pass it along.
+    UnknownMetadata {
+        /// The reference as the statement named it, for the refusal
+        /// sentence.
+        table: String,
+    },
 }
 
 /// The tables `sql` names, or that it lists objects without naming one
@@ -208,9 +286,12 @@ pub fn gate_targets(sql: &str, dialect: &dyn Dialect) -> Option<GateTargets> {
     for stmt in &statements {
         match statement_gate_targets(stmt) {
             GateTargets::Tables(named) => tables.extend(named),
-            // Fail closed: one statement that lists objects makes the
-            // whole input a listing, whatever the others name.
-            GateTargets::ListsObjects => return Some(GateTargets::ListsObjects),
+            // Fail closed: one statement that lists objects, names an
+            // unknown metadata table or reads a catalog's own metadata
+            // decides the whole input, whatever the others name.
+            refusal @ (GateTargets::ListsObjects
+            | GateTargets::CatalogMetadata { .. }
+            | GateTargets::UnknownMetadata { .. }) => return Some(refusal),
         }
     }
     // Sorted: the same statement must hand the gate the same list every
@@ -224,18 +305,16 @@ pub fn gate_targets(sql: &str, dialect: &dyn Dialect) -> Option<GateTargets> {
 fn statement_gate_targets(stmt: &Statement) -> GateTargets {
     match stmt {
         // A query's tables are the ones `referenced_tables` finds in it.
-        Statement::Query(_) => GateTargets::Tables(
-            referenced_tables_of(std::slice::from_ref(stmt))
-                .into_iter()
-                .collect(),
-        ),
+        Statement::Query(_) => {
+            classify_table_keys(referenced_tables_of(std::slice::from_ref(stmt)))
+        }
         Statement::Explain { statement, .. } => statement_gate_targets(statement),
         Statement::ExplainTable { table_name, .. } => {
-            GateTargets::Tables(vec![canonical_object_name(table_name)])
+            classify_table_keys([table_keys_of(table_name)])
         }
         Statement::ShowColumns { show_options, .. } => {
             if let Some(name) = show_columns_table(show_options) {
-                GateTargets::Tables(vec![canonical_object_name(name)])
+                classify_table_keys([table_keys_of(name)])
             } else {
                 GateTargets::ListsObjects
             }
@@ -243,6 +322,123 @@ fn statement_gate_targets(stmt: &Statement) -> GateTargets {
         // Every other kind names no table the gate could check: it is a
         // listing, never "no tables".
         _ => GateTargets::ListsObjects,
+    }
+}
+
+/// [`TableKeys`] for one `ObjectName` — the two keys the gate's
+/// classification reads.
+fn table_keys_of(name: &ObjectName) -> TableKeys {
+    TableKeys::from_parts(&object_name_parts(name))
+}
+
+/// The Iceberg metadata-table suffixes `Trino`'s Iceberg connector exposes
+/// (Trino 484, "Metadata tables"): `$properties`, `$history`,
+/// `$metadata_log_entries`, `$snapshots`, `$manifests` and
+/// `$all_manifests`, `$partitions`, `$files`, `$entries` and `$all_entries`,
+/// `$refs`.
+///
+/// The list is closed on purpose: a suffix outside it is
+/// [`GateTargets::UnknownMetadata`], not a table this guard guesses about
+/// (`SEC-98`, AGENTS.md principle 3).
+const METADATA_TABLE_SUFFIXES: [&str; 11] = [
+    "properties",
+    "history",
+    "metadata_log_entries",
+    "snapshots",
+    "manifests",
+    "all_manifests",
+    "partitions",
+    "files",
+    "entries",
+    "all_entries",
+    "refs",
+];
+
+/// One table reference, as the tenant gate reads it.
+enum GateName {
+    /// A real table to gate — a plain name, or a metadata table's base.
+    Table(String),
+    /// A catalog's own metadata object — see [`GateTargets::CatalogMetadata`].
+    CatalogMetadata(String),
+    /// A `$` suffix this guard does not know — see
+    /// [`GateTargets::UnknownMetadata`].
+    UnknownMetadata(String),
+}
+
+/// Classify every table a query names, with the same collector the policy
+/// rewrite uses (`AGENTS.md` rule 4) plus the metadata rules `SEC-98` adds.
+///
+/// The first refusal in sorted order decides the statement, so the same
+/// statement always answers the same way: `HashSet` iteration order is not
+/// stable, and a refusal sentence that changed between two runs would be
+/// an oracle of its own.
+fn classify_table_keys(keys: impl IntoIterator<Item = TableKeys>) -> GateTargets {
+    let mut keys: Vec<TableKeys> = keys.into_iter().collect();
+    keys.sort_by(|a, b| a.short.cmp(&b.short).then_with(|| a.full.cmp(&b.full)));
+    let mut tables = Vec::new();
+    for key in &keys {
+        match gate_name(key) {
+            GateName::Table(name) => tables.push(name),
+            GateName::CatalogMetadata(table) => {
+                return GateTargets::CatalogMetadata { table };
+            }
+            GateName::UnknownMetadata(table) => {
+                return GateTargets::UnknownMetadata { table };
+            }
+        }
+    }
+    GateTargets::Tables(tables)
+}
+
+/// How the gate reads one table reference.
+///
+/// A metadata table is its base table: `bronze.orders$files`,
+/// `iceberg.bronze."orders$partitions"` and a `VERSION AS OF` query on
+/// either all gate `bronze.orders`, because reading the metadata of a table
+/// is reading that table (`SEC-98`, QA `LH-ADM-18-01`). A catalog's own
+/// metadata is recognised before the suffix rule: `information_schema` and
+/// the `system` schemas hold no tenant's table but every tenant's names.
+fn gate_name(key: &TableKeys) -> GateName {
+    if is_catalog_metadata(&key.full) {
+        return GateName::CatalogMetadata(key.short.clone());
+    }
+    let short = &key.short;
+    let (schema, table) = match short.rsplit_once('.') {
+        Some((schema, table)) => (Some(schema), table),
+        None => (None, short.as_str()),
+    };
+    let Some((base, suffix)) = table.split_once('$') else {
+        return GateName::Table(short.clone());
+    };
+    if base.is_empty() || !METADATA_TABLE_SUFFIXES.contains(&suffix) {
+        return GateName::UnknownMetadata(short.clone());
+    }
+    GateName::Table(match schema {
+        Some(schema) => format!("{schema}.{base}"),
+        None => base.to_owned(),
+    })
+}
+
+/// Whether the full dotted name reads a catalog's own metadata rather than
+/// a table a tenant can own.
+///
+/// The short key drops a leading catalog, so the catalog is read from
+/// `full`: `system.metadata.*` and `system.jdbc.*` are Trino's system
+/// catalog, `jmx.*` its JMX catalog, and `<catalog>.information_schema.*`
+/// and `<catalog>.system.*` the connector's own metadata schema.
+fn is_catalog_metadata(full: &str) -> bool {
+    let parts: Vec<&str> = full.split('.').collect();
+    match parts.as_slice() {
+        // `schema.table`: `information_schema` is the metadata schema of the
+        // catalog the statement is run in.
+        [schema, _table] => matches!(*schema, "information_schema"),
+        // `catalog.schema.table`: the catalog itself, or the connector's
+        // `information_schema`/`system` schema.
+        [catalog, schema, _table, ..] => {
+            matches!(*catalog, "system" | "jmx")
+                || matches!(*schema, "information_schema" | "system")
+        }
+        _ => false,
     }
 }
 
@@ -518,38 +714,59 @@ fn top_level_table_with_joins(query: &Query) -> Vec<&sqlparser::ast::TableWithJo
     from_set_expr(&query.body)
 }
 
+/// The lone identifier of a single-part `ObjectName`, AS WRITTEN — exact
+/// case, no quote-style stripping beyond what `sqlparser` already does.
+/// `None` for a qualified name (which is never a CTE reference).
+///
+/// SEC-73: this is deliberately NOT [`object_name_parts`], which lowercases
+/// every part so canonical table keys (`"bronze.orders"`) bind on both
+/// `ClickHouse` and `Trino`. CTE names are different: `ClickHouse` matches
+/// them by exact case, so the CTE-exclusion check must use the raw spelling.
+fn single_part_as_written(name: &ObjectName) -> Option<&str> {
+    let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
+        return None;
+    };
+    Some(&ident.value)
+}
+
 /// Records `factor`'s own canonical table name into `out`, when it is
 /// an ordinary `TableFactor::Table` naming a real table (not a
 /// table-function call — `args.is_some()` — which WS7 item B5 classifies
-/// and refuses separately, and not a bare name matching a CTE alias).
+/// and refuses separately, and not a bare name matching a CTE alias
+/// exactly, case included — SEC-73).
 /// Does NOT recurse into `TableFactor::Derived`'s subquery or
 /// `TableFactor::NestedJoin`'s inner joins beyond one level of
 /// unwrapping — both are reachable through [`all_queries`]/this same
 /// function being called again for the nested/derived query's own
 /// top-level `FROM`, so a second, deeper recursion here would only
 /// duplicate (harmlessly, into the same `HashSet`) work already done.
-fn collect_table_factor_name(
+fn collect_table_factor_keys(
     factor: &TableFactor,
     ctes: &HashSet<String>,
-    out: &mut HashSet<String>,
+    out: &mut HashSet<TableKeys>,
 ) {
     match factor {
         TableFactor::Table { name, args, .. } => {
             if args.is_some() {
                 return;
             }
-            let parts = object_name_parts(name);
-            if parts.len() == 1 && ctes.contains(&parts[0]) {
+            // SEC-73: compare the bare name AS WRITTEN against the CTE
+            // names (also collected as written). `object_name_parts`
+            // lowercases every part for canonical table keys — using it
+            // here used to make `WITH T AS (...) FROM t` look like a CTE
+            // reference when ClickHouse reads a real table `t`.
+            if single_part_as_written(name).is_some_and(|part| ctes.contains(part)) {
                 return; // a CTE reference, not a real table
             }
-            out.insert(canonicalize(&parts));
+            let parts = object_name_parts(name);
+            out.insert(TableKeys::from_parts(&parts));
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            collect_table_factor_name(&table_with_joins.relation, ctes, out);
+            collect_table_factor_keys(&table_with_joins.relation, ctes, out);
             for join in &table_with_joins.joins {
-                collect_table_factor_name(&join.relation, ctes, out);
+                collect_table_factor_keys(&join.relation, ctes, out);
             }
         }
         // TableFactor::Derived's own subquery is a Query node already
@@ -580,6 +797,33 @@ pub(crate) fn canonicalize(parts: &[String]) -> String {
         1 => parts[0].to_owned(),
         2 => parts.join("."),
         _ => parts[parts.len() - 2..].join("."),
+    }
+}
+
+/// The full lowercased dotted name of a table, including its leading
+/// catalog when the query wrote one (`BI-44` slice 2). For one- and two-part
+/// names this is the same as [`canonicalize`], so an authored two-part policy
+/// still binds to every catalog's table of that name; a three-part policy
+/// binds to its own catalog and no other. A quoted part containing a dot is
+/// split first, matching [`canonicalize`]'s rule.
+pub(crate) fn canonicalize_full(parts: &[String]) -> String {
+    parts
+        .iter()
+        .flat_map(|p| p.split('.'))
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The historical lookup key of an already-canonical dotted name: the last
+/// two segments. Used when a three-part authored policy needs its table's
+/// real columns resolved, which live under the schema/table pair.
+pub(crate) fn short_key_of(table: &str) -> String {
+    let parts: Vec<&str> = table.split('.').collect();
+    if parts.len() > 2 {
+        parts[parts.len() - 2..].join(".")
+    } else {
+        table.to_owned()
     }
 }
 
@@ -690,6 +934,92 @@ mod table_resolution {
         assert_eq!(tables, vec!["silver.orders_enriched".to_owned()]);
     }
 
+    /// SEC-73: `ClickHouse` matches a `WITH` name by exact case (BLD-1 part 1
+    /// D6a / review R2-B1), so a bare reference that differs only in case
+    /// is a REAL table in the connection's database. It must be reported,
+    /// gated and rewritten rather than silently dropped as a CTE.
+    #[test]
+    fn a_bare_name_differing_from_a_cte_only_in_case_is_a_real_table() {
+        for dialect in [
+            &sqlparser::dialect::ClickHouseDialect {} as &dyn sqlparser::dialect::Dialect,
+            &sqlparser::dialect::GenericDialect {},
+            &super::TrinoDialect::default(),
+        ] {
+            // `t` is not `T`: a real table, not the CTE.
+            assert_eq!(
+                referenced_tables("WITH T AS (SELECT 1) SELECT * FROM t", dialect),
+                Some(vec!["t".to_owned()]),
+                "a differently-cased bare name must not be dropped"
+            );
+            // Same case in both places: still the CTE, still excluded.
+            assert_eq!(
+                referenced_tables("WITH T AS (SELECT 1) SELECT * FROM T", dialect),
+                Some(Vec::new())
+            );
+            assert_eq!(
+                referenced_tables("WITH t AS (SELECT 1) SELECT * FROM t", dialect),
+                Some(Vec::new())
+            );
+            // The ordinary, lower-case CTE over a real table is unchanged.
+            assert_eq!(
+                referenced_tables(
+                    "WITH recent AS (SELECT id FROM silver.orders_enriched) SELECT * FROM recent",
+                    dialect
+                ),
+                Some(vec!["silver.orders_enriched".to_owned()])
+            );
+        }
+    }
+
+    /// SEC-73: the exact-case check uses the name AS WRITTEN, including
+    /// quoting, and only ever applies to a single-part (unqualified) name.
+    #[test]
+    fn cte_matching_is_exact_case_for_quoted_names_and_not_for_qualified_names() {
+        let dialect = ClickHouseDialect {};
+        // A quoted `T` is still the exact name "T" to ClickHouse, so `t`
+        // is a different, real table.
+        assert_eq!(
+            referenced_tables("WITH `T` AS (SELECT 1) SELECT * FROM t", &dialect),
+            Some(vec!["t".to_owned()])
+        );
+        // `` `T` `` matches the CTE's own exact-case name.
+        assert_eq!(
+            referenced_tables("WITH `T` AS (SELECT 1) SELECT * FROM `T`", &dialect),
+            Some(Vec::new())
+        );
+        // A qualified name is never a CTE reference, whatever its case.
+        assert_eq!(
+            referenced_tables("WITH T AS (SELECT 1) SELECT * FROM x.t", &dialect),
+            Some(vec!["x.t".to_owned()])
+        );
+        // Canonical table keys stay lower-cased; only the CTE-exclusion
+        // comparison uses the raw spelling.
+        assert_eq!(
+            referenced_tables("WITH t AS (SELECT 1) SELECT * FROM x.T", &dialect),
+            Some(vec!["x.t".to_owned()])
+        );
+    }
+
+    /// SEC-73: a differently-cased reference is a real table at any depth —
+    /// a derived table, a CTE body, a nested CTE's body, or a `UNION` branch.
+    #[test]
+    fn a_mixed_case_cte_does_not_hide_a_real_table_at_any_depth() {
+        let dialect = ClickHouseDialect {};
+        for sql in [
+            "WITH T AS (SELECT 1) SELECT * FROM (SELECT * FROM t) s",
+            "WITH T AS (SELECT 1), U AS (SELECT * FROM t) SELECT * FROM T",
+            "WITH T AS (WITH U AS (SELECT 1) SELECT * FROM t) SELECT * FROM T",
+            "WITH T AS (SELECT 1) SELECT * FROM t UNION ALL SELECT * FROM T",
+            "WITH T AS (SELECT 1) SELECT (SELECT max(id) FROM t) AS m FROM T",
+        ] {
+            assert_eq!(
+                referenced_tables(sql, &dialect),
+                Some(vec!["t".to_owned()]),
+                "sql={sql}"
+            );
+        }
+    }
+
     #[test]
     fn finds_tables_inside_from_where_and_select_subqueries() {
         let sql = "SELECT (SELECT max(id) FROM silver.a) AS m FROM silver.b \
@@ -752,7 +1082,22 @@ mod gate_targets {
 
     use sqlparser::dialect::{ClickHouseDialect, Dialect, GenericDialect};
 
-    use super::GateTargets;
+    use super::{GateTargets, TrinoDialect};
+
+    /// The Iceberg metadata-table suffixes the guard reads (`SEC-98`).
+    const METADATA_SUFFIXES: [&str; 11] = [
+        "properties",
+        "history",
+        "metadata_log_entries",
+        "snapshots",
+        "manifests",
+        "all_manifests",
+        "partitions",
+        "files",
+        "entries",
+        "all_entries",
+        "refs",
+    ];
 
     /// The two dialects the API reads SQL with.
     fn dialects() -> Vec<Box<dyn Dialect>> {
@@ -830,6 +1175,28 @@ mod gate_targets {
         }
     }
 
+    /// SEC-73: the gate shares the collector, so a bare name that differs
+    /// from a `WITH` name only in case is still a gate target — otherwise a
+    /// restricted principal could read `t` in the connection's database
+    /// with no gate and no mask.
+    #[test]
+    fn a_mixed_case_cte_does_not_hide_a_bare_table_from_the_gate() {
+        for dialect in dialects() {
+            assert_eq!(
+                super::gate_targets("WITH T AS (SELECT 1) SELECT * FROM t", dialect.as_ref()),
+                Some(GateTargets::Tables(vec!["t".to_owned()]))
+            );
+            assert_eq!(
+                super::gate_targets("WITH T AS (SELECT 1) SELECT * FROM T", dialect.as_ref()),
+                Some(GateTargets::Tables(vec![]))
+            );
+            assert_eq!(
+                super::gate_targets("WITH t AS (SELECT 1) SELECT * FROM t", dialect.as_ref()),
+                Some(GateTargets::Tables(vec![]))
+            );
+        }
+    }
+
     #[test]
     fn explain_recurses_into_the_statement_it_explains() {
         for dialect in dialects() {
@@ -868,6 +1235,174 @@ mod gate_targets {
     fn sql_that_does_not_parse_has_no_gate_targets() {
         for dialect in dialects() {
             assert_eq!(super::gate_targets("SELECT !?", dialect.as_ref()), None);
+        }
+    }
+
+    /// `SEC-98` (QA `LH-ADM-18-01`): reading a table's Iceberg metadata is
+    /// reading that table, so the gate checks the base table for every
+    /// suffix Trino exposes. Otherwise the metadata name looks like an
+    /// unclaimed table and the catalog's own tenant — who may not read
+    /// another tenant's upload — reads its `$files`/`$partitions`/… rows.
+    #[test]
+    fn a_metadata_table_gates_its_base_table_for_every_suffix() {
+        for suffix in METADATA_SUFFIXES {
+            for sql in [
+                format!("SELECT * FROM iceberg.bronze.\"orders${suffix}\""),
+                format!("SELECT * FROM \"iceberg\".\"bronze\".\"orders${suffix}\""),
+            ] {
+                for dialect in dialects() {
+                    assert_eq!(
+                        super::gate_targets(&sql, dialect.as_ref()),
+                        Some(GateTargets::Tables(vec!["bronze.orders".to_owned()])),
+                        "sql={sql}"
+                    );
+                }
+            }
+            // Trino reads `$` as an identifier character, so the reported
+            // QA shape (`qa_adm18_b$files`) needs no quotes there; the
+            // ClickHouse dialect does not, which is why the quoted form
+            // above is the one both dialects read.
+            let unquoted = format!("SELECT * FROM iceberg.bronze.orders${suffix}");
+            assert_eq!(
+                super::gate_targets(&unquoted, &TrinoDialect::default()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()])),
+                "sql={unquoted}"
+            );
+        }
+    }
+
+    /// The quoted forms name the same base table, and so do `DESCRIBE` and
+    /// `SHOW COLUMNS`, `SEC-98`: a metadata read through another statement
+    /// kind is still the same table's metadata.
+    #[test]
+    fn a_quoted_or_described_metadata_table_still_gates_its_base() {
+        for dialect in dialects() {
+            assert_eq!(
+                super::gate_targets(
+                    "SELECT * FROM iceberg.bronze.\"orders$partitions\"",
+                    dialect.as_ref()
+                ),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+            assert_eq!(
+                super::gate_targets("DESCRIBE iceberg.bronze.\"orders$files\"", dialect.as_ref()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+            assert_eq!(
+                super::gate_targets(
+                    "SHOW COLUMNS FROM iceberg.bronze.\"orders$snapshots\"",
+                    dialect.as_ref()
+                ),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+        }
+    }
+
+    /// `DATA-21` D2's `VERSION AS OF` form is parsed by
+    /// [`TrinoDialect`], and the version a metadata read names does not
+    /// change which table it reads (`SEC-98`).
+    #[test]
+    fn a_metadata_table_for_a_past_version_gates_its_base() {
+        for sql in [
+            "SELECT * FROM iceberg.bronze.\"orders$files\" VERSION AS OF 12",
+            "SELECT * FROM iceberg.bronze.\"orders$snapshots\" FOR VERSION AS OF 12",
+        ] {
+            let normalized = super::normalize_past_version_clause(sql).expect("a version id");
+            assert_eq!(
+                super::gate_targets(&normalized, &TrinoDialect::default()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()])),
+                "sql={sql}"
+            );
+        }
+    }
+
+    /// `SEC-98`: a `$` suffix outside the list is refused for every caller.
+    /// The guard cannot prove what such a name reads, so it does not hand it
+    /// to the table-by-table check as if it were a plain table.
+    #[test]
+    fn an_unknown_metadata_suffix_is_refused() {
+        for (sql, table) in [
+            (
+                "SELECT * FROM iceberg.bronze.\"orders$bogus\"",
+                "bronze.orders$bogus",
+            ),
+            ("SELECT * FROM iceberg.bronze.\"orders$\"", "bronze.orders$"),
+            (
+                "SELECT * FROM iceberg.bronze.\"orders$files$history\"",
+                "bronze.orders$files$history",
+            ),
+        ] {
+            for dialect in dialects() {
+                assert_eq!(
+                    super::gate_targets(sql, dialect.as_ref()),
+                    Some(GateTargets::UnknownMetadata {
+                        table: table.to_owned()
+                    }),
+                    "sql={sql}"
+                );
+            }
+        }
+    }
+
+    /// `SEC-98`: a catalog's own metadata lists every tenant's schema, table
+    /// and column names, so the guard reports it instead of treating it as an
+    /// unclaimed table. `information_schema` (two- or three-part) and Trino's
+    /// `system`/`jmx` catalogs and per-catalog `system` schema are the
+    /// shapes.
+    #[test]
+    fn a_catalogs_own_metadata_is_reported_not_gated_as_a_table() {
+        for (sql, table) in [
+            (
+                "SELECT table_name FROM iceberg.information_schema.tables",
+                "information_schema.tables",
+            ),
+            (
+                "SELECT column_name FROM iceberg.information_schema.columns",
+                "information_schema.columns",
+            ),
+            (
+                "SELECT schema_name FROM iceberg.information_schema.schemata",
+                "information_schema.schemata",
+            ),
+            (
+                "SELECT * FROM information_schema.tables",
+                "information_schema.tables",
+            ),
+            (
+                "SELECT * FROM iceberg.system.iceberg_tables",
+                "system.iceberg_tables",
+            ),
+            ("SELECT * FROM system.jdbc.tables", "jdbc.tables"),
+            (
+                "SELECT * FROM system.metadata.table_comments",
+                "metadata.table_comments",
+            ),
+        ] {
+            for dialect in dialects() {
+                assert_eq!(
+                    super::gate_targets(sql, dialect.as_ref()),
+                    Some(GateTargets::CatalogMetadata {
+                        table: table.to_owned()
+                    }),
+                    "sql={sql}"
+                );
+            }
+        }
+    }
+
+    /// The rule did not widen: a plain table is still its own name, and a
+    /// `$` outside the table part is not a metadata suffix.
+    #[test]
+    fn a_plain_table_is_still_its_own_name() {
+        for dialect in dialects() {
+            assert_eq!(
+                super::gate_targets("SELECT * FROM bronze.orders", dialect.as_ref()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+            assert_eq!(
+                super::gate_targets("SELECT * FROM bronze.\"a$b\".orders", dialect.as_ref()),
+                Some(GateTargets::Tables(vec!["a$b.orders".to_owned()]))
+            );
         }
     }
 }
@@ -1298,6 +1833,16 @@ pub enum RewriteError {
         /// The sensitive table's canonical `"schema.table"` name.
         table: String,
     },
+    /// An internal console object was read from user SQL — see
+    /// [`INTERNAL_CONSOLE_TABLE_PREFIXES`]. Refused for EVERY principal,
+    /// with no `audit:read`/`*:*` exception (unlike the system-table
+    /// variant above): these tables hold other users' transcripts and
+    /// definitions and are read only by the server's own console paths.
+    #[error("this table is internal to the console and cannot be queried")]
+    ConsoleInternalTable {
+        /// The internal object's canonical `"schema.table"` name.
+        table: String,
+    },
     /// A `dictGet*`/`joinGet*` family call was found while the calling
     /// principal has ANY authored obligation anywhere — see
     /// [`is_dict_or_join_function`]'s own doc comment for why the whole
@@ -1412,9 +1957,9 @@ pub const ALLOWED_ROW_FILTER_FORMS: &[&str] =
 /// `SELECT`-list subquery — whose canonicalized name has an entry in
 /// `obligations`, replaces that node with a derived table masking/
 /// filtering it. A canonicalized name absent from `obligations`
-/// (including a CTE's own alias, never looked up — see
-/// [`referenced_tables`]'s own doc comment for why that is safe) is
-/// left completely untouched.
+/// (including a CTE's own alias, matched by exact case and so never
+/// looked up — see [`referenced_tables`]'s own doc comment, SEC-73, for
+/// why that is safe) is left completely untouched.
 ///
 /// `engine` says which engine's SQL the derived table is written in
 /// (`DATA-21` D1): the same obligations, the engine's own identifiers
@@ -1557,11 +2102,12 @@ fn substitute_in_query(
 ) -> Result<(), RewriteError> {
     if let Some(with) = &mut query.with {
         for cte in &mut with.cte_tables {
-            // Substituted inside the CTE's own body — a later
-            // reference to the CTE's name never looks up `obligations`
-            // at all (bare names never match a dotted governed-table
-            // key; see `referenced_tables`'s own doc comment), so no
-            // separate CTE-name bookkeeping is needed here either.
+            // Substituted inside the CTE's own body — a later reference
+            // to the CTE's own exact-case name never looks up
+            // `obligations` at all (bare names never match a dotted
+            // governed-table key; see `referenced_tables`'s doc comment,
+            // SEC-73), so no separate CTE-name bookkeeping is needed
+            // here either.
             substitute_in_query(
                 &mut cte.query,
                 dialect,
@@ -1932,6 +2478,56 @@ fn derived_alias_ident(name: &ObjectName, dialect: &dyn Dialect) -> SqlIdent {
     SqlIdent::with_quote(quote, last.value.clone())
 }
 
+/// The obligations that apply to one table reference, from BOTH its
+/// historical short key and its catalog-scoped full key (`BI-44` slice 2).
+///
+/// A two-part policy (`public.customers`) matches the short key and so still
+/// governs `erp_pg.public.customers`; a three-part policy
+/// (`erp_pg.public.customers`) matches only the full key and never leaks to
+/// `crm_pg.public.customers`. When both match, masks are unioned and row
+/// filters are AND-ed — never dropped — and a disagreement about the real
+/// columns refuses the rewrite rather than guessing a projection.
+fn obligations_for_keys(
+    short: &str,
+    full: &str,
+    obligations: &HashMap<String, TableObligations>,
+) -> Result<Option<TableObligations>, RewriteError> {
+    let short_obl = obligations.get(short);
+    let full_obl = if full == short {
+        None
+    } else {
+        obligations.get(full)
+    };
+    let (Some(a), Some(b)) = (short_obl, full_obl) else {
+        return Ok(short_obl.or(full_obl).cloned());
+    };
+    let mut mask = a.mask.clone();
+    for column in &b.mask {
+        if !mask.iter().any(|m| m.eq_ignore_ascii_case(column)) {
+            mask.push(column.clone());
+        }
+    }
+    let row_filter = match (&a.row_filter, &b.row_filter) {
+        (Some(left), Some(right)) => Some(format!("({left}) AND ({right})")),
+        (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+        (None, None) => None,
+    };
+    let real_columns = match (&a.real_columns, &b.real_columns) {
+        (Some(left), Some(right)) if left != right => {
+            return Err(RewriteError::UnprovableSubstitution {
+                table: full.to_owned(),
+            });
+        }
+        (Some(columns), _) | (None, Some(columns)) => Some(columns.clone()),
+        (None, None) => None,
+    };
+    Ok(Some(TableObligations {
+        mask,
+        row_filter,
+        real_columns,
+    }))
+}
+
 fn substitute_table_factor(
     factor: &mut TableFactor,
     dialect: &dyn Dialect,
@@ -1955,7 +2551,8 @@ fn substitute_table_factor(
                 .map(|ident| ident.value.to_ascii_lowercase())
                 .collect();
             let canonical = canonicalize(&parts);
-            let Some(obl) = obligations.get(&canonical) else {
+            let full = canonicalize_full(&parts);
+            let Some(obl) = obligations_for_keys(&canonical, &full, obligations)? else {
                 // `DATA-21` D3: a table that is NOT governed keeps its
                 // own version, but `sqlparser` prints a version AFTER
                 // the alias and `Trino` reads it BEFORE — so a table
@@ -2093,6 +2690,28 @@ fn substitute_table_factor(
 /// version the caller asked for. `ClickHouse` never has one — its
 /// dialect reads no table version, and its past version is a query-wide
 /// setting instead.
+/// How the derived table names its source. A two-part name keeps the
+/// exact old rendering (`name.to_string()`), so every existing `ClickHouse`
+/// answer stays byte-for-byte the same. A three-part external catalog name
+/// is quoted part by part with the active engine's identifier quote, so the
+/// derived table reads that catalog rather than a same-named table in the
+/// default one (`BI-44` slice 2). Each part comes from the parsed AST; the
+/// engine's own quote doubling/escaping keeps it inside its identifier.
+fn rewritten_table_name(name: &ObjectName, engine: Engine) -> String {
+    let parts: Vec<&SqlIdent> = name.0.iter().filter_map(ObjectNamePart::as_ident).collect();
+    if parts.len() < 3 {
+        return name.to_string();
+    }
+    let escaped: Vec<String> = parts
+        .iter()
+        .map(|part| match engine {
+            Engine::Trino => format!("\"{}\"", part.value.replace('"', "\"\"")),
+            Engine::ClickHouse => format!("`{}`", part.value.replace('`', "\\`")),
+        })
+        .collect();
+    escaped.join(".")
+}
+
 fn build_masked_filtered_select(
     name: &ObjectName,
     real_columns: &[String],
@@ -2148,8 +2767,9 @@ fn build_masked_filtered_select(
         None => String::new(),
     };
     Ok(format!(
-        "SELECT {} FROM {name}{version_clause}{where_clause}",
-        projections.join(", ")
+        "SELECT {} FROM {}{version_clause}{where_clause}",
+        projections.join(", "),
+        rewritten_table_name(name, engine)
     ))
 }
 
@@ -4517,6 +5137,40 @@ const SENSITIVE_SYSTEM_TABLES: &[&str] = &[
     "system.text_log",
 ];
 
+/// Whether `canonical` is one of [`SENSITIVE_SYSTEM_TABLES`].
+///
+/// The assistant's SQL boundary (`routes::ai::tools::data`, QA
+/// `LH-ADM-13-05`, `SEC-95`) reads this instead of copying the list: a
+/// sensitive table already has its own refusal ("Use the Audit page"), and
+/// that sentence must win over the boundary's generic one.
+#[must_use]
+pub(crate) fn is_sensitive_system_table(canonical: &str) -> bool {
+    SENSITIVE_SYSTEM_TABLES.contains(&canonical)
+}
+
+/// Internal console objects are NEVER readable through user SQL, for ANY
+/// principal — not even one holding `audit:read` or `*:*`. They carry
+/// other users' chat transcripts, dashboard definitions and the source
+/// catalog; the server reads them through its own `ClickHouse` path and
+/// the console pages, never through a user's governed query. Every
+/// canonical name is lower-cased by [`object_name_parts`], so these
+/// prefixes are too. The trailing dot is deliberate: it matches only a
+/// canonical `console.<t>` / `bronze_meta.<t>` / `bronze_meta_sec.<t>`
+/// name (including a three-part name canonicalised to its last two
+/// segments) and can never swallow an ordinary `bronze.<t>` table.
+const INTERNAL_CONSOLE_TABLE_PREFIXES: &[&str] = &["console.", "bronze_meta.", "bronze_meta_sec."];
+
+/// Whether `canonical` names an internal console object — the ONE reading of
+/// [`INTERNAL_CONSOLE_TABLE_PREFIXES`], shared by the governed rewrite below
+/// and the assistant's own SQL boundary (`routes::ai::tools::data`, QA
+/// `LH-ADM-13-05`, `SEC-95`) so the two refuse the same tables.
+#[must_use]
+pub(crate) fn is_internal_console_table(canonical: &str) -> bool {
+    INTERNAL_CONSOLE_TABLE_PREFIXES
+        .iter()
+        .any(|prefix| canonical.starts_with(*prefix))
+}
+
 /// `ClickHouse` table functions this module allows in a governed
 /// query — empty, deliberately. A table-function call reads data by a
 /// mechanism table substitution cannot see or govern (`merge()` reads
@@ -4834,10 +5488,15 @@ impl Visitor for Classifier<'_> {
             return ControlFlow::Continue(());
         }
         let canonical = canonical_object_name(name);
-        if SENSITIVE_SYSTEM_TABLES.contains(&canonical.as_str())
+        if is_sensitive_system_table(&canonical)
             && !self.permissions.iter().any(|p| p == "audit:read")
         {
             return ControlFlow::Break(RewriteError::SensitiveSystemTable { table: canonical });
+        }
+        // No permissions exception here, unlike the system tables above:
+        // an internal console object is refused for every principal.
+        if is_internal_console_table(&canonical) {
+            return ControlFlow::Break(RewriteError::ConsoleInternalTable { table: canonical });
         }
         ControlFlow::Continue(())
     }
@@ -4856,15 +5515,18 @@ impl Visitor for Classifier<'_> {
 /// Classifies `sql` for a principal carrying `permissions`, refusing:
 /// a table-function call not on the (empty) [`ALLOWED_TABLE_FUNCTIONS`]
 /// allowlist; a [`SENSITIVE_SYSTEM_TABLES`] read without `audit:read`;
-/// and, when `has_any_obligation` is `true`, any `dictGet*`/`joinGet*`
-/// family call anywhere in the statement (see [`is_dict_or_join_function`]
-/// and [`DICT_JOIN_FUNCTIONS`]'s own doc comment for why the whole
-/// family, not just the tables this query's `FROM` names).
+/// an internal console object in [`INTERNAL_CONSOLE_TABLE_PREFIXES`]
+/// (for every principal, with no permission exception); and, when
+/// `has_any_obligation` is `true`, any `dictGet*`/`joinGet*` family call
+/// anywhere in the statement (see [`is_dict_or_join_function`] and
+/// [`DICT_JOIN_FUNCTIONS`]'s own doc comment for why the whole family,
+/// not just the tables this query's `FROM` names).
 ///
 /// # Errors
 /// [`RewriteError::Unparseable`] if `sql` does not parse;
 /// [`RewriteError::TableFunctionDenied`], [`RewriteError::SensitiveSystemTable`],
-/// or [`RewriteError::DictOrJoinFunctionDenied`] per the rules above.
+/// [`RewriteError::ConsoleInternalTable`], or
+/// [`RewriteError::DictOrJoinFunctionDenied`] per the rules above.
 pub fn classify_statement_for_principal(
     sql: &str,
     dialect: &dyn Dialect,
@@ -5210,6 +5872,132 @@ mod refusals {
         );
     }
 
+    /// SEC-20 follow-up (console internal tables, finding 2026-11-28):
+    /// the fixed, non-leaking sentence a user SQL surface must surface for
+    /// an internal-console-object refusal. Kept as a literal here so a
+    /// change to the route-facing message is a visible test failure, not
+    /// a silent drift.
+    const CONSOLE_INTERNAL_SENTENCE: &str =
+        "this table is internal to the console and cannot be queried";
+
+    /// The internal console objects a user SQL surface must never read,
+    /// in the forms the finding confirmed on staging plus every nesting
+    /// shape the classifier's derived `Visit` walk must descend into.
+    const INTERNAL_SQL_FORMS: &[&str] = &[
+        "SELECT * FROM console.chat_session",
+        "SELECT * FROM `console`.`chat_session`",
+        "SELECT * FROM lake.`bronze_meta.dataset_catalog`",
+        "SELECT * FROM lake.`bronze_meta_sec.dataset_catalog`",
+        "SELECT * FROM bronze_meta.dataset_catalog",
+        "SELECT * FROM lake.`console.chat_session`",
+        "SELECT * FROM x.console.chat_session",
+        "WITH c AS (SELECT * FROM console.chat_session) SELECT * FROM c",
+        "SELECT * FROM (SELECT * FROM console.chat_session) AS s",
+        "SELECT a.* FROM bronze.orders AS a JOIN console.chat_session AS b ON a.id = b.id",
+        "SELECT id FROM console.chat_session UNION ALL SELECT id FROM silver.customers",
+        "EXPLAIN SELECT * FROM console.chat_session",
+    ];
+
+    fn assert_console_internal_refused(
+        sql: &str,
+        permissions: &[String],
+        has_obligation: bool,
+        principal: &str,
+    ) {
+        let err = classify_statement_for_principal(
+            sql,
+            &ClickHouseDialect {},
+            permissions,
+            has_obligation,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RewriteError::ConsoleInternalTable { .. }),
+            "principal={principal} sql={sql}: expected ConsoleInternalTable, got {err:?}"
+        );
+        assert_eq!(
+            crate::policy_engine::refusal_message(&err),
+            CONSOLE_INTERNAL_SENTENCE,
+            "principal={principal} sql={sql}: wrong or missing refusal, got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            CONSOLE_INTERNAL_SENTENCE,
+            "principal={principal} sql={sql}: RewriteError Display must be the fixed sentence"
+        );
+    }
+
+    #[test]
+    fn refuses_internal_console_tables_for_a_plain_principal() {
+        for sql in INTERNAL_SQL_FORMS {
+            assert_console_internal_refused(sql, &[], false, "plain principal");
+        }
+    }
+
+    #[test]
+    fn refuses_internal_console_tables_even_with_wildcard_and_audit_read() {
+        let permissions = ["*:*".to_owned(), "audit:read".to_owned()];
+        for sql in INTERNAL_SQL_FORMS {
+            assert_console_internal_refused(sql, &permissions, true, "*:* + audit:read principal");
+        }
+    }
+
+    /// The API's `ClickHouse` session default database is `default`, not
+    /// `console`, so an UNQUALIFIED `chat_session` resolves to
+    /// `default.chat_session`, not an internal console object, and must stay
+    /// readable. The anchors (verified against this branch): `config.rs`
+    /// defaults `CH_URL` to `http://localhost:18123` and `CH_USER` to
+    /// `default` (`src/config.rs:2159-2160`); compose sets
+    /// `CLICKHOUSE_DB: ${CH_DB:-default}` (`docker-compose.yml:129`); and
+    /// `lakehouse-clickhouse`'s `query_with_options`/`query_with_settings`
+    /// send no `database` parameter, only settings and bound `param_*` pairs
+    /// (`lakehouse-clickhouse/src/lib.rs:401-470`). A two-part
+    /// `bronze_meta.dataset_catalog` carries its own schema and canonicalises
+    /// to a denied name, so it is refused without any catalog prefix.
+    /// If that default ever becomes `console`, unqualified names resolve into
+    /// the denied set and this test MUST be revisited.
+    #[test]
+    fn allows_unqualified_chat_session_but_refuses_unqualified_bronze_meta_catalog() {
+        assert!(
+            classify_statement_for_principal(
+                "SELECT * FROM chat_session",
+                &ClickHouseDialect {},
+                &[],
+                false
+            )
+            .is_ok(),
+            "default.chat_session is not an internal console object"
+        );
+        assert_console_internal_refused(
+            "SELECT * FROM bronze_meta.dataset_catalog",
+            &[],
+            false,
+            "plain principal",
+        );
+    }
+
+    #[test]
+    fn allows_normal_lake_bronze_silver_gold_and_system_columns() {
+        let privileged = ["*:*".to_owned(), "audit:read".to_owned()];
+        for sql in [
+            "SELECT * FROM lake.orders",
+            "SELECT * FROM bronze.orders",
+            "SELECT * FROM silver.customers",
+            "SELECT * FROM gold.revenue",
+            "SELECT name FROM system.columns",
+        ] {
+            assert!(
+                classify_statement_for_principal(sql, &ClickHouseDialect {}, &[], false).is_ok(),
+                "ordinary table must stay allowed: {sql}"
+            );
+            assert!(
+                classify_statement_for_principal(sql, &ClickHouseDialect {}, &privileged, true)
+                    .is_ok(),
+                "ordinary table must stay allowed for a privileged principal: {sql}"
+            );
+        }
+    }
+
     #[test]
     fn explain_unwraps_to_the_inner_statement_for_classification() {
         let err = classify_statement(
@@ -5410,14 +6198,29 @@ pub fn enforce(
     // Passing an empty list states the rule instead of relying on a type
     // mix-up (decision 2026-09-27, plan §8 item 3).
     classify_statement_for_principal(sql, dialect, &[], has_any_obligation)?;
-    let tables = referenced_tables(sql, dialect).ok_or(RewriteError::Unparseable)?;
+    let keys = referenced_table_keys(sql, dialect).ok_or(RewriteError::Unparseable)?;
     let mut obligations = HashMap::new();
-    for table in &tables {
-        if let Some(obl) = obligations_source.obligations_for(table, principal_roles) {
-            obligations.insert(table.clone(), obl);
+    for key in &keys {
+        if let Some(obl) = obligations_source.obligations_for(&key.short, principal_roles) {
+            obligations.insert(key.short.clone(), obl);
+        }
+        // `BI-44` slice 2: keep the catalog-scoped obligation under its own
+        // key too. `substitute_governed_tables` merges the two when both
+        // apply, and fails closed if they disagree about the real columns.
+        if key.full != key.short
+            && let Some(obl) = obligations_source.obligations_for(&key.full, principal_roles)
+        {
+            obligations.insert(key.full.clone(), obl);
         }
     }
-    let obligated: HashSet<String> = obligations.keys().cloned().collect();
+    let mut obligated: HashSet<String> = obligations.keys().cloned().collect();
+    // A view is classified by short keys (the shape `system.tables` holds),
+    // so a catalog-scoped obligation must also mark its short key there.
+    obligated.extend(
+        keys.iter()
+            .filter(|key| obligations.contains_key(&key.full))
+            .map(|key| key.short.clone()),
+    );
     classify_views(sql, dialect, views_catalog, &obligated)?;
     substitute_governed_tables(sql, dialect, engine, &obligations, placeholders)
 }
@@ -5893,5 +6696,253 @@ mod parses_real_repository_query_shapes {
         // Presto/Trino entry), so this is GenericDialect's job.
         let sql = "SELECT o.id, o.email FROM iceberg.serving.mart_orders o WHERE o.tahun = 2024";
         assert!(Parser::parse_sql(&GenericDialect {}, sql).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod external_catalog_substitution {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::HashMap;
+
+    use sqlparser::dialect::{ClickHouseDialect, Dialect};
+    use sqlparser::parser::Parser;
+
+    use super::{
+        Engine, PlaceholderValues, TableObligations, canonicalize_full, referenced_table_keys,
+        substitute_governed_tables,
+    };
+
+    fn obligation(mask: &[&str], filter: Option<&str>, columns: &[&str]) -> TableObligations {
+        TableObligations {
+            mask: mask.iter().map(|c| (*c).to_owned()).collect(),
+            row_filter: filter.map(str::to_owned),
+            real_columns: Some(columns.iter().map(|c| (*c).to_owned()).collect()),
+        }
+    }
+
+    fn rewrite(
+        sql: &str,
+        dialect: &dyn Dialect,
+        engine: Engine,
+        obligations: &HashMap<String, TableObligations>,
+    ) -> String {
+        let out = substitute_governed_tables(
+            sql,
+            dialect,
+            engine,
+            obligations,
+            &PlaceholderValues::none(),
+        )
+        .unwrap_or_else(|err| panic!("rewrite failed ({err}): {sql}"));
+        Parser::parse_sql(dialect, &out)
+            .unwrap_or_else(|err| panic!("rewrite does not parse ({err}): {out}"));
+        out
+    }
+
+    fn catalog_obligation() -> HashMap<String, TableObligations> {
+        HashMap::from([(
+            "erp_pg.public.customers".to_owned(),
+            obligation(
+                &["email"],
+                Some("tenant_id = 'tenant-a'"),
+                &["id", "email", "tenant_id"],
+            ),
+        )])
+    }
+
+    /// A policy authored on the full 3-part name binds to that catalog on
+    /// `Trino` and keeps the whole identifier on the derived table's `FROM`.
+    #[test]
+    fn a_three_part_policy_masks_and_filters_its_trino_catalog() {
+        let out = rewrite(
+            "SELECT * FROM erp_pg.public.customers",
+            &super::TrinoDialect::default(),
+            Engine::Trino,
+            &catalog_obligation(),
+        );
+        assert!(out.contains("\"erp_pg\".\"public\".\"customers\""), "{out}");
+        assert!(
+            out.contains("CASE WHEN \"email\" IS NULL THEN NULL ELSE '***' END AS \"email\""),
+            "{out}"
+        );
+        assert!(out.contains("WHERE tenant_id = 'tenant-a'"), "{out}");
+    }
+
+    /// The same 3-part policy on `ClickHouse`, in that engine's dialect and
+    /// with its own quote characters.
+    #[test]
+    fn a_three_part_policy_masks_and_filters_its_clickhouse_catalog() {
+        let out = rewrite(
+            "SELECT * FROM erp_pg.public.customers",
+            &ClickHouseDialect {},
+            Engine::ClickHouse,
+            &catalog_obligation(),
+        );
+        assert!(out.contains("`erp_pg`.`public`.`customers`"), "{out}");
+        assert!(
+            out.contains("replaceRegexpOne(toString(`email`), '(?s)^.*$', '***') AS `email`"),
+            "{out}"
+        );
+        assert!(out.contains("WHERE tenant_id = 'tenant-a'"), "{out}");
+    }
+
+    /// A catalog-scoped policy must not govern the same schema/table in a
+    /// different catalog.
+    #[test]
+    fn a_three_part_policy_does_not_leak_onto_another_catalog() {
+        for (dialect, engine) in [
+            (&ClickHouseDialect {} as &dyn Dialect, Engine::ClickHouse),
+            (
+                &super::TrinoDialect::default() as &dyn Dialect,
+                Engine::Trino,
+            ),
+        ] {
+            let out = rewrite(
+                "SELECT * FROM crm_pg.public.customers",
+                dialect,
+                engine,
+                &catalog_obligation(),
+            );
+            assert!(!out.contains("***"), "{out}");
+            assert!(!out.contains("tenant-a"), "{out}");
+            assert!(!out.contains("FROM (SELECT"), "{out}");
+        }
+    }
+
+    /// The historical behaviour: a two-part policy still governs a table
+    /// reached through a catalog-qualified name, and the derived table
+    /// keeps the full 3-part source.
+    #[test]
+    fn a_two_part_policy_still_applies_to_a_three_part_query() {
+        let obligations = HashMap::from([(
+            "public.customers".to_owned(),
+            obligation(&["email"], Some("id <= 4"), &["id", "email"]),
+        )]);
+        for (dialect, engine) in [
+            (&ClickHouseDialect {} as &dyn Dialect, Engine::ClickHouse),
+            (
+                &super::TrinoDialect::default() as &dyn Dialect,
+                Engine::Trino,
+            ),
+        ] {
+            let out = rewrite(
+                "SELECT * FROM erp_pg.public.customers",
+                dialect,
+                engine,
+                &obligations,
+            );
+            assert!(out.contains("***"), "{out}");
+            assert!(out.contains("WHERE id <= 4"), "{out}");
+        }
+    }
+
+    /// When both policies match, every mask applies and the row filters are
+    /// AND-ed — no obligation is silently dropped.
+    #[test]
+    fn two_part_and_three_part_policies_merge_masks_and_row_filters() {
+        let obligations = HashMap::from([
+            (
+                "public.customers".to_owned(),
+                obligation(
+                    &["phone"],
+                    Some("region = 'east'"),
+                    &["id", "email", "phone", "region", "tenant_id"],
+                ),
+            ),
+            (
+                "erp_pg.public.customers".to_owned(),
+                obligation(
+                    &["email"],
+                    Some("tenant_id = 'tenant-a'"),
+                    &["id", "email", "phone", "region", "tenant_id"],
+                ),
+            ),
+        ]);
+        let out = rewrite(
+            "SELECT * FROM erp_pg.public.customers",
+            &ClickHouseDialect {},
+            Engine::ClickHouse,
+            &obligations,
+        );
+        assert!(out.contains("`email`"), "{out}");
+        assert!(out.contains("`phone`"), "{out}");
+        assert!(out.contains(") AND ("), "{out}");
+        assert!(out.contains("region = 'east'"), "{out}");
+        assert!(out.contains("tenant_id = 'tenant-a'"), "{out}");
+
+        // The other catalog sees only the two-part policy.
+        let other = rewrite(
+            "SELECT * FROM crm_pg.public.customers",
+            &ClickHouseDialect {},
+            Engine::ClickHouse,
+            &obligations,
+        );
+        assert!(other.contains("region = 'east'"), "{other}");
+        assert!(!other.contains("tenant-a"), "{other}");
+    }
+
+    #[test]
+    fn a_three_part_authored_name_keeps_its_full_canonical_key() {
+        let dialect = ClickHouseDialect {};
+        let keys = referenced_table_keys("SELECT * FROM ERC_PG.Public.Customers", &dialect)
+            .expect("parse");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].short, "public.customers");
+        assert_eq!(keys[0].full, "erc_pg.public.customers");
+        assert_eq!(
+            canonicalize_full(&[
+                "ERC_PG".to_owned(),
+                "Public".to_owned(),
+                "Customers".to_owned()
+            ]),
+            "erc_pg.public.customers"
+        );
+    }
+
+    #[test]
+    fn unparseable_sql_over_a_three_part_external_table_fails_closed() {
+        for (dialect, engine) in [
+            (&ClickHouseDialect {} as &dyn Dialect, Engine::ClickHouse),
+            (
+                &super::TrinoDialect::default() as &dyn Dialect,
+                Engine::Trino,
+            ),
+        ] {
+            assert!(
+                substitute_governed_tables(
+                    "SELCT * FROM erp_pg.public.customers",
+                    dialect,
+                    engine,
+                    &catalog_obligation(),
+                    &PlaceholderValues::none(),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_real_columns_refuse_the_rewrite() {
+        let obligations = HashMap::from([
+            (
+                "public.customers".to_owned(),
+                obligation(&["email"], None, &["id", "email"]),
+            ),
+            (
+                "erp_pg.public.customers".to_owned(),
+                obligation(&["email"], None, &["id", "email", "phone"]),
+            ),
+        ]);
+        assert!(
+            substitute_governed_tables(
+                "SELECT * FROM erp_pg.public.customers",
+                &ClickHouseDialect {},
+                Engine::ClickHouse,
+                &obligations,
+                &PlaceholderValues::none(),
+            )
+            .is_err()
+        );
     }
 }

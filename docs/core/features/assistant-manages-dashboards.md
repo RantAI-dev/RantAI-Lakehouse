@@ -45,9 +45,9 @@ grain answers from the chart's own grain or not at all.
 
 ## Not included
 
-- **Undo** of any of the above. Boards have no version history yet; the
-  feature page records it as an unmet target and the backlog rows waits
-  for `BI-18` (version history part).
+- **Undo** of a metric, a calculated field, a parameter, an alert or a
+  cache rule. The version history keeps board content only, so these
+  cannot be taken back in one step (`AI-21`).
 - Renaming, deleting or saving default filters on the built-in "Main"
   board. The console refuses each, and the assistant gets the same
   refusal as a plain message.
@@ -183,17 +183,24 @@ assistant to describe only what that line lists.
 | 9 | `AI-2` is two tools, not one: `set_board_view_filters` changes only the person's view (the active filters in the address, nothing saved) by default, and `save_board_filters` saves the board's default only on an explicit request, through Confirm. A single tool that saved by default would change the dashboard for everyone without a second prompt | — | Owner, 2026-10-15 |
 | 10 | "Undo in one step" is not built. Boards have no version history yet, so the assistant cannot undo a rename, a deletion, an arrange, a move or a saved-filters change. It is written as an unmet target, and the backlog gains a row that waits for `BI-18` (version history part) | — | Owner, 2026-10-15 |
 | 11 | "Linked filters" named in `docs/core/specs/ai-2.md` are not in the `BI-18` code at `7a092caf`. The feature page says so and leaves the row unmet; no code for it | Planner default | Owner to confirm at QA |
+| 12 | Undo in one step is built (`AI-21`, see `docs/core/specs/ai-21.md`). Each assistant board write is labelled in the version history, and undo takes back the newest assistant change not already undone. A change by someone else, or the person's own edit, above it blocks the undo. Versions written before this release carry no label and cannot be undone | Owner, 2026-11-27 | Owner to confirm at QA |
 
 ## Limits to tell a customer
 
 - **Layout: last write wins.** A board's layout is replaced whole by the
-  next write. There is no undo and no version history.
+  next write. The assistant's undo takes it back to an earlier version
+  (see the undo limit below).
 - The built-in **Main** board cannot be renamed, deleted, or given
   default filters.
 - **View filters live in the address.** They belong to the person
   looking, not to the board. The board's saved default stays; **Reset**
   returns to it; **Save as default** (an editor) writes it for everyone.
-- **Undo is not built.** It waits for `BI-18` (version history part).
+- **Undo covers board content only** (charts, layout, filters, tabs and
+  the theme), and only the assistant's own changes made since this
+  release. A change by someone else after the assistant's, or the
+  person's own manual edit, is refused: use Versions in the dashboard
+  menu. Versions written before this release carry no mark and cannot be
+  undone by the assistant. The last 15 versions are kept.
 - "Linked filters" named in `docs/core/specs/ai-2.md` are not in the
   `BI-18` code at the base the planner read. The feature page says so
   and leaves the row unmet; no code for it.
@@ -224,16 +231,32 @@ quoted requests come from the specs.
 
 | ID | Do this | Expect | Result |
 | --- | --- | --- | --- |
-| `AI-1-AC1` | Ask "rename this dashboard to 'Q3 Tourism' and move the Bali chart to the top" (the spec's quoted request) | The board is renamed and the named chart's tile is at the top of its grid | Not run |
-| `AI-1-AC2` | Ask to delete a board with charts, then reject the approval | Nothing on the board or its charts changes; the board is still there with all its charts | Not run |
-| `AI-1-AC3` | As a role without `dashboard:write`, ask to rename a board, delete a board, arrange tiles, move a chart, or save filters | A plain refusal naming the missing permission; nothing changes | Not run |
+| `AI-1-AC1` | Ask "rename this dashboard to 'Q3 Tourism' and move the Bali chart to the top" (the spec's quoted request) | The board is renamed and the named chart's tile is at the top of its grid | Pass — rename and arrange confirmed; after reload, board "Q3 Tourism" has the Bali tile on top |
+| `AI-1-AC2` | Ask to delete a board with charts, then reject the approval | Nothing on the board or its charts changes; the board is still there with all its charts | Pass — delete approval rejected; board and charts intact |
+| `AI-1-AC3` | As a role without `dashboard:write`, ask to rename a board, delete a board, arrange tiles, move a chart, or save filters | A plain refusal naming the missing permission; nothing changes | Pass — viewer refused five times, nothing changed; the owner accepts the wording |
 | `AI-2-AC1` | Ask "show only 2025 and only Bali" (the spec's quoted request) | The view's filters become a 2025 number filter and a Bali filter; the address carries them | Pass — Accepted by the AI owner, 2026-11-14 (staging `240d2e62`) |
 | `AI-2-AC2` | After the step above, open the same board as another viewer | The board's saved default is unchanged; the address carries only what that viewer set, if anything | Pass — Accepted by the AI owner, 2026-11-14 (staging `240d2e62`) |
-| `AI-20-AC1` | Open a dashboard with the filter-row grain control set to a value that is not the chart's own grain; ask the assistant about the dashboard's time grain | The answer names the override, not the chart's own grain | Not run |
+| `AI-20-AC1` | Open a dashboard with the filter-row grain control set to a value that is not the chart's own grain; ask the assistant about the dashboard's time grain | The answer names the override, not the chart's own grain | Pass — the Ask answer names the page's Week grain |
 
-**Accepted by:** __________ **Date:** ______ **Build:** ______
+**Accepted by:** product owner **Date:** 2026-11-26 **Build:** staging `bdcf863d0`
 
 Exceptions, each with an owner and a date:
+
+## Page context (`AI-14`) acceptance checklist
+
+Run on staging, on a dashboard open in the console; a step not performed
+is never Pass. The page sends what is on screen to the assistant, and the
+server cuts that context at `PAGE_CONTEXT_MAX_CHARS` = 6,000 characters,
+at the 6,000th character (`routes/ai/mod.rs`). Ids start at `AI-14-AC2`:
+the spec's `AI-14-AC1` names the visible tab with its filters.
+
+| ID | Do this | Expect | Result |
+| --- | --- | --- | --- |
+| `AI-14-AC2` | With a filter active on the dashboard, ask the assistant which filter is on | The answer names the filters on screen | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC3` | With the filter-row grain control set, ask the assistant about the dashboard's time grain | The answer names the grain on the screen | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC4` | On a board with tabs, open the second tab and ask which tab is open | The answer names the visible tab | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC5` | On a chart whose SQL takes parameters, set the values on screen and ask what values the chart shows | The answer names the parameter values from the screen | Passed 2026-12-03 (product owner, staging) |
+| `AI-14-AC6` | On a board whose page context runs past the server's cut, ask about something on the screen | The board still answers; the context the server sent is the first 6,000 characters | Passed 2026-12-03 (product owner, staging) |
 
 ## After acceptance
 

@@ -150,12 +150,14 @@ variable while one is empty, whatever profile is active:
 | `LAKEHOUSE_DB_DAGSTER_PASSWORD` | Dagster's instance database role (`lakehouse_dagster`) password (`SEC-78`). `dagster-db-init` sets it on every start, so a rotation applies on the next `up` of the `dagster` profile. Not the owner's, and not the console's |
 | `POSTGRES_PASSWORD` | PostgreSQL password: the database OWNER's password. The `postgres` image itself reads it when the data directory is first created; after that it reaches only the operator-side services — `lakehouse-db-migrate` (the migrations and the console role's setup run with it), Lakekeeper's and OpenFGA's own services (init, migrate and runtime — they dial their own databases), the three Dagster services (Dagster's own instance database), the backup job and the gate runners. It is not in `lakehouse-api`'s connection string any more (`SEC-78`) |
 | `LAKEHOUSE_DB_APP_PASSWORD` | the console's runtime database role's (`lakehouse_app`) password (`SEC-78`) — see "Database roles" below |
+| `LAKEHOUSE_DB_SOURCE_READER_PASSWORD` | the password of the source role `lakehouse_source_reader` (`SEC-84`; `SELECT` and `REFERENCES` on the source schemas, no write and no `CREATE`), held by Dagster's code location and by the seeded connector. Not the owner's, and not the console's |
 | `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | RustFS root key pair |
 | `LAKEKEEPER_ENCRYPTION_KEY` | Encrypts what Lakekeeper stores in its own schema |
 
-`CONNECTOR_PG_PASSWORD` falls back to `LAKEHOUSE_DB_APP_PASSWORD` (the
-runtime role's — a connector that dials the console's own database does so
-as `lakehouse_app`, not as the owner) and `CONNECTOR_S3_ACCESS_KEY` /
+`CONNECTOR_PG_PASSWORD` falls back to `LAKEHOUSE_DB_SOURCE_READER_PASSWORD`
+(the source role's — a connector that dials the console's own
+database does so as `lakehouse_source_reader`, not as the owner and not as
+the runtime role, `SEC-84`) and `CONNECTOR_S3_ACCESS_KEY` /
 `_SECRET_KEY` fall back to the RustFS keys, never to a literal. `SEAWEEDFS_ACCESS_KEY` /
 `SEAWEEDFS_SECRET_KEY` are used only by `--profile seaweedfs`; compose
 interpolates the whole file whatever profiles are active, so `${X:?}` there
@@ -824,9 +826,14 @@ API refuses to dial an internal address unless the operator allows it:
   address that was checked is the address that is dialled.
 - **The seeded demo connectors are refused too.** `conn-pg-lakehouse` and
   `conn-s3-warehouse` point at `postgres:5432` and `http://rustfs:9000`
-  inside the compose network, so on a fresh install their "Test" says the
-  host "resolves to a private/internal address". That is the intended
-  outcome, not a fault.
+  inside the compose network, so on a fresh install their "Test" says "This
+  address is internal and connection tests to it are blocked. Ask your
+  operator if it should be allowed." That is the intended outcome, not a
+  fault.
+- **The refusal names no address and no setting** (`SEC-99`). The two
+  settings below are written to the `lakehouse-api` log with the refused host
+  and the address it resolved to, so an operator can act on it; a connector
+  manager who cannot change them is not shown their names.
 - **To allow a network**, set `CONNECTOR_PROBE_ALLOWED_CIDRS` to the networks
   the sources live on (comma-separated, e.g. `192.168.18.0/24`; a bare address
   is one host) and restart `lakehouse-api`. This can open private ranges and
@@ -1295,6 +1302,50 @@ acted and the user affected. Neither carries the password.
   old password first. A self-reset is refused with a 400 naming that
   route.
 
+## QA on staging: one administrator per tester
+
+QA shares one staging stack, so two testers sharing one account share one
+identity in the audit log and one set of changes in the catalog. On 30 Nov two
+sessions signed in as the **Bootstrap Admin** at the same time (back-to-back
+logins, `pl-bld1-masked-*` pipelines, `connector.update`, `bronze_ingest_job`
+and `bronze_maintenance_job` recorded as running with no completion, upload
+create and delete in a row, `catalog.drop` then `catalog.restore`). Every admin
+query against the bronze tables failed afterwards (ClickHouse and Trino both
+answered 422 "does not exist"), the bronze picker dropped from 32 to 23 tables,
+and a fixture that had just been ingested was listed as "Not in the catalog".
+Nothing in the log said which session had done which part, so the
+`catalog.drop`/`catalog.restore` could not be traced to one tester or one case
+(`QA LH-EXTRA-13`). The catalog half
+of that finding was a product defect, fixed by `DATA-67`, `DATA-68` and
+`OPS-41`; this section is the process half.
+
+**Each tester gets their own account.** The Bootstrap Admin is the
+break-glass account, not a shared login:
+
+- an operator invites one account per tester — Administration → Users →
+  **Invite User** — with the roles the cases need (Platform Admin only for the
+  cases that require it) and "Must change password at first sign-in" left on.
+  The full flow, the password rules and the API equivalent are in "Adding a
+  user without SSO" above;
+- the tester signs in with their own account and the case's evidence names it,
+  so the audit log can be read one tester at a time;
+- nobody signs in as the Bootstrap Admin for a case that is not about the
+  Bootstrap Admin itself. A case that is (first boot, the seed, a lost
+  password) is run by one tester, alone, and the others are told;
+- passwords are never written in a case, a chat or a ticket: see "Bootstrap
+  admin: there is no default credential" above, and reset a lost one from
+  the Users page.
+
+**Each tester gets their own stack for a case that changes catalog state.**
+Upload, drop, restore, connector edits and runs are not read-only: a second
+session on the same stack observes them. The automated gates do not share
+staging at all — every acceptance job in `ci.yml` starts its own compose
+project (`-p g1ci`, `-p g2ci`, …) on a GitHub-hosted runner, and the only
+workflows that run on the staging host are the deploy and the daily cache
+prune. A manual case that needs an undisturbed stack waits for the running one
+to finish, or runs on the tester's own machine (`scripts/compose.sh up
+--build`), rather than assuming nobody else is looking.
+
 ## Changing what a user may do, and switching a user off
 
 `app_user.status` has been in the schema since `0001_init.sql`, but
@@ -1367,6 +1418,47 @@ The bootstrap admin is **not** re-activated by a restart: it is seeded
 only when an account with that email does not exist yet, so a bootstrap
 admin an administrator deliberately switched off stays off.
 
+## Set an agent's organisation
+
+An agent works in one organisation. On an install with exactly one
+organisation, the migration sets every agent to it. On an install with more
+than one, each agent starts with no organisation, and an agent with no
+organisation does not run: a scheduled run answers `409` with "this agent has
+no organisation; set one before it runs", before any tool or model call.
+
+Staging has 4 organisations and 12 agents. All 12 start with no organisation,
+so each answers `409` until an operator sets its organisation.
+
+Set it with `PUT /api/agents/employees/{id}/tenant`:
+
+- The caller needs `identity:write` or the unrestricted `*:*` grant. Any other
+  caller gets `403` with "changing an agent's organisation needs an
+  administrator". An operator sees that `403` when the account lacks the grant;
+  give the account `identity:write` or use an unrestricted account.
+- The caller must belong to the agent's current organisation (if it has one)
+  and to the target organisation, unless it is unrestricted (`*:*`). Any other
+  caller gets `404`, and so does an unknown organisation id.
+- The change is audited as `agent.tenant.set`, with the old and new
+  organisation ids.
+
+The response is the agent, with `tenantId` and `principalId`.
+
+```bash
+# Sign in first, and keep the session cookie (as in "Adding a user without SSO").
+curl -sS -X POST "$LAKEHOUSE_URL/api/auth/login" \
+  -H 'content-type: application/json' \
+  -d '{"identifier":"<username>","password":"<password>"}' -c cookies.txt
+
+# Set the organisation an agent works in. Needs identity:write or unrestricted (*:*).
+curl -sS -X PUT "$LAKEHOUSE_URL/api/agents/employees/<agent-id>/tenant" \
+  -H 'content-type: application/json' -b cookies.txt \
+  -d '{"tenantId":"<tenant-uuid>"}'
+```
+
+After that, a scheduled run of the agent works in that organisation. A 409
+from a scheduled run means the agent still has no organisation: set it, then
+run again. A Dagster scheduled run shows the API's reason as its skip reason ("this agent has no organisation; set one before it runs").
+
 ## Roles and pages per role (ADM-13)
 
 Under ADM-13, the console enforces per-role page gating: users only see navigation
@@ -1401,7 +1493,7 @@ Migration `0133_pages_per_role.sql` introduces four new read permissions (`assis
 1. **The added role: Assistant only**
    - **ID:** `22222222-2222-4222-8222-000000000008`
    - **Permissions:** `assistant:ask,dashboard:read`
-   - **Access:** Home (`/`), History (`/copilot/history`), Dashboards (`/dashboards`), and the Copilot dock.
+   - **Access:** Home (`/`), a conversation (`/copilot`, whose sidebar lists their chats), Dashboards (`/dashboards`), and the Copilot dock.
    - **Restrictions:** Operates in ask-only mode (`assistant:ask`). Can ask conversational questions and run read-only tools. Cannot perform write or mutate actions (`is_build = false`), cannot create charts or dashboards via tools, and cannot edit assets.
 
 2. **Existing roles upgrade (`role` table):**
@@ -1434,7 +1526,7 @@ role and uncheck both:
 
 **Effect on users with that role:**
 - The Copilot dock and composer toggle disappear entirely.
-- The Home (`/`) and History (`/copilot/history`) items are hidden in the sidebar.
+- The Home (`/`) item is hidden in the sidebar, and a conversation (`/copilot`) shows "You don't have access".
 - Visiting `/` automatically redirects to the first available page (e.g. `/dashboards`).
 - Any direct API requests to `/api/ai/*` return `403 Forbidden`.
 
@@ -1542,9 +1634,11 @@ grants before and after.
   the development measurement it cost about 3.4 ms at the median and 4.6
   to 5.1 ms at p95 per governed read (unoptimised test build, 10 roles
   and 200 grants); a release build was not measured.
-- **A run with no person behind it is not narrowed.** A service identity
-  reads what its scopes allow, and a scheduled agent run, Dagster's own
-  builds and its quality checks run as the system.
+- **A scheduled agent run acts as its agent.** It runs as the agent's own
+  principal, in the agent's organisation, with the agent's read roles. An
+  agent with no organisation does not run (409); see "Set an agent's
+  organisation". A service identity reads what its scopes allow, and Dagster's
+  own builds and its quality checks run as the system.
 - **Narrowing Dashboard Viewer narrows every embed and public link**,
   because they read with that fixed role.
 - **A temporary access grant gives a permission, not a table**
@@ -1573,7 +1667,8 @@ owner's privileges:
 | Role | Who holds its password | What it may do |
 | --- | --- | --- |
 | the owner (`POSTGRES_USER`, default `lakehouse`) | `POSTGRES_PASSWORD`, held by `lakehouse-db-migrate`, Lakekeeper's and OpenFGA's own services (init, migrate and runtime — they dial their own databases), the backup job and the gate runners | everything: it applies the migrations and sets the runtime role up |
-| `lakehouse_app` | `LAKEHOUSE_DB_APP_PASSWORD`, held by `lakehouse-api`, `dagster-code-location` and the connectors that dial this database | read and write the console's tables in `public` and `bronze_meta`; nothing more |
+| `lakehouse_app` | `LAKEHOUSE_DB_APP_PASSWORD`, held by `lakehouse-api` and the hand-made connectors that dial this database as this role | read and write the console's tables in `public` and `bronze_meta`; nothing more. Not held by `dagster-code-location` since `SEC-84` |
+| `lakehouse_source_reader` | `LAKEHOUSE_DB_SOURCE_READER_PASSWORD`, held by `lakehouse-db-migrate` (which sets it on every run), `dagster-code-location` and the seeded `conn-pg-lakehouse` connector | `CONNECT` on the console's database, and `SELECT` and `REFERENCES` on the source schemas (`SOURCE_READER_SCHEMAS`, default `ingest_demo`); no write and no `CREATE`; no grant on `public` or `bronze_meta` (`SEC-84`) |
 | `lakehouse_dagster` | `LAKEHOUSE_DB_DAGSTER_PASSWORD`, held by `dagster-db-init` (which sets it on every start), `dagster-code-location`, `dagster-webserver` and `dagster-daemon` | owns the `dagster` database and every object in it; nothing in the console's database (`SEC-78`, second change) |
 
 The one-shot `lakehouse-db-migrate` service runs `lakehouse-api migrate`
@@ -1614,6 +1709,13 @@ password on every run), then restart `lakehouse-api`. `ops/init-env.sh`
 generates the role's password independently of `POSTGRES_PASSWORD`; keep
 the two different — they belong to two different roles.
 
+**Rotating the source reader's password:** change
+`LAKEHOUSE_DB_SOURCE_READER_PASSWORD` in `.env`, run the migrate service once
+(it sets the role's password on every run), then restart `dagster-code-location`
+and `lakehouse-api`: the seeded connector dials the reader with
+`CONNECTOR_PG_PASSWORD`, which falls back to this value. The code location
+runs pipeline code, so it never holds the runtime role's password (`SEC-84`).
+
 **Dagster's role** (`lakehouse_dagster`, `SEC-78`, second change) owns the
 `dagster` database, and nothing in the console's database. The one-shot
 `dagster-db-init` service creates the role and sets its password on every
@@ -1636,11 +1738,11 @@ superuser is not supported today: setup fails closed there, and the
 ### What each job runs against this database
 
 Every query a job runs against the console's database, and the grant of
-`lakehouse_app` that covers it:
+`lakehouse_source_reader` (the role the code location and the seeded connector run as) that covers it:
 
 | Job | What it runs against this database | Covered by |
 | --- | --- | --- |
-| `replication_slot_check_job` (`dagster/dispar_orchestrate/replication_metrics.py:349-355`) | one read of `pg_replication_slots` for the logical slots, plus `pg_wal_lsn_diff(pg_current_wal_lsn(), …)` | the `pg_monitor` grant; reading the view needs no `REPLICATION` attribute |
+| `replication_slot_check_job` (`dagster/dispar_orchestrate/replication_metrics.py:349-355`) | one read of `pg_replication_slots` for the logical slots, plus `pg_wal_lsn_diff(pg_current_wal_lsn(), …)` | none: `lakehouse_source_reader` needs no extra role. The check reads `pg_replication_slots` and the WAL position with the reader's own privileges (`SEC-84`) |
 | `cdc_apply_job` (`dagster/dispar_orchestrate/cdc_apply.py`) | nothing: it reads Kafka and the API over HTTP and writes Iceberg through Lakekeeper — logical replication lives on the connector's source database, not here | — |
 | the maintenance job (`dagster/dispar_orchestrate/maintenance.py`) | nothing: it works on ClickHouse, Trino and Lakekeeper | — |
 | the bronze ingest path (`dagster/dispar_orchestrate/dlt_pipeline.py:239-353`) | runs the dlt `sql_database` source, which reflects `information_schema` and reads the source table with `SELECT` | the schema and table grants |
@@ -1653,12 +1755,15 @@ Known limits, stated so nobody has to find them in a failed job:
   deprovisioned by the console — the last row of the table above names
   what it would need. No seeded connector does this today
   (`conn-pg-lakehouse` is `adapter='sql'`).
-- The role's grants cover `public` and `bronze_meta` only. A schema
-  something else creates must be granted to the role by whoever creates
-  it: in this repository, the `g3a-source-init` gate fixture grants
-  `lakehouse_app` on `ingest_demo`, and the g6 scale-test script grants it
-  on its own schema. A connector pointed at a schema nobody granted the
-  role sees no tables in it.
+- `lakehouse_app`'s grants cover `public` and `bronze_meta` only. The
+  source role `lakehouse_source_reader` gets `SELECT` and `REFERENCES` on
+  the source schemas and no grant on `public` or `bronze_meta` (PUBLIC keeps
+  its default `USAGE` on `public`, which is not a table right). A schema
+  something else creates must be granted to the source role by whoever
+  creates it: in this repository, the `g3a-source-init` gate fixture grants
+  `lakehouse_app` and `lakehouse_source_reader` on `ingest_demo`, and the g6
+  scale-test script grants both on `scale_10k`. A connector pointed at a
+  schema nobody granted the source role sees no tables in it.
 
 ## Postgres: unreachable is loud, a mismatched schema refuses to start
 
@@ -1972,6 +2077,45 @@ nothing promises a session is gone within any particular bound. The job
 only deletes — it does not rotate anything, and an ACTIVE (non-revoked)
 service token never expires or gets cleaned up no matter how old it is;
 rotation is a manual, operator-driven act.
+
+## Trusted proxies: whose `X-Forwarded-For` the API reads (`SEC-75`)
+
+`TRUSTED_PROXIES` names the proxies whose `X-Forwarded-For` the API may
+read. A request from a peer that is not on the list IS the source, whatever
+its header says; a request from a peer that is on the list takes the
+right-most `X-Forwarded-For` entry that is not itself trusted. An empty list
+trusts no header at all, so every request's source is the address of the
+peer that sent it.
+
+What to list:
+
+- An edge proxy or load balancer that OVERWRITES `X-Forwarded-For` with the
+  address it saw, and only such a proxy.
+- That proxy's address or network. The API then takes the right-most
+  `X-Forwarded-For` entry that is not itself trusted, which is the address
+  that proxy saw.
+- That proxy's compose service name. The name is resolved again every five
+  minutes, because a compose network's addresses are not fixed and a
+  recreated container comes back with another one.
+
+An entry that is neither a network, nor an address, nor a service name stops
+the API at start: a dropped entry would quietly stop trusting a proxy the
+operator named, and every caller would then look like one source.
+
+**The limit of the current deployment.** With the default empty
+`TRUSTED_PROXIES`, the header is never read and every request through the
+console has the console's address as its source. The per-source 429 is
+therefore OFF: with one shared source, a limit would 429 everyone behind the
+console. The client source counting and the audit compaction still run.
+
+**Behind a listed edge proxy**, every path to the API must go through that
+edge; a peer not on the list remains its own source. The edge must OVERWRITE
+`X-Forwarded-For` with the address it saw, not append to it. The console's
+`/api` rewrite keeps a client-supplied header unchanged (Next.js sets it
+with `??=`), so a caller behind it could otherwise name its own source and
+evade the limit. The console-side fix — the console setting the header from
+its own peer, or a dedicated edge container — is `SEC-82`, not part of this
+change. The API ignores a header whose peer is not trusted.
 
 ## Proposal: `GET /api/auth/providers` (not built)
 
@@ -2667,13 +2811,21 @@ filtered per tenant, because nothing in the schema associates them with one:
 
 Rather than show every tenant the same shared list and call it scoped, both
 are **refused** for any principal without the unrestricted (`*:*`) grant once
-the deployment has more than one tenant.
+the deployment has more than one tenant. The same gate covers every statement
+against the Silver and Gold tables as well: a shared table belongs to no
+tenant, and only the tenant named here may read one. So with this setting
+unset, a principal without `*:*` also loses **every** Silver and Gold query —
+dashboards, Query Studio, the assistant, alerts and reports — to the fixed
+"Table not found or not available to your organisation" 404. It is not just
+two lists: the catalog, the job list and the shared warehouse all fail closed
+together.
 
 **What this means for an existing deployment.** `0002_seed_identity.sql` seeds
 four tenants, and its users belong to several of them — so on upgrade,
-Analysts, Data Engineers and Governance Admins lose the catalog and the job
-list until you say who owns them. `lakehousectl install` writes this setting
-as the group tenant on a fresh install, and `lakehousectl update` fills it
+Analysts, Data Engineers and Governance Admins lose the catalog, the job list
+and every Silver and Gold query until you say who owns them. `lakehousectl
+install` writes this setting as the group tenant on a fresh install, and
+`lakehousectl update` fills it
 when the line is empty — so a stack made or updated by the tool needs no hand
 edit (`REL-10`). Set it by hand only on a stack not made by `lakehousectl`,
 where a value is not already there:
@@ -2684,8 +2836,9 @@ CATALOG_TENANT_ID=<the id of the tenant that owns this deployment's shared catal
 
 For a stack that still runs the seeded identities, that is the group tenant in
 `0002_seed_identity.sql`. Members of that tenant then see both surfaces exactly
-as before; everyone else keeps getting `{"supported": false, "reason": …}`,
-which names this setting.
+as before and their Silver and Gold queries work again; everyone else keeps
+getting `{"supported": false, "reason": …}` for the two lists — which names
+this setting — and the fixed table-not-available 404 for Silver and Gold.
 
 A **single-tenant** deployment is unaffected — there is no other tenant's data
 to leak into a shared list, so nothing is refused whether or not the setting is
@@ -3016,6 +3169,78 @@ services only.
   copy — see "Gold export: growth and background merges" above.
 - The read history is kept for 90 days; the page shows 7.
 
+## Staging: restart it by hand
+
+A staging deploy (`deploy-staging.yml`, on every push to `main`) builds
+`lakehouse-api`'s image in CI, loads it into the staging VM, and starts the
+stack with that image. A restart you run yourself must start **the same
+image**: the one-shot `lakehouse-db-migrate` applies the schema before the API
+starts, and an API image older than that schema fails to migrate — the deploy
+log says `migration N was previously applied but is missing in the resolved
+migrations` and the API never comes up (`QA LH-EXTRA-11`).
+
+The deploy therefore records the tag it ran in the staging `.env`
+(`LAKEHOUSE_API_IMAGE=<image>`), which is the file `docker compose` reads in
+that directory. Reuse it, do not type a tag of your own:
+
+```bash
+# In the deploy's checkout on the staging host (the deploy job's $GITHUB_WORKSPACE).
+grep '^LAKEHOUSE_API_IMAGE=' .env      # the image the last deploy ran
+
+scripts/compose.sh \
+  -f docker-compose.yml \
+  -f ops/sso/docker-compose.staging-keycloak.override.yml \
+  --profile sso --profile seaweedfs --profile dagster --profile trino --profile cdc \
+  up -d --no-build
+```
+
+`--no-build` is the point of the command: without it compose builds
+`lakehouse-api` from the checkout — 22 minutes on a cold cache, the longest
+successful deploy build — and tags a second image of its own, instead of
+starting the one the deploy loaded. `scripts/compose.sh` is `docker compose`
+with `GIT_SHA` taken from the checkout, the same wrapper the deploy uses.
+
+- **Do not pass `-p`.** The project name is the directory's, and it is the one
+  the deploy's containers run under; a `-p` of your own makes a second stack
+  (new volumes, an empty database) next to the one you meant to restart.
+- **One container, one tag.** If you restart only part of the stack, restart
+  `lakehouse-api` and `lakehouse-db-migrate` together (`up -d --no-build
+  lakehouse-api` starts the migrator too, through `depends_on`); a new API over
+  an old schema is the failure above in the other direction.
+- **Do not roll back by unsetting the variable.** `LAKEHOUSE_API_IMAGE=` (or
+  deleting the line) puts compose back on its default,
+  `rantai-lakehouse-api:local` — whatever that tag happens to point at, which
+  is how staging broke the first time. To run another image, name it:
+  `LAKEHOUSE_API_IMAGE=rantai-lakehouse-api:ci scripts/compose.sh … up -d
+  --no-build`, and record it afterwards with
+  `scripts/record-staging-api-image.sh <image>` so the next restart starts that
+  one.
+- **A deploy that failed before recording leaves no line.** The deploy rewrites
+  `.env` from `.env.example` at its first step, so a run that died before the
+  recording step leaves a `.env` without `LAKEHOUSE_API_IMAGE` while the
+  previous containers still run. Ask this stack — not the host, which may run
+  someone else's — and record the answer before restarting anything:
+
+  ```bash
+  # the same wrapper and files as the restart above; `ps -q` is this project only
+  scripts/compose.sh \
+    -f docker-compose.yml \
+    -f ops/sso/docker-compose.staging-keycloak.override.yml \
+    --profile sso --profile seaweedfs --profile dagster --profile trino --profile cdc \
+    ps -q lakehouse-api |
+    xargs -r docker inspect --format '{{.Config.Image}}'
+  ```
+
+  Then `scripts/record-staging-api-image.sh <that image>`.
+- **A change reaches staging through a merge, not a restart.** `up -d` starts
+  containers; it does not change which image they run. To deploy, merge to
+  `main` (or run the workflow from the Actions tab).
+- **CI never touches this stack.** Every acceptance job in `ci.yml` runs on a
+  GitHub-hosted runner with a compose project of its own (`-p g1ci`, `-p g2ci`,
+  …), so it cannot use the staging host's project name or its database. The
+  only workflows that run on the staging runner are the deploy and the daily
+  cache prune, and the prune runs no compose command at all.
+
 ## Releases: where a release comes from
 
 A release is produced by the pipeline in `release.yml`, not by hand: the four images are
@@ -3080,3 +3305,180 @@ one the release published, and it is not unpacked.
 That is one way to join, and the whole of it (REL-7 D2). `lakehousectl` changes nothing:
 it still reads an UNPACKED bundle directory (`install --bundle <dir>`), so the join is
 the operator's step and the tool never sees the parts.
+
+## Air-gapped installation (no internet access)
+
+This is the supported path when the deployment host has no route to the internet. It is
+covered by backlog `OPS-2`; the end-to-end evidence is the two proofs in
+`.github/workflows/release.yml` — REL-12 (#693) blocks root's `OUTPUT` traffic and proves a
+`docker pull` of a bundle-less image fails, and REL-16 (#711) also blocks container egress
+with `DOCKER-USER` and proves the stack still reaches `/health/ready`. The permanent
+regression guards are `ops/release/test_ops2_airgap_completeness.py`: no starting service
+installs a package or downloads from an external host, every image the rendered Compose
+file runs is named by the signed manifest (and is therefore in the bundle), and the
+installer's pre-flight stays local.
+
+### On a connected staging machine: obtain the release
+
+1. Download **every** asset, not just the joined bundle. `SHA256SUMS` names each part and
+   the release's other files, so a missing asset is found before anything is joined.
+
+   ```bash
+   version=0.2.0
+   mkdir -p release-assets && cd release-assets
+   gh release download "v$version"     # gh must be signed in to the release repository
+   ```
+
+2. Check the parts and the other assets against `SHA256SUMS` before joining them. A part
+   that does not match is named here, and only that download needs repeating.
+
+   ```bash
+   sha256sum -c SHA256SUMS
+   ```
+
+3. Join the parts **in name order** — they are padded to two digits, so the shell's
+   lexical order is the byte order — and check the joined file against the release's own
+   `.sha256` asset. A set of parts from two different releases fails this check.
+
+   ```bash
+   bundle="rantai-lakehouse-$version-linux-x86_64.tar.zst"
+   cat "$bundle".part-* > "$bundle"
+   sha256sum -c "$bundle.sha256"
+   ```
+
+4. Transfer the joined archive and its `.sha256` file to the air-gapped host by approved
+   removable media. The parts are not needed there; the unpacked bundle is what the
+   installer reads.
+
+### Fresh install on the air-gapped host
+
+The host needs Linux `x86_64`, Docker 24 or newer, Compose 2.24 or newer, 4 CPUs, 16 GiB
+of memory, 50 GiB of free disk and free published ports. It also needs Docker's
+**containerd image store**: after `docker load` the classic store registers no repo
+digest, so the digest-pinned images the signed manifest names would not resolve. The
+installer refuses a bundle install on the classic store and says how to switch it on.
+
+```bash
+mkdir -p bundle
+tar --zstd -xf "rantai-lakehouse-$version-linux-x86_64.tar.zst" -C bundle
+cd bundle && sha256sum -c SHA256SUMS && cd ..       # the bytes the release published
+./bundle/lakehousectl verify --dir bundle            # signature, offline
+./bundle/lakehousectl install --bundle bundle        # one command, no network
+```
+
+`verify` checks the manifest through the release key compiled into the binary; the
+public half is in this repository at `ops/release/release.pub` for audit. No step above
+asks a registry, a package mirror or a key server. `install --bundle` reads the release
+from the directory, verifies the signature and the shipped files' checksums before
+writing anything, runs the local pre-flight, and loads every image from the bundle with
+`docker load` — the third-party images and the five this repository builds alike,
+including `rantai-lakehouse-init`. That last image is why a first start needs no
+package mirror: the init jobs no longer run `apk add` at start (REL-16, #711). The
+installer also writes `.env` with generated secrets, so there is no file to edit by hand.
+The copy of `lakehousectl` in the bundle is the tool to keep using: `lakehousectl self-update`
+needs the network and does not work here.
+
+### Updates and rollback, still offline
+
+Transfer a newer release the same way (assets, `SHA256SUMS`, join, `.sha256`, transfer),
+unpack it into a second directory, and point the tool at it:
+
+```bash
+./bundle/lakehousectl update --bundle /path/to/newer-bundle   # backup first, then switch
+./bundle/lakehousectl status                                  # which release is running
+./bundle/lakehousectl rollback                                # back to the previous release
+```
+
+`update --bundle` verifies and loads the new release entirely from that directory, takes
+a local backup before stopping the stack, and rolls itself back automatically if the
+stack is not ready within `--ready-timeout` seconds (600 by default). `rollback` reads
+the previous release and its backup from local state; neither command reaches the
+internet. The bundle carries the newer `lakehousectl` too, so an update does not need
+`self-update`.
+
+### Honest limits of an air-gapped deployment
+
+- **Optional integrations that need a remote endpoint must point to an internal/on-prem
+  service or stay off.** The console's assistant provider (`LLM_URL`/`LLM_KEY`), an
+  external OIDC provider (its issuer, discovery document and JWKS must be reachable over
+  HTTPS), external SMTP (`SMTP_HOST`), and cloud S3 backups (`BACKUP_S3_ENDPOINT`,
+  `BACKUP_WAREHOUSE_ENDPOINT`) are all optional; with no on-prem endpoint for one, leave
+  it unset and the stack starts without that feature. SAML is not supported at all. An
+  internal SMTP relay's CA file is still read from inside the API container.
+- **Profiles the release bundle does carry** (from `render_compose.py` over the real
+  template, so this is the rendered list, not a guess): `dagster` (the installer enables
+  it by default), `backups` (the `backup-job` service), `trino` (Trino and its maintenance
+  cron; the host-port proxy sits behind `TRINO_PUBLISH_HOST_PORT`), `seaweedfs` (SeaweedFS
+  and its bucket/IAM init jobs) and `cdc` (Kafka and Kafka Connect). Every image for all
+  of them is in the bundle, so they can be switched on offline, and none of them pulls
+  an image or installs a package at start.
+- **Profiles the release bundle does not carry:** the gate and test profiles that
+  `render_compose.py` drops (`test`, `g1`–`g10`, and the `g6-*` variants). Their harness
+  images are not in the bundle and cannot be run on an air-gapped deployment — the
+  acceptance gates belong to CI. The staging Keycloak SSO override
+  (`ops/sso/docker-compose.staging-keycloak.override.yml`, profile `sso`) is a repository
+  file, not a release asset; an internal identity provider must be deployed separately.
+- One host, Linux `x86_64` only. An update stops the stack while it switches releases.
+
+## Keeping the build machine's cargo target in bounds
+
+Cargo never removes its own old build output, so the shared target directory
+on the build machine grows until something else cleans it up. The sweep
+script `ops/dev/cargo-target-sweep.sh` keeps it under a byte cap.
+
+Run it with an optional `--dry-run` flag, a target directory and a cap:
+
+```bash
+ops/dev/cargo-target-sweep.sh --dry-run <target-dir> <cap>
+ops/dev/cargo-target-sweep.sh <target-dir> <cap>
+```
+
+A cap is a size such as `60G`, `500M`, `5T`, `500K`, or a plain byte count.
+While the directory is over the cap, the script deletes the oldest entries by
+mtime. It looks only inside each profile's `deps`, `build` and `incremental`
+subdirectories, for every profile such as `debug` and `release`, and inside
+`tmp`. It deletes one file at a time in `deps` and `tmp`, and one whole
+directory at a time in `build` and `incremental`. It never follows symlinks, never
+deletes anything outside those subtrees, and never deletes the target
+directory itself. One summary line records the size before, the size after
+and the number of entries deleted, for the journal.
+
+Run `--dry-run` first. It prints every entry it would delete and the size it
+would reach, and deletes nothing. Use it to check the cap and the scope before
+the timer starts deleting anything.
+
+Pick the cap from the size of one cold workspace gate round, about 13 GB
+(measured 2026-10-07). Four to five rounds is a sane starting point, so `60G`
+is a reasonable first cap.
+
+The script refuses to run while a `cargo` or `rustc` process is running. It
+deletes nothing and exits before touching any file, because deleting objects
+a live build may still need would break that build.
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The directory was already under the cap, or the cap was reached. |
+| `1` | Usage error, such as a missing directory or a bad cap. Nothing was deleted. |
+| `75` | A `cargo` or `rustc` process is running, so the run was skipped. Nothing was deleted. |
+| `2` | The cap could not be reached after deleting everything allowed. The final size is printed. |
+
+Exit `75` is a skipped run, not a failure. It is the safe outcome when a build
+overlaps the timer, so the service counts it as a success instead of reporting
+a broken sweep every time that happens.
+
+Two systemd templates sit beside the script. `ops/dev/cargo-target-sweep.service`
+is a `Type=oneshot` service that runs the script with `Nice=19`, an idle I/O
+class and `SuccessExitStatus=75`. `ops/dev/cargo-target-sweep.timer` runs it
+daily with `Persistent=true` and a one-hour randomised delay. Fill in the
+three placeholders before installing them:
+
+- `@SCRIPT@` is where the sweep script is installed.
+- `@TARGET_DIR@` is the shared cargo target directory to keep in bounds.
+- `@CAP@` is the size cap, for example `60G`.
+
+The templates bake in no machine path and no user name. Install them as a user
+service or a system service, whichever fits the build machine. Installing them
+is the operator's step on the build machine: the repository ships the
+templates, not an installed timer.

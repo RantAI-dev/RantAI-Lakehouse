@@ -41,6 +41,7 @@ use std::collections::HashMap;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use lakehouse_store::column_lineage::{NewMapping, replace_producer};
+use lakehouse_store::semantic::{self, SemanticInput};
 use lakehouse_store::uploads::claim_table;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -333,6 +334,36 @@ async fn spin_up_with_catalog_and_llm(
     ch: &MockServer,
     llm: Option<&MockServer>,
 ) -> TestApp {
+    spin_up_with_env(&catalog_env(catalog, ch, llm)).await
+}
+
+/// [`spin_up_with_catalog`] with the semantic layer on (`AI-16`), so
+/// `list_datasets` reads the confirmed meanings and synonyms of the tables.
+async fn spin_up_with_catalog_and_semantic_layer(catalog: &MockServer, ch: &MockServer) -> TestApp {
+    spin_up_with_catalog_and_flags(catalog, ch, &[("AI_SEMANTIC_LAYER", "true")]).await
+}
+
+/// [`spin_up_with_catalog`] with `flags` set on top of its environment, such as
+/// `AI_SEMANTIC_LAYER` and `AI_ASK_BACK` for the tests of a query (`AI-16`).
+async fn spin_up_with_catalog_and_flags(
+    catalog: &MockServer,
+    ch: &MockServer,
+    flags: &[(&str, &str)],
+) -> TestApp {
+    let mut env = catalog_env(catalog, ch, None);
+    for (name, value) in flags {
+        env.insert((*name).to_owned(), (*value).to_owned());
+    }
+    spin_up_with_env(&env).await
+}
+
+/// The environment of a deployment whose catalog is `catalog`, whose
+/// `ClickHouse` is `ch`, and whose model, when there is one, is `llm`.
+fn catalog_env(
+    catalog: &MockServer,
+    ch: &MockServer,
+    llm: Option<&MockServer>,
+) -> HashMap<String, String> {
     let mut env = HashMap::new();
     if let Some(llm) = llm {
         env.insert("LLM_URL".to_owned(), llm.uri());
@@ -345,7 +376,7 @@ async fn spin_up_with_catalog_and_llm(
         "LAKEKEEPER_READ_TOKEN_FILE".to_owned(),
         token_file("read.jwt"),
     );
-    spin_up_with_env(&env).await
+    env
 }
 
 /// Both tenants claim their upload table, the way an upload does.
@@ -820,11 +851,19 @@ async fn the_owning_tenant_still_lists_and_describes_its_datasets() {
     let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
 
     let listed = call_tool(&router, &owner, "list_datasets", json!({})).await;
-    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    // `AI-38`: unified Bronze inventory also surfaces reachable Lakekeeper-only
+    // tables (`group-orders` owned by the tenant and unclaimed `shared-events`)
+    // alongside the registered `group-sales-ledger`, while still hiding
+    // `OTHER_TENANT`'s `retail_orders`.
+    assert_eq!(listed["result"]["total"], json!(3), "{listed}");
     assert_eq!(
         listed["result"]["datasets"][0]["slug"],
         json!(DATASET_SLUG),
         "{listed}"
+    );
+    assert!(
+        !listed.to_string().contains(RETAIL_TABLE),
+        "other tenant's upload must stay hidden: {listed}"
     );
 
     let described = call_tool(
@@ -910,7 +949,9 @@ async fn listing_datasets_leaves_out_another_tenants_upload_for_the_owning_tenan
     let operator = operator_cookie(&pool).await;
 
     let listed = call_tool(&router, &owner, "list_datasets", json!({})).await;
-    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    // `AI-38`: owner sees `group-sales-ledger` plus reachable Lakekeeper-only
+    // Bronze tables (`group-orders`, `shared-events`) = 3; foreign upload stays out.
+    assert_eq!(listed["result"]["total"], json!(3), "{listed}");
     assert_eq!(
         listed["result"]["datasets"][0]["slug"],
         json!(DATASET_SLUG),
@@ -918,9 +959,9 @@ async fn listing_datasets_leaves_out_another_tenants_upload_for_the_owning_tenan
     );
     assert_none_of_the_foreign_dataset(&listed);
 
-    // An operator's reach is everything: nothing is left out.
+    // An operator's reach is everything: nothing is left out (3 + foreign upload).
     let listed = call_tool(&router, &operator, "list_datasets", json!({})).await;
-    assert_eq!(listed["result"]["total"], json!(2), "{listed}");
+    assert_eq!(listed["result"]["total"], json!(4), "{listed}");
 }
 
 #[tokio::test]
@@ -986,7 +1027,14 @@ async fn the_lakehouse_overview_leaves_out_another_tenants_upload_for_the_owning
         .iter()
         .filter_map(|d| d["slug"].as_str())
         .collect();
-    assert_eq!(slugs, vec![DATASET_SLUG], "{overview}");
+    // `AI-38`: unified Bronze inventory includes the owner's claimed upload
+    // (`group-orders`) and unclaimed shared table (`shared-events`) alongside
+    // `group-sales-ledger`, while still hiding the foreign tenant's upload.
+    assert_eq!(
+        slugs,
+        vec![DATASET_SLUG, "group-orders", "shared-events"],
+        "{overview}"
+    );
     assert_none_of_the_foreign_dataset(&overview);
 
     let overview = call_tool(&router, &operator, "lakehouse_overview", json!({})).await;
@@ -994,7 +1042,7 @@ async fn the_lakehouse_overview_leaves_out_another_tenants_upload_for_the_owning
         overview["result"]["bronze"]["datasets"]
             .as_array()
             .map(Vec::len),
-        Some(2),
+        Some(4),
         "{overview}"
     );
 }
@@ -2378,9 +2426,10 @@ async fn seed_an_agent_run(pool: &PgPool) -> String {
     "run-sec-20".to_owned()
 }
 
-/// The grant of a plain reader of the agents pages: the run history is open
-/// to any login, so the grant says nothing about the gate under test.
-const AGENTS_READER: &str = "dashboard:read";
+/// The grant of a plain reader of the agents pages. SEC-66 put the run
+/// history behind `agent:read`, so this now carries that grant alongside
+/// `dashboard:read`; the tenant split under test is unchanged.
+const AGENTS_READER: &str = "dashboard:read, agent:read";
 
 #[tokio::test]
 async fn the_quality_list_holds_only_the_tables_the_caller_may_read() {
@@ -2536,6 +2585,67 @@ async fn the_quality_incidents_hold_only_the_tables_the_caller_may_read() {
             format!("bronze.{GROUP_TABLE}"),
             format!("bronze.{RETAIL_TABLE}")
         ],
+        "{body}"
+    );
+}
+
+/// `AI-16` (quality part): the `list_quality_incidents` tool reads
+/// `GET /api/governance/quality/incidents` as the signed-in person, so it
+/// keeps the route's reach behaviour byte for byte: the owning tenant sees
+/// its own upload's incident, the other tenant is refused and names
+/// nothing, and a person without `governance:read` is refused.
+#[tokio::test]
+async fn the_quality_incidents_tool_lists_only_the_tables_the_caller_may_read() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_empty_clickhouse(&ch).await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    seed_the_quality_rows(&pool).await;
+    let owner = cookie_in_tenant(&pool, "governance:read, assistant:use", CATALOG_TENANT).await;
+    let other = cookie_in_tenant(&pool, "governance:read, assistant:use", OTHER_TENANT).await;
+    let without = cookie_in_tenant(&pool, "assistant:use", CATALOG_TENANT).await;
+
+    let body = call_tool(&router, &owner, "list_quality_incidents", json!({})).await;
+    assert_eq!(
+        incident_assets(&body["result"]),
+        vec![format!("bronze.{GROUP_TABLE}")],
+        "{body}"
+    );
+    assert_no_trace_of_the_retail_upload("list_quality_incidents", &body);
+
+    // Another tenant: the shared catalog's own rule refuses it, and the
+    // refusal names nothing of the owning tenant.
+    let body = call_tool(&router, &other, "list_quality_incidents", json!({})).await;
+    assert!(
+        body["result"].get("incidents").is_none(),
+        "another tenant gets no incidents: {body}"
+    );
+    assert_no_trace_of_the_group_upload("list_quality_incidents", &body);
+
+    // A person without the tool's permission is refused before any read.
+    let body = call_tool(&router, &without, "list_quality_incidents", json!({})).await;
+    assert!(
+        body["result"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("governance:read")),
+        "the tool permission names itself: {body}"
+    );
+    assert_no_trace_of_the_retail_upload("list_quality_incidents", &body);
+    assert_no_trace_of_the_group_upload("list_quality_incidents", &body);
+
+    // The optional asset narrows the list to one table.
+    let body = call_tool(
+        &router,
+        &owner,
+        "list_quality_incidents",
+        json!({ "asset": format!("bronze.{GROUP_TABLE}") }),
+    )
+    .await;
+    assert_eq!(
+        incident_assets(&body["result"]),
+        vec![format!("bronze.{GROUP_TABLE}")],
         "{body}"
     );
 }
@@ -3503,22 +3613,29 @@ async fn the_catalog_owner_cannot_resolve_an_incident_on_another_tenants_upload_
 }
 
 #[tokio::test]
-async fn the_agent_run_history_is_read_by_the_catalog_owner_and_by_nobody_else() {
+async fn the_agent_run_detail_is_read_by_the_catalog_owner_and_by_nobody_else() {
     let catalog = MockServer::start().await;
     mount_catalog(&catalog).await;
     let ch = MockServer::start().await;
     mount_empty_clickhouse(&ch).await;
     let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
     let run_id = seed_an_agent_run(&pool).await;
+    // The catalog owner reads a run only through its agent's organisation
+    // (SEC-76, decision 4), so the agent is placed in the catalog's organisation
+    // for the owner to read the run.
+    sqlx::query("UPDATE agent_employee SET tenant_id = $1::uuid WHERE id = 'emp-inventory'")
+        .bind(CATALOG_TENANT)
+        .execute(&pool)
+        .await
+        .expect("place the run's agent in the catalog's organisation");
     let owner = cookie_in_tenant(&pool, AGENTS_READER, CATALOG_TENANT).await;
     let other = cookie_in_tenant(&pool, AGENTS_READER, OTHER_TENANT).await;
     let operator = operator_cookie(&pool).await;
 
-    // A tenant that does not own the shared catalog: the list is empty and
-    // the run is unknown, so the refusal says nothing about what runs.
-    let (status, body) = get(&router, "/api/agents/runs", &other, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!([]), "{body}");
+    // WEB-4 retired the runs LIST; only `GET /runs/{id}` stays (an approval
+    // links to one run's trace). A tenant that does not own the shared
+    // catalog gets the unknown 404, so the answer says nothing about
+    // whether the run exists.
     let (status, body) = get(&router, &format!("/api/agents/runs/{run_id}"), &other, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(
@@ -3527,18 +3644,49 @@ async fn the_agent_run_history_is_read_by_the_catalog_owner_and_by_nobody_else()
         "{body}"
     );
 
-    // The tenant that owns the shared catalog reads the runs.
-    let (status, body) = get(&router, "/api/agents/runs", &owner, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body[0]["id"], json!(run_id), "{body}");
+    // The tenant that owns the shared catalog reads the run.
     let (status, body) = get(&router, &format!("/api/agents/runs/{run_id}"), &owner, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["id"], json!(run_id), "{body}");
 
-    // An operator reaches everything.
-    let (status, body) = get(&router, "/api/agents/runs", &operator, None).await;
+    // An operator reaches it too.
+    let (status, body) = get(
+        &router,
+        &format!("/api/agents/runs/{run_id}"),
+        &operator,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body[0]["id"], json!(run_id), "{body}");
+    assert_eq!(body["id"], json!(run_id), "{body}");
+}
+
+/// SEC-76, decision 4 (revision item 3): a run of an agent with no organisation
+/// is read by an unrestricted caller only. The catalog owner, who reads the runs
+/// of agents in its own organisation, gets the unknown-run 404.
+#[tokio::test]
+async fn the_run_of_an_agent_with_no_organisation_is_read_by_an_unrestricted_caller_only() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_empty_clickhouse(&ch).await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    let run_id = seed_an_agent_run(&pool).await;
+    sqlx::query("UPDATE agent_employee SET tenant_id = NULL WHERE id = 'emp-inventory'")
+        .execute(&pool)
+        .await
+        .expect("remove the run's agent from every organisation");
+    let owner = cookie_in_tenant(&pool, AGENTS_READER, CATALOG_TENANT).await;
+    let operator = operator_cookie(&pool).await;
+
+    let (status, body) = get(&router, &format!("/api/agents/runs/{run_id}"), &owner, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"],
+        json!(format!("Run {run_id} not found")),
+        "{body}"
+    );
+
     let (status, body) = get(
         &router,
         &format!("/api/agents/runs/{run_id}"),
@@ -3741,4 +3889,892 @@ async fn the_overview_feed_holds_only_the_callers_own_organisations_rows() {
     let (status, feed) = send(&router, "POST", "/api/overview", &retail_cookie, None, None).await;
     assert_eq!(status, StatusCode::OK, "{feed}");
     assert_eq!(feed_ids(&feed), ["trail-of-retail"]);
+}
+
+// `AI-16`: `list_datasets` with a `query` matches the words of a
+// table's title and slug, its confirmed meanings and its confirmed synonyms,
+// best matches first, and names the field that matched. The semantic layer is
+// on for these tests, so the tool reads the entries the way a person saved them.
+
+/// Saves a draft `description` and `synonyms` for `column` of `asset`, as the
+/// assistant's own draft does: a draft is not a confirmed meaning (`AI-16`).
+async fn draft_meaning(
+    pool: &PgPool,
+    asset: &str,
+    column: &str,
+    description: &str,
+    synonyms: &[&str],
+) {
+    let input = SemanticInput {
+        asset: asset.to_owned(),
+        column_name: column.to_owned(),
+        description: description.to_owned(),
+        synonyms: synonyms.iter().map(|s| (*s).to_owned()).collect(),
+        role: None,
+    };
+    semantic::insert_draft(pool, &input, "test-model")
+        .await
+        .expect("insert the draft");
+}
+
+/// Saves a confirmed `description` and `synonyms` for `column` of `asset`
+/// (`""` for the table itself), as a person's save does.
+async fn confirm_meaning(
+    pool: &PgPool,
+    asset: &str,
+    column: &str,
+    description: &str,
+    synonyms: &[&str],
+) {
+    let input = SemanticInput {
+        asset: asset.to_owned(),
+        column_name: column.to_owned(),
+        description: description.to_owned(),
+        synonyms: synonyms.iter().map(|s| (*s).to_owned()).collect(),
+        role: None,
+    };
+    let written_by = create_principal_with_permissions(pool, CATALOG_READER).await;
+    semantic::confirm(pool, &input, written_by)
+        .await
+        .expect("confirm the entry");
+}
+
+#[tokio::test]
+async fn listing_datasets_finds_a_table_by_a_confirmed_column_meaning_and_names_the_match() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    // The query is in capitals with an accent, and the meaning has neither:
+    // the match is case- and accent-insensitive.
+    let listed = call_tool(&router, &owner, "list_datasets", json!({ "query": "TAMÚ" })).await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("meaning of column `negara`"),
+        "{listed}"
+    );
+    assert!(
+        listed["result"]["matching"]
+            .as_str()
+            .is_some_and(|text| text.contains("text match")),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_finds_a_table_by_a_confirmed_synonym_of_the_table() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "",
+        "Sales the group booked",
+        &["wisatawan"],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &owner,
+        "list_datasets",
+        json!({ "query": "wisatawan" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("synonym of table"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_never_lists_another_tenants_upload_even_when_its_meaning_matches() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    let operator = operator_cookie(&pool).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(&router, &owner, "list_datasets", json!({ "query": "tamu" })).await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+    assert_none_of_the_foreign_dataset(&listed);
+    assert!(!listed.to_string().contains("Tamu asing"), "{listed}");
+
+    // The operator reads every table, so the same match is found for them:
+    // the zero above comes from the reach, not from a failed match.
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "tamu" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(FOREIGN_SLUG),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_without_a_query_answers_with_no_match_fields() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    // A confirmed meaning that would match "tamu" is not looked at without a query.
+    // `AI-38`: unified Bronze inventory surfaces the 2 reachable Lakekeeper-only
+    // tables alongside `group-sales-ledger` (3 total), none carrying match fields.
+    for args in [json!({}), json!({ "query": "   " })] {
+        let listed = call_tool(&router, &owner, "list_datasets", args).await;
+        assert_eq!(listed["result"]["total"], json!(3), "{listed}");
+        assert_eq!(
+            listed["result"]["datasets"][0]["slug"],
+            json!(DATASET_SLUG),
+            "{listed}"
+        );
+        for ds in listed["result"]["datasets"].as_array().unwrap() {
+            assert!(ds.get("matched").is_none(), "{listed}");
+        }
+        assert!(listed["result"].get("matching").is_none(), "{listed}");
+    }
+}
+
+// `AI-16`: the rules of a query. A draft never makes a table match. The
+// person's own terms match. The table with more matching fields comes first.
+// Stop words are dropped from the query. A note names the fields it read.
+
+#[tokio::test]
+async fn listing_datasets_does_not_match_a_draft_meaning_or_synonym_but_does_match_a_confirmed_one()
+{
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let operator = operator_cookie(&pool).await;
+    // The group's table: a draft meaning and a draft synonym, neither confirmed.
+    draft_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+    draft_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "",
+        "Sales the group booked",
+        &["pelancong"],
+    )
+    .await;
+    // The other table: the same meaning, confirmed.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "negara",
+        "Tamu asing yang tinggal semalam",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "tamu" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(FOREIGN_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("meaning of column `negara`"),
+        "{listed}"
+    );
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "pelancong" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+}
+
+#[tokio::test]
+async fn listing_datasets_finds_a_table_by_the_persons_own_term_and_names_the_term() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_flags(
+        &catalog,
+        &ch,
+        &[("AI_SEMANTIC_LAYER", "true"), ("AI_ASK_BACK", "true")],
+    )
+    .await;
+    claim_the_uploads(&pool).await;
+    let (owner, cookie) = principal_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // The person's own word, "wisman", whose meaning shares "visitors" with the column.
+    lakehouse_store::chat_term::upsert(&pool, &owner.to_string(), "wisman", "foreign visitors", "")
+        .await
+        .expect("save the term");
+
+    let listed = call_tool(
+        &router,
+        &cookie,
+        "list_datasets",
+        json!({ "query": "Wisman" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("your term `wisman`"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_puts_the_table_that_matches_two_fields_before_one_that_matches_one() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    // The table that matches one field is first in the registry, so only the
+    // ranking can put the other one first.
+    let mut rows = both_registry_rows();
+    rows.reverse();
+    mount_registry(&ch, rows).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let operator = operator_cookie(&pool).await;
+    // The group's table matches "tamu" in a meaning and "asing" in a synonym.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "tamu yang menginap",
+        &[],
+    )
+    .await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "",
+        "Sales the group booked",
+        &["asing"],
+    )
+    .await;
+    // The other table matches "tamu" in one meaning only.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "negara",
+        "tamu lain",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "tamu asing" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(2), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][1]["slug"],
+        json!(FOREIGN_SLUG),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_drops_stop_words_from_the_query_and_finds_nothing_on_them_alone() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_semantic_layer(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let operator = operator_cookie(&pool).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "foreign visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // The other table's own text says "tables", which a stop word must not match.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "",
+        "Tables of retail orders",
+        &[],
+    )
+    .await;
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "which tables are about foreign visitors" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("meaning of column `negara`"),
+        "{listed}"
+    );
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "which tables are about" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+    assert_eq!(listed["result"]["datasets"], json!([]), "{listed}");
+}
+
+#[tokio::test]
+async fn listing_datasets_with_the_semantic_layer_off_says_it_searched_titles_and_slugs_only() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+
+    let listed = call_tool(
+        &router,
+        &owner,
+        "list_datasets",
+        json!({ "query": "ledger" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["matching"],
+        json!("a text match: the query's words in titles and slugs only; not a semantic search"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn listing_datasets_matches_a_term_by_its_content_words_and_never_by_a_stop_word() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(&ch, both_registry_rows()).await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_flags(
+        &catalog,
+        &ch,
+        &[("AI_SEMANTIC_LAYER", "true"), ("AI_ASK_BACK", "true")],
+    )
+    .await;
+    claim_the_uploads(&pool).await;
+    let user = create_principal_with_permissions(&pool, "*:*").await;
+    let operator = session_cookie_for_user(&pool, user).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // Holds "of" and nothing about visitors: a stop word must not bring it in.
+    confirm_meaning(
+        &pool,
+        &format!("serving.{RETAIL_TABLE}"),
+        "kode",
+        "value of the order",
+        &[],
+    )
+    .await;
+    lakehouse_store::chat_term::upsert(
+        &pool,
+        &user.to_string(),
+        "wisman",
+        "number of visitors",
+        "",
+    )
+    .await
+    .expect("save the term");
+
+    let listed = call_tool(
+        &router,
+        &operator,
+        "list_datasets",
+        json!({ "query": "wisman" }),
+    )
+    .await;
+
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["slug"],
+        json!(DATASET_SLUG),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("your term `wisman`"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn a_saved_term_of_two_words_matches_a_table_only_when_the_query_holds_both_words() {
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_registry(
+        &ch,
+        vec![registry_row(
+            DATASET_SLUG,
+            DATASET_TITLE,
+            "every sale the group booked",
+            DATASET_TABLE,
+        )],
+    )
+    .await;
+    let TestApp { router, pool } = spin_up_with_catalog_and_flags(
+        &catalog,
+        &ch,
+        &[("AI_SEMANTIC_LAYER", "true"), ("AI_ASK_BACK", "true")],
+    )
+    .await;
+    claim_the_uploads(&pool).await;
+    let (owner, cookie) = principal_in_tenant(&pool, CATALOG_READER, CATALOG_TENANT).await;
+    confirm_meaning(
+        &pool,
+        &format!("serving.{DATASET_TABLE}"),
+        "negara",
+        "visitors who stayed overnight",
+        &[],
+    )
+    .await;
+    // A two-word term: "tamu asing" means a foreign visitor.
+    lakehouse_store::chat_term::upsert(
+        &pool,
+        &owner.to_string(),
+        "tamu asing",
+        "foreign visitors",
+        "",
+    )
+    .await
+    .expect("save the term");
+
+    // One of the term's two words is not the term: the table is not listed by it.
+    let listed = call_tool(
+        &router,
+        &cookie,
+        "list_datasets",
+        json!({ "query": "asing" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(0), "{listed}");
+
+    // Both words are in the query: the term is used and the table is listed by it.
+    let listed = call_tool(
+        &router,
+        &cookie,
+        "list_datasets",
+        json!({ "query": "tamu asing" }),
+    )
+    .await;
+    assert_eq!(listed["result"]["total"], json!(1), "{listed}");
+    assert_eq!(
+        listed["result"]["datasets"][0]["matched"],
+        json!("your term `tamu asing`"),
+        "{listed}"
+    );
+}
+
+// ── SEC-97 / QA ADM-18: the catalog's own tenant still does not read or
+//    change another tenant's upload asset ─────────────────────────────────
+//
+// The catalog belongs to Meridian Group, so its members pass the catalog's
+// own shared-catalog rule. The upload Meridian Retail made is still Retail's:
+// its annotation is not the owner's to read or write, and the lineage page
+// does not name the dataset it was registered under (QA `LH-ADM-18-02`,
+// `LH-ADM-18-03`).
+
+/// What a member of the catalog's tenant needs to write an annotation (and
+/// a certification) as well as to read one.
+const CATALOG_ANNOTATOR: &str = "catalog:read, catalog:write, governance:write";
+
+#[tokio::test]
+async fn the_annotation_of_another_tenants_upload_asset_is_the_unknown_404() {
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+
+    // The owner reads its own upload asset's annotation, as before.
+    let own_uri = format!("/api/catalog/{GROUP_SLUG}/annotation");
+    let (status, own) = get(&router, &own_uri, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+
+    // The answer an id nobody has gets, for both kinds of id: an unknown
+    // slug, and an unknown `serving.` table. PR #830 review 1: the two used
+    // to answer different sentences, which told an asset from a guess.
+    let mut unknown = Vec::new();
+    for id in ["no_such_asset", "serving.no_such_table"] {
+        let (status, body) = get(
+            &router,
+            &format!("/api/catalog/{id}/annotation"),
+            &owner,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+        unknown.push(body);
+    }
+    assert_eq!(
+        unknown[0], unknown[1],
+        "an unknown slug and an unknown table answer the same"
+    );
+
+    // Another tenant's upload asset is the same answer as both, byte for
+    // byte: no owner, tags, description, or that the asset exists at all.
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/annotation");
+    let (status, refused) = get(&router, &uri, &owner, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    for body in &unknown {
+        assert_eq!(&refused, body, "another tenant's asset is no oracle");
+    }
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+}
+
+#[tokio::test]
+async fn writing_the_annotation_of_another_tenants_upload_asset_changes_nothing() {
+    use lakehouse_store::annotation::{AnnotationInput, get_annotation, upsert_annotation};
+
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+    // The other tenant's own note, stored the way its own save would.
+    upsert_annotation(
+        &pool,
+        &AnnotationInput {
+            asset_id: RETAIL_SLUG.to_owned(),
+            owner: None,
+            steward: None,
+            tags: Vec::new(),
+            description: Some("retail's own note".to_owned()),
+        },
+    )
+    .await
+    .expect("seed the other tenant's annotation");
+
+    let hacked = json!({ "description": "HACKED cross-tenant" });
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/annotation");
+    let (status, refused) = send(&router, "PUT", &uri, &owner, None, Some(hacked.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+
+    // An id nobody has answers the same, for both kinds of id, so the
+    // refusal says nothing about which ids exist (PR #830 review 1).
+    let mut unknown = Vec::new();
+    for id in ["no_such_asset", "serving.no_such_table"] {
+        let (status, body) = send(
+            &router,
+            "PUT",
+            &format!("/api/catalog/{id}/annotation"),
+            &owner,
+            None,
+            Some(hacked.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+        unknown.push(body);
+    }
+    assert_eq!(
+        unknown[0], unknown[1],
+        "an unknown slug and an unknown table answer the same"
+    );
+    for body in &unknown {
+        assert_eq!(&refused, body, "another tenant's asset is no oracle");
+    }
+
+    let stored = get_annotation(&pool, RETAIL_SLUG)
+        .await
+        .expect("read the annotation")
+        .expect("the other tenant's row is still there");
+    assert_eq!(
+        stored.description.as_deref(),
+        Some("retail's own note"),
+        "a refused write changed nothing"
+    );
+}
+
+#[tokio::test]
+async fn certifying_another_tenants_upload_asset_is_the_unknown_404_and_changes_nothing() {
+    use lakehouse_store::annotation::{AnnotationInput, get_annotation, upsert_annotation};
+
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+    upsert_annotation(
+        &pool,
+        &AnnotationInput {
+            asset_id: RETAIL_SLUG.to_owned(),
+            owner: None,
+            steward: None,
+            tags: Vec::new(),
+            description: None,
+        },
+    )
+    .await
+    .expect("seed the other tenant's annotation");
+    let body = json!({ "status": "certified" });
+
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/certification");
+    let (status, refused) = send(&router, "PUT", &uri, &owner, None, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+
+    let mut unknown = Vec::new();
+    for id in ["no_such_asset", "serving.no_such_table"] {
+        let (status, answered) = send(
+            &router,
+            "PUT",
+            &format!("/api/catalog/{id}/certification"),
+            &owner,
+            None,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {answered}");
+        unknown.push(answered);
+    }
+    assert_eq!(
+        unknown[0], unknown[1],
+        "an unknown slug and an unknown table answer the same"
+    );
+    for answered in &unknown {
+        assert_eq!(&refused, answered, "another tenant's asset is no oracle");
+    }
+
+    let stored = get_annotation(&pool, RETAIL_SLUG)
+        .await
+        .expect("read the annotation")
+        .expect("the other tenant's row is still there");
+    assert_eq!(
+        stored.certification, None,
+        "a refused write changed nothing"
+    );
+}
+
+/// `ClickHouse` whose catalog registry holds both upload datasets, in the
+/// shape `GET /api/governance/lineage` reads it: the other tenant's row names
+/// the table it holds, as a real upload's row does.
+async fn mount_the_lineage_registry(server: &MockServer) {
+    mount_empty_clickhouse(server).await;
+    clickhouse_rows(
+        server,
+        "SELECT slug, title, table_name",
+        vec![
+            registry_row(GROUP_SLUG, "Group orders sheet", "orders", GROUP_TABLE),
+            registry_row(RETAIL_SLUG, "Retail orders sheet", "orders", RETAIL_TABLE),
+        ],
+    )
+    .await;
+}
+
+/// The deployment of the lineage tests: no Lakekeeper, a registry with both
+/// upload datasets, and Meridian Group owning the shared catalog.
+async fn spin_up_for_lineage(ch: &MockServer) -> TestApp {
+    let mut env = HashMap::new();
+    env.insert("CH_URL".to_owned(), ch.uri());
+    env.insert("CATALOG_TENANT_ID".to_owned(), CATALOG_TENANT.to_owned());
+    spin_up_with_env(&env).await
+}
+
+#[tokio::test]
+async fn the_lineage_page_does_not_mention_another_tenants_upload_dataset() {
+    let ch = MockServer::start().await;
+    mount_the_lineage_registry(&ch).await;
+    let TestApp { router, pool } = spin_up_for_lineage(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, LINEAGE_ROUTE_READER, CATALOG_TENANT).await;
+    let operator = operator_cookie(&pool).await;
+
+    // The owner's own upload dataset is drawn, as before.
+    let (status, own) = get(
+        &router,
+        &format!("/api/governance/lineage?focus={GROUP_SLUG}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert!(
+        node_ids(&own).contains(&format!("dataset:{GROUP_SLUG}")),
+        "{own}"
+    );
+
+    // The other tenant's dataset is not drawn, by its slug or by the table
+    // its registry row names: no dataset node, no Gold node named after the
+    // upload's table, and neither its title nor that table.
+    for focus in [RETAIL_SLUG, &format!("serving.{RETAIL_TABLE}")] {
+        let uri = format!("/api/governance/lineage?focus={focus}");
+        let (status, body) = get(&router, &uri, &owner, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(node_ids(&body), Vec::<String>::new(), "{body}");
+        assert_eq!(body["edges"], json!([]), "{body}");
+        // The note echoes the focus the caller sent; the registry's own title
+        // is what must not come back.
+        assert!(!body.to_string().contains("Retail orders sheet"), "{body}");
+    }
+
+    // An operator reaches everything, so the row is theirs to see: the rule
+    // narrows a caller, it does not delete the record.
+    let (status, all) = get(
+        &router,
+        &format!("/api/governance/lineage?focus={RETAIL_SLUG}"),
+        &operator,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert!(
+        node_ids(&all).contains(&format!("dataset:{RETAIL_SLUG}")),
+        "{all}"
+    );
 }

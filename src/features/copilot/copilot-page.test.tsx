@@ -90,6 +90,15 @@ function renderPage() {
 }
 
 describe("the /copilot title bar (AI-24)", () => {
+  // Owner QA 2026-11-15: no visible thread title; the heading stays for screen readers.
+  it("keeps the thread title as the page's heading, visually hidden", async () => {
+    renderPage()
+    await waitFor(() => expect(copilot?.sessionId).toBe("old"))
+    const h1 = await screen.findByRole("heading", { level: 1, name: "Quarterly revenue" })
+    expect(h1.className).toContain("sr-only")
+    expect(h1.parentElement?.className).not.toContain("h-9")
+  })
+
   it("shows the opened conversation's title, though it is not among the newest 20", async () => {
     renderPage()
     await waitFor(() => expect(copilot?.sessionId).toBe("old"))
@@ -105,5 +114,27 @@ describe("the /copilot title bar (AI-24)", () => {
     })
 
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Board plan"))
+  })
+})
+
+describe("the /copilot scroll layout (AI-26)", () => {
+  it("scrolls in the main area, not in the centred column, and keeps the composer out of the scroller", async () => {
+    renderPage()
+    await waitFor(() => expect(copilot?.sessionId).toBe("old"))
+
+    const scroller = document.querySelector('[data-slot="copilot-scroll"]') as HTMLElement
+    expect(scroller).toBeTruthy()
+    expect(scroller.className).toContain("overflow-y-auto")
+    expect(scroller.className).toContain("overflow-x-hidden")
+
+    const column = scroller.querySelector('[data-slot="copilot-column"]') as HTMLElement
+    expect(column).toBeTruthy()
+    expect(column.className).toContain("mx-auto")
+    expect(column.className).toContain("max-w-5xl")
+    expect(column.className).not.toContain("overflow-y-auto")
+
+    const composer = document.querySelector('[data-slot="chat-composer"]') as HTMLElement
+    expect(composer).toBeTruthy()
+    expect(scroller.contains(composer)).toBe(false)
   })
 })

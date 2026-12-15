@@ -7,6 +7,13 @@
  */
 import type { Measured } from "@/lib/measured"
 
+/**
+ * DATA-65: the publication zone. Silver reads `silver.<mart>` and writes
+ * the `silver` Iceberg namespace; Gold reads `serving.<mart>` and writes
+ * `gold`. Optional on responses so a pre-DATA-65 API shape still types.
+ */
+export type GoldZone = "silver" | "gold"
+
 /** One `serving.*` ClickHouse mart, as `GET /api/dashboard/fields` lists it. */
 export type GoldMart = {
   name: string
@@ -15,6 +22,7 @@ export type GoldMart = {
 
 /** `POST /api/gold/export/{mart}` response — what the export just did. */
 export type GoldExportResult = {
+  zone?: GoldZone
   namespace: string
   table: string
   formatVersion: number
@@ -47,6 +55,7 @@ export type GoldExportResult = {
  * failure and is shown as one, never as "Never exported".
  */
 export type GoldReadBack = {
+  zone?: GoldZone
   namespace: string
   table: string
   /** Whether the catalog holds this mart's published table at all. */
@@ -111,6 +120,7 @@ export type GoldConsumer = {
  */
 export type GoldConsumers = {
   mart: string
+  zone?: GoldZone
   supported: boolean
   windowDays?: number
   consumers: GoldConsumer[] | null
@@ -185,8 +195,26 @@ export type GoldPublicationFailure = {
   reason: string
 }
 
+/**
+ * DATA-66: how a switched-on publication follows ClickHouse. The API
+ * returns exactly these strings; widened per this repo's
+ * `"a" | "b" | string` convention so a future mode types without a
+ * console change.
+ */
+export type GoldSyncMode = "on_update" | "scheduled" | "manual" | string
+
+/**
+ * DATA-66 D5: the slot of a "On a schedule" publication. Hourly names a
+ * minute of the hour; daily names a wall-clock time in the publication's
+ * `timeZone`.
+ */
+export type GoldSyncSchedule =
+  | { kind: "hourly"; minute: number }
+  | { kind: "daily"; hour: number; minute: number }
+
 export type GoldPublication = {
   mart: string
+  zone?: GoldZone
   enabled: boolean
   updatedAt: string | null
   lastChangedAt: string | null
@@ -201,14 +229,42 @@ export type GoldPublication = {
   trim?: GoldTrimSummary | null
   /** The latest-copy table's name, what it holds, its newest run (DATA-6). */
   latestCopy: GoldLatestCopy | null
+  /** DATA-66: how closely the copy follows ClickHouse. */
+  syncMode: GoldSyncMode
+  /** The slot, when `syncMode` is `scheduled`; `null` otherwise. */
+  schedule: GoldSyncSchedule | null
+  /** The IANA zone the slot is read in; `null` unless scheduled. */
+  timeZone: string | null
+  /**
+   * DATA-66 D8: when the next slot runs, RFC 3339; `null` unless the
+   * publication is `scheduled` AND switched on.
+   */
+  nextSyncAt: string | null
+}
+
+/**
+ * The optional `sync` part of a publication `PUT` (DATA-66 D2/D5). Absent
+ * means "leave the stored setting alone", so a switch toggle never
+ * resets a schedule.
+ */
+export type GoldSyncSetting = {
+  syncMode: GoldSyncMode
+  schedule?: GoldSyncSchedule
+  timeZone?: string
 }
 
 export interface GoldService {
   listMarts(signal?: AbortSignal): Promise<GoldMart[]>
-  getLastExport(mart: string, signal?: AbortSignal): Promise<GoldReadBack>
-  triggerExport(mart: string, signal?: AbortSignal): Promise<GoldExportResult>
-  listExportRuns(mart: string, signal?: AbortSignal): Promise<GoldExportRun[]>
-  getConsumers(mart: string, signal?: AbortSignal): Promise<GoldConsumers>
-  getPublication(mart: string, signal?: AbortSignal): Promise<GoldPublication>
-  setPublication(mart: string, enabled: boolean, signal?: AbortSignal): Promise<GoldPublication>
+  getLastExport(mart: string, signal?: AbortSignal, zone?: GoldZone): Promise<GoldReadBack>
+  triggerExport(mart: string, signal?: AbortSignal, zone?: GoldZone): Promise<GoldExportResult>
+  listExportRuns(mart: string, signal?: AbortSignal, zone?: GoldZone): Promise<GoldExportRun[]>
+  getConsumers(mart: string, signal?: AbortSignal, zone?: GoldZone): Promise<GoldConsumers>
+  getPublication(mart: string, signal?: AbortSignal, zone?: GoldZone): Promise<GoldPublication>
+  setPublication(
+    mart: string,
+    enabled: boolean,
+    signal?: AbortSignal,
+    zone?: GoldZone,
+    sync?: GoldSyncSetting
+  ): Promise<GoldPublication>
 }

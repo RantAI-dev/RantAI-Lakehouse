@@ -69,7 +69,9 @@ use uuid::Uuid;
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::routes::dashboard::{DashboardQuery, payload_for};
-use crate::routes::dashboard_access::{Scope, payload_scope, scope_for_write, viewer_for};
+use crate::routes::dashboard_access::{
+    Scope, payload_scope, report_scope_for, scope_for_write, viewer_for,
+};
 use crate::routes::dashboard_folders::{classify_ch_error, ensure_folder_usable};
 use crate::state::AppState;
 use crate::upstream_error;
@@ -205,7 +207,9 @@ pub(crate) async fn readable_report(
     id: Uuid,
 ) -> Result<Report, ApiError> {
     let pool = pool_of(state)?;
-    let report = stored::get_live(pool, id)
+    // SEC-96 (QA LH-ADM-18-04): the read is inside the viewer's tenants, so
+    // another tenant's report is the same 404 as an unknown id.
+    let report = stored::get_live(pool, id, &report_scope_for(viewer))
         .await
         .map_err(|e| store_failure(&e))?
         .ok_or_else(not_found)?;
@@ -249,7 +253,7 @@ pub(crate) async fn readable_reports(
 ) -> Result<(Vec<ReportSummary>, bool), ApiError> {
     let viewer = viewer_for(state, principal).await?;
     let pool = pool_of(state)?;
-    let (rows, truncated) = stored::list_live(pool)
+    let (rows, truncated) = stored::list_live(pool, &report_scope_for(&viewer))
         .await
         .map_err(|e| store_failure(&e))?;
     let visible = visible_folders(state, &viewer).await?;
@@ -303,7 +307,7 @@ fn placed_charts(stored_blocks: &Value) -> HashMap<String, String> {
             blocks
                 .into_iter()
                 .filter_map(|block| match block {
-                    Block::Chart { chart, board } => Some((chart, board)),
+                    Block::Chart { chart, board, .. } => Some((chart, board)),
                     _ => None,
                 })
                 .collect()
@@ -347,8 +351,10 @@ async fn resolve_blocks(
     };
     let mut out = Vec::with_capacity(blocks.len());
     for (at, block) in blocks.into_iter().enumerate() {
-        let chart = match block {
-            Block::Chart { chart, .. } => chart,
+        // `BI-62`: the width is the writer's layout choice, taken from the save
+        // as it is, for a kept block too; only the dashboard is the server's.
+        let (chart, width) = match block {
+            Block::Chart { chart, width, .. } => (chart, width),
             other => {
                 out.push(other);
                 continue;
@@ -363,7 +369,11 @@ async fn resolve_blocks(
                 None => return Err(unplaceable(state, viewer, &chart, at + 1).await?),
             }
         };
-        out.push(Block::Chart { chart, board });
+        out.push(Block::Chart {
+            chart,
+            board,
+            width,
+        });
     }
     Ok(out)
 }
@@ -392,14 +402,14 @@ async fn unplaceable(
     {
         // `is_deleted` 0 is a live row: live and not in the writer's charts
         // means hidden from them.
-        Some((is_deleted, board)) if is_deleted != 0 => {
+        Some((is_deleted, board, _tenant)) if is_deleted != 0 => {
             if board.is_empty() || board == store::DEFAULT_BOARD_ID {
                 viewer.sees_builtin_board()
             } else {
                 store::board_row_state(ch, &board)
                     .await
                     .map_err(|err| classify_ch_error(&err))?
-                    .is_some_and(|(_, owner)| viewer.sees_board(&board, &owner))
+                    .is_some_and(|(_, owner, tenant)| viewer.sees_board(&board, &owner, &tenant))
             }
         }
         _ => false,
@@ -437,6 +447,10 @@ pub(crate) async fn create_report(
     scope.require_on_folder(folder_id, Level::Edit)?;
     let blocks = resolve_blocks(state, &scope.viewer, blocks, &HashMap::new()).await?;
     let pool = pool_of(state)?;
+    // SEC-96 (QA LH-ADM-18-04): a report belongs to the tenant that made it.
+    let tenant_id = crate::routes::dashboard_access::first_tenant(principal)
+        .parse::<Uuid>()
+        .ok();
     stored::insert(
         pool,
         ReportInput {
@@ -445,6 +459,7 @@ pub(crate) async fn create_report(
             blocks: &blocks_value(&blocks)?,
             by: &principal.display_name,
         },
+        tenant_id,
     )
     .await
     .map_err(|e| store_failure(&e))
@@ -537,6 +552,8 @@ pub(crate) async fn update_report(
         None => report.blocks.clone(),
     };
     let pool = pool_of(state)?;
+    // SEC-96: the update is inside the caller's tenants too (defence in depth:
+    // `readable_report` already resolved the id inside them).
     stored::update(
         pool,
         id,
@@ -546,6 +563,7 @@ pub(crate) async fn update_report(
             blocks: &blocks,
             by: &principal.display_name,
         },
+        &report_scope_for(&scope.viewer),
     )
     .await
     .map_err(|e| store_failure(&e))?
@@ -597,11 +615,17 @@ pub(crate) async fn trash_report(
     principal: &Principal,
     id: Uuid,
 ) -> Result<Report, ApiError> {
-    let (_, report) = writable_report(state, principal, id, Level::Manage).await?;
+    let (scope, report) = writable_report(state, principal, id, Level::Manage).await?;
     let pool = pool_of(state)?;
-    if !stored::trash(pool, id, &principal.display_name)
-        .await
-        .map_err(|e| store_failure(&e))?
+    // SEC-96: a foreign tenant's report is never trashed; it is not found.
+    if !stored::trash(
+        pool,
+        id,
+        &principal.display_name,
+        &report_scope_for(&scope.viewer),
+    )
+    .await
+    .map_err(|e| store_failure(&e))?
     {
         return Err(not_found());
     }
@@ -790,7 +814,8 @@ pub(crate) async fn trash_items(state: &AppState, viewer: &Viewer) -> Result<Vec
     let Some(pool) = state.pg.as_deref() else {
         return Ok(Vec::new());
     };
-    let rows = stored::list_trashed(pool)
+    // SEC-96 (QA LH-ADM-18-04): the trash lists the caller's tenants' reports.
+    let rows = stored::list_trashed(pool, &report_scope_for(viewer))
         .await
         .map_err(|e| store_failure(&e))?;
     if rows.is_empty() {
@@ -852,7 +877,9 @@ pub(crate) async fn restore_from_trash(
     let missing = || ApiError::NotFound("That item is not in the trash.".to_owned());
     let id = id.trim().parse::<Uuid>().map_err(|_| missing())?;
     let pool = pool_of(state)?;
-    let trashed = stored::get_trashed(pool, id)
+    // SEC-96: another tenant's report in the trash is not found, so a restore
+    // can never bring one back into this tenant's root.
+    let trashed = stored::get_trashed(pool, id, &report_scope_for(&scope.viewer))
         .await
         .map_err(|e| store_failure(&e))?
         .ok_or_else(missing)?;
@@ -875,7 +902,7 @@ pub(crate) async fn restore_from_trash(
     } else {
         scope.require_root(Level::Edit)?;
     }
-    if !stored::restore(pool, id, target)
+    if !stored::restore(pool, id, target, &report_scope_for(&scope.viewer))
         .await
         .map_err(|e| store_failure(&e))?
     {

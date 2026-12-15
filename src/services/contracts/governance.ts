@@ -70,6 +70,12 @@ export type QualityRule = {
    */
   evaluable?: boolean
   hint?: string | null
+  /**
+   * BLD-17 P11 (`quality_rule.blocks_publish`, migration `0163`): a failed
+   * verdict stops a pipeline run from publishing this table. Optional: an
+   * API older than BLD-17 S1 sends none, which means off.
+   */
+  blocksPublish?: boolean
 }
 
 /** The kind of finding a quality incident records (`DATA-14`). */
@@ -398,6 +404,8 @@ export type CreateQualityRuleInput = {
   dimension: string
   threshold: string
   severity: Severity
+  /** BLD-17 P11: absent means off. The API refuses it on a Bronze table or a threshold it cannot read (P12). */
+  blocksPublish?: boolean
 }
 
 /** What rewriting a rule may change; its name stays. */
@@ -405,6 +413,8 @@ export type UpdateQualityRuleInput = {
   asset: string
   threshold: string
   severity: Severity
+  /** BLD-17 P11: absent keeps the stored value. */
+  blocksPublish?: boolean
 }
 
 export type CreateClassificationRuleInput = {

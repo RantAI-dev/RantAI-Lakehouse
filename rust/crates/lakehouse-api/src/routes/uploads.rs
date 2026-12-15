@@ -486,7 +486,7 @@ pub struct UploadView {
 impl From<Upload> for UploadView {
     fn from(upload: Upload) -> Self {
         let asset_id = match (upload.status.as_str(), upload.bronze_table.as_deref()) {
-            ("ingested", Some(table)) => Some(table.replace('_', "-")),
+            ("ingested", Some(table)) => Some(crate::bronze_inventory::bronze_slug(table)),
             _ => None,
         };
         Self { upload, asset_id }
@@ -1608,21 +1608,46 @@ impl<'a> Settler<'a> {
 
     /// Write `outcome` under `run_id`. A reader that lost the race, or lost
     /// the row to a delete, returns whatever is there now.
+    ///
+    /// `REL-15`: the report is read while the row is still `ingesting`, then
+    /// status, error, row count and bad values are written by ONE update
+    /// ([`uploads::mark_finished_with_bad_values`]). A reader that settles the
+    /// same run concurrently either wins that update — and gets the whole row
+    /// back — or re-reads the winner's row: nobody observes a terminal status
+    /// before its report. Reading first is safe: the job writes the report in
+    /// the `finally` around the load, before it records the run's outcome.
     async fn record(&self, row: Upload, run_id: Option<&str>, outcome: &Outcome) -> Upload {
+        let report = if run_id.is_some() {
+            columns::read_report(self.state, &row).await
+        } else {
+            None
+        };
         let settled = match outcome {
             Outcome::Ingested { rows } => {
-                uploads::mark_finished(self.pool, &row.id, run_id, None, *rows).await
+                uploads::mark_finished_with_bad_values(
+                    self.pool,
+                    &row.id,
+                    run_id,
+                    None,
+                    *rows,
+                    report.as_ref(),
+                )
+                .await
             }
             Outcome::Failed(reason) => {
-                uploads::mark_finished(self.pool, &row.id, run_id, Some(reason), None).await
+                uploads::mark_finished_with_bad_values(
+                    self.pool,
+                    &row.id,
+                    run_id,
+                    Some(reason),
+                    None,
+                    report.as_ref(),
+                )
+                .await
             }
         };
-        match settled {
-            Ok(Some(updated)) => match run_id {
-                // `DATA-18`: a typed load may have left a report of values that did not fit.
-                Some(run_id) => columns::keep_report(self.state, self.pool, updated, run_id).await,
-                None => updated,
-            },
+        let result = match settled {
+            Ok(Some(updated)) => updated,
             Ok(None) => uploads::get(self.pool, &row.id)
                 .await
                 .ok()
@@ -1632,7 +1657,16 @@ impl<'a> Settler<'a> {
                 tracing::warn!(%err, upload_id = %row.id, "a settled load could not be written");
                 row
             }
+        };
+        if matches!(outcome, Outcome::Ingested { .. }) && result.status == "ingested" {
+            // DATA-67 / AI-38: newly ingested Bronze tables must appear in
+            // catalog search and the assistant DATA MAP immediately rather than
+            // waiting for cache TTLs.
+            self.state.bronze_stats_cache.invalidate_table_names();
+            self.state.catalog_search_cache.invalidate().await;
+            self.state.data_map_cache.clear().await;
         }
+        result
     }
 }
 
@@ -2408,14 +2442,22 @@ async fn parquet_preview(
         // The first row group is over the bound: the columns and no rows.
         None => parquet_header(&info),
     };
-    let cut = cut_text || info.rows > u64::try_from(PARQUET_PREVIEW_ROWS).unwrap_or(u64::MAX);
     let overrides = Overrides {
         encoding: Some(Encoding::Utf8),
         delimiter: Some(','),
         header_row: Some(0),
     };
-    let preview = upload_parse::preview(&csv, cut, overrides, PREVIEW_ROWS);
-    let rows = upload_parse::sample_records(&csv, cut, preview.using, columns::SAMPLE_ROWS);
+    // `DATA-75`: the parser is told only whether the TEXT ends
+    // mid-record, because that is what makes it drop the last record. It
+    // used to be told "the file holds more rows than shown" too; for a file
+    // whose first row group is over the bound the text is the header alone,
+    // and the parser then dropped the header ("This file has no columns"),
+    // and it dropped one good row from every complete text of a file over
+    // 2,000 rows. The second fact goes to `truncated` below instead.
+    let mut preview = upload_parse::preview(&csv, cut_text, overrides, PREVIEW_ROWS);
+    let shown = u64::try_from(preview.rows.len()).unwrap_or(u64::MAX);
+    preview.truncated = preview.truncated || info.rows > shown;
+    let rows = upload_parse::sample_records(&csv, cut_text, preview.using, columns::SAMPLE_ROWS);
     // A Parquet file's own types are the starting types (decision 10).
     let declared = info
         .columns

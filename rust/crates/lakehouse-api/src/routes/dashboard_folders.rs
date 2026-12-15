@@ -223,6 +223,9 @@ pub async fn create(
         created_by: principal.id.uuid().to_string(),
         updated_at: None,
         owner_id: String::new(),
+        // SEC-96 (QA LH-ADM-18-04): a folder belongs to the tenant that made
+        // it, so its name and its contents are the tenant's.
+        tenant_id: crate::routes::dashboard_access::first_tenant(&principal),
     };
     folders::save_folder(ch, &folder)
         .await
@@ -286,6 +289,9 @@ pub async fn update(
         created_by: principal.id.uuid().to_string(),
         updated_at: None,
         owner_id: String::new(),
+        // SEC-96: a rename keeps the folder's own tenant; it is not the
+        // editor's to change.
+        tenant_id: current.tenant_id.clone(),
     };
     folders::save_folder(ch, &folder)
         .await
@@ -364,9 +370,14 @@ pub async fn delete(
         .count();
     // BI-18 part D (T1): a report names its folder and has no rules of its
     // own, so a folder that still holds one (live or in the trash) stays.
+    // SEC-96: only the caller's tenants' reports count, so a report of
+    // another tenant can never block (or be deleted with) this folder.
+    let report_scope = crate::routes::dashboard_access::tenants_of(&state, &principal)
+        .await?
+        .report_scope();
     let report_count = match state.pg.as_deref() {
         Some(pool) => usize::try_from(
-            lakehouse_store::dashboard_reports::count_in_folder(pool, &id)
+            lakehouse_store::dashboard_reports::count_in_folder(pool, &id, &report_scope)
                 .await
                 .map_err(|e| crate::routes::dashboard_reports::store_failure(&e))?,
         )
@@ -423,6 +434,7 @@ pub async fn personal(
         &state.clickhouse,
         &principal.id.uuid().to_string(),
         &principal.display_name,
+        &crate::routes::dashboard_access::first_tenant(&principal),
     )
     .await
     .map_err(|err| classify_ch_error(&err))?;

@@ -6,17 +6,25 @@ import type { ToolStep } from "./tool-step";
 import { ALL_CAP_KEYS, toolsFromCaps } from "./capabilities";
 import { derivePageContext, type PageContext } from "./page-context";
 import { notifyDashboardsChanged } from "@/features/dashboards/dashboard-events";
+import { notifyPipelinesChanged } from "@/features/pipelines/pipeline-events";
 import { changedABoard, takeNewBoardChanges } from "./board-change";
+import { takeNewPipelineChanges } from "./pipeline-change";
 import { readNdjson } from "@/lib/ndjson";
 import { notifyError, notifySuccess } from "@/lib/notify";
 import { agentService, chatSessionService, chatTermService } from "@/services";
 import { isServiceError } from "@/services/errors";
 import { apiFetch } from "@/services/http";
 import { answerAsk, type AskAnswer } from "./answer-ask";
-import { approvalStateOf } from "./approval-state";
+import { approvalErrorOf, approvalStateOf } from "./approval-state";
 
 export type Mode = "ask" | "build";
 export type DockPosition = "bottom" | "right";
+/**
+ * One table the person pointed the chat at with `@` (`AI-26`). `name` is the
+ * picked table's display name, kept in the browser only so the sent bubble
+ * can pill the token; it is never part of the chat request body.
+ */
+export type TableMention = { kind: "table"; key: string; name?: string };
 export type Msg = {
   /** Stable React key; older saved sessions get one when loaded. */
   id?: string;
@@ -33,6 +41,8 @@ export type Msg = {
   elapsedMs?: number;
   /** When the message was sent or the answer arrived (ISO). Older saved messages have none. */
   at?: string;
+  /** The tables this user message picked with `@` (`AI-26`); the bubble pills their tokens. */
+  mentions?: TableMention[];
   /** The model's reasoning for this answer (`reasoning` stream events), never part of `content`. */
   reasoning?: string;
   /** How long the model reasoned, from its first reasoning piece to its first answer text or the end. */
@@ -90,8 +100,14 @@ type ChatResult = {
   nextStep?: string;
 };
 
+/** What an answer with no text and no tool steps is shown as. */
+export const NO_ANSWER_TEXT = "AI Copilot didn't return an answer.";
+
 /** How many recent sessions the header history menus list. */
-const RECENT_SESSIONS = 20;
+export const RECENT_SESSIONS = 20;
+
+/** Whether the recent sessions were read: Home tells "no chats yet" from "could not load" (`WEB-17` T5). */
+export type SessionsRead = "loading" | "ok" | "error";
 
 /**
  * The line a stopped answer is sent to the model as (`BI-41` D3). An answer
@@ -113,8 +129,29 @@ export function chatHistory(messages: Msg[]): { role: Msg["role"]; content: stri
     if (m.role === "assistant" && m.stopped) {
       return [{ role: m.role, content: STOPPED_ANSWER_TEXT }];
     }
-    return m.content ? [{ role: m.role, content: m.content }] : [];
+    const content = withSettledSteps(m);
+    return content ? [{ role: m.role, content }] : [];
   });
+}
+
+/**
+ * The message's text with one line per tool step the person settled
+ * (`AI-21` follow-up). The model reads only the chat text, so a confirmed
+ * save that is not written down here looks like a draft still waiting for
+ * confirmation, and "undo that" finds nothing to undo. A step still waiting
+ * for confirmation adds nothing: it is still a draft. A message with no
+ * settled step is returned as it is.
+ */
+function withSettledSteps(m: Msg): string {
+  const lines = (m.tools ?? []).flatMap((step) => {
+    const saved = savedItem(step);
+    if (saved !== null) return [`Saved: ${saved}`];
+    const result = (step.result ?? {}) as { cancelled?: unknown };
+    if (step.ok === false && result.cancelled === true) return [`Cancelled by the person: ${step.tool}`];
+    return [];
+  });
+  if (lines.length === 0) return m.content;
+  return [m.content, ...lines].filter(Boolean).join("\n");
 }
 
 /**
@@ -203,6 +240,7 @@ function savedMessages(msgs: Msg[]): Msg[] {
     tools: m.tools?.map((s) => {
       const copy = { ...s };
       delete copy.approvalState;
+      delete copy.approvalError;
       return copy;
     }),
   }));
@@ -218,11 +256,18 @@ function savedMessages(msgs: Msg[]): Msg[] {
  */
 function tagApprovalStep(
   messages: Msg[],
-  run: { id: string; status: string; approvals?: { id: string }[]; steps?: { label: string }[] },
+  run: {
+    id: string;
+    status: string;
+    approvals?: { id: string }[];
+    steps?: { label: string; detail?: string }[];
+  },
 ): Msg[] {
   const approvalIds = new Set(run.approvals?.map((a) => a.id) ?? []);
   const steps = run.steps ?? [];
-  const state = approvalStateOf(run.status, steps[steps.length - 1]?.label);
+  const last = steps[steps.length - 1];
+  const state = approvalStateOf(run.status, last?.label);
+  const error = approvalErrorOf(last?.label, last?.detail);
   let changed = false;
   const next = messages.map((msg) => {
     if (!msg.tools) return msg;
@@ -232,9 +277,9 @@ function tagApprovalStep(
       const matches =
         (typeof result?.run_id === "string" && result.run_id === run.id) ||
         (typeof result?.approval_id === "string" && approvalIds.has(result.approval_id));
-      if (!matches || step.approvalState === state) return step;
+      if (!matches || (step.approvalState === state && step.approvalError === error)) return step;
       touched = true;
-      return { ...step, approvalState: state };
+      return { ...step, approvalState: state, approvalError: error };
     });
     if (!touched) return msg;
     changed = true;
@@ -278,8 +323,42 @@ function stepsSettled(messages: Msg[], index: number): boolean {
   });
 }
 
-function useCopilotState() {
-  const [mode, setMode] = React.useState<Mode>("ask");
+/** The localStorage key the chosen mode is saved under (AI-21 follow-up). */
+const MODE_STORAGE_KEY = "copilot-mode";
+
+/**
+ * The mode the person chose last, or "ask" when none is saved, the saved
+ * value is not a mode, or storage is blocked. The server still decides what
+ * an Ask-only person may do, whatever this returns.
+ */
+function readSavedMode(): Mode {
+  try {
+    return window.localStorage.getItem(MODE_STORAGE_KEY) === "build" ? "build" : "ask";
+  } catch {
+    return "ask";
+  }
+}
+
+function useCopilotState(canBuild: boolean) {
+  const [mode, setModeState] = React.useState<Mode>("ask");
+  /**
+   * Switches the mode for this session only and does not save it. Programmatic
+   * callers use it (Home's prompt, the dashboard's Ask AI button), so they do
+   * not overwrite the person's saved choice (AI-21 follow-up). A person who
+   * cannot build stays in Ask (decision 3).
+   */
+  const setMode = React.useCallback((next: Mode) => {
+    setModeState(next === "build" && !canBuild ? "ask" : next);
+  }, [canBuild]);
+  /**
+   * The mode the person picks with their own toggle. It is saved, so the next
+   * start opens in it (AI-21 follow-up).
+   */
+  const chooseMode = React.useCallback((next: Mode) => {
+    const allowed: Mode = next === "build" && !canBuild ? "ask" : next;
+    setMode(allowed);
+    try { window.localStorage.setItem(MODE_STORAGE_KEY, allowed); } catch { /* ignore */ }
+  }, [canBuild, setMode]);
   const [messages, setMessages] = React.useState<Msg[]>([]);
   // Confirm/Cancel resolve after an `await`; they read the latest list from
   // here so the copy they persist is the same one they render.
@@ -309,6 +388,7 @@ function useCopilotState() {
    */
   const [sessionTitle, setSessionTitle] = React.useState<string | null>(null);
   const [sessions, setSessions] = React.useState<SessionMeta[]>([]);
+  const [sessionsRead, setSessionsRead] = React.useState<SessionsRead>("loading");
   const [confirmingKey, setConfirmingKey] = React.useState<string | null>(null);
   const [enabledCaps, setEnabledCaps] = React.useState<Set<string>>(() => new Set(ALL_CAP_KEYS));
   const pathname = usePathname();
@@ -324,6 +404,7 @@ function useCopilotState() {
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
+    setModeState(canBuild ? readSavedMode() : "ask");
     try {
       const savedPos = window.localStorage.getItem("copilot-dock-pos");
       if (savedPos === "right" || savedPos === "bottom") setDockPositionState(savedPos);
@@ -337,7 +418,7 @@ function useCopilotState() {
         setSidebarWidthState(savedWidth);
       }
     } catch { /* ignore */ }
-  }, []);
+  }, [canBuild]);
 
   const setDockPosition = React.useCallback((pos: DockPosition) => {
     setDockPositionState(pos);
@@ -373,7 +454,11 @@ function useCopilotState() {
     try {
       const page = await chatSessionService.list({ limit: RECENT_SESSIONS });
       if (Array.isArray(page.sessions)) setSessions(page.sessions);
-    } catch { /* the menu keeps what it had */ }
+      setSessionsRead("ok");
+    } catch {
+      // The menu keeps what it had; a list that was never read says so.
+      setSessionsRead((r) => (r === "ok" ? r : "error"));
+    }
   }, []);
 
   React.useEffect(() => { void refreshSessions(); }, [refreshSessions]);
@@ -412,8 +497,12 @@ function useCopilotState() {
   /**
    * Sends `text` after `history` (default: the current conversation) and
    * streams Copilot's progress until the answer arrives.
+   *
+   * `options.mode` asks in that mode for this one message and leaves the
+   * conversation's own mode as it is (`BI-62` D8: the report editor's
+   * drafts are always Ask, whatever the panel is set to).
    */
-  const send = React.useCallback(async (text: string, history?: Msg[], options?: { continuation?: boolean }) => {
+  const send = React.useCallback(async (text: string, history?: Msg[], options?: { continuation?: boolean; mode?: Mode; mentions?: TableMention[] }) => {
     const q = text.trim();
     if (!q || busy) return;
     // A typed message starts a new chain; a continuation belongs to the
@@ -423,7 +512,12 @@ function useCopilotState() {
     setAskNotice(null);
     const next: Msg[] = [
       ...(history ?? messagesRef.current),
-      { id: newMsgId(), role: "user", content: q, at: new Date().toISOString() },
+      {
+        id: newMsgId(), role: "user", content: q, at: new Date().toISOString(),
+        // The picks ride along so the bubble can pill their tokens (`AI-26`);
+        // the request below sends only `{ kind, key }`, as before.
+        ...(options?.mentions?.length ? { mentions: options.mentions } : {}),
+      },
     ];
     setMessages(next);
     setBusy(true);
@@ -439,12 +533,18 @@ function useCopilotState() {
         method: "POST", headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
-          mode,
+          mode: options?.mode ?? mode,
           stream: true,
-          tools: toolsFromCaps(enabledCaps, mode),
+          tools: toolsFromCaps(enabledCaps, options?.mode ?? mode),
           context: pageContextRef.current?.system,
           view: pageContextRef.current?.view,
           messages: chatHistory(next),
+          // AI-26: an older request with no picks carries no field at all.
+          // The display name is browser-only (`AI-26`), so the wire keeps
+          // exactly `{ kind, key }` for every pick.
+          ...(options?.mentions?.length
+            ? { mentions: options.mentions.map(({ kind, key }) => ({ kind, key })) }
+            : {}),
         }),
       });
       if (!res.ok) throw new Error(chatErrorText(await res.json().catch(() => null)));
@@ -499,7 +599,7 @@ function useCopilotState() {
         {
           id: assistantId,
           role: "assistant",
-          content: result.answer || (tools.length ? "" : "AI Copilot didn't return an answer."),
+          content: result.answer || (tools.length ? "" : NO_ANSWER_TEXT),
           tools,
           buildRunId: result.buildRunId,
           chartCreated,
@@ -517,6 +617,11 @@ function useCopilotState() {
       // R29: once per confirmed board-changing result, never per trace update.
       if (takeNewBoardChanges(assistantId, tools, notifiedRef.current) || chartCreated) {
         notifyDashboardsChanged();
+      }
+      // BLD-27 (LH-BLD-2-07): refresh open pipeline pages (e.g. Freshness card)
+      // when Copilot mutates a pipeline in this turn.
+      if (takeNewPipelineChanges(assistantId, tools, notifiedRef.current)) {
+        notifyPipelinesChanged();
       }
       void persist(full, mode, sessionId);
     } catch (e) {
@@ -613,6 +718,9 @@ function useCopilotState() {
       if (created || (toolOk && !json.result?.error && !json.error && takeNewBoardChanges(key, [{ tool: toolName, ok: true, result: json.result ?? json }], notifiedRef.current))) {
         notifyDashboardsChanged();
       }
+      if (toolOk && !json.result?.error && !json.error && takeNewPipelineChanges(key, [{ tool: toolName, ok: true, result: json.result ?? json }], notifiedRef.current)) {
+        notifyPipelinesChanged();
+      }
       // The request had steps left: the model wrote them down, and the
       // console sends them back once the draft is confirmed (`AI-15`).
       // The step is read from `updated`, which is built from the newest
@@ -680,7 +788,8 @@ function useCopilotState() {
         m.id ? m : { ...m, id: newMsgId() }
       );
       setMessages(loaded);
-      if (session.mode === "build" || session.mode === "ask") setMode(session.mode);
+      // A conversation's own mode is not the person's saved choice, so it does not overwrite the saved one.
+      if (session.mode === "build" || session.mode === "ask") setModeState(session.mode);
       setSessionId(session.id);
       setSessionTitle(session.title);
 
@@ -775,7 +884,8 @@ function useCopilotState() {
   const main = React.useMemo(
     () => ({
       sessionTitle,
-      mode, setMode, messages, busy, error, askNotice, sessionId, sessions,
+      canBuild,
+      mode, setMode, chooseMode, messages, busy, error, askNotice, sessionId, sessions, sessionsRead,
       enabledCaps, toggleCap, pageContext, setPageContext,
       send, newChat, loadSession, removeSession, renameSession, refreshSessions,
       stop, retry, editAndResend, deleteMessage, clearError, answerAskOption,
@@ -784,13 +894,13 @@ function useCopilotState() {
       sidebarWidth, setSidebarWidth,
     }),
     [
-      sessionTitle, mode, messages, busy, error, askNotice, sessionId, sessions,
+      sessionTitle, canBuild, mode, messages, busy, error, askNotice, sessionId, sessions, sessionsRead,
       enabledCaps, toggleCap, pageContext, setPageContext,
       send, newChat, loadSession, removeSession, renameSession, refreshSessions,
       stop, retry, editAndResend, deleteMessage, clearError, answerAskOption,
       confirmTool, cancelTool, completeToolStep, confirmingKey,
       dockPosition, setDockPosition, expanded, setExpanded,
-      sidebarWidth, setSidebarWidth,
+      sidebarWidth, setSidebarWidth, setMode, chooseMode,
     ],
   );
 
@@ -820,9 +930,14 @@ function makeStore(value: CopilotValue): CopilotStore {
 }
 const CopilotStoreContext = React.createContext<CopilotStore | null>(null);
 
-/** A single provider — wraps the app so dock/page/sidebar share one conversation. */
-export function CopilotProvider({ children }: { children: React.ReactNode }) {
-  const { main, stream } = useCopilotState();
+/**
+ * A single provider — wraps the app so dock/page/sidebar share one conversation.
+ * `canBuild` is whether the person holds `assistant:use`; the caller passes it
+ * because the hook cannot read the session itself. Without it the mode stays
+ * in Ask, whatever was saved.
+ */
+export function CopilotProvider({ children, canBuild = true }: { children: React.ReactNode; canBuild?: boolean }) {
+  const { main, stream } = useCopilotState(canBuild);
   const [store] = React.useState<CopilotStore>(() => makeStore(main));
   React.useLayoutEffect(() => {
     store.set(main);
@@ -842,12 +957,15 @@ const NOOP_COPILOT: CopilotValue = {
   sessionTitle: "",
   mode: "ask",
   setMode: () => {},
+  chooseMode: () => {},
+  canBuild: true,
   messages: [],
   busy: false,
   error: null,
   askNotice: null,
   sessionId: null,
   sessions: [],
+  sessionsRead: "ok",
   enabledCaps: new Set<string>(),
   toggleCap: () => {},
   pageContext: derivePageContext("/"),

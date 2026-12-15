@@ -260,14 +260,12 @@ fn summary_json(
         // be dishonest without one.
         "agents": { "activeRuns": counts.active_agent_runs, "budgetUsedRate": Value::Null },
         "services": {
-            "healthy": probes.iter().filter(|h| h.checked && h.ok).count(),
-            // Always 0 -- none of `health::probe_all`'s six probes ever
-            // reports a "degraded" state, only ok/not-ok (WS5 item A4,
-            // matching `health::ServiceHealth::health_label`'s own
-            // three-way map). Documented here rather than fabricating a
-            // third state no probe produces.
-            "degraded": 0,
-            "unhealthy": probes.iter().filter(|h| h.checked && !h.ok).count(),
+            "healthy": probes.iter().filter(|h| h.health_label() == "healthy").count(),
+            // OPS-42: `degraded` is now a first-class state produced by the
+            // `Dagster` orchestrator probe (e.g. code location stuck loading
+            // or authored pipeline drift past the grace window).
+            "degraded": probes.iter().filter(|h| h.health_label() == "degraded").count(),
+            "unhealthy": probes.iter().filter(|h| h.health_label() == "unhealthy").count(),
         },
     })
 }
@@ -519,31 +517,199 @@ fn pool(state: &AppState) -> Result<&PgPool, ApiError> {
     })
 }
 
-/// `GET /api/overview/alerts` — every alert instance, most recent first.
+/// `SEC-91` (`LH-EXTRA-12`): filter alert incidents through the caller's
+/// [`crate::routes::alert_scope::AlertScope`] and redact observed numeric
+/// values in `detail` whenever the caller is neither the rule's owner nor a
+/// Platform Admin (`*:*`).
+///
+/// Shared by `GET /api/overview/alerts` and `GET /api/notifications` so both
+/// surfaces stay in lockstep.
 ///
 /// # Errors
 ///
-/// 503 if no pool is configured; 500 on a database failure.
-pub async fn list_alerts(State(state): State<AppState>) -> ApiResult<ApiJson<Vec<AlertItem>>> {
-    Ok(ApiJson(overview::list_alerts(pool(&state)?).await?))
+/// 404 when `X-Tenant` names a tenant the caller does not belong to; 503 if
+/// `ClickHouse` rules or tenant claims cannot be read; 500 on a store failure.
+pub(crate) async fn visible_incidents(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    items: Vec<AlertItem>,
+) -> Result<Vec<AlertItem>, ApiError> {
+    if items.is_empty() {
+        return Ok(items);
+    }
+    if principal.is_some_and(crate::routes::catalog::is_unrestricted) {
+        return Ok(items);
+    }
+    let needs_rules = items.iter().any(|item| item.rule_id.is_some());
+    let rules = if needs_rules {
+        lakehouse_alerts::list_rules(&state.clickhouse)
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, "alert rules could not be read while filtering incidents");
+                ApiError::Unavailable("the alert rules could not be read".to_owned())
+            })?
+    } else {
+        Vec::new()
+    };
+    let extra_tables: Vec<String> = items
+        .iter()
+        .filter(|item| item.rule_id.is_none())
+        .filter_map(|item| crate::routes::alert_scope::incident_affected_table_key(&item.affected))
+        .collect();
+    let scope = crate::routes::alert_scope::AlertScope::for_request(
+        state,
+        principal,
+        headers,
+        &rules,
+        &extra_tables,
+    )
+    .await?;
+    let rules_by_id: std::collections::HashMap<&str, &lakehouse_alerts::AlertRule> =
+        rules.iter().map(|rule| (rule.id.as_str(), rule)).collect();
+    Ok(items
+        .into_iter()
+        .filter(|item| scope.can_see_incident(item, &rules_by_id))
+        .map(|item| scope.sanitize_incident(item, &rules_by_id))
+        .collect())
+}
+
+/// Outcome of checking whether a caller may act on an incident by `id`.
+struct IncidentAuth {
+    /// Precomputed redacted `detail` when the caller may act on the incident
+    /// but is not permitted to see observed numeric values (`SEC-91`).
+    redacted_detail: Option<String>,
+}
+
+impl IncidentAuth {
+    fn sanitize(self, mut item: AlertItem) -> AlertItem {
+        if let Some(detail) = self.redacted_detail {
+            item.detail = detail;
+        }
+        item
+    }
+}
+
+/// `SEC-91`: verify that alert incident `id` exists and is visible to
+/// `principal` BEFORE acknowledging, resolving, or silencing it. Returns
+/// `Ok(None)` for both unknown IDs and invisible incidents so the mutation
+/// handlers return the exact same 404 body (no oracle).
+async fn authorise_incident(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    pg: &PgPool,
+    id: &str,
+) -> Result<Option<IncidentAuth>, ApiError> {
+    let Some(existing) = overview::get_alert(pg, id).await? else {
+        return Ok(None);
+    };
+    if principal.is_some_and(crate::routes::catalog::is_unrestricted) {
+        return Ok(Some(IncidentAuth {
+            redacted_detail: None,
+        }));
+    }
+    if let Some(rule_id) = existing.rule_id.as_deref() {
+        let rule = lakehouse_alerts::get_rule(&state.clickhouse, rule_id)
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, "alert rule could not be read before modifying an incident");
+                ApiError::Unavailable("the alert rules could not be read".to_owned())
+            })?;
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        let scope = crate::routes::alert_scope::AlertScope::for_request(
+            state,
+            principal,
+            headers,
+            std::slice::from_ref(&rule),
+            &[],
+        )
+        .await?;
+        if !scope.can_see_rule(&rule) {
+            return Ok(None);
+        }
+        let redacted_detail = (!scope.can_see_observed_value(&rule))
+            .then(|| crate::routes::alert_scope::redacted_detail(&rule));
+        Ok(Some(IncidentAuth { redacted_detail }))
+    } else {
+        let extra_tables: Vec<String> =
+            crate::routes::alert_scope::incident_affected_table_key(&existing.affected)
+                .into_iter()
+                .collect();
+        let scope = crate::routes::alert_scope::AlertScope::for_request(
+            state,
+            principal,
+            headers,
+            &[],
+            &extra_tables,
+        )
+        .await?;
+        let empty = std::collections::HashMap::new();
+        if !scope.can_see_incident(&existing, &empty) {
+            return Ok(None);
+        }
+        Ok(Some(IncidentAuth {
+            redacted_detail: None,
+        }))
+    }
+}
+
+/// `GET /api/overview/alerts` — every alert instance visible to the caller,
+/// most recent first, with observed numeric values redacted for non-owners
+/// (`SEC-91` / `LH-EXTRA-12`).
+///
+/// # Errors
+///
+/// 503 if no pool is configured or rules cannot be read; 500 on a database
+/// failure.
+pub async fn list_alerts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
+) -> ApiResult<ApiJson<Vec<AlertItem>>> {
+    let items = overview::list_alerts(pool(&state)?).await?;
+    let filtered = visible_incidents(
+        &state,
+        principal.as_ref().map(|Extension(p)| p),
+        &headers,
+        items,
+    )
+    .await?;
+    Ok(ApiJson(filtered))
 }
 
 /// `POST /api/overview/alerts/{id}/acknowledge`.
 ///
 /// # Errors
 ///
-/// 404 if `id` is unknown; 503/500 as above.
-pub async fn acknowledge_alert(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match overview::acknowledge_alert(
-        match pool(&state) {
-            Ok(p) => p,
-            Err(err) => return crate::error::ApiRejection(err).into_response(),
-        },
-        &id,
-    )
-    .await
-    {
-        Ok(Some(alert)) => (StatusCode::OK, ApiJson(alert)).into_response(),
+/// 404 if `id` is unknown or not visible to the caller (`SEC-91`); 503/500 as
+/// above.
+pub async fn acknowledge_alert(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
+    Path(id): Path<String>,
+) -> Response {
+    let pg = match pool(&state) {
+        Ok(p) => p,
+        Err(err) => return crate::error::ApiRejection(err).into_response(),
+    };
+    let caller = principal.as_ref().map(|Extension(p)| p);
+    let auth = match authorise_incident(&state, caller, &headers, pg, &id).await {
+        Ok(Some(auth)) => auth,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                ApiJson(json!({ "error": format!("Alert {id} not found") })),
+            )
+                .into_response();
+        }
+        Err(err) => return crate::error::ApiRejection(err).into_response(),
+    };
+    match overview::acknowledge_alert(pg, &id).await {
+        Ok(Some(alert)) => (StatusCode::OK, ApiJson(auth.sanitize(alert))).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             ApiJson(json!({ "error": format!("Alert {id} not found") })),
@@ -564,9 +730,12 @@ pub struct ResolveAlertBody {
 ///
 /// # Errors
 ///
-/// 400 on a malformed body; 404 if `id` is unknown; 503/500 as above.
+/// 400 on a malformed body; 404 if `id` is unknown or not visible to the
+/// caller (`SEC-91`); 503/500 as above.
 pub async fn resolve_alert(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
@@ -589,8 +758,20 @@ pub async fn resolve_alert(
         Ok(p) => p,
         Err(err) => return crate::error::ApiRejection(err).into_response(),
     };
+    let caller = principal.as_ref().map(|Extension(p)| p);
+    let auth = match authorise_incident(&state, caller, &headers, pg, &id).await {
+        Ok(Some(auth)) => auth,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                ApiJson(json!({ "error": format!("Alert {id} not found") })),
+            )
+                .into_response();
+        }
+        Err(err) => return crate::error::ApiRejection(err).into_response(),
+    };
     match overview::resolve_alert(pg, &id, &note.note).await {
-        Ok(Some(alert)) => (StatusCode::OK, ApiJson(alert)).into_response(),
+        Ok(Some(alert)) => (StatusCode::OK, ApiJson(auth.sanitize(alert))).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             ApiJson(json!({ "error": format!("Alert {id} not found") })),
@@ -662,9 +843,12 @@ fn until_at_from_minutes(
 /// # Errors
 ///
 /// 400 on a malformed body or an `untilMinutes` outside `1..=43_200` (see
-/// [`until_at_from_minutes`]); 404 if `id` is unknown; 503/500 as above.
+/// [`until_at_from_minutes`]); 404 if `id` is unknown or not visible to the
+/// caller (`SEC-91`); 503/500 as above.
 pub async fn silence_alert(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
@@ -685,8 +869,20 @@ pub async fn silence_alert(
         Ok(p) => p,
         Err(err) => return crate::error::ApiRejection(err).into_response(),
     };
+    let caller = principal.as_ref().map(|Extension(p)| p);
+    let auth = match authorise_incident(&state, caller, &headers, pg, &id).await {
+        Ok(Some(auth)) => auth,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                ApiJson(json!({ "error": format!("Alert {id} not found") })),
+            )
+                .into_response();
+        }
+        Err(err) => return crate::error::ApiRejection(err).into_response(),
+    };
     match overview::silence_alert(pg, &id, until_at).await {
-        Ok(Some(alert)) => (StatusCode::OK, ApiJson(alert)).into_response(),
+        Ok(Some(alert)) => (StatusCode::OK, ApiJson(auth.sanitize(alert))).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             ApiJson(json!({ "error": format!("Alert {id} not found") })),
@@ -891,22 +1087,29 @@ mod tests {
     /// unhealthy.
     #[test]
     fn overview_services_counts_exclude_unconfigured_probes() {
-        fn fixture(id: &'static str, checked: bool, ok: bool) -> crate::health::ServiceHealth {
+        fn fixture(
+            id: &'static str,
+            checked: bool,
+            ok: bool,
+            degraded: bool,
+        ) -> crate::health::ServiceHealth {
             crate::health::ServiceHealth {
                 id,
                 name: id,
                 ok,
+                degraded,
                 checked,
                 latency_ms: None,
                 version: None,
                 checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
                 error: None,
+                reason: None,
             }
         }
         let probes = vec![
-            fixture("clickhouse", true, true),
-            fixture("dagster", true, false),
-            fixture("trino", false, false),
+            fixture("clickhouse", true, true, false),
+            fixture("dagster", true, false, false),
+            fixture("trino", false, false, false),
         ];
         let counts = SummaryCounts {
             active: 0,
@@ -918,10 +1121,49 @@ mod tests {
         let v = summary_json(None, None, None, None, &counts, &probes);
         assert_eq!(v["services"]["healthy"], 1);
         assert_eq!(v["services"]["unhealthy"], 1);
-        assert_eq!(
-            v["services"]["degraded"], 0,
-            "no probe in this set ever reports degraded"
-        );
+        assert_eq!(v["services"]["degraded"], 0);
+    }
+
+    /// OPS-42 -- `services.degraded` reports the real count of degraded
+    /// probes without double-counting them under `healthy` or `unhealthy`.
+    #[test]
+    fn overview_services_counts_degraded_probes_accurately() {
+        fn fixture(
+            id: &'static str,
+            checked: bool,
+            ok: bool,
+            degraded: bool,
+        ) -> crate::health::ServiceHealth {
+            crate::health::ServiceHealth {
+                id,
+                name: id,
+                ok,
+                degraded,
+                checked,
+                latency_ms: None,
+                version: None,
+                checked_at: "2026-08-27T04:00:10.075Z".to_owned(),
+                error: None,
+                reason: degraded.then(|| "authored pipelines not loaded (0 of 5)".to_owned()),
+            }
+        }
+        let probes = vec![
+            fixture("clickhouse", true, true, false),
+            fixture("dagster", true, false, true),
+            fixture("lakekeeper", true, false, false),
+            fixture("trino", false, false, false),
+        ];
+        let counts = SummaryCounts {
+            active: 0,
+            failed: 0,
+            delayed: Some(0),
+            pending_approvals: None,
+            active_agent_runs: None,
+        };
+        let v = summary_json(None, None, None, None, &counts, &probes);
+        assert_eq!(v["services"]["healthy"], 1);
+        assert_eq!(v["services"]["degraded"], 1);
+        assert_eq!(v["services"]["unhealthy"], 1);
     }
 
     /// WS5 item B2 -- when a Postgres pool is configured and its counts

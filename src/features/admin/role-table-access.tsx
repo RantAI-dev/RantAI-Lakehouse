@@ -3,6 +3,7 @@
 import * as React from "react"
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 
+import { HelpHint } from "@/components/patterns/help-hint"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
@@ -179,7 +180,7 @@ export function RoleTableAccessSection({
   /** Set when the role holds `*:*`: the API refuses to narrow it (D4). */
   disabledReason?: string | null
 }) {
-  const assetsState = useService((signal) => assetService.listAssets({}, signal), [])
+  const assetsState = useService((signal) => assetService.listCatalog(signal), [])
   const disabled = Boolean(disabledReason)
   const [addText, setAddText] = React.useState("")
   const [addError, setAddError] = React.useState<string | null>(null)
@@ -195,7 +196,9 @@ export function RoleTableAccessSection({
   )
   const expanded = toggled ?? defaultExpanded
   const assets: readonly CatalogAsset[] =
-    assetsState.status === "success" ? assetsState.data : EMPTY_ASSETS
+    assetsState.status === "success" ? assetsState.data.assets : EMPTY_ASSETS
+  const bronzeListingPartial =
+    assetsState.status === "success" && assetsState.data.bronzeListing === "partial"
   const choices = React.useMemo(() => schemaChoices(assets, grants), [assets, grants])
 
   // `GOV-7` S2 review 1 S1: the rule compares a table without regard to case
@@ -209,7 +212,22 @@ export function RoleTableAccessSection({
     if (value) onChange({ scope: value.scope, grants: next })
   }
 
+  /**
+   * A schema the person is working in stays open. QA LH-WEB-13-01 (WEB-20)
+   * finding 5: the open set followed the grants until the first toggle, so
+   * unticking the only table of a schema closed that schema under the
+   * keyboard — the checkbox vanished mid-press and focus fell to the body.
+   */
+  function holdOpen(schema: string) {
+    setToggled((previous) => {
+      const next = new Set(previous ?? defaultExpanded)
+      next.add(schema.toLowerCase())
+      return next
+    })
+  }
+
   function toggleWholeSchema(schema: string, checked: boolean) {
+    holdOpen(schema)
     // The schema's single-table grants are kept, not cleared: turning the
     // whole schema off again must not silently drop tables the person had
     // picked, and the engine reads `*` as covering them anyway.
@@ -220,6 +238,7 @@ export function RoleTableAccessSection({
   }
 
   function toggleTable(schema: string, table: string, checked: boolean) {
+    holdOpen(schema)
     const rest = grants.filter(
       (grant) => !(sameName(grant.schema, schema) && sameName(grant.table, table))
     )
@@ -261,10 +280,10 @@ export function RoleTableAccessSection({
         <h2 id={`${idPrefix}-table-access-title`} className="text-sm font-semibold">
           Tables this role can read
         </h2>
+        {/* PR UX-7 review SHOULD-FIX 1: the one help popover, `HelpHint`, ends the one-line help. */}
         <p className="text-xs text-muted-foreground">
-          A person reads the union of their roles&apos; tables. A table this role may not read is
-          hidden everywhere and a query naming it answers the same &quot;not found&quot; as a
-          missing table.
+          People read every table any of their roles allows.{" "}
+          <HelpHint>A table a role may not read is hidden everywhere, and a query naming it answers &quot;not found&quot;, as for a missing table.</HelpHint>
         </p>
       </div>
 
@@ -274,8 +293,7 @@ export function RoleTableAccessSection({
             This role&apos;s tables could not be loaded: {accessError.message}
           </p>
           <p className="text-xs text-muted-foreground">
-            They are left as they are: saving the role does not change them, so a stale choice
-            cannot replace them.
+            Saving the role leaves these as they are.
           </p>
           {retry ? (
             <Button type="button" variant="outline" size="sm" onClick={retry}>
@@ -325,6 +343,26 @@ export function RoleTableAccessSection({
                   <p className="text-sm text-amber-700 dark:text-amber-400">
                     The catalog of tables could not be loaded, so only the tables this role already
                     has are listed here. You can still keep or remove them, and add one below.
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={assetsState.reload}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : null}
+              {bronzeListingPartial ? (
+                <div
+                  role="status"
+                  className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3"
+                >
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    Lakekeeper could not be reached, so some Bronze tables may be missing from this
+                    list. You can still grant access to one below as{" "}
+                    <span className="font-mono text-xs">bronze.&lt;table&gt;</span>.
                   </p>
                   <Button
                     type="button"

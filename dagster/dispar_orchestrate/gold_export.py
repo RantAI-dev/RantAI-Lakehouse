@@ -34,17 +34,16 @@ logs the count. The console now sees one mapped step per mart named
 `export_gold_mart[<key>]` where it previously saw the single
 `run_gold_export` step.
 
-# Which marts run (gold-publish-per-mart plan T5, DATA-1)
+# Which marts run (gold-publish-per-mart plan T5, DATA-1; DATA-66 D9)
 
-Before this change the mart list came only from `GOLD_EXPORT_MARTS`
-(default `gold_export_smoke`) — a build-time constant no operator could
-change without redeploying, and one that ignored everything the console's
-per-mart switches said. Now `list_gold_marts` unions two sources, the
-API's enabled publications (`GET /api/gold/publications`, what the
-console's switches write — the database is the source of truth) and the
-env override (an operator's escape hatch, default empty), deduplicated
-by mart name; two DISTINCT marts that would collapse into one Dagster
-step key are still refused. Every scheduled POST sends `ifChanged=true`, so a mart whose ClickHouse
+The mart list comes only from `GOLD_EXPORT_MARTS` (an operator's escape
+hatch, default empty) — and, since `DATA-66`, only for entries that are
+NOT an enabled console publication. A table switched on in the console
+follows its own sync mode ("On every update", "On a schedule", "Manual
+only"; `iceberg_sync.py`), so the nightly run does not export it behind
+that choice's back (feature page decision 12). Two DISTINCT env marts
+that would collapse into one Dagster step key are refused. Every
+scheduled POST sends `ifChanged=true`, so a mart whose `ClickHouse`
 content fingerprint (row count, wrapping 64-bit sum of cityHash64(*), and
 schema hash from system.columns) matches the fingerprint recorded on its last
 successful export comes back `{skipped: true}` (DATA-10). Background merges
@@ -52,8 +51,8 @@ successful export comes back `{skipped: true}` (DATA-10). Background merges
 TABLES` alter part modification times without changing table contents; the
 content fingerprint distinguishes genuine data changes from storage churn,
 preventing spurious re-exports — recorded as `skipped_verbs=["unchanged"]`
-with no `AssetMaterialization`, since nothing was written — and the empty union
-runs a zero-step job that still succeeds, which is the honest shape of
+with no `AssetMaterialization`, since nothing was written — and the empty
+list runs a zero-step job that still succeeds, which is the honest shape of
 "nothing is published."
 
 # Copy retention and trimming (DATA-2)
@@ -83,20 +82,14 @@ from typing import Any
 import requests
 from dagster import (
     AssetMaterialization,
-    DagsterRunStatus,
     DefaultScheduleStatus,
-    DefaultSensorStatus,
     Definitions,
     DynamicOut,
     DynamicOutput,
     Failure,
-    RunRequest,
-    RunStatusSensorContext,
     ScheduleDefinition,
-    SkipReason,
     job,
     op,
-    run_status_sensor,
 )
 
 from dispar_orchestrate.bronze_catalog import ClickHouseTarget, _ch_exec, record_maintenance_run
@@ -133,6 +126,15 @@ def _required_env(name: str) -> str:
 
 INVALID_KEEP_COPIES_REASON = "invalid GOLD_KEEP_COPIES"
 INVALID_ORPHAN_MIN_AGE_REASON = "invalid GOLD_ORPHAN_MIN_AGE_SECONDS"
+
+# DATA-65: the two publication zones. A Gold target keeps the bare mart
+# name as its Dagster step key (so every pre-DATA-65 step key, test and
+# run-history reference is unchanged); a Silver target is prefixed so
+# `silver.orders` and `serving.orders` cannot collide in one mapped job.
+ZONE_SILVER = "silver"
+ZONE_GOLD = "gold"
+DEFAULT_ZONE = ZONE_GOLD
+SILVER_STEP_PREFIX = "silver__"
 
 
 class InvalidKeepCopiesError(ValueError):
@@ -288,16 +290,37 @@ def _headers(cfg: GoldExportConfig) -> dict[str, str]:
     }
 
 
-def export_one_mart(cfg: GoldExportConfig, mart: str) -> dict[str, Any]:
+def export_one_mart(
+    cfg: GoldExportConfig,
+    mart: str,
+    zone: str = DEFAULT_ZONE,
+    *,
+    require_enabled: bool = False,
+) -> dict[str, Any]:
     """`ifChanged=true` (gold-publish-per-mart plan T4): the API skips
     the export — 200 `{skipped: true, reason: ...}`, nothing written,
     no history row — when the mart's `max(modification_time)` last moved
     strictly before its last successful export (equal timestamps export,
     PR slice B review B1). The manual console trigger sends no such
-    parameter; only the schedule measures before it writes."""
+    parameter; only the schedule measures before it writes.
+
+    DATA-65: a Silver export adds `zone=silver` to the query. Gold sends
+    exactly the old `{ifChanged: true}` params, so no existing URL test or
+    deployment changes.
+
+    DATA-66 (PR #742 CI fix): `require_enabled=True` sends
+    `requireEnabled=true` so a queued `iceberg_sync_job` run skips
+    honestly if publishing was switched off or moved to `manual` while it
+    waited in the queue.
+    """
+    params = {"ifChanged": "true"}
+    if zone != DEFAULT_ZONE:
+        params["zone"] = zone
+    if require_enabled:
+        params["requireEnabled"] = "true"
     resp = requests.post(
         f"{cfg.api_url}/api/gold/export/{mart}",
-        params={"ifChanged": "true"},
+        params=params,
         headers=_headers(cfg),
         timeout=60,
     )
@@ -324,6 +347,7 @@ def _enabled_publication_marts(cfg: GoldExportConfig) -> list[str]:
             allow_retries=False,
         )
     marts: list[str] = []
+    targets: list[MartExportTarget] = []
     for publication in publications:
         mart = publication.get("mart") if isinstance(publication, dict) else None
         if not isinstance(mart, str) or not mart:
@@ -332,8 +356,19 @@ def _enabled_publication_marts(cfg: GoldExportConfig) -> list[str]:
                 f"publication without a mart name: {publication!r}",
                 allow_retries=False,
             )
+        # DATA-65: a pre-DATA-65 API has no `zone` on an item; it was all
+        # Gold. An unknown zone is a protocol error, not a silently
+        # defaulted Gold publish into the wrong namespace.
+        zone = publication.get("zone", DEFAULT_ZONE) if isinstance(publication, dict) else DEFAULT_ZONE
+        if zone not in (ZONE_SILVER, ZONE_GOLD):
+            raise Failure(
+                f"GET {cfg.api_url}/api/gold/publications returned an "
+                f"unknown zone {zone!r} for mart {mart!r}",
+                allow_retries=False,
+            )
         marts.append(mart)
-    return marts
+        targets.append(MartExportTarget(mart, zone))
+    return PublicationMarts(marts, targets)
 
 
 # Dagster's `DynamicOutput.mapping_key` must match `^[A-Za-z0-9_]+$`
@@ -361,6 +396,77 @@ def _sanitize_mapping_key(name: str) -> str:
     return _SANITIZE_NON_ASCII.sub("_", name)
 
 
+@dataclass(frozen=True)
+class MartExportTarget:
+    """One scheduled export: a mart name plus the zone it publishes to.
+
+    DATA-65: the zone decides both the ClickHouse source schema the API
+    reads and the Iceberg namespace the table lands in. A `str` is accepted
+    everywhere (and means Gold) so every pre-DATA-65 caller, test and
+    in-process run config keeps working unchanged.
+    """
+
+    mart: str
+    zone: str = DEFAULT_ZONE
+    require_enabled: bool = False
+
+    @classmethod
+    def from_input(cls, value: Any) -> "MartExportTarget":
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            return cls(value)
+        if isinstance(value, dict):
+            mart = value.get("mart")
+            zone = value.get("zone", DEFAULT_ZONE)
+            require_enabled = bool(value.get("require_enabled", False))
+            if isinstance(mart, str) and isinstance(zone, str):
+                return cls(mart, zone, require_enabled=require_enabled)
+        raise Failure(
+            f"not a Gold export target: {value!r}", allow_retries=False
+        )
+
+    @property
+    def iceberg_table(self) -> str:
+        """The catalog's two-part name of this publication's table."""
+        return f"{self.zone}.{self.mart}"
+
+    @property
+    def mapping_key(self) -> str:
+        """A `DynamicOutput` key unique across both zones and valid for
+        Dagster's `^[A-Za-z0-9_]+$` rule. Gold keeps the bare sanitized
+        name; Silver is prefixed (DATA-65)."""
+        key = _sanitize_mapping_key(self.mart)
+        return f"{SILVER_STEP_PREFIX}{key}" if self.zone == ZONE_SILVER else key
+
+
+class PublicationMarts(list[str]):
+    """The mart names returned by `_enabled_publication_marts`, plus the
+    `(zone, mart)` targets they came from.
+
+    A plain `list[str]` subclass so callers that only need names (including
+    the latest-copy op and the existing tests) see exactly the same value
+    they did before DATA-65. `list_gold_marts` reads the extra `targets`
+    to schedule each publication with its own zone — a Silver and a Gold
+    publication can share a bare mart name and are TWO entries here.
+    """
+
+    def __init__(
+        self, marts: list[str], targets: list[MartExportTarget] | None = None
+    ) -> None:
+        super().__init__(marts)
+        self.targets = targets or [MartExportTarget(mart) for mart in marts]
+
+    def zone_of(self, mart: str) -> str:
+        # The latest-copy op asks "is this mart published in my zone?"
+        # after it has learned the zone; a plain list (pre-DATA-65) means
+        # Gold, the only zone that existed then.
+        for target in self.targets:
+            if target.mart == mart:
+                return target.zone
+        return DEFAULT_ZONE
+
+
 # The op itself only calls the API per mart; the API reads the ClickHouse
 # mart and writes its Iceberg copy, which is the data flow declared here.
 @op(
@@ -382,39 +488,61 @@ def _sanitize_mapping_key(name: str) -> str:
     ),
 )
 def list_gold_marts(context) -> Any:
-    """Yield one `DynamicOutput` per mart to export this run: every
-    publication switched on in the console (`GET /api/gold/publications`)
-    unioned with the `GOLD_EXPORT_MARTS` override, deduplicated by exact
-    mart name — a mart listed in both places is one step, not two.
+    """Yield one `DynamicOutput` per mart the nightly run still owns:
+    the `GOLD_EXPORT_MARTS` override, minus every entry that is an
+    enabled console publication in the Gold zone.
 
-    Two DISTINCT marts that sanitize to the same Dagster mapping key are
-    refused with a non-retryable `Failure` naming both and where each
-    came from -- they would otherwise collapse into one mapped step
-    doing two marts' work, which is a failure mode only the fan-out can
-    detect."""
+    `DATA-66` D9 (feature page decision 12): a table switched on in the
+    console follows its own sync mode — "On every update" through the
+    watcher and the pipeline hook, "On a schedule" through the watcher,
+    "Manual only" through the button — so exporting it here as well
+    would ignore that choice. The list still reads
+    `GET /api/gold/publications` so a failed fetch fails the run
+    (retryable) instead of silently exporting a console table; a Silver
+    publication does not hide the Gold entry of the same bare name.
+
+    Two DISTINCT env marts that sanitize to the same Dagster mapping key
+    are refused with a non-retryable `Failure` naming both -- they would
+    otherwise collapse into one mapped step doing two marts' work, which
+    is a failure mode only the fan-out can detect."""
     cfg = GoldExportConfig.from_env()
     enabled = _enabled_publication_marts(cfg)
     context.log.info(
         f"enabled publications: {enabled}; GOLD_EXPORT_MARTS override: {cfg.marts}"
     )
+    publication_targets = (
+        enabled.targets
+        if isinstance(enabled, PublicationMarts)
+        else [MartExportTarget(mart) for mart in enabled]
+    )
+    enabled_gold = {
+        target.mart for target in publication_targets if target.zone == ZONE_GOLD
+    }
     seen_names: set[str] = set()
     seen_keys: dict[str, str] = {}
-    sources = [("publication setting", m) for m in enabled]
-    sources += [("GOLD_EXPORT_MARTS", m) for m in cfg.marts]
-    for source, mart in sources:
+    # The env override is an operator escape hatch for Gold marts; it has
+    # no zone syntax, exactly as before DATA-65.
+    for mart in cfg.marts:
+        if mart in enabled_gold:
+            context.log.info(
+                f"GOLD_EXPORT_MARTS entry {mart!r} is an enabled console "
+                "publication; its sync mode decides, not this run"
+            )
+            continue
         if mart in seen_names:
             continue
-        key = _sanitize_mapping_key(mart)
+        target = MartExportTarget(mart)
+        key = target.mapping_key
         if key in seen_keys:
             raise Failure(
-                f"two Gold marts map to the same Dagster step key {key!r}: "
-                f"{seen_keys[key]!r} and {mart!r} ({source}) -- "
-                "rename one so each mart maps to a unique step",
+                f"two GOLD_EXPORT_MARTS entries map to the same Dagster step "
+                f"key {key!r}: {seen_keys[key]!r} and {target.iceberg_table!r} "
+                "-- rename one so each mart maps to a unique step",
                 allow_retries=False,
             )
         seen_names.add(mart)
-        seen_keys[key] = mart
-        yield DynamicOutput(mart, mapping_key=key)
+        seen_keys[key] = target.iceberg_table
+        yield DynamicOutput(target, mapping_key=key)
 
 
 @op(
@@ -428,7 +556,7 @@ def list_gold_marts(context) -> Any:
         ],
     ),
 )
-def export_gold_mart(context, mart: str) -> dict[str, Any]:
+def export_gold_mart(context, mart: Any) -> dict[str, Any]:
     """Run `POST /api/gold/export/{mart}` for ONE mart and record the
     outcome via `record_maintenance_run` (the same `bronze_meta.*`
     registry `maintenance.py` writes to -- `GET /api/governance/
@@ -448,9 +576,20 @@ def export_gold_mart(context, mart: str) -> dict[str, Any]:
     partition between "retryable transient" and "non-retryable
     config/auth" honest: only the latter wraps in
     `Failure(allow_retries=False)`, and they don't originate here."""
+    target = MartExportTarget.from_input(mart)
+    mart = target.mart
+    zone = target.zone
     cfg = GoldExportConfig.from_env()
     try:
-        body = export_one_mart(cfg, mart)
+        # A Gold export keeps the exact two-argument call its tests and
+        # callers have always made; only Silver adds the zone argument,
+        # and `iceberg_sync_job` sets `require_enabled=True` (PR #742 CI fix).
+        if target.require_enabled:
+            body = export_one_mart(cfg, mart, zone, require_enabled=True)
+        elif zone == DEFAULT_ZONE:
+            body = export_one_mart(cfg, mart)
+        else:
+            body = export_one_mart(cfg, mart, zone)
     except requests.HTTPError as exc:
         # PR slice C review C-B1: HTTP 409 — the API's single-flight lock
         # (an export of this mart is already running) — is a skip, not a
@@ -459,7 +598,7 @@ def export_gold_mart(context, mart: str) -> dict[str, Any]:
         if exc.response is not None and exc.response.status_code == 409:
             context.log.info(f"skipped {mart!r}: already running (HTTP 409)")
             record_maintenance_run(
-                table_name=f"gold.{mart}",
+                table_name=target.iceberg_table,
                 dry_run_metrics={},
                 applied_metrics={},
                 skipped_verbs=["already_running"],
@@ -477,7 +616,7 @@ def export_gold_mart(context, mart: str) -> dict[str, Any]:
         # the policy's retries have all come up empty.
         context.log.error(f"export of {mart!r} failed: {exc}")
         record_maintenance_run(
-            table_name=f"gold.{mart}",
+            table_name=target.iceberg_table,
             dry_run_metrics={},
             applied_metrics={},
             skipped_verbs=[f"export_failed: {exc}"],
@@ -492,12 +631,14 @@ def export_gold_mart(context, mart: str) -> dict[str, Any]:
     # honest ledger of "looked, nothing to do" -- but no
     # `AssetMaterialization`, because nothing was written to Iceberg.
     if body.get("skipped") is True:
-        context.log.info(f"skipped {mart!r}: {body.get('reason')}")
+        reason = body.get("reason")
+        verb = reason if reason in ("publishing_off", "manual") else "unchanged"
+        context.log.info(f"skipped {mart!r}: {reason}")
         record_maintenance_run(
-            table_name=f"gold.{mart}",
+            table_name=target.iceberg_table,
             dry_run_metrics={},
             applied_metrics={},
-            skipped_verbs=["unchanged"],
+            skipped_verbs=[verb],
             target=cfg.ch,
         )
         return body
@@ -511,7 +652,7 @@ def export_gold_mart(context, mart: str) -> dict[str, Any]:
     # `GET /api/governance/maintenance` without corrupting a column
     # whose meaning `maintenance.py`'s own readers rely on.
     record_maintenance_run(
-        table_name=f"gold.{mart}",
+        table_name=target.iceberg_table,
         dry_run_metrics={},
         applied_metrics={},
         skipped_verbs=[f"rows_exported={body.get('rowsExported')}"],
@@ -523,7 +664,7 @@ def export_gold_mart(context, mart: str) -> dict[str, Any]:
     # nothing rather than a guessed number.
     rows = body.get("rowsExported")
     if isinstance(rows, int) and not isinstance(rows, bool):
-        context.log_event(AssetMaterialization(asset_key=f"gold.{mart}", metadata={"rows": rows}))
+        context.log_event(AssetMaterialization(asset_key=target.iceberg_table, metadata={"rows": rows}))
     return body
 
 
@@ -575,12 +716,19 @@ def ensure_gold_trim_run_table(target: ClickHouseTarget) -> None:
         target,
         "ALTER TABLE console.gold_trim_run ADD COLUMN IF NOT EXISTS files_removed Nullable(UInt32)",
     )
+    # DATA-65: Silver and Gold trims of the same bare mart name are
+    # independent histories. Existing rows were all Gold.
+    _ch_exec(
+        target,
+        "ALTER TABLE console.gold_trim_run ADD COLUMN IF NOT EXISTS zone String DEFAULT 'gold'",
+    )
 
 
 def record_gold_trim_run(
     target: ClickHouseTarget | None,
     *,
     mart: str,
+    zone: str = DEFAULT_ZONE,
     status: str,
     copies_kept: int | None = None,
     oldest_kept_exported_at: Any = None,
@@ -600,10 +748,10 @@ def record_gold_trim_run(
     finished_at = finished_at or datetime.datetime.now(datetime.timezone.utc)
     sql = (
         f"INSERT INTO console.gold_trim_run ("
-        f"id, mart, status, copies_kept, oldest_kept_exported_at, "
+        f"id, mart, zone, status, copies_kept, oldest_kept_exported_at, "
         f"copies_removed, snapshots_expired, files_removed, reason, "
         f"started_at, finished_at) VALUES ("
-        f"{_sql_str(run_id)}, {_sql_str(mart)}, {_sql_str(status)}, "
+        f"{_sql_str(run_id)}, {_sql_str(mart)}, {_sql_str(zone)}, {_sql_str(status)}, "
         f"{_sql_num(copies_kept)}, {_sql_dt64(oldest_kept_exported_at)}, "
         f"{_sql_num(copies_removed)}, {_sql_num(snapshots_expired)}, "
         f"{_sql_num(files_removed)}, {_sql_str(reason)}, "
@@ -689,10 +837,16 @@ def remove_gold_orphan_files(cfg: GoldExportConfig, table_name: str, older_than_
 
 
 def run_trim_for_mart(
-    cfg: GoldExportConfig, mart: str, context: Any = None
+    cfg: GoldExportConfig,
+    mart: str,
+    context: Any = None,
+    zone: str = DEFAULT_ZONE,
 ) -> dict[str, Any]:
-    """Execute trim logic for a single Gold mart (DATA-2 D1, D3, D5, A1)."""
+    """Execute trim logic for a single published mart (DATA-2 D1, D3, D5,
+    A1). DATA-65: `zone` decides which Iceberg namespace is trimmed and
+    which history row is written; Gold is the default."""
     started_at = datetime.datetime.now(datetime.timezone.utc)
+    table_name = f"{zone}.{mart}"
     log = context.log if context else None
 
     # The pause (REL-2 S4 decision D16): the trim expires snapshots and
@@ -714,6 +868,7 @@ def run_trim_for_mart(
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="skipped",
                 reason=reason,
                 started_at=started_at,
@@ -735,6 +890,7 @@ def run_trim_for_mart(
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="failed",
                 reason=INVALID_KEEP_COPIES_REASON,
                 started_at=started_at,
@@ -759,6 +915,7 @@ def run_trim_for_mart(
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="failed",
                 reason=INVALID_ORPHAN_MIN_AGE_REASON,
                 started_at=started_at,
@@ -772,16 +929,17 @@ def run_trim_for_mart(
     # 2. Connect to catalog and load table
     try:
         catalog = load_gold_catalog(cfg)
-        table = catalog.load_table(f"gold.{mart}")
+        table = catalog.load_table(table_name)
     except Exception as exc:
         finished_at = datetime.datetime.now(datetime.timezone.utc)
         if log:
-            log.error(f"failed to load table gold.{mart}: {exc}")
+            log.error(f"failed to load table {table_name}: {exc}")
         fixed_reason = "catalog_unavailable"
         try:
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="failed",
                 reason=fixed_reason,
                 started_at=started_at,
@@ -798,12 +956,13 @@ def run_trim_for_mart(
     except Exception as exc:
         finished_at = datetime.datetime.now(datetime.timezone.utc)
         if log:
-            log.error(f"failed to scan table gold.{mart}: {exc}")
+            log.error(f"failed to scan table {table_name}: {exc}")
         fixed_reason = "table_scan_failed"
         try:
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="failed",
                 reason=fixed_reason,
                 started_at=started_at,
@@ -817,10 +976,11 @@ def run_trim_for_mart(
     if len(df) == 0:
         finished_at = datetime.datetime.now(datetime.timezone.utc)
         if log:
-            log.info(f"gold.{mart} has 0 rows; nothing to trim")
+            log.info(f"{table_name} has 0 rows; nothing to trim")
         record_gold_trim_run(
             cfg.ch,
             mart=mart,
+            zone=zone,
             status="nothing_to_trim",
             copies_kept=0,
             copies_removed=0,
@@ -841,12 +1001,13 @@ def run_trim_for_mart(
         oldest_kept = distinct_exported_at[-1]
         if log:
             log.info(
-                f"gold.{mart} has {distinct_count} copies (<= keep_copies {keep_copies}); "
+                f"{table_name} has {distinct_count} copies (<= keep_copies {keep_copies}); "
                 "nothing to trim"
             )
         record_gold_trim_run(
             cfg.ch,
             mart=mart,
+            zone=zone,
             status="nothing_to_trim",
             copies_kept=distinct_count,
             oldest_kept_exported_at=oldest_kept,
@@ -864,7 +1025,7 @@ def run_trim_for_mart(
     copies_to_remove = distinct_count - keep_copies
     if log:
         log.info(
-            f"trimming gold.{mart}: {distinct_count} copies, keeping {keep_copies}, "
+            f"trimming {table_name}: {distinct_count} copies, keeping {keep_copies}, "
             f"removing {copies_to_remove} (cutoff {cutoff_time})"
         )
 
@@ -876,7 +1037,7 @@ def run_trim_for_mart(
     except Exception as exc:
         finished_at = datetime.datetime.now(datetime.timezone.utc)
         if log:
-            log.error(f"failed to delete rows from gold.{mart}: {exc}")
+            log.error(f"failed to delete rows from {table_name}: {exc}")
         from pyiceberg.exceptions import CommitFailedException
 
         fixed_reason = (
@@ -888,6 +1049,7 @@ def run_trim_for_mart(
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="failed",
                 reason=fixed_reason,
                 started_at=started_at,
@@ -905,12 +1067,13 @@ def run_trim_for_mart(
     except Exception as exc:
         finished_at = datetime.datetime.now(datetime.timezone.utc)
         if log:
-            log.error(f"failed to expire snapshots for gold.{mart}: {exc}")
+            log.error(f"failed to expire snapshots for {table_name}: {exc}")
         fixed_reason = "expire_snapshots_failed"
         try:
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="failed",
                 reason=fixed_reason,
                 started_at=started_at,
@@ -925,16 +1088,17 @@ def run_trim_for_mart(
     # DATA-6 D11 reasoning as the snapshot expiry above)
     files_removed = 0
     try:
-        files_removed = remove_gold_orphan_files(cfg, f"gold.{mart}", orphan_min_age_seconds)
+        files_removed = remove_gold_orphan_files(cfg, table_name, orphan_min_age_seconds)
     except Exception as exc:
         finished_at = datetime.datetime.now(datetime.timezone.utc)
         if log:
-            log.error(f"failed to remove orphan files for gold.{mart}: {exc}")
+            log.error(f"failed to remove orphan files for {table_name}: {exc}")
         fixed_reason = "orphan_cleanup_failed"
         try:
             record_gold_trim_run(
                 cfg.ch,
                 mart=mart,
+                zone=zone,
                 status="failed",
                 reason=fixed_reason,
                 started_at=started_at,
@@ -951,6 +1115,7 @@ def run_trim_for_mart(
         record_gold_trim_run(
             cfg.ch,
             mart=mart,
+            zone=zone,
             status="success",
             copies_kept=keep_copies,
             oldest_kept_exported_at=cutoff_time,
@@ -986,20 +1151,26 @@ def run_trim_for_mart(
     ),
 )
 def trim_gold_mart(
-    context, mart: str, export_result: dict[str, Any]
+    context, mart: Any, export_result: dict[str, Any]
 ) -> dict[str, Any]:
     """Trim old copies from `gold.{mart}` after a successful export (DATA-2 D1).
     A skipped or failed export does not trim.
     Always returns `export_result` untouched so the export summary is preserved.
     """
+    target = MartExportTarget.from_input(mart)
+    mart = target.mart
     if export_result.get("skipped") is True:
         context.log.info(f"export of {mart!r} was skipped; skipping trim")
         return export_result
 
     cfg = GoldExportConfig.from_env()
     try:
-        trim_res = run_trim_for_mart(cfg, mart, context=context)
-        context.log.info(f"trim result for {mart!r}: {trim_res}")
+        trim_res = (
+            run_trim_for_mart(cfg, mart, context=context)
+            if target.zone == DEFAULT_ZONE
+            else run_trim_for_mart(cfg, mart, context=context, zone=target.zone)
+        )
+        context.log.info(f"trim result for {target.iceberg_table!r}: {trim_res}")
     except Exception as exc:
         context.log.error(f"unexpected exception trimming {mart!r}: {exc}")
 
@@ -1081,58 +1252,34 @@ def gold_export_job() -> None:
 # unset, no identity is seeded and `_headers` returns `{}` — the schedule
 # below is still registered and every run fails loudly (`401`/`503`),
 # which is the honest, visible failure mode, not a silent one.
-# PR slice C review C-S1: each authored pipeline SUCCESS launches one
-# all-marts `gold_export_job` run. With T4's `ifChanged=true` in place,
-# unchanged marts cost one cheap check each and are skipped (no duplicate
-# copy); a mart is skipped when its `max(modification_time)` last moved
-# strictly before its last successful export (PR slice B review B1).
-# Dagster's `run_key=<upstream run id>` prevents a single pipeline
-# success from launching two Gold runs. The nightly 04:00 schedule is
-# the safety net, not the only trigger; with all marts already published
-# by the sensor, the nightly run produces mainly skips.
+# `DATA-66` D9 retired the after-authored sensor that used to launch an
+# all-marts run here: a pipeline's own table is now asked for by its
+# write (`iceberg_sync.py::request_iceberg_sync` from the authored op),
+# and every other switched-on table follows its own sync mode through
+# the `iceberg_sync_sensor`. This 04:00 schedule therefore covers only
+# the `GOLD_EXPORT_MARTS` entries that are NOT console publications
+# (`list_gold_marts`), plus its `ifChanged=true` skip for the rest.
 #
-# `monitored_jobs=None` (watch every job in this code location) with a
-# filter in the body: only `authored__<id>` jobs (the same prefix
-# `authored_factory.py` gives them at code-load time) trigger; all other
-# jobs — `gold_export_job` itself, maintenance, backup, alerts, capacity,
-# agent, ingest — yield `SkipReason` so the sensor tick stays green.
+# Auth (gold-publish-per-mart plan T1): `POST /api/gold/export/{mart}`'s
+# `Policy::RequiresAuth` floor is enforced by `auth_gate` BEFORE the
+# handler (and `check_export_token`'s own `x-run-token` check) ever runs,
+# so a real credential is required — `_headers` sends the shared token two
+# ways, exactly like `alerts_run.py`: `Authorization: Bearer
+# <GOLD_EXPORT_RUN_TOKEN>` clears the floor via the `gold-export-scheduler`
+# identity that `lakehouse-api::main::bootstrap_gold_export_service`
+# idempotently mints from the same env value at API boot, and
+# `x-run-token: <GOLD_EXPORT_RUN_TOKEN>` satisfies `check_export_token`'s
+# token branch, which is what actually gates the export. With the token
+# unset, no identity is seeded and `_headers` returns `{}` — the schedule
+# below is still registered and every run fails loudly (`401`/`503`),
+# which is the honest, visible failure mode, not a silent one.
 #
-# `default_status=RUNNING`: a sensor that ships STOPPED silently never
-# fires, and from the outside, a stopped sensor looks identical to a
+# `default_status=RUNNING`: a schedule that ships STOPPED silently never
+# fires, and from the outside, a stopped schedule looks identical to a
 # healthy one (the same reasoning every other schedule/sensor in this
 # code location documents). With `GOLD_EXPORT_RUN_TOKEN` unset the
 # scheduled POST would still fail — but that is a loud, visible failure
 # whose run entry in the Dagster UI is the signal, not a silent one.
-
-
-def evaluate_authored_success(context: RunStatusSensorContext):
-    """The sensor body, split out from the decorator so unit tests can
-    drive it with a `RunStatusSensorContext` stub — the same pattern
-    `pipeline_events.py::evaluate_finished_run` uses (plan 1f)."""
-    job_name = context.dagster_run.job_name
-    if not job_name.startswith("authored__"):
-        yield SkipReason(
-            f"skipped {job_name!r}: sensor only fires on authored-pipeline jobs"
-        )
-        return
-    yield RunRequest(run_key=context.dagster_run.run_id)
-
-
-@run_status_sensor(
-    run_status=DagsterRunStatus.SUCCESS,
-    monitored_jobs=None,
-    request_job=gold_export_job,
-    default_status=DefaultSensorStatus.RUNNING,
-    name="gold_export_after_authored_sensor",
-)
-def gold_export_after_authored_sensor(
-    context: RunStatusSensorContext,
-):
-    """gold-publish-per-mart plan T6: after an authored pipeline succeeds,
-    triggers `gold_export_job` so the nightly cadence is the safety net,
-    not the only trigger. With T4's `ifChanged=true` in place, unchanged
-    marts cost one cheap check each."""
-    yield from evaluate_authored_success(context)
 
 
 gold_export_schedule = ScheduleDefinition(

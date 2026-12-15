@@ -77,6 +77,47 @@ describe("the account each vendor's form takes (SRC-41 D13)", () => {
     }
   })
 
+  test("Salesforce takes the My Domain name with or without its edition word (SF-F1)", () => {
+    const salesforce = vendor("salesforce")
+    for (const account of [
+      "acme",
+      "Acme-Dev-Ed.Develop",
+      "acme--uat.sandbox",
+      "acme.scratch",
+      "acme.demo",
+      "acme.patch",
+      "acme.trailblaze",
+    ]) {
+      expect(saasAccountProblem(salesforce, account)).toBeNull()
+    }
+  })
+
+  test("Salesforce refuses a second dot, an unknown word and malformed parts (SF-F1)", () => {
+    const salesforce = vendor("salesforce")
+    for (const account of [
+      "acme.develop.develop",
+      "acme.evil",
+      "acme.com",
+      "evil.com",
+      ".develop",
+      "acme.",
+      "acme.develop.",
+      "-acme.develop",
+      "acme.develop/x",
+      "acme.develop:443",
+      "acme develop",
+      "acme.d\u00e9velop",
+    ]) {
+      expect(saasAccountProblem(salesforce, account)).not.toBeNull()
+    }
+  })
+
+  test("the other label vendors still refuse an edition word (SF-F1)", () => {
+    for (const id of ["servicenow", "zendesk", "confluence"]) {
+      expect(saasAccountProblem(vendor(id), "acme.develop")).not.toBeNull()
+    }
+  })
+
   test("refuses each vendor's near misses", () => {
     const workday = vendor("workday")
     for (const account of [

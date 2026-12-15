@@ -373,19 +373,16 @@ async fn set_ingest_spec_accepts_a_save_that_keeps_the_target(pool: PgPool) -> s
     Ok(())
 }
 
-/// The first-configuration boundary: a connector that has never had an
-/// ingest spec (`adapter` NULL, `dial` `{}`) takes its first dial through
-/// `set_ingest_spec`, whatever the host; it has no target to move away from.
-/// A second save to a different host is then a re-point and is refused.
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_first_dial_of_a_new_connector_is_not_a_re_point(pool: PgPool) -> sqlx::Result<()> {
+/// A connector as the console's create leaves it: credentialed, with `host`
+/// as given, no adapter and an empty dial.
+async fn create_unconfigured(pool: &PgPool, name: &str, host: &str) -> String {
     let (created, _names) = create_connector(
-        &pool,
+        pool,
         &CreateConnectorInput {
-            name: "sec14 first configuration".to_owned(),
+            name: name.to_owned(),
             kind: "PostgreSQL".to_owned(),
             direction: "source".to_owned(),
-            host: "unused".to_owned(),
+            host: host.to_owned(),
             credential: CredentialSpec {
                 source: CredentialSource::Env,
                 primary: CredentialKind::Password,
@@ -400,23 +397,93 @@ async fn the_first_dial_of_a_new_connector_is_not_a_re_point(pool: PgPool) -> sq
     )
     .await
     .unwrap();
+    created.id
+}
 
-    set_ingest_spec(
-        &pool,
-        &created.id,
-        &seeded_pg_spec("first.example.internal", "u"),
-    )
-    .await
-    .expect("the first dial is saved without credentials");
+/// The first-configuration boundary: a connector that has never had an
+/// ingest spec (`adapter` NULL, `dial` `{}`) takes its first dial through
+/// `set_ingest_spec` when that dial names the host the connector was created
+/// for (`SEC-86`). A second save to a different host is then a re-point and
+/// is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_first_dial_of_a_new_connector_is_not_a_re_point(pool: PgPool) -> sqlx::Result<()> {
+    let id =
+        create_unconfigured(&pool, "sec14 first configuration", "first.example.internal").await;
+    let created = get_ingest_spec(&pool, &id).await.unwrap().unwrap();
+    assert!(created.adapter.is_none(), "a created connector has no spec");
+
+    set_ingest_spec(&pool, &id, &seeded_pg_spec("first.example.internal", "u"))
+        .await
+        .expect("the first dial is saved without credentials");
+
+    let err = set_ingest_spec(&pool, &id, &seeded_pg_spec("second.example.internal", "u"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict), "got {err:?}");
+    Ok(())
+}
+
+/// `SEC-86`, the locked re-check: the first dial of a credentialed connector
+/// that names another host than the connector's own is a re-point, so
+/// `set_ingest_spec` (no credentials to offer) refuses it and writes nothing.
+/// Callers that skip the route's own check, such as the assistant's tool,
+/// reach exactly this.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_first_dial_to_another_host_than_the_connectors_is_a_conflict(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let id = create_unconfigured(&pool, "sec86 first elsewhere", "own.example.internal").await;
 
     let err = set_ingest_spec(
         &pool,
-        &created.id,
-        &seeded_pg_spec("second.example.internal", "u"),
+        &id,
+        &seeded_pg_spec("elsewhere.example.internal", "u"),
     )
     .await
     .unwrap_err();
     assert!(matches!(err, StoreError::Conflict), "got {err:?}");
+    let after = get_ingest_spec(&pool, &id).await.unwrap().unwrap();
+    assert!(
+        after.adapter.is_none(),
+        "a refused first save writes nothing"
+    );
+
+    // With the credential slot the new dial reads, the same first save is the
+    // SEC-14 re-point and goes through.
+    let (primary, _) = refs_of(&pool, &id).await;
+    let written = repoint_ingest_spec(
+        &pool,
+        &id,
+        &seeded_pg_spec("elsewhere.example.internal", "u"),
+        &[SecretRefSwap {
+            slot: SecretSlot::Primary,
+            expected_old: Some(primary.as_str()),
+            new_ref: "file:/run/secrets/connector_managed_sec86_first_elsewhere_password",
+        }],
+    )
+    .await
+    .expect("a first save to another host with its credentials is a re-point");
+    assert_eq!(written.dial["host"], "elsewhere.example.internal");
+    Ok(())
+}
+
+/// A connector that holds no credential has none to send, so its first dial
+/// is free whatever the host.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_first_dial_of_a_connector_with_no_credential_is_free(pool: PgPool) -> sqlx::Result<()> {
+    let id = create_unconfigured(&pool, "sec86 first no credential", "own.example.internal").await;
+    sqlx::query("UPDATE connector SET secret_ref = '' WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await?;
+
+    set_ingest_spec(
+        &pool,
+        &id,
+        &seeded_pg_spec("elsewhere.example.internal", "u"),
+    )
+    .await
+    .expect("no credential, nothing to send elsewhere");
     Ok(())
 }
 

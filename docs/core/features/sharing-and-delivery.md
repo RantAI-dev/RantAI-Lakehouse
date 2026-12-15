@@ -83,6 +83,7 @@ person to approve first).
 | A6 | One public link per dashboard. Making a new one ends the old one | Planner default | Owner to confirm at QA |
 | A7 | An administrator can switch public links off for everyone (Admin > Settings). It is on at first, as today. Switching it off stops every link at once; switching it on again brings back the links that have not expired | Planner default | Signed by the owner, 2026-10-18 |
 | A8 | Creating, changing and ending a link is written to the audit log | Planner default | Owner to confirm at QA |
+| A9 | A public link reads data as the live intersection of its publisher (the person who created or last updated it) and `Dashboard Viewer` (`SEC-88`, `LH-GOV-6-02`): masks are unioned, row filters are ANDed (using the publisher's placeholders such as `{{principal_id}}`), and table access ("Only these") requires BOTH the publisher's roles and `Dashboard Viewer` to allow every table the dashboard uses. The link fails closed (`404 not_found` on data, unlock, and map boundaries) if the link has no publisher (`created_by IS NULL`), or if the publisher is missing/disabled/deleted, loses `dashboard:read` or `manage` on the dashboard, has downloads denied, leaves the link's tenant, or is narrowed off any table the dashboard uses. Service identities cannot create public links (`400`), and updating a live link rebinds its publisher and tenant to the person performing the update (audited as `dashboard.public_link_rebind`). Signed embeds (`GOV-7-AC9`) continue reading as `Dashboard Viewer` only | Security fix (`SEC-88`) | Signed (`SEC-88`) |
 | B1 | Three levels. View: open it. Edit: change its charts, filters and layout. Manage: edit, plus share it (people, public link, embed) and delete it | Spec | Decided by the spec |
 | B2 | Nothing changes until someone gives or restricts. Today's role rights stay as the starting point: `dashboard:read` is view and `dashboard:write` is manage on every dashboard that is not restricted | Planner default | Signed by the owner, 2026-10-18 |
 | B3 | "Only the people listed" removes the starting point for that dashboard or folder and everything in it. Administrators (who manage users) always see everything | Planner default | Signed by the owner, 2026-10-18 |
@@ -138,18 +139,28 @@ their features' pages.
 - "Switch off the public link." `revoke_public_link` narrows access, so it
   asks for a confirm in the chat, not an approval (question 5 in
   `questions-for-owner.md`).
+- A request nobody else can approve is refused when it is made, with no
+  approval row (`AI-11`). "Nobody else" means no other active account that
+  holds the approval permission and manage on the dashboard, counted the
+  way the approval itself is checked. The refusal says so: "Only another
+  manager of this dashboard can approve this, and it has none; make the
+  link yourself in Share." The embed tools say "in Share > Embed."
 - "Who can see this dashboard?" `list_dashboard_access` reads the
   permissions, the public link's expiry (never its password) and the embed
   state. Only for someone with manage on the dashboard.
 - The assistant never gives or removes permissions. Asked to, it says so
   and points to Share > People.
-- `move_chart` changes who can see a chart when the two dashboards have
-  different permissions. Then it waits for approval, like the four `DEC-8`
-  actions.
+- `move_chart` can change who can see a chart: a move to a dashboard that
+  lists somebody new waits for approval, like the four `DEC-8` actions;
+  the same or a narrower audience stays a confirm, and a comparison that
+  cannot be answered waits for approval.
 - Approval rule for every share tool: the person asking must have manage
   on the dashboard, checked before the approval request is made; the
   approver must also have it, because the approved call runs as the
   approver.
+- An approved request that then cannot run — the approver does not manage
+  the dashboard — answers in the chat with one sentence a person can act
+  on: "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request." This covers the tools an approval replays (`create_public_link`, `enable_embed`, `set_embed_filter_modes`); the other share tools keep the guard's own sentence.
 - Alerts (part C): `create_alert_rule` takes a chart or metric, filters and
   the new conditions, with the same rule as the console (yourself only,
   unless you hold `alert:write`).

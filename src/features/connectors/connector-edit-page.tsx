@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useService } from "@/hooks/use-service"
 import { ingestModeFor } from "@/lib/connectors/ingest-mode"
+import { apiKeyHeaderProblem } from "@/lib/connectors/rest-auth"
 import { runConnectionTest } from "@/lib/connectors/run-connection-test"
 import { targetChanged } from "@/lib/connectors/target-identity"
 import { connectorService } from "@/services"
@@ -187,9 +188,18 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
   const tenantNameOf = (id: string | null) => user?.tenants.find((t) => t.id === id)?.name ?? (id ? "Other tenant" : "Unassigned")
   const typeShown: ConnectorType = type ?? { name: detail.type, adapter, supported: true, docsUrl: null, unsupportedReason: null }
 
+  // QA `LH-SEC-15-02` (`SEC-99`): the edit wizard holds Next for the same
+  // empty/invalid REST api_key header name the create wizard does.
+  const restHeaderIssue = apiKeyHeaderProblem(adapter, dial)
+  const restAuthHeader = (dial?.auth as { header?: unknown } | undefined)?.header
+  const restHeader = typeof restAuthHeader === "string" ? restAuthHeader : ""
+
   const canProceed =
     (step === 0 && Boolean(name.trim())) ||
-    (step === 1 && problems.primary === null && problems.secondary === null) ||
+    (step === 1 &&
+      problems.primary === null &&
+      problems.secondary === null &&
+      restHeaderIssue === null) ||
     (step === 2 && Boolean(environment.trim() && residency.trim())) ||
     (step === 3 && anyChange)
 
@@ -379,12 +389,17 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
     ...(basic.direction ? [change("Direction", DIRECTION_LABEL[detail.direction], DIRECTION_LABEL[basic.direction])] : []),
   ]
   const before = connectionReviewItems(adapter, originalDial)
-  const after = connectionReviewItems(adapter, dial)
   const text = (value: React.ReactNode) => (typeof value === "string" ? value : "")
+  // A label-keyed diff, not index-by-index: a rest dial's auth type decides
+  // whether the "API key header" item exists at all, so a change of auth type
+  // would shift every index after it (`SEC-99`).
+  const beforeByLabel = new Map(before.map((item) => [item.label, text(item.value)]))
   const connectionChanges = [
-    ...after.flatMap((item, i) =>
-      text(item.value) !== text(before[i]?.value) ? [change(item.label, text(before[i]?.value), text(item.value))] : []
-    ),
+    ...connectionReviewItems(adapter, dial).flatMap((item) => {
+      const previous = beforeByLabel.get(item.label) ?? ""
+      const next = text(item.value)
+      return next === previous ? [] : [change(item.label, previous, next)]
+    }),
     ...(credentialTyped
       ? [
           {
@@ -463,6 +478,11 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
                 onChange={setDial}
                 oauthCallbackUrl={settings.oauthCallbackUrl}
               />
+              {restHeaderIssue !== null && restHeader !== "" ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {restHeaderIssue}
+                </p>
+              ) : null}
             </section>
             <section className="space-y-3 border-t border-border pt-5">
               <StepSectionHeading

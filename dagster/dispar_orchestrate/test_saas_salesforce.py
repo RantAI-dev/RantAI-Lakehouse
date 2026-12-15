@@ -304,3 +304,53 @@ def test_a_second_run_merges_the_changed_account_marks_the_deleted_one_and_store
     run()
     rows = {r["id"]: (r["name"], r["is_deleted"]) for r in lab.rows("sf_account")}
     assert rows["001002"] == ("changed", True) and "001005" in rows and len(lab.rows("sf_account")) == 5, "merged on Id: no duplicate"
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        ("acme", "acme"),
+        ("Acme-Dev-Ed.Develop", "acme-dev-ed.develop"),
+        ("acme--uat.sandbox", "acme--uat.sandbox"),
+        ("acme.scratch", "acme.scratch"),
+        ("acme.demo", "acme.demo"),
+        ("acme.patch", "acme.patch"),
+        ("acme.trailblaze", "acme.trailblaze"),
+    ],
+)
+def test_salesforce_accepts_the_my_domain_name_with_or_without_its_edition_word(given: str, stored: str) -> None:
+    assert vendors.vendor("salesforce").validate_account(given).account == stored
+
+
+def test_the_developer_edition_account_renders_the_develop_my_domain_address() -> None:
+    row = vendors.vendor("salesforce")
+    parts = row.validate_account("acme-dev-ed.develop")
+    assert row.render(row.api_base, parts) == "https://acme-dev-ed.develop.my.salesforce.com"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "acme.develop.develop",
+        "acme.evil",
+        "acme.com",
+        "evil.com",
+        ".develop",
+        "acme.",
+        "acme.develop.",
+        "-acme.develop",
+        "acme.develop/x",
+        "acme.develop:443",
+        "acme develop",
+        "acme.d\u00e9velop",
+    ],
+)
+def test_salesforce_refuses_a_second_dot_an_unknown_word_and_malformed_parts(bad: str) -> None:
+    with pytest.raises(vendors.InvalidAccount):
+        vendors.vendor("salesforce").validate_account(bad)
+
+
+@pytest.mark.parametrize("vendor_id", ["servicenow", "zendesk", "confluence"])
+def test_the_other_label_vendors_still_refuse_an_edition_word(vendor_id: str) -> None:
+    with pytest.raises(vendors.InvalidAccount):
+        vendors.vendor(vendor_id).validate_account("acme.develop")

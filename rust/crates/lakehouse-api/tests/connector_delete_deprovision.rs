@@ -283,8 +283,8 @@ async fn saw_a_connection(listener: &tokio::net::TcpListener) -> bool {
 /// `SEC-15` (K4): deleting a connector whose registered target is an
 /// internal address is refused with a fixed message before anything is
 /// dialled, and the row stays. The message names the slot and publication
-/// and the `force` escape hatch like any failed clean-up, and no address
-/// beyond the caller's own host string.
+/// and the `force` escape hatch like any failed clean-up; the address
+/// refusal inside it names no host, address or operator setting (`SEC-99`).
 #[tokio::test]
 async fn delete_of_a_connector_aimed_at_an_internal_address_is_refused_and_never_dialled() {
     let app = spin_up().await;
@@ -299,7 +299,10 @@ async fn delete_of_a_connector_aimed_at_an_internal_address_is_refused_and_never
         .await
         .expect("read body");
     let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("private/internal"), "{text}");
+    assert!(
+        text.contains(lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED),
+        "{text}"
+    );
     assert!(text.contains("force"), "{text}");
     assert!(
         text.contains(&format!("{}_slot", id.replace('-', "_"))),
@@ -337,6 +340,124 @@ async fn force_delete_of_a_connector_aimed_at_an_internal_address_removes_the_ro
     assert!(
         !saw_a_connection(&listener).await,
         "force removes the row; it does not dial a refused target"
+    );
+}
+
+/// `SEC-86` follow-up: a credentialed `PostgreSQL` connector created
+/// through `POST /api/connectors` with an `h:port`-shaped (non-legacy)
+/// host and never configured (`adapter = NULL`, `dial = {}`) cannot own
+/// a slot or publication, so it deletes without `?force=true` and nothing
+/// is dialled.
+#[tokio::test]
+async fn unconfigured_postgres_connector_with_port_host_deletes_without_force_and_dials_nothing() {
+    let app = spin_up().await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "bayu@meridian.example").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let (created, _credential_names) = create_connector(
+        &app.pool,
+        &minimal_input(
+            "unconfigured postgres port host deletes",
+            "PostgreSQL",
+            &format!("127.0.0.1:{port}"),
+        ),
+    )
+    .await
+    .expect("create connector");
+    in_bayus_tenant(&app.pool, &created.id).await;
+
+    let path = format!("/api/connectors/{}", created.id);
+    let response = delete(&app.router, &path, &cookie).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "an unconfigured connector has no slot to drop, so no force is needed"
+    );
+    assert!(
+        !connector_row_exists(&app.pool, &created.id).await,
+        "the registry row must be gone"
+    );
+    assert!(
+        !saw_a_connection(&listener).await,
+        "nothing may be dialled to deprovision a connector that was never configured"
+    );
+}
+
+/// The same with a bare host (no port, no `@`): still non-legacy, still
+/// unconfigured, still deletes without `?force=true`.
+#[tokio::test]
+async fn unconfigured_postgres_connector_with_bare_host_deletes_without_force() {
+    let app = spin_up().await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "bayu@meridian.example").await;
+
+    let (created, _credential_names) = create_connector(
+        &app.pool,
+        &minimal_input(
+            "unconfigured postgres bare host deletes",
+            "PostgreSQL",
+            "bare-postgres-host",
+        ),
+    )
+    .await
+    .expect("create connector");
+    in_bayus_tenant(&app.pool, &created.id).await;
+
+    let path = format!("/api/connectors/{}", created.id);
+    let response = delete(&app.router, &path, &cookie).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "an unconfigured connector has no slot to drop, so no force is needed"
+    );
+    assert!(
+        !connector_row_exists(&app.pool, &created.id).await,
+        "the registry row must be gone"
+    );
+}
+
+/// A row with `adapter = NULL`, a non-legacy host and a NON-empty dial is
+/// a data-integrity problem, not a never-configured connector: the
+/// fail-closed refusal is kept (409 without `force`, row kept).
+#[tokio::test]
+async fn null_adapter_postgres_connector_with_non_empty_dial_keeps_the_row_and_returns_409() {
+    let app = spin_up().await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "bayu@meridian.example").await;
+
+    let (created, _credential_names) = create_connector(
+        &app.pool,
+        &minimal_input(
+            "null adapter with a dial still refuses",
+            "PostgreSQL",
+            "127.0.0.1:59999",
+        ),
+    )
+    .await
+    .expect("create connector");
+    in_bayus_tenant(&app.pool, &created.id).await;
+    sqlx::query("UPDATE connector SET dial = $2 WHERE id = $1")
+        .bind(&created.id)
+        .bind(serde_json::json!({
+            "driver": "postgres",
+            "host": "127.0.0.1",
+            "port": 59999,
+            "database": "db",
+            "user": "reader",
+        }))
+        .execute(&app.pool)
+        .await
+        .expect("set a non-empty dial on the null-adapter row");
+
+    let path = format!("/api/connectors/{}", created.id);
+    let response = delete(&app.router, &path, &cookie).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "a non-empty dial on a null-adapter row must keep the fail-closed refusal"
+    );
+    assert!(
+        connector_row_exists(&app.pool, &created.id).await,
+        "the registry row must survive the refusal"
     );
 }
 
@@ -395,7 +516,9 @@ async fn deprovision_never_attempted_for_a_batch_sql_connector() {
         ingest_mode: "batch".to_owned(),
         dial: serde_json::json!({
             "driver": "postgres",
-            "host": "warehouse.example.internal",
+            // SEC-86: the first dial of a credentialed connector names the
+            // connector's own host, the non-DSN one it was created with.
+            "host": "this-is-not-a-dsn-shaped-host",
             "port": 5432,
             "database": "oms",
             "user": "reader",

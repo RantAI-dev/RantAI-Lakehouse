@@ -1,5 +1,6 @@
 import { act, render, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import * as realNavigation from "next/navigation";
 import * as React from "react";
 import type { Msg } from "./use-copilot";
 
@@ -8,9 +9,19 @@ import type { Msg } from "./use-copilot";
  * context. The happy-dom environment does not provide it, so the module is
  * stubbed before the hook is imported.
  */
+// BI-62 PR B review SHOULD-FIX 1: `mock.module` outlives this file when CI runs
+// every test in one bun process, so the override keeps the real exports (a
+// later file importing `useRouter` must still find it) and `afterAll` puts the
+// real module back.
+const realNavigationModule = { ...realNavigation };
 mock.module("next/navigation", () => ({
+  ...realNavigationModule,
   usePathname: () => "/dashboards/main-board",
 }));
+
+afterAll(() => {
+  mock.module("next/navigation", () => realNavigationModule);
+});
 
 const {
   CopilotProvider,
@@ -158,6 +169,8 @@ function chatBody(): string {
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
+  // The chosen mode is saved between renders; one test's choice must not start the next.
+  window.localStorage.clear();
   chatRequests.length = 0;
   toolResult = { outcome: "ok", result: { created: true, id: "b1", name: "Overview" } };
   toolResults = {};
@@ -289,6 +302,42 @@ describe("the dashboard on screen (AI-30)", () => {
       await copilot!.send("Send this PDF.");
     });
     expect(JSON.parse(chatRequests[0].body).view).toBeUndefined();
+  });
+});
+
+describe("table mentions in the chat body (AI-26)", () => {
+  it("sends the picked tables as mentions with the message", async () => {
+    const mentions = [
+      { kind: "table" as const, key: "serving.orders" },
+      { kind: "table" as const, key: "bronze.customers" },
+    ];
+    renderCopilot();
+    await act(async () => {
+      await copilot!.send("What columns do these tables have?", undefined, { mentions });
+    });
+    expect(JSON.parse(chatRequests[0].body).mentions).toEqual(mentions);
+  });
+
+  it("keeps the display name out of the request body (AI-26)", async () => {
+    const mentions = [{ kind: "table" as const, key: "serving.mart_wisman", name: "Mart Wisman" }];
+    renderCopilot();
+    await act(async () => {
+      await copilot!.send("@Mart Wisman what columns are there?", undefined, { mentions });
+    });
+    // The name rides in the browser only, so the sent bubble can pill the
+    // token; the wire keeps exactly `{ kind, key }`.
+    expect(JSON.parse(chatRequests[0].body).mentions).toEqual([{ kind: "table", key: "serving.mart_wisman" }]);
+    expect(copilot!.messages.find((m) => m.role === "user")).toEqual(
+      expect.objectContaining({ content: "@Mart Wisman what columns are there?", mentions }),
+    );
+  });
+
+  it("sends no mentions for a message with none", async () => {
+    renderCopilot();
+    await act(async () => {
+      await copilot!.send("Send this PDF.");
+    });
+    expect(JSON.parse(chatRequests[0].body).mentions).toBeUndefined();
   });
 });
 
@@ -506,6 +555,59 @@ describe("the Copilot goes on after the draft is confirmed (AI-15)", () => {
   });
 });
 
+describe("a settled draft is named in the history the model reads (AI-21 follow-up)", () => {
+  it("sends the Saved line in the request after a confirm, on the message that drafted it", async () => {
+    renderCopilot();
+
+    await act(async () => {
+      await copilot!.send("Build me a dashboard about events.");
+    });
+    await act(async () => {
+      await copilot!.confirmTool(1, 0);
+    });
+
+    // Request 1 is the continuation the confirm sends; the draft's message
+    // carries the line that says the board was saved.
+    expect(chatRequests.length).toBe(2);
+    const draftMessage = sentMessages(1).find((m) => m.role === "assistant");
+    expect(draftMessage?.content).toBe('The board draft is ready.\nSaved: create_board b1 "Overview"');
+  });
+
+  it("sends the Cancelled line, and no Saved line, after the person cancels a draft", async () => {
+    renderCopilot();
+
+    await act(async () => {
+      await copilot!.send("Build me a dashboard about events.");
+    });
+    await act(async () => {
+      copilot!.cancelTool(1, 0);
+    });
+    await act(async () => {
+      await copilot!.send("Never mind, undo that.");
+    });
+
+    expect(chatRequests.length).toBe(2);
+    const draftMessage = sentMessages(1).find((m) => m.role === "assistant");
+    expect(draftMessage?.content).toBe("The board draft is ready.\nCancelled by the person: create_board");
+    expect(draftMessage?.content).not.toContain("Saved:");
+  });
+
+  it("adds nothing for a draft the person has not settled yet", async () => {
+    renderCopilot();
+
+    await act(async () => {
+      await copilot!.send("Build me a dashboard about events.");
+    });
+    await act(async () => {
+      await copilot!.send("Thanks, what else can you do?");
+    });
+
+    expect(chatRequests.length).toBe(2);
+    const draftMessage = sentMessages(1).find((m) => m.role === "assistant");
+    expect(draftMessage?.content).toBe("The board draft is ready.");
+  });
+});
+
 describe("the status line under a confirmed draft stays out of the chat (AI-6)", () => {
   const modelText = "The board draft is ready.";
 
@@ -530,9 +632,15 @@ describe("the status line under a confirmed draft stays out of the chat (AI-6)",
       await copilot!.send("Thanks.");
     });
 
+    // The reply the chat shows stays the model's text alone. The model's
+    // history names the save on that message (AI-21 follow-up).
     const history = sentMessages(1);
-    expect(history.map((m) => m.content)).toEqual(["Build me a board.", modelText, "Thanks."]);
-    expect(history.some((m) => m.content.includes("Saved:"))).toBe(false);
+    expect(history.map((m) => m.content)).toEqual([
+      "Build me a board.",
+      `${modelText}\nSaved: create_board b1 "Overview"`,
+      "Thanks.",
+    ]);
+    expect(copilot!.messages[1].content).toBe(modelText);
   });
 
   it("leaves the reply as the model wrote it and out of the continuation the console sends", async () => {
@@ -547,8 +655,7 @@ describe("the status line under a confirmed draft stays out of the chat (AI-6)",
 
     expect(copilot!.messages[1].content).toBe(modelText);
     const history = sentMessages(1);
-    expect(history[1]).toEqual({ role: "assistant", content: modelText });
-    expect(history.some((m) => m.content.includes("Saved:"))).toBe(false);
+    expect(history[1]).toEqual({ role: "assistant", content: `${modelText}\nSaved: create_board b1 "Overview"` });
     // The continuation names the object in its own words, not the line the
     // chat shows.
     expect(history.at(-1)?.content).toContain("Confirmed and saved:");
@@ -809,6 +916,47 @@ describe("streaming does not re-render the whole Copilot (AI-24 D6)", () => {
   });
 });
 
+describe("one message in another mode (BI-62 D8)", () => {
+  it("asks in Ask mode for that message and leaves the conversation in Build", async () => {
+    renderCopilot();
+    await act(async () => {
+      await copilot!.send("Write for this report: a short summary", undefined, { mode: "ask" });
+    });
+    const sent = JSON.parse(chatRequests[0].body) as { mode: string; tools: string[] };
+    expect(sent.mode).toBe("ask");
+    // Ask mode's tools, not Build's.
+    const { ALL_CAP_KEYS, toolsFromCaps } = await import("./capabilities");
+    expect(sent.tools).toEqual(toolsFromCaps(new Set(ALL_CAP_KEYS), "ask"));
+    expect(sent.tools).not.toEqual(toolsFromCaps(new Set(ALL_CAP_KEYS), "build"));
+    expect(copilot!.mode).toBe("build");
+    // The next message without a mode is Build again.
+    await act(async () => {
+      await copilot!.send("Build me a dashboard about events.");
+    });
+    expect((JSON.parse(chatRequests[1].body) as { mode: string }).mode).toBe("build");
+  });
+});
+
+describe("the Tools a request carries (AI-21 follow-up)", () => {
+  it("carries the saved-query reads in Ask mode, and undo_last_change in Build mode", async () => {
+    renderCopilot();
+    await act(async () => {
+      await copilot!.send("Which saved queries do I have?", undefined, { mode: "ask" });
+    });
+    const askTools = (JSON.parse(chatRequests[0].body) as { tools: string[] }).tools;
+    expect(askTools).toContain("list_saved_queries");
+    expect(askTools).toContain("run_saved_query");
+    expect(askTools).not.toContain("save_query");
+    expect(askTools).not.toContain("undo_last_change");
+
+    await act(async () => {
+      await copilot!.send("Undo that.", undefined, { mode: "build" });
+    });
+    const buildTools = (JSON.parse(chatRequests[1].body) as { tools: string[] }).tools;
+    expect(buildTools).toContain("undo_last_change");
+  });
+});
+
 describe("a reopened conversation shows what happened to its approvals (AI-28, LH-AI-18-09)", () => {
   it("reads the run on open and never saves the state back into the chat", async () => {
     sessionOpens = {
@@ -1044,5 +1192,121 @@ describe("a reopened conversation shows what happened to its approvals (AI-28, L
     await waitFor(() => {
       expect(copilot!.messages[0]?.tools?.[0]?.approvalState).toBe("rejected");
     });
+  });
+});
+
+/** The key the chosen mode is saved under in localStorage. */
+const MODE_KEY = "copilot-mode";
+
+/** Renders the hook without choosing a mode, so the mode it starts in is the one under test. */
+function renderFresh(canBuild?: boolean): ReturnType<typeof render> {
+  return render(
+    <CopilotProvider canBuild={canBuild}>
+      <Harness />
+    </CopilotProvider>,
+  );
+}
+
+describe("the chosen mode is remembered (AI-21 follow-up)", () => {
+  it("a programmatic setMode does not overwrite the saved mode (AI-21 follow-up)", () => {
+    window.localStorage.setItem(MODE_KEY, "ask");
+    const first = renderFresh();
+    act(() => {
+      copilot!.setMode("build");
+    });
+    expect(copilot!.mode).toBe("build");
+    first.unmount();
+
+    renderFresh();
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("chooseMode saves Build, so the next start opens in Build (AI-21 follow-up)", () => {
+    const first = renderFresh();
+    act(() => {
+      copilot!.chooseMode("build");
+    });
+    expect(window.localStorage.getItem(MODE_KEY)).toBe("build");
+    first.unmount();
+
+    renderFresh();
+
+    expect(copilot!.mode).toBe("build");
+  });
+
+  it("starts in Ask when the saved value is not a mode", () => {
+    window.localStorage.setItem(MODE_KEY, "turbo");
+
+    renderFresh();
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("starts in Ask when Build was saved but the person cannot build (AI-21 follow-up, decision 3)", () => {
+    window.localStorage.setItem(MODE_KEY, "build");
+
+    renderFresh(false);
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("stays in Ask when the person cannot build and picks Build (AI-21 follow-up, decision 3)", () => {
+    renderFresh(false);
+
+    act(() => {
+      copilot!.setMode("build");
+    });
+
+    expect(copilot!.mode).toBe("ask");
+  });
+
+  it("starts in Ask and does not crash when localStorage throws on read and write", () => {
+    const own = Object.getOwnPropertyDescriptor(window, "localStorage");
+    const blocked = {
+      getItem: () => {
+        throw new Error("storage is blocked");
+      },
+      setItem: () => {
+        throw new Error("storage is blocked");
+      },
+      removeItem: () => {},
+      clear: () => {},
+      key: () => null,
+      length: 0,
+    };
+    Object.defineProperty(window, "localStorage", { configurable: true, value: blocked });
+    try {
+      renderFresh();
+      expect(copilot!.mode).toBe("ask");
+
+      act(() => {
+        copilot!.chooseMode("build");
+      });
+      expect(copilot!.mode).toBe("build");
+    } finally {
+      if (own) Object.defineProperty(window, "localStorage", own);
+      else Reflect.deleteProperty(window, "localStorage");
+    }
+  });
+
+  it("a loaded conversation's own mode wins over the saved mode", async () => {
+    const first = renderFresh();
+    act(() => {
+      copilot!.chooseMode("build");
+    });
+    first.unmount();
+    sessionOpens = {
+      old: { status: 200, json: { session: { id: "old", title: "Old", mode: "ask", messages: [] } } },
+    };
+
+    renderFresh();
+    expect(copilot!.mode).toBe("build");
+
+    await act(async () => {
+      await copilot!.loadSession("old");
+    });
+
+    expect(copilot!.mode).toBe("ask");
   });
 });

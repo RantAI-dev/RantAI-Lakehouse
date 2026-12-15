@@ -474,6 +474,11 @@ const fn mssql_tls(mode: CdcSslMode) -> (&'static str, &'static str) {
     }
 }
 
+/// How often `Debezium` writes a heartbeat to `__debezium-heartbeat.cdc.<id>`
+/// while it can read the source, in milliseconds (`SRC-53`). A capture with no
+/// changes and one that lost its source look the same without it.
+const HEARTBEAT_INTERVAL_MS: &str = "30000";
+
 /// Render the `Kafka Connect` connector configuration for a change-capture
 /// connector (`SRC-4` slice 2 decision S2-c, slice 3 decision S3-b): what the
 /// API sends to `PUT /connectors/<name>/config`. It replaces the `Debezium
@@ -539,6 +544,7 @@ pub fn render_connect_config(
 
     let mut entries: Vec<(&str, String)> = vec![
         ("tasks.max", "1".to_owned()),
+        ("heartbeat.interval.ms", HEARTBEAT_INTERVAL_MS.to_owned()),
         ("database.hostname", dial.host.clone()),
         ("database.port", dial.port.to_string()),
         ("database.user", dial.user.clone()),
@@ -846,6 +852,7 @@ pub fn render_mongodb_connect_config(
     let mut entries: Vec<(&str, String)> = vec![
         ("connector.class", MONGODB_CONNECTOR_CLASS.to_owned()),
         ("tasks.max", "1".to_owned()),
+        ("heartbeat.interval.ms", HEARTBEAT_INTERVAL_MS.to_owned()),
         ("mongodb.connection.string", connection_string),
         ("mongodb.user", dial.user.clone()),
         ("mongodb.password", password),
@@ -931,6 +938,7 @@ mod tests {
         assert_eq!(config["transforms.unwrap.add.fields"], "op,source.ts_ms");
         assert!(!config.contains_key("transforms.unwrap.delete.handling.mode"));
         assert!(!config.contains_key("transforms.unwrap.drop.tombstones"));
+        assert_eq!(config["heartbeat.interval.ms"], "30000");
     }
 
     #[test]
@@ -1038,6 +1046,7 @@ mod tests {
         assert_eq!(config["snapshot.mode"], "initial");
         assert_eq!(config["decimal.handling.mode"], "string");
         assert_eq!(config["tasks.max"], "1");
+        assert_eq!(config["heartbeat.interval.ms"], "30000");
         assert_eq!(
             config["transforms.unwrap.delete.tombstone.handling.mode"],
             "rewrite"
@@ -1430,6 +1439,7 @@ mod tests {
         let expected: BTreeMap<String, String> = [
             ("connector.class", MONGODB_CONNECTOR_CLASS),
             ("tasks.max", "1"),
+            ("heartbeat.interval.ms", "30000"),
             (
                 "mongodb.connection.string",
                 "mongodb://mongo-a.internal:27017/?replicaSet=rs0&directConnection=true",

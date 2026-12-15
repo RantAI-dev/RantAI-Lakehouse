@@ -8,6 +8,7 @@ import { FormPage } from "@/components/patterns/form-page"
 import { ConfirmActionDialog } from "@/components/patterns/confirm-action-dialog"
 import { EmptyState } from "@/components/patterns/page-states"
 import { SelectField } from "@/components/patterns/select-field"
+import { SuggestInput } from "@/components/patterns/suggest-input"
 import { SqlColumnChips, SqlRowsTable } from "@/components/patterns/sql-rows-table"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -17,24 +18,37 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useService, useServiceAction } from "@/hooks/use-service"
+import { catalogRefusal } from "@/lib/catalog-refusal"
+import {
+  editTextProblems,
+  parsePipelineText,
+  pipelineText,
+  type PipelineTextMaterialization,
+  type PipelineTextProblem,
+} from "@/lib/pipeline-text"
 import { withNotify } from "@/lib/notify"
 import {
   MAX_INPUTS,
+  MAX_PUBLISHED,
   MAX_STEPS,
   READS_AS_YOU_NOTICE,
   addInput,
   addStep,
   canAddInput,
   canAddStep,
+  canPublish,
+  blockingRulesFor,
   columnsRead,
   definitionBody,
   definitionChanged,
+  droppedPublished,
   editorProblems,
   editorStateFrom,
   effectiveInputs,
   errorItemId,
   errorTarget,
   hasProblems,
+  initialColumnChange,
   saveBlockers,
   moveStep,
   noStepLine,
@@ -42,6 +56,8 @@ import {
   previewAsRecords,
   previewRequest,
   previewKey,
+  publishStep,
+  publishedEntry,
   readColumns,
   readableItems,
   readableNames,
@@ -52,8 +68,11 @@ import {
   renameItem,
   setInputTable,
   switchToSql,
+  unpublishStep,
   updateInput,
+  updatePublished,
   updateStep,
+  writtenTables,
   type Column,
   type EditorSelection,
   type EditorState,
@@ -61,7 +80,7 @@ import {
   type SaveBlocker,
 } from "@/lib/pipeline-editor"
 import { cn } from "@/lib/utils"
-import { connectorService, lakehouseService, pipelineService } from "@/services"
+import { assetService, connectorService, governanceService, lakehouseService, pipelineService } from "@/services"
 import type {
   Pipeline,
   PipelineDetail,
@@ -69,6 +88,7 @@ import type {
   PipelinePreviewInput,
   PipelineStep,
   PipelineStepSqlInput,
+  TargetLag,
 } from "@/services/contracts/pipelines"
 import { connectorLoadTriggerOn, withConnectorLoadTrigger } from "./pipeline-connector-trigger"
 import {
@@ -80,6 +100,8 @@ import {
   OutputPane,
   PANE_REFUSAL_ID,
   PaneProblem,
+  PublishSection,
+  type BlockingRules,
   SqlStepPane,
   TransformStepPane,
   UnknownStepPane,
@@ -88,7 +110,15 @@ import {
   type Invalid,
 } from "./pipeline-editor-panes"
 import { isSchedulable, PipelineScheduleField } from "./pipeline-schedule-field"
+import { PipelineTextTab } from "./pipeline-text-tab"
 import { BRONZE_ZONE, reuploadTriggerOn, showsReuploadSwitch, withReuploadTrigger } from "./pipeline-reupload-trigger"
+import {
+  catalogAssetId,
+  catalogNamespaceForZone,
+  INPUT_ZONE_VALUES,
+  OUTPUT_ZONE_VALUES,
+  ZONE_LABELS,
+} from "./pipeline-zones"
 
 /** The key a selection is filed under: the item's id, or `output`. */
 function selectionKey(selection: EditorSelection): string {
@@ -105,9 +135,9 @@ function selectionKey(selection: EditorSelection): string {
  *   settings**. Build is a rail (Inputs, Steps, Output) and, beside it, the
  *   pane of the selected item above its preview, the chart builder's layout.
  * - Every save sends `inputs` and `steps`, never the fields of before (D3).
- *   A create sends `kind: "batch"` and an edit sends the stored kind back:
- *   kind and the incremental column left the page (decision 18), because
- *   nothing reads them and every run rebuilds the output (`BLD-12`).
+ *   The Materialization section on the Settings tab owns `kind` and the
+ *   BLD-12 fields: a full rebuild, or an incremental append / partition
+ *   replace with a cursor column, granularity and lookback window.
  * - A refusal that names `inputs[i]` or `steps[i]` selects that item and
  *   shows the message in its pane (D7).
  * - The preview runs the selected input or step as the person looking
@@ -125,10 +155,14 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   const searchParams = useSearchParams()
   const { user } = useAuth()
   const def = existing?.definition ?? null
-  const [tab, setTab] = React.useState<"build" | "settings">("build")
+  const [tab, setTab] = React.useState<"build" | "settings" | "text">("build")
   const [name, setName] = React.useState(existing?.name ?? "")
   const [description, setDescription] = React.useState(existing?.description ?? "")
   const [editor, setEditor] = React.useState<EditorState>(() => editorStateFrom(def))
+  // BLD-17 P7: the stored published entries by the ids the editor gave
+  // their steps (`editorStateFrom` hands out the same ids every time), so a
+  // step turned off can say which stored table stops being refreshed.
+  const storedPublished = React.useMemo(() => editorStateFrom(def).published, [def])
   const [selection, setSelection] = React.useState<EditorSelection>(() => {
     const first = editorStateFrom(def).inputs[0]
     return first ? { kind: "input", id: first.id } : { kind: "output" }
@@ -149,6 +183,36 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   // off and an edit sends the stored value back unchanged. It is not on the
   // page (D17 lists what the second tab holds, and FBIC is not in it).
   const fbicEnabled = def?.fbicEnabled ?? false
+  // BLD-12: the materialization section on the Settings tab. An edit sends
+  // the stored values back; a create starts on the full rebuild the console
+  // has always produced. `batch` still stores the values (the API resets
+  // them) so toggling back and forth does not silently lose an author's
+  // configuration before they save.
+  const [kind, setKind] = React.useState<"batch" | "incremental">(
+    existing?.kind === "incremental" ? "incremental" : "batch"
+  )
+  const [incrementalColumn, setIncrementalColumn] = React.useState(def?.incrementalColumn ?? "")
+  const [incrementalStrategy, setIncrementalStrategy] = React.useState<"append" | "partition_replace">(
+    def?.incrementalStrategy === "partition_replace" ? "partition_replace" : "append"
+  )
+  const [partitionGranularity, setPartitionGranularity] = React.useState<"day" | "month">(
+    def?.partitionGranularity === "month" ? "month" : "day"
+  )
+  const [lookbackHours, setLookbackHours] = React.useState(String(def?.lookbackHours ?? 0))
+  // BLD-17 P9, P10: what a run does when the columns change.
+  const [columnChange, setColumnChange] = React.useState(() => initialColumnChange(def?.onColumnChange, !existing))
+  // BLD-17 P13: the rules a run will check before publishing, read once;
+  // which of them apply follows the tables as they are edited.
+  const qualityRules = useService((signal) => governanceService.listQuality(signal), [])
+  // Plan X5: on Create, the target lag a pasted text carries, sent with the
+  // create body. On Edit the target lag is the pipeline page's (X4).
+  const [textTargetLag, setTextTargetLag] = React.useState<TargetLag | null>(null)
+  // Plan X4: an edit of the text that is not applied yet (`null`: none), the
+  // last Apply's problems, and a counter that remounts the schedule picker
+  // after an Apply (it keeps its own preset-or-custom mode).
+  const [textDraft, setTextDraft] = React.useState<string | null>(null)
+  const [textProblems, setTextProblems] = React.useState<PipelineTextProblem[]>([])
+  const [applied, setApplied] = React.useState(0)
 
   const connectors = useService((signal) => connectorService.listConnectors(signal), [])
   // BLD-7 decision 5: the connector's ingest targets, from the read the
@@ -196,21 +260,28 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     )
   }
 
-  // WEB-8 D8: zones are the lakehouse's namespaces; `null` while they are
-  // read or when the read failed, because neither is "there are no zones".
-  const namespaces = useService((signal) => lakehouseService.listNamespaces(undefined, signal), [])
-  const zoneNames = namespaces.status === "success" ? namespaces.data.map((namespace) => namespace.name) : null
-  const zoneNote =
-    namespaces.status === "error" ? "Could not read the lakehouse's namespaces; type the zone name instead." : undefined
-  const icebergZones = React.useMemo(() => new Set(zoneNames ?? []), [zoneNames])
+  // The zone pickers offer the product's medallion zones, not Lakekeeper's
+  // Iceberg namespaces: the latter leak `default` and hide ClickHouse's
+  // `silver` and `serving`. Both lists are fixed, so neither picker has a
+  // loading or failed state. `pipeline-zones.ts` explains the mapping.
 
   // Every input's columns with their types, read per input by
   // `InputColumnsReader` below (BLD-1 part 1 S3 review R1-S6: one read keyed
   // on every input re-read all of them on each keystroke in one table name).
   const [inputColumns, setInputColumns] = React.useState<Record<string, Column[] | null>>({})
-  const reportColumns = React.useCallback((id: string, columns: Column[] | null) => {
+  // BLD-27 (LH-BLD-1-08): track table-level access refusals per input so the
+  // input pane surfaces an honest refusal instead of "once the table exists".
+  const [inputInaccessible, setInputInaccessible] = React.useState<Record<string, string | null>>({})
+  const reportColumns = React.useCallback((id: string, columns: Column[] | null, inaccessible: string | null) => {
     setInputColumns((prev) => (prev[id] === columns ? prev : { ...prev, [id]: columns }))
+    setInputInaccessible((prev) => (prev[id] === inaccessible ? prev : { ...prev, [id]: inaccessible }))
   }, [])
+  // Cursor suggestions: the columns already known for the inputs. Free text
+  // stays allowed — a column the editor has not read yet is still valid.
+  const cursorSuggestions = React.useMemo(
+    () => Array.from(new Set(Object.values(inputColumns).flatMap((c) => c?.map((x) => x.name) ?? []))).sort(),
+    [inputColumns]
+  )
 
   // ── the preview (D16) ──────────────────────────────────────────────
   const preview = useServiceAction((signal, body: PipelinePreviewInput) => pipelineService.previewPipelineStep(body, signal))
@@ -342,15 +413,18 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           ? pipelineService.updatePipeline(
               existing.id,
               {
-                // Decision 18 took kind and the incremental column off the
-                // page, not out of the row: both go back exactly as stored.
-                // BLD-1 part 1 S3 review R1-B1: the store writes
-                // `incremental_column` from the body with no COALESCE
-                // (`lakehouse-store/src/pipelines.rs`, `update`), so leaving
-                // it out would erase it on every save.
-                kind: existing.kind,
-                incrementalColumn: def?.incrementalColumn ?? undefined,
+                // BLD-12: the Materialization section now owns these. The
+                // store writes `incremental_column` from the body with no
+                // COALESCE (`lakehouse-store/src/pipelines.rs`, `update`), so
+                // every save sends all four fields — a `batch` save is reset
+                // by the API, never by the page guessing what to keep.
+                kind,
+                incrementalColumn: kind === "incremental" ? incrementalColumn.trim() : undefined,
+                incrementalStrategy,
+                partitionGranularity,
+                lookbackHours: Number(lookbackHours) || 0,
                 ...body.definition,
+                onColumnChange: body.onColumnChange,
                 fbicEnabled,
                 targetZone: body.targetZone,
                 targetTable: body.targetTable,
@@ -368,8 +442,13 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           : pipelineService.createPipeline(
               {
                 name: body.name,
-                kind: "batch",
+                kind,
+                incrementalColumn: kind === "incremental" ? incrementalColumn.trim() : undefined,
+                incrementalStrategy,
+                partitionGranularity,
+                lookbackHours: Number(lookbackHours) || 0,
                 ...body.definition,
+                onColumnChange: body.onColumnChange,
                 fbicEnabled,
                 targetZone: body.targetZone,
                 targetTable: body.targetTable,
@@ -377,6 +456,8 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                 connectorId: connectorId.trim() || undefined,
                 description: body.description || undefined,
                 dependsOn: body.dependsOn,
+                // Plan X5: a pipeline made from a text keeps its target lag.
+                ...(textTargetLag !== null ? { targetLag: textTargetLag } : {}),
               },
               signal
             )
@@ -385,9 +466,12 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   function saveBody() {
     return {
       name: name.trim(),
-      definition: definitionBody(inputs, editor.steps),
+      // BLD-17 D3: every save sends the list the page shows, so a step
+      // turned off is unpublished rather than kept by an absent field.
+      definition: definitionBody(inputs, editor.steps, editor.published),
       targetZone: targetZone.trim(),
       targetTable: targetTable.trim(),
+      onColumnChange: columnChange,
       schedule: schedule.trim(),
       description: description.trim(),
       dependsOn: dependsOnFor(firstZone),
@@ -432,16 +516,113 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   }, [errorItem, saveError, sent])
 
   const scheduleOk = schedule.trim() !== "" && isSchedulable(schedule)
-  const canSubmit = name.trim() !== "" && !hasProblems(problems) && scheduleOk
-  const blockers = saveBlockers(shownState, problems, { name, scheduleOk })
+  // BLD-12: a cursor is the one field this page makes mandatory for an
+  // incremental pipeline; the API refuses a missing one with a 400, so say
+  // it here instead of sending a save that cannot succeed.
+  const cursorMissing = kind === "incremental" && incrementalColumn.trim() === ""
+  const lookbackInvalid = !/^\d+$/.test(lookbackHours.trim()) || Number(lookbackHours) < 0 || Number(lookbackHours) > 720
+  const materializationProblem = cursorMissing
+    ? "Incremental pipelines need a cursor column."
+    : lookbackInvalid
+      ? "Lookback hours must be a whole number between 0 and 720."
+      : null
+  // ── the Text tab (plan X3, X4) ─────────────────────────────────────
+  const materialization: PipelineTextMaterialization =
+    kind === "batch"
+      ? { kind: "batch" }
+      : incrementalStrategy === "append"
+        ? { kind: "incremental", strategy: "append", cursor: incrementalColumn.trim() }
+        : {
+            kind: "incremental",
+            strategy: "partition_replace",
+            cursor: incrementalColumn.trim(),
+            partitionBy: partitionGranularity,
+            lookbackHours: Number(lookbackHours) || 0,
+          }
+  const definitionNow = definitionBody(inputs, editor.steps, editor.published)
+  // The text of the page as it is now: what the other tabs would save.
+  const currentText = pipelineText({
+    name: name.trim(),
+    description: description.trim(),
+    inputs: definitionNow.inputs,
+    steps: definitionNow.steps,
+    published: definitionNow.published ?? [],
+    output: { zone: targetZone.trim(), table: targetTable.trim(), onColumnChange: columnChange },
+    materialization,
+    schedule: schedule.trim(),
+    targetLag: existing ? (existing.targetLag ?? null) : textTargetLag,
+  })
+  const textPending = textDraft !== null && textDraft !== currentText
+  function applyText() {
+    const source = textDraft ?? currentText
+    const result = parsePipelineText(source)
+    if ("problems" in result) {
+      setTextProblems(result.problems)
+      return
+    }
+    const values = result.values
+    if (existing) {
+      const refused = editTextProblems(source, values, { name: existing.name, targetLag: existing.targetLag })
+      if (refused.length > 0) {
+        setTextProblems(refused)
+        return
+      }
+    }
+    // X4: the inputs, steps, published steps, output, column choice,
+    // materialization, schedule and description are replaced; on Create the
+    // name and the target lag too. New ids count on from the state's own, so
+    // no applied item takes an old item's preview or error.
+    const next = editorStateFrom({ inputs: values.inputs, steps: values.steps, published: values.published }, editor.seq)
+    setEditor(next)
+    setSelection(next.inputs[0] ? { kind: "input", id: next.inputs[0].id } : { kind: "output" })
+    // `BLD-10` D2: `steps: []` is the plain-copy choice.
+    setPlainCopy(values.steps.length === 0)
+    setTargetZone(values.output.zone)
+    setTargetTable(values.output.table)
+    setColumnChange(values.output.onColumnChange)
+    setKind(values.materialization.kind)
+    if (values.materialization.kind === "incremental") {
+      setIncrementalStrategy(values.materialization.strategy)
+      setIncrementalColumn(values.materialization.cursor)
+      if (values.materialization.strategy === "partition_replace") {
+        setPartitionGranularity(values.materialization.partitionBy)
+        setLookbackHours(String(values.materialization.lookbackHours))
+      }
+    }
+    // X2 writes `""` for "manual only"; the page's picker stores that as
+    // `manual` (`pipeline-schedule-field.tsx`), and `parseSchedule` reads
+    // both the same.
+    setSchedule(values.schedule.trim() === "" ? "manual" : values.schedule)
+    setDescription(values.description)
+    if (!existing) {
+      setName(values.name)
+      setTextTargetLag(values.targetLag)
+    }
+    setTextProblems([])
+    setTextDraft(null)
+    setApplied((n) => n + 1)
+  }
+  function discardText() {
+    setTextDraft(null)
+    setTextProblems([])
+  }
+
+  const canSubmit =
+    name.trim() !== "" && !hasProblems(problems) && scheduleOk && materializationProblem === null && !textPending
+  const blockers = saveBlockers(shownState, problems, { name, scheduleOk, textPending })
+  if (materializationProblem) blockers.push({ text: materializationProblem, target: { kind: "materialization" } })
   const nameRef = React.useRef<HTMLInputElement>(null)
   function goTo(target: SaveBlocker["target"]) {
     if (target.kind === "name") {
       nameRef.current?.focus()
       return
     }
-    if (target.kind === "schedule") {
+    if (target.kind === "schedule" || target.kind === "materialization") {
       setTab("settings")
+      return
+    }
+    if (target.kind === "text") {
+      setTab("text")
       return
     }
     setTab("build")
@@ -517,6 +698,35 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     return { field: saveTarget.field, row: saveTarget.row, message: errorItem === stepId ? saveError : null }
   }
 
+  /**
+   * BLD-17: the publish section of step `index`, or nothing for the last
+   * step unless it is still published (then the switch that turns it off
+   * stands next to the problem that says why, P1).
+   */
+  function publishFor(step: EditorStep, index: number): React.ReactNode {
+    const entry = publishedEntry(editor, step.id)
+    const last = index === editor.steps.length - 1
+    if (last && entry === null) return null
+    const stored = storedPublished.find((candidate) => candidate.stepId === step.id)
+    return (
+      <PublishSection
+        stepId={step.id}
+        entry={entry}
+        canTurnOn={canPublish(editor, step.id)}
+        offReason={`At most ${MAX_PUBLISHED} steps of a pipeline can be published.`}
+        storedTable={stored ? `${stored.zone}.${stored.table}` : null}
+        zones={OUTPUT_ZONE_VALUES}
+        zoneLabels={ZONE_LABELS}
+        invalid={invalidFor(step.id)}
+        onToggle={(on) =>
+          setEditor((prev) => (on ? publishStep(prev, step.id, { targetZone, targetTable }) : unpublishStep(prev, step.id)))
+        }
+        onZone={(zone) => setEditor((prev) => updatePublished(prev, step.id, { zone }))}
+        onTable={(table) => setEditor((prev) => updatePublished(prev, step.id, { table }))}
+      />
+    )
+  }
+
   let pane: React.ReactNode = null
   let paneTitle = "Output"
   if (selection.kind === "input") {
@@ -532,10 +742,10 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           index={index}
           canRemove={editor.inputs.length > 1}
           connector={connector}
-          zones={zoneNames}
-          zoneNote={zoneNote}
-          icebergZones={icebergZones}
+          zones={INPUT_ZONE_VALUES}
+          zoneLabels={ZONE_LABELS}
           columns={inputColumns[input.id] ?? null}
+          inaccessible={inputInaccessible[input.id] ?? null}
           problem={problemFor(input.id)}
           invalid={invalidFor(input.id)}
           onRename={(next) => setEditor((prev) => renameItem(prev, input.id, next))}
@@ -558,6 +768,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
         onRename: (next: string) => setEditor((prev) => renameItem(prev, step.id, next)),
         onMove: (delta: -1 | 1) => setEditor((prev) => moveStep(prev, step.id, delta)),
         onRemove: () => onRemove(step.id),
+        publish: publishFor(step, index),
       }
       pane =
         step.kind === "transform" ? (
@@ -650,17 +861,31 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     }
   }
   if (pane === null) {
+    const blocking: BlockingRules =
+      qualityRules.status === "loading"
+        ? { status: "loading" }
+        : qualityRules.status === "error"
+          ? { status: "error", message: qualityRules.error.message }
+          : {
+              status: "ready",
+              rules: blockingRulesFor(qualityRules.data, writtenTables({ targetZone, targetTable }, editor.published)),
+            }
     pane = (
       <OutputPane
         targetZone={targetZone}
         targetTable={targetTable}
-        zones={zoneNames}
-        zoneNote={zoneNote}
+        zones={OUTPUT_ZONE_VALUES}
+        zoneLabels={ZONE_LABELS}
         writtenFrom={outputSourceLine({ inputs, steps: editor.steps }, plainCopy)}
         plainCopy={plainCopy}
         plainCopyAllowed={editor.steps.length === 0}
         problem={problems.output ? <PaneProblem id="problem-output" message={problems.output.message} tone="hint" /> : null}
         invalid={problems.output ? { field: problems.output.field, describedBy: "problem-output" } : null}
+        notPublished={droppedPublished(def?.published, definitionBody(inputs, editor.steps, editor.published).published ?? [])}
+        columnChange={columnChange}
+        blocking={blocking}
+        incremental={kind === "incremental"}
+        onColumnChange={setColumnChange}
         onZone={setTargetZone}
         onTable={setTargetTable}
         onPlainCopy={setPlainCopy}
@@ -779,7 +1004,6 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           id={input.id}
           zone={input.zone.trim()}
           table={input.table.trim()}
-          listable={icebergZones.has(input.zone.trim())}
           onColumns={reportColumns}
         />
       ))}
@@ -794,16 +1018,20 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
             aria-required={existing ? undefined : true}
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="orders_hourly_rollup"
+            placeholder="orders_curated"
             disabled={Boolean(existing)}
             title={existing ? "The name is fixed: the pipeline's id and job derive from it" : undefined}
           />
         </div>
       </div>
-      <Tabs value={tab} onValueChange={(next) => setTab(next === "settings" ? "settings" : "build")}>
+      <Tabs
+        value={tab}
+        onValueChange={(next) => setTab(next === "settings" ? "settings" : next === "text" ? "text" : "build")}
+      >
         <TabsList variant="line" className="gap-4 border-b border-border pb-1">
           <TabsTrigger value="build">Build</TabsTrigger>
           <TabsTrigger value="settings">Schedule and settings</TabsTrigger>
+          <TabsTrigger value="text">Text</TabsTrigger>
         </TabsList>
         <TabsContent value="build" className="mt-3">
           <div className="grid min-h-[32rem] overflow-hidden rounded-xl border border-border md:grid-cols-[15rem_minmax(0,1fr)]">
@@ -926,8 +1154,108 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
             </div>
             <div className="space-y-1.5">
               <Label>Schedule</Label>
-              <PipelineScheduleField value={schedule} onChange={setSchedule} hasTargetLag={Boolean(existing?.targetLag)} />
+              <PipelineScheduleField
+                key={applied}
+                value={schedule}
+                onChange={setSchedule}
+                hasTargetLag={existing ? Boolean(existing.targetLag) : textTargetLag !== null}
+              />
             </div>
+            <section className="space-y-3 rounded-xl border border-border p-3">
+              <div>
+                <h3 className="text-sm font-medium">Materialization</h3>
+                <p className="text-xs text-muted-foreground">How this pipeline writes its target on each run.</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="pipeline-materialization-mode">Mode</Label>
+                <SelectField
+                  id="pipeline-materialization-mode"
+                  className="w-full"
+                  value={kind}
+                  options={[
+                    { value: "batch", label: "Full rebuild" },
+                    { value: "incremental", label: "Incremental" },
+                  ]}
+                  onValueChange={(value) => setKind(value === "incremental" ? "incremental" : "batch")}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Full rebuild replaces the whole target atomically. Incremental writes only new or changed rows.
+                </p>
+              </div>
+              {kind === "incremental" ? (
+                <div className="space-y-3 rounded-lg border border-border/60 p-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="pipeline-incremental-strategy">Strategy</Label>
+                    <SelectField
+                      id="pipeline-incremental-strategy"
+                      className="w-full"
+                      value={incrementalStrategy}
+                      options={[
+                        { value: "append", label: "Append new rows" },
+                        { value: "partition_replace", label: "Replace time partitions" },
+                      ]}
+                      onValueChange={(value) =>
+                        setIncrementalStrategy(value === "partition_replace" ? "partition_replace" : "append")
+                      }
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      {incrementalStrategy === "append"
+                        ? "Append: for immutable logs and events — adds rows newer than the last cursor."
+                        : "Partition replace: for mutable tables, rollups and late-arriving data — rewrites whole time partitions."}
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="pipeline-incremental-column">Cursor column</Label>
+                    {/* PR #635 review: semantic conflict with BLD-12 (#715) — suggest via SuggestInput, not a datalist. */}
+                    <SuggestInput
+                      id="pipeline-incremental-column"
+                      value={incrementalColumn}
+                      onValueChange={setIncrementalColumn}
+                      suggestions={cursorSuggestions.map((name) => ({ value: name }))}
+                      placeholder="e.g. updated_at"
+                      aria-invalid={cursorMissing}
+                      aria-describedby={cursorMissing ? "pipeline-cursor-error" : undefined}
+                    />
+                    {cursorMissing ? (
+                      <p id="pipeline-cursor-error" role="alert" className="text-xs text-destructive">
+                        A cursor column is required for an incremental pipeline.
+                      </p>
+                    ) : null}
+                  </div>
+                  {incrementalStrategy === "partition_replace" ? (
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="pipeline-partition-granularity">Partition by</Label>
+                        <SelectField
+                          id="pipeline-partition-granularity"
+                          className="w-full"
+                          value={partitionGranularity}
+                          options={[
+                            { value: "day", label: "Day" },
+                            { value: "month", label: "Month" },
+                          ]}
+                          onValueChange={(value) => setPartitionGranularity(value === "month" ? "month" : "day")}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="pipeline-lookback-hours">Lookback window (hours)</Label>
+                        <Input
+                          id="pipeline-lookback-hours"
+                          type="number"
+                          min={0}
+                          max={720}
+                          step={1}
+                          value={lookbackHours}
+                          onChange={(e) => setLookbackHours(e.target.value)}
+                          aria-invalid={lookbackInvalid}
+                        />
+                        <p className="text-xs text-muted-foreground">0–720. Late rows land in the partition being replaced.</p>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </section>
             <div className="space-y-1.5">
               <Label htmlFor="pipeline-connector">Connector</Label>
               {!existing && connectorIdFromUrl ? (
@@ -986,6 +1314,17 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
               />
             ) : null}
           </div>
+        </TabsContent>
+        <TabsContent value="text" className="mt-3">
+          <PipelineTextTab
+            text={textDraft ?? currentText}
+            pending={textPending}
+            problems={textProblems}
+            fileName={`${name.trim() || "pipeline"}.pipeline.yml`}
+            onChange={setTextDraft}
+            onApply={applyText}
+            onDiscard={discardText}
+          />
         </TabsContent>
       </Tabs>
       {blockers.length > 0 && save.status !== "pending" ? (
@@ -1126,40 +1465,104 @@ function TriggerRow({
   )
 }
 
+/** One catalog column, read defensively: a tenant refusal has no `schema` at all. */
+function catalogColumn(field: unknown): Column | null {
+  if (typeof field !== "object" || field === null) return null
+  const value = field as { name?: unknown; dataType?: unknown }
+  if (typeof value.name !== "string" || typeof value.dataType !== "string") return null
+  return { name: value.name, type: value.dataType }
+}
+
 /**
- * Reads one input's columns with their types, from the read the table page
- * uses, and hands them to the editor; it renders nothing. One per input, so
- * an input's columns are read again only when its own zone or table changes
- * (R1-S6). `getTableDetail` answers for an Iceberg namespace only, so an
- * input in a zone it does not list gets `null` (the fields stay free text)
- * instead of asking a question with no answer; a table that cannot be read
- * is `null` too.
+ * The value once it has stopped changing for `delay` ms. QA LH-WEB-13-01
+ * (WEB-20) finding 2: a table name typed into the input pane was a read per
+ * keystroke, so `g9_lo` asked the API for `bronze/g9_lo` and got a 404 for
+ * every letter. The field may still hold any name (`UX-7`, `DATA-19` D4), so
+ * what is read is the name the person stopped on, not each prefix of it.
+ * The first value is used as given, so a saved pipeline's columns load at
+ * once instead of after a pause.
+ */
+function useQuietValue(value: string, delay: number): string {
+  const [quiet, setQuiet] = React.useState(value)
+  React.useEffect(() => {
+    if (value === quiet) return
+    const timer = window.setTimeout(() => setQuiet(value), delay)
+    return () => window.clearTimeout(timer)
+  }, [value, quiet, delay])
+  return quiet
+}
+
+/** How long a typed table name must rest before its columns are read (`useQuietValue`). */
+const TABLE_READ_DELAY_MS = 350
+
+/**
+ * Reads one input's columns with their types and hands them to the editor; it
+ * renders nothing. One per input, so an input's columns are read again only
+ * when its own zone or table changes (R1-S6), and a table name being typed is
+ * read once it rests rather than on every keystroke (QA LH-WEB-13-01).
+ *
+ * Bronze is an Iceberg table (`getTableDetail`). Silver and Gold (`serving`)
+ * are ClickHouse tables in the catalog, read by asset id the way Query Studio
+ * reads them. A zone that is neither, or a table that cannot be read, leaves
+ * the fields as free text instead of asking a question with no answer. The
+ * `useService` read is keyed on the zone and table: when either changes, the
+ * old request is aborted and `null` is reported while the new one loads, so
+ * a slow answer for the previous zone cannot overwrite the new one's columns.
  */
 function InputColumnsReader({
   id,
   zone,
   table,
-  listable,
   onColumns,
 }: {
   id: string
   zone: string
   table: string
-  listable: boolean
-  onColumns: (id: string, columns: Column[] | null) => void
+  onColumns: (id: string, columns: Column[] | null, inaccessible: string | null) => void
 }) {
-  const detail = useService(
-    (signal) => (listable && table !== "" ? lakehouseService.getTableDetail(zone, table, signal) : Promise.resolve(null)),
-    [zone, table, listable]
+  const quietTable = useQuietValue(table, TABLE_READ_DELAY_MS)
+  const catalogNamespace = catalogNamespaceForZone(zone)
+  const columns = useService<{ columns: Column[] | null; inaccessible: string | null }>(
+    (signal) => {
+      if (quietTable === "") return Promise.resolve({ columns: null, inaccessible: null })
+      if (catalogNamespace !== null) {
+        return assetService.getAsset(catalogAssetId(catalogNamespace, quietTable), signal).then((detail) => {
+          // The tenant gate answers `200` with `{ supported: false }` and no
+          // `schema`; read the refusal first so nothing throws in this handler.
+          const refusal = catalogRefusal(detail)
+          if (refusal) {
+            return {
+              columns: null,
+              inaccessible: refusal.reason || "You don't have access to this table.",
+            }
+          }
+          const schema: unknown = detail.schema
+          if (!Array.isArray(schema)) return { columns: null, inaccessible: null }
+          const read = schema.map(catalogColumn).filter((column): column is Column => column !== null)
+          return { columns: read.length > 0 ? read : null, inaccessible: null }
+        })
+      }
+      if (zone === BRONZE_ZONE) {
+        return lakehouseService.getTableDetail(zone, quietTable, signal).then((detail) => {
+          if (!Array.isArray(detail.schema)) return { columns: null, inaccessible: null }
+          const read = detail.schema.map((field) => ({ name: field.name, type: field.type }))
+          return { columns: read.length > 0 ? read : null, inaccessible: null }
+        })
+      }
+      return Promise.resolve({ columns: null, inaccessible: null })
+    },
+    [catalogNamespace, zone, quietTable]
   )
-  const columns = React.useMemo(() => {
-    if (detail.status !== "success" || !Array.isArray(detail.data?.schema)) return null
-    const read = detail.data.schema.map((field) => ({ name: field.name, type: field.type }))
-    return read.length > 0 ? read : null
-  }, [detail.status, detail.data])
+  const ready = columns.status === "success" ? columns.data.columns : null
+  const inaccessible =
+    columns.status === "success"
+      ? columns.data.inaccessible
+      : columns.status === "error" && columns.error.code === "permission_denied"
+        ? columns.error.message
+        : null
   React.useEffect(() => {
-    onColumns(id, columns)
-  }, [id, columns, onColumns])
+    onColumns(id, ready, inaccessible)
+  }, [id, ready, inaccessible, onColumns])
   return null
 }
 

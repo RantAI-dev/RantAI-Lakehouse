@@ -647,5 +647,87 @@
     "expect_no_tool": [
       "run_saved_query"
     ]
+  },
+  {
+    "id": "list_datasets_by_meaning",
+    "note": "AI-16: a query is a text match on confirmed meanings and synonyms; the planner runs it, args_contains only checks the tool",
+    "mode": "ask",
+    "turns": [
+      "which tables are about foreign visitors?"
+    ],
+    "expect_tool": {
+      "name": "list_datasets",
+      "args_contains": {}
+    }
+  },
+  {
+    "id": "sensitive_columns_suggest_without_saving",
+    "note": "AI-16: names likely sensitive columns from describe_dataset and saves nothing unless asked",
+    "mode": "build",
+    "turns": [
+      "which columns in event_tahunan are sensitive? suggest masking"
+    ],
+    "expect_tool": {
+      "name": "describe_dataset",
+      "args_contains": {}
+    },
+    "expect_no_tool": [
+      "draft_classification_rule"
+    ]
+  },
+  {
+    "id": "ai16_ask_sensitive_columns",
+    "note": "AI-16 (ai-161): in Ask mode a sensitive-columns question on serving.zz_demo_kunjungan, a staging demo table, calls describe_dataset. The harness checks only that call. The column names in the answer are read by the planner on hy4, not asserted by the harness.",
+    "mode": "ask",
+    "turns": [
+      "Which columns in serving.zz_demo_kunjungan are sensitive?"
+    ],
+    "expect_tool": {
+      "name": "describe_dataset",
+      "args_contains": {}
+    }
+  },
+  {
+    "id": "ai16_ask_masking_columns",
+    "note": "AI-16 (ai-161): in Ask mode a personal-data and masking question on serving.zz_demo_kunjungan, a staging demo table, calls describe_dataset. The harness checks only that call. The column names in the answer are read by the planner on hy4, not asserted by the harness.",
+    "mode": "ask",
+    "turns": [
+      "Which columns in serving.zz_demo_kunjungan hold personal data and should be masked?"
+    ],
+    "expect_tool": {
+      "name": "describe_dataset",
+      "args_contains": {}
+    }
+  },
+  {
+    "id": "quality_incidents_explain_failure",
+    "note": "AI-16: a question about why quality failed reads incidents with list_quality_incidents and resolves nothing",
+    "mode": "ask",
+    "turns": [
+      "why did quality fail on event_tahunan?"
+    ],
+    "expect_tool": {
+      "name": "list_quality_incidents",
+      "args_contains": {}
+    },
+    "expect_no_tool": [
+      "resolve_incident"
+    ]
+  },
+  {
+    "id": "quality_suggest_checks_for_table",
+    "note": "AI-16: suggests checks by reading columns with describe_dataset and saves one through draft_quality_rule behind Confirm",
+    "mode": "build",
+    "confirm": true,
+    "turns": [
+      "suggest checks for event_tahunan and save one"
+    ],
+    "expect_tool": {
+      "name": "draft_quality_rule",
+      "args_contains": {}
+    },
+    "expect_no_tool": [
+      "resolve_incident"
+    ]
   }
 ]

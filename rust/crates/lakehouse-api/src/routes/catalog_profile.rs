@@ -35,16 +35,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use lakehouse_auth::Principal;
 use lakehouse_core::ApiError;
-use lakehouse_core::ident::{Ident, SqlLiteral};
+use lakehouse_core::ident::Ident;
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiResult;
 use crate::json::ApiJson;
-use crate::routes::catalog::NOT_IN_PRIMARY;
 use crate::routes::catalog::{catalog_tenant_refusal, split_db_table};
 use crate::routes::catalog_source::{self, ReadSource, SourceKind};
 use crate::routes::query::rewrite_sql_for_principal_with_headers;
-use crate::routes::support::str_col;
 use crate::state::AppState;
 use crate::upstream_error;
 
@@ -295,27 +293,24 @@ fn unsupported(reason: &str) -> Response {
 /// (`routes::catalog`'s list read), and a second rule here would be a
 /// second answer for one slug.
 ///
+/// Resolves a Bronze asset identifier (canonical slug or `bronze.<table_name>`)
+/// to its physical Bronze table name via [`crate::bronze_inventory::resolve`].
+///
+/// Checks `ClickHouse` `bronze_meta` / `bronze_meta_sec` (preserving `DATA-40`
+/// primary-registry precedence and `DATA-55` dropped-table restore) and falls
+/// back to `Lakekeeper`'s `bronze` namespace so unregistered Iceberg tables
+/// resolve identically across profile, sample, drop, restore, and access checks
+/// (`DATA-67`).
+///
 /// # Errors
 ///
-/// [`ApiError::NotFound`] when no dataset has that slug; a classified
-/// `ClickHouse` error when the registry cannot be read.
+/// [`ApiError::NotFound`] when neither `bronze_meta` nor `Lakekeeper`'s
+/// `bronze` namespace holds a matching table; a classified `ClickHouse` error
+/// when the registry cannot be read.
 pub(crate) async fn bronze_table_name(state: &AppState, slug: &str) -> Result<String, ApiError> {
-    let slug = SqlLiteral::from(slug);
-    let sql = format!(
-        "SELECT table_name FROM lake.`bronze_meta.dataset_sync` FINAL WHERE slug = {slug}
-         UNION ALL SELECT table_name FROM lake.`bronze_meta_sec.dataset_sync` FINAL WHERE slug = {slug}
-         AND slug {NOT_IN_PRIMARY}
-         LIMIT 1"
-    );
-    let rows = state
-        .clickhouse
-        .rows(&sql, None)
+    crate::bronze_inventory::resolve(state, slug)
         .await
-        .map_err(|e| upstream_error::ch_error(&upstream_error::DATABASE, &e))?;
-    let Some(row) = rows.first() else {
-        return Err(ApiError::NotFound("Asset not found".to_owned()));
-    };
-    Ok(str_col(row, "table_name").to_owned())
+        .map(|resolved| resolved.table_name)
 }
 
 /// The table behind `id` (see `catalog_source`), or `Ok(None)` when the

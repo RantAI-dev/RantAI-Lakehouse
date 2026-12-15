@@ -164,14 +164,28 @@ promise it keeps better than it says:
   time of the last change applied to Bronze, and the last moment the table was known to be up
   to date. Taking the later of the two keeps a table that was quiet for a day, then got one
   change, from reading a day behind. The number is never larger than the true lag. A table is
-  "up to date" only when nothing waits on its topic **and** Kafka Connect says the connector
-  runs: an empty topic proves nothing while Kafka Connect is stopped. Just after Kafka Connect
+  "up to date" only when nothing waits on its topic, Kafka Connect says the connector
+  runs **and** the capture is not silent (`SRC-53`, next point): an empty topic proves nothing while Kafka
+  Connect is stopped or the source is gone. Just after Kafka Connect
   starts again, a table can read "up to date" for a moment before its first events reach the
   topic.
+- **A silent source** (`SRC-53`). Each capture writes a heartbeat every 30 seconds. After three minutes
+  without one, a table is behind by the time since its last applied change or that heartbeat, and the
+  page says "No sign of life from the source since <time>. Kafka Connect keeps trying." It does not say
+  the source is down: that is not known. The time of a pause does not count. A connector that has never
+  sent a heartbeat is judged as before: one saved before this change sends none until it is saved again.
+  After a source has been silent for longer than the heartbeat topic keeps messages (the broker's
+  retention), the page's sentence can go away while the tables still read behind.
+- **No heartbeat during a copy.** While Debezium copies the tables it sends no heartbeat, only one when
+  the copy ends (read in Debezium's code, not observed on a running source). A connector that has never
+  sent one is not affected. A connector that has, and copies its tables again, reads silent and behind, and
+  can raise the lag alert, until the copy ends.
 - **If the orchestrator is down, no alert is sent.** The lag comes from two reports of the
   orchestrator (the backlog every 30 seconds, the last applied change after each batch). When
   they stop, the connector page shows "Not known since <time>" after two minutes, and no
-  `connector_lag` alert can fire, because nothing evaluates. Watch the orchestrator itself.
+  `connector_lag` alert can fire, because nothing evaluates. Watch the orchestrator itself. While the
+  orchestrator does report, a table it cannot measure for longer than the limit raises the alert, which
+  says since when the lag is not known (`SRC-53`).
 - **The alert is sent once when the lag passes the limit and once when it is back under.** The
   Alerts list keeps one row per rule within 15 minutes, so the second alert is delivered but
   may not appear as a second row if both happen within 15 minutes. A connector a person paused
@@ -192,6 +206,21 @@ promise it keeps better than it says:
   widened. A SQL Server table the login cannot see is reported as missing CDC.
 - **Not in this slice.** MongoDB's setup check comes with MongoDB (slice 5); Oracle's with its
   change capture (slice 6, below).
+
+### Failed captures (`SRC-52` to `SRC-56`)
+
+- **A failed capture says why only for known messages** (`SRC-52`). The API matches the error Kafka Connect
+  holds against fixed fragments and shows fixed setup checks; the error itself is never shown. An error it
+  does not know gives no checks.
+- **Restart** (`SRC-55`). A failed capture has a Restart button for users who can manage connectors, and
+  saving the connector restarts a failed capture. Kafka Connect does not try a failed task again by itself.
+- **The badge follows the capture** (`SRC-54`), with the orchestrator's next report (within about 30
+  seconds): a failed capture makes the connector "unhealthy"; a running one puts back "healthy" only if the
+  capture is what changed it, so a failed connection test or load stays.
+- **SQL Server needs `SELECT` on the `cdc` schema** (`SRC-56`). Without it the capture runs and no row
+  arrives; the connection test now reports it. Other permissions are not checked by this.
+- **Saving can take up to about a minute** when the source does not answer: Kafka Connect dials it inside
+  the save, and the API waits 30 seconds for that before it says Kafka Connect did not answer in time.
 
 ### MongoDB change capture (slice 5)
 
@@ -216,8 +245,8 @@ What `MongoDB CDC` needs and what it does not do. Proven by the `g4-mongo` gate 
 - **TLS.** `disable`, `require`, `verify-ca` and `verify-full` are all rendered and unit-tested; the gate runs
   `disable` (its fixture has no certificate). Debezium has no way to take a MongoDB certificate "as
   presented": in every TLS mode the chain is checked against the worker's trust store, so the source's CA must
-  be in it; `require` differs from `verify-full` only in not checking the host name. The console form does not
-  yet offer a TLS choice for any change-capture connector, so a connector made there takes `require`.
+  be in it; `require` differs from `verify-full` only in not checking the host name. The console form offers
+  the four modes and says this (`SRC-57`); `require` is the default.
 - **Documents become rows as the batch connector makes them.** `_id` is the key; an `ObjectId` is stored as its
   24-digit hex text. A nested document or an array in a document **stops the table's load** with a fixed message
   (the batch connector refuses it too): flatten such fields at the source or leave them out.
@@ -270,7 +299,8 @@ What `Oracle CDC` needs and what it does not do. Proven by the `g4-oracle` gate 
 - **All-column logging.** Without `ALTER TABLE ... ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` Debezium 3.7.0
   only logs a warning and keeps running: an update then reaches Bronze with its unchanged columns missing, and a
   delete carries the key only. A *failed* connector can say why only for the two settings Debezium throws for
-  (`ARCHIVELOG` off, minimal supplemental logging off); the table case is visible in the test, not in a failure.
+  (`ARCHIVELOG` off, minimal supplemental logging off) and for a source it could not reach (`SRC-52`); the table
+  case is visible in the test, not in a failure.
 - **The documented grants.** The connector's login is a common user (`c##...`) with Debezium's documented
   LogMiner grants, no `DBA`: `CREATE SESSION`, `SET CONTAINER`, `LOGMINING`, `SELECT ANY TRANSACTION`,
   `FLASHBACK ANY TABLE` (or `FLASHBACK` on each table), `SELECT ANY TABLE` (or `SELECT` on each table),

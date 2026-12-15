@@ -8,18 +8,19 @@ built here, byte for byte, every time.
 Written here:
 
 - `huge_shared_strings.xlsx`: a real workbook (`../workbooks/stock.xlsx`) with a
-  shared-strings part whose header declares two billion strings. A reader that
-  believes the header reserves room for all of them before it reads one, and
-  the reservation is what ends the process (SEC-22).
+  shared-strings part whose header declares two billion strings. Before
+  `calamine` 0.39 the reader reserved room for all of them before it read one,
+  and the reservation ended the process (SEC-22). `calamine` 0.39 caps the
+  reservation (SEC-87, RUSTSEC-2026-0628), so the file is read normally.
 - `huge_footer.parquet`: a Parquet file whose footer declares a row group and
   a column chunk of one tebibyte, in a file of a few hundred bytes. A reader
   that trusts the footer reads past the end of the file.
 
-The `.xls` case of the SEC-22 plan needs no fixture: `calamine` 0.38 does not
-read the shared string table's count at all (`src/xls.rs`, `parse_sst`: it
-skips the `cstTotal` and `cstUnique` headers and reads the strings to the end
-of the record), so a count that lies costs a lying count nothing. The
-`SEC-22` handoff quotes that.
+The `.xls` case of the SEC-22 plan needs no fixture: `calamine` does not read
+the shared string table's count at all, still true in 0.39 (`src/xls.rs`,
+`parse_sst`: it skips the `cstTotal` and `cstUnique` headers and reads the
+strings to the end of the record), so a count that lies costs a lying count
+nothing. The `SEC-22` handoff quotes that.
 """
 
 from __future__ import annotations
@@ -30,10 +31,11 @@ import zipfile
 HERE = pathlib.Path(__file__).parent
 STOCK = HERE.parent.parent / "workbooks" / "stock.xlsx"
 
-# The count the shared-strings header declares. `calamine` reserves
-# `count * size_of::<String>()` (24 bytes on this platform) for it before it
-# reads a single string, so this asks for 48 GB — far past any machine, and
-# past the limit the API's child process sets for itself.
+# The count the shared-strings header declares. Before `calamine` 0.39 it
+# reserved `count * size_of::<String>()` (24 bytes on this platform) for it
+# before it read a single string, so this asked for 48 GB. `calamine` 0.39
+# reserves at most 8192 strings up front (SEC-87), so the count is no longer
+# a memory bound.
 DECLARED_STRINGS = 2_000_000_000
 
 # The size the Parquet footer declares for a row group and for its column

@@ -77,8 +77,10 @@ token of the two OAuth kinds:
   address) raises `OAuthSignInRefused`, which `ingest_errors` classifies as
   `sign_in_refused` (not retried); its message is the fixed text "sign in
   again", never the provider's `error` or `error_description`. A connector
-  nobody has signed in to has no refresh token to read, and is the same
-  failure (`ingest_factory._resolve_object_secrets`).
+  nobody has signed in to has no refresh token to read: that raises
+  `OAuthNotSignedIn` (`ingest_factory._resolve_object_secrets`), classified
+  `not_signed_in`, because nothing was sent and the provider refused nothing
+  (`SRC-50`).
 - `tokenUrl` must be `https` (a gate-only `CONNECTOR_OAUTH_ALLOW_HTTP=true`
   admits `http`, for the acceptance gate's own provider), passes
   `resolve_checked`, is pinned, and no redirect is followed.
@@ -134,6 +136,19 @@ class OAuthSignInRefused(Exception):
 
     def __init__(self) -> None:
         super().__init__(SIGN_IN_AGAIN)
+
+
+class OAuthNotSignedIn(Exception):
+    """An `oauth2_authorization_code` connector holds no refresh token: it was
+    signed out, or nobody has signed in yet (`SRC-50`). Not
+    `OAuthSignInRefused`: that one is the PROVIDER refusing a token it was
+    sent, and this run sent none, so telling the person the provider refused
+    would be false. Not retried: the answer stays the same until a person signs
+    in (`ingest_errors` classifies it `not_signed_in`). The message is a fixed
+    text; nothing about the missing credential is carried."""
+
+    def __init__(self) -> None:
+        super().__init__("the connector is not signed in")
 
 
 def _allow_http_token_url() -> bool:
@@ -282,7 +297,8 @@ class AuthSession:
             return self._with_token(body)
         if auth_type == "oauth2_authorization_code":
             if not self._refresh_token:
-                raise OAuthSignInRefused()
+                # SRC-50: no token to send, so the provider refused nothing.
+                raise OAuthNotSignedIn()
             if auth.get("clientAuth") == "basic":
                 # SRC-3 AD8: only a `saas` vendor sets this (the vendor table's
                 # `clientAuth`); a `rest` dial has no such field.

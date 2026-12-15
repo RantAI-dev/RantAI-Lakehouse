@@ -143,6 +143,21 @@ describe("ConnectorOAuthPanel (SRC-12 part C)", () => {
     expect(screen.queryByText(/refused this connector's sign-in/)).toBeNull()
   })
 
+  it("does not blame the provider for a run that found the connector signed out (SRC-50)", async () => {
+    stub({ signedIn: false, newestRun: { status: "failed", errorClasses: ["not_signed_in"] } })
+    render(<ConnectorOAuthPanel connectorId="c1" />)
+    await screen.findByText("Not signed in")
+    expect(screen.queryByText(/refused/)).toBeNull()
+  })
+
+  it("tells the page whether the connector is signed in, so the page need not ask again (SRC-50)", async () => {
+    stub({ signedIn: false })
+    const onSignedIn = mock()
+    render(<ConnectorOAuthPanel connectorId="c1" onSignedIn={onSignedIn} />)
+    await screen.findByText("Not signed in")
+    expect(onSignedIn).toHaveBeenLastCalledWith(false)
+  })
+
   it("warns before signing out, differently with and without a revocation address, then shows what happened", async () => {
     stub({ signedIn: true, revocationConfigured: false, signOut: { revocation: "notConfigured", message: "The provider was not told: this connector has no revocation address, so the token stays valid at the provider until it expires." } })
     render(<ConnectorOAuthPanel connectorId="c1" />)

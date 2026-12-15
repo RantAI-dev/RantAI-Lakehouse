@@ -188,7 +188,27 @@ pub(crate) fn substitute_parameters(
     parameters: &Map<String, Value>,
     definitions: &[crate::query_params::QueryParamDef],
 ) -> Result<String, ApiError> {
-    crate::query_params::substitute(
+    substitute_parameters_with_values(engine, sql, parameters, definitions)
+        .map(|(filled, _)| filled)
+}
+
+/// [`substitute_parameters`] with the effective values that filled each
+/// placeholder, keyed by name (`QS-5`).
+///
+/// The values come out of the same call that fills the statement, so a caller
+/// that reports them cannot report a value that was not actually used.
+///
+/// # Errors
+///
+/// The 400 [`ApiError::BadRequest`] of [`substitute_parameters`], with the
+/// same sentence for the same refusal.
+pub(crate) fn substitute_parameters_with_values(
+    engine: &str,
+    sql: &str,
+    parameters: &Map<String, Value>,
+    definitions: &[crate::query_params::QueryParamDef],
+) -> Result<(String, Map<String, Value>), ApiError> {
+    crate::query_params::substitute_with_values(
         crate::sql_rewrite::Engine::from_name(engine),
         sql,
         parameters,
@@ -217,8 +237,30 @@ pub(crate) fn fill_tool_parameters(
     parameters: Option<Value>,
     definitions: Option<Value>,
 ) -> Result<String, ApiError> {
+    fill_tool_parameters_with_values(sql, parameters, definitions).map(|(filled, _)| filled)
+}
+
+/// [`fill_tool_parameters`] with the effective values that filled each
+/// placeholder, keyed by name (`QS-5`).
+///
+/// The values come out of the same call that fills the statement, so a tool
+/// that reports them cannot report a value that was not actually used. A
+/// saved query with no placeholders gives an empty map. The engine is the
+/// same `ClickHouse` default [`fill_tool_parameters`] has always used.
+///
+/// # Errors
+///
+/// The same 400 [`ApiError::BadRequest`] as [`fill_tool_parameters`]: the
+/// fixed sentence for a `parameters` or `definitions` value of the wrong
+/// shape, or a [`ParamError`](crate::query_params::ParamError)'s fixed
+/// sentence for a missing or invalid value.
+pub(crate) fn fill_tool_parameters_with_values(
+    sql: &str,
+    parameters: Option<Value>,
+    definitions: Option<Value>,
+) -> Result<(String, Map<String, Value>), ApiError> {
     let (parameters, definitions) = parameter_inputs(parameters, definitions)?;
-    substitute_parameters("clickhouse", sql, &parameters, &definitions)
+    substitute_parameters_with_values("clickhouse", sql, &parameters, &definitions)
 }
 
 /// WS7 item C2: prefetches obligations for every table `sql` references
@@ -314,6 +356,32 @@ pub(crate) async fn rewrite_and_report_for_principal(
 /// dispatch can never disagree about the engine (`DATA-21` D1).
 fn is_trino_engine(engine: &str) -> bool {
     crate::sql_rewrite::Engine::from_name(engine) == crate::sql_rewrite::Engine::Trino
+}
+
+/// The one place that resolves the engine a request names (`BI-44`). An
+/// omitted (or empty) name is the installation's configured engine; in
+/// `bi-only` mode an explicit name that is not that engine is a 400 BEFORE
+/// parameter substitution, the policy rewrite or any dial, so a request
+/// can never start the engine the operator deliberately did not deploy.
+/// The full stack keeps its old `ClickHouse` default and accepts both names.
+///
+/// # Errors
+///
+/// [`ApiError::BadRequest`] when a `bi-only` installation is asked for the
+/// inactive (or an unknown) engine. The message names the configured
+/// engine; it never reflects caller text or an upstream error.
+fn resolve_request_engine(state: &AppState, requested: Option<&str>) -> Result<String, ApiError> {
+    let requested = requested.map(str::trim).filter(|name| !name.is_empty());
+    let engine = requested
+        .unwrap_or_else(|| state.config.default_query_engine_name())
+        .to_owned();
+    if !state.config.engine_allowed(&engine) {
+        return Err(ApiError::BadRequest(format!(
+            "This installation runs the {} engine only; the other query engine is not configured and was not used.",
+            state.config.default_query_engine_name()
+        )));
+    }
+    Ok(engine)
 }
 
 async fn rewrite_sql_for_principal_inner(
@@ -486,19 +554,6 @@ pub(crate) enum GateActor<'a> {
     /// The deployment's own catalog tenant: a job with no user (an
     /// alert, the scheduled Gold export, an embed token).
     CatalogTenant,
-    /// `SEC-50` slice 2 M8: a site whose owner is gone — a public link
-    /// whose creator was deleted, disabled or never existed.
-    ///
-    /// The reach is `All` when the deployment holds a single tenant (there
-    /// is no other tenant's table to reach, so the link behaves as it did
-    /// before the gate) and `NoTenant` otherwise: a deployment with
-    /// several tenants has no owner to act as, and failing closed is the
-    /// only honest answer.
-    ///
-    /// The tenant count is the same one [`GateActor::CatalogTenant`] reads,
-    /// and the no-database rule is R5's: a deployment that cannot count its
-    /// tenants refuses (a 503, with `SEC-20`'s own sentence).
-    Ownerless,
     /// `SEC-50` slice 2 T1: the unrestricted gate, for the unit tests
     /// that run a statement against a mock engine.
     ///
@@ -568,7 +623,10 @@ where
 /// sentence of [`JOB_NEEDS_CATALOG_TENANT`] for a job with no user in a
 /// deployment that holds several tenants and no `CATALOG_TENANT_ID`;
 /// 503 when the deployment's own answers cannot be read.
-async fn reach_for_actor(state: &AppState, actor: GateActor<'_>) -> Result<TenantReach, ApiError> {
+pub(crate) async fn reach_for_actor(
+    state: &AppState,
+    actor: GateActor<'_>,
+) -> Result<TenantReach, ApiError> {
     match actor {
         GateActor::Caller { principal, headers } => resolve_reach(state, principal, headers).await,
         GateActor::AsTenant {
@@ -612,40 +670,9 @@ async fn reach_for_actor(state: &AppState, actor: GateActor<'_>) -> Result<Tenan
             let tenant_count = deployment_tenant_count(state).await?;
             catalog_tenant_reach(tenant_count, state.config.catalog_tenant_id)
         }
-        GateActor::Ownerless => {
-            // `SEC-50` slice 2 M8: the same count the job-with-no-user
-            // actor reads, and the same no-database rule (R5).
-            let tenant_count = deployment_tenant_count(state).await?;
-            ownerless_reach(tenant_count)
-        }
         #[cfg(test)]
         GateActor::Unrestricted => Ok(TenantReach::All),
     }
-}
-
-/// `SEC-50` slice 2 M8: the reach of a site whose owner is gone, as a pure
-/// function of the one answer it needs.
-///
-/// A deployment with a single tenant holds no other tenant's table to reach,
-/// so the link behaves exactly as it did before the gate — D2's "one tenant
-/// behaves as before". A deployment with several tenants has no owner to act
-/// as, and the site reaches nothing: failing closed is the only honest
-/// answer, and it is the same one a caller in no tenant gets.
-///
-/// `None` means there is no database to count in, so the deployment cannot
-/// say that it holds a single tenant — and cannot say that it holds several
-/// either. That is R5's rule: the deployment refuses, with `SEC-20`'s own
-/// sentence for that state.
-fn ownerless_reach(tenant_count: Option<i64>) -> Result<TenantReach, ApiError> {
-    let Some(tenant_count) = tenant_count else {
-        return Err(ApiError::Unavailable(
-            crate::routes::catalog::COULD_NOT_VERIFY_TENANT_COUNT.to_owned(),
-        ));
-    };
-    if tenant_count <= 1 {
-        return Ok(TenantReach::All);
-    }
-    Ok(TenantReach::NoTenant)
 }
 
 /// `SEC-50` D3: the reach of a job with no user, as a pure function of
@@ -969,7 +996,7 @@ pub(crate) async fn saved_query_scope(
 /// 503 when the count cannot be read: the store's own fixed message and a
 /// reference id, through [`upstream_error`] (the raw error text never
 /// reaches the response, `AGENTS.md` principle 4).
-async fn deployment_tenant_count(state: &AppState) -> Result<Option<i64>, ApiError> {
+pub(crate) async fn deployment_tenant_count(state: &AppState) -> Result<Option<i64>, ApiError> {
     let Some(pool) = state.pg.as_deref() else {
         return Ok(None);
     };
@@ -1209,6 +1236,34 @@ fn check_listing_against_reach(reach: TenantReach) -> Result<(), ApiError> {
     }
 }
 
+/// `SEC-98` (QA `LH-ADM-18-01`): a catalog's own metadata, checked against a
+/// reach that is already resolved.
+///
+/// `information_schema` and the `system`/`jmx` catalogs hold no tenant's
+/// table but every tenant's names: schemas, tables and columns, including
+/// the partition bounds and column statistics in `information_schema.columns`
+/// that a metadata read could expose. There is nothing to filter row by row
+/// in the console, so the read is REFUSED (`fail closed`, AGENTS.md
+/// principle 3) for every caller whose reach is narrower than everybody's —
+/// the shared catalog's own tenant included, because another tenant's
+/// uploads live in the same catalog. A single-tenant deployment reaches
+/// [`TenantReach::All`] here and is unchanged.
+///
+/// The refusal is the table refusal's own 404 and sentence, so a metadata
+/// read and an absent table answer the same way and neither confirms what
+/// the deployment holds.
+///
+/// # Errors
+///
+/// 404 with the fixed sentence of [`table_not_available`] for every reach
+/// but [`TenantReach::All`].
+fn check_catalog_metadata_against_reach(reach: TenantReach, table: &str) -> Result<(), ApiError> {
+    match reach {
+        TenantReach::All => Ok(()),
+        TenantReach::Tenant { .. } | TenantReach::NoTenant => Err(table_not_available(table)),
+    }
+}
+
 /// `SEC-50` slice 2 M1: a refusal the gate keeps, so every statement of one
 /// request is refused the same way.
 ///
@@ -1330,6 +1385,23 @@ impl<'a> StatementGate<'a> {
                 let reach = self.reach().await?;
                 check_listing_against_reach(reach)
             }
+            // `SEC-98` (QA `LH-ADM-18-01`): a catalog's own metadata — an
+            // `information_schema` view, Trino's `system`/`jmx` catalogs —
+            // lists every tenant's schemas, tables and columns. Only a reach
+            // that already covers everybody (the unrestricted grant, or a
+            // deployment with one tenant) may read it; the shared catalog's
+            // own tenant may not, because another tenant's uploads live in
+            // the same catalog.
+            crate::sql_rewrite::GateTargets::CatalogMetadata { table } => {
+                let reach = self.reach().await?;
+                check_catalog_metadata_against_reach(reach, table)
+            }
+            // `SEC-98`: a `$` suffix this guard does not know is refused for
+            // every caller, without asking the deployment anything — there
+            // is no base table whose access could decide it.
+            crate::sql_rewrite::GateTargets::UnknownMetadata { table } => {
+                Err(table_not_available(table))
+            }
         }
     }
 
@@ -1420,12 +1492,12 @@ fn tables_named(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> Vec<Str
     tables
 }
 
-/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version
-/// BY TIMESTAMP is still refused on `Trino` — no engine has a timestamp
-/// form, `ClickHouse` included — while a past version by its id runs on
-/// both engines now.
-const PAST_VERSION_TRINO_MESSAGE: &str =
-    "Querying a past version of a table is available on the ClickHouse engine only.";
+/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version is
+/// selected by its version id (`FOR VERSION AS OF`), which both engines run,
+/// while no engine has a timestamp form (`ClickHouse` included). The sentence
+/// says both, so a caller who typed `FOR TIMESTAMP AS OF` learns what is
+/// missing and what to use instead (QA `LH-GOV-6-01` finding 1, `GOV-24`).
+const PAST_VERSION_TRINO_MESSAGE: &str = "A past version is selected by its version id (FOR VERSION AS OF); a timestamp is not supported on any engine.";
 
 /// Whether `sql`'s tokens contain the keyword run `TIMESTAMP AS OF` —
 /// the one past-version form no engine has (`DATA-21` D2/D4). Reads
@@ -1788,6 +1860,96 @@ async fn execute_query_against_engine(
     }
 }
 
+/// What [`run_engine_detached`] needs, all owned: the task it spawns outlives
+/// the request that asked for it, so it borrows nothing from the handler.
+struct DetachedRun {
+    state: AppState,
+    principal: Principal,
+    headers: HeaderMap,
+    /// The text the person wrote, which the history row keeps.
+    statement: String,
+    /// What the engine runs, after the policy rewrite.
+    rewritten: String,
+    engine: String,
+    user_id: String,
+    tables_read: Vec<String>,
+    run: std::sync::Arc<crate::query_limits::QueryRun>,
+    limits: crate::query_limits::TileLimits,
+    text: FailureText,
+    started: Instant,
+}
+
+/// The rows, the columns, the duration and the scanned bytes of a completed
+/// engine call (see [`execute_query_against_engine`]).
+type EngineRows = (Vec<String>, Vec<Value>, u64, u64);
+
+/// Runs the engine call, and records a run that did not complete, in a
+/// detached task that this function awaits (`BI-63`, finding `BI-5-AC2`).
+///
+/// Why detached: Stop makes the console abort the run request at once, and
+/// axum drops the handler's future with the connection. A history write
+/// placed after the engine call in the handler never ran for a stopped run,
+/// so History did not list it. A spawned task is not dropped with its
+/// caller, so the call finishes and the row is written either way; the
+/// engine's own time limit (`max_execution_time`, the `Trino` client's
+/// timeout) still bounds it.
+///
+/// A run the caller pressed Stop on is `stopped` whatever the engine
+/// answered (`query_limits::QueryRun::is_stopped`): `ClickHouse` kills the
+/// query, but `Trino` has no kill here, so its query runs to its end and
+/// the row still says stopped, not completed.
+///
+/// A completed run's history row is still written by the caller.
+///
+/// # Errors
+///
+/// The [`EngineFailure`] of the call, or the fixed "stopped" failure when the
+/// run was stopped, or a fixed internal failure when the task itself died
+/// (a panic); the task's own error text goes to the log only.
+async fn run_engine_detached(call: DetachedRun) -> Result<EngineRows, EngineFailure> {
+    let task = tokio::spawn(async move {
+        let outcome = execute_query_against_engine(
+            &call.state,
+            &call.engine,
+            &call.rewritten,
+            &call.user_id,
+            call.started,
+            (&call.run, &call.limits),
+            call.text,
+        )
+        .await;
+        // BI-63 decision 2: a stop wins over whatever the engine answered.
+        let outcome = if call.run.is_stopped() {
+            Err(EngineFailure::stopped())
+        } else {
+            outcome
+        };
+        if let Err(failure) = &outcome {
+            record_uncompleted_run(
+                &call.state,
+                (&call.principal, &call.headers),
+                &call.statement,
+                &call.engine,
+                failure.status,
+                &failure.message,
+                &call.tables_read,
+                call.started.elapsed().as_millis(),
+            )
+            .await;
+        }
+        outcome
+    });
+    match task.await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tracing::error!(%err, "the detached query task did not finish");
+            Err(EngineFailure::fixed(ApiError::Internal(
+                "The query could not be completed.".to_owned(),
+            )))
+        }
+    }
+}
+
 /// Answers whether `sql` would run for `principal` on `engine`, without
 /// running it. Plan 15's proposal check: a statement a person could be
 /// shown as a fix must pass the same guard and policy `run` applies, and
@@ -1974,8 +2136,9 @@ pub async fn run(
     // The engine is only a request field, so reading it before the guards
     // changes nothing about which refusal a request meets. The scanner needs
     // it (a backslash ends a quoted run on `ClickHouse` and not on `Trino`),
-    // and so does `tables_read` in [`run_statement`].
-    let engine = parsed.engine.as_deref().unwrap_or("clickhouse").to_owned();
+    // and so does `tables_read` in [`run_statement`]. `BI-44`: resolving it
+    // here also refuses the inactive engine before any guard dials it.
+    let engine = resolve_request_engine(&state, parsed.engine.as_deref())?;
     let principal = principal.map(|Extension(p)| p);
 
     // `query-parameters.md`, decision 13: the placeholders are filled as soon as the statement is
@@ -2098,6 +2261,18 @@ async fn run_statement_with(
     engine: &str,
     text: FailureText,
 ) -> Result<ApiJson<Value>, AssistantFailure> {
+    // `BI-44`: the assistant's `run_sql`/`run_saved_query` reach this
+    // function with a fixed engine name, not through `run`'s request
+    // resolver. Check the same invariant here so no caller can dial the
+    // engine a `bi-only` installation never started. The `run`/`estimate`
+    // handlers have already refused it above; this is the choke point.
+    if !state.config.engine_allowed(engine) {
+        return Err(AssistantFailure::fixed(ApiError::BadRequest(format!(
+            "This installation runs the {} engine only; the other query engine is not configured and was not used.",
+            state.config.default_query_engine_name()
+        ))));
+    }
+
     // The statement's tables are parsed with the dialect of the engine it
     // names (the same parser the policy step uses), and the history row
     // records them whether the run completes, fails or is refused (`QS-4`,
@@ -2206,38 +2381,36 @@ async fn run_statement_with(
     // carries, exactly as the response does. A Stop is recorded `stopped`; a
     // statement the engine refused is recorded as a classified sentence with
     // the reference the response carries (`EngineFailure`).
-    let (columns, mut rows, duration_ms, scanned_bytes) = match execute_query_against_engine(
-        state,
-        engine,
-        &rewritten,
-        &user_id,
-        started,
-        (&run, &limits),
+    //
+    // `BI-63` (`BI-5-AC2`): the engine call and the write of a run that did not
+    // complete run in a detached task (`run_engine_detached`), because the
+    // console aborts the run request right after it presses Stop and axum
+    // drops this future with the connection; a write placed after the call
+    // here never ran for a stopped run.
+    let (columns, mut rows, duration_ms, scanned_bytes) = match run_engine_detached(DetachedRun {
+        state: state.clone(),
+        principal: p.clone(),
+        headers: headers.clone(),
+        statement: statement.to_owned(),
+        rewritten: rewritten.clone(),
+        engine: engine.to_owned(),
+        user_id: user_id.clone(),
+        tables_read: tables_read.clone(),
+        run,
+        limits,
         text,
-    )
+        started,
+    })
     .await
     {
         Ok(result) => result,
-        Err(failure) => {
-            record_uncompleted_run(
-                state,
-                (p, headers),
-                statement,
-                engine,
-                failure.status,
-                &failure.message,
-                &tables_read,
-                started.elapsed().as_millis(),
-            )
-            .await;
-            // LH-QS-2-08 (owner 2026-11-12): the failure comes in two
-            // copies — the model's copy (`failure.response`, the engine's
-            // trimmed diagnosis so the model can correct its SQL) and the
-            // browser's copy (`failure.message`, the fixed sentence and the
-            // same reference). The console's copy is the response's text
-            // already; the assistant's tools need both.
-            return Err(AssistantFailure::from_engine(failure));
-        }
+        // LH-QS-2-08 (owner 2026-11-12): the failure comes in two
+        // copies — the model's copy (`failure.response`, the engine's
+        // trimmed diagnosis so the model can correct its SQL) and the
+        // browser's copy (`failure.message`, the fixed sentence and the
+        // same reference). The console's copy is the response's text
+        // already; the assistant's tools need both.
+        Err(failure) => return Err(AssistantFailure::from_engine(failure)),
     };
 
     // The console renders every row it receives, so an unbounded `SELECT *`
@@ -2515,8 +2688,9 @@ fn cell_value(v: Option<&Value>) -> Value {
 
 /// Convert a [`TrinoResult`] into the same `(columns, rows)` shape the
 /// `ClickHouse` branch of [`run`] produces, so both engines answer with an
-/// identical `QueryResult` row format.
-fn trino_result_to_rows(result: &TrinoResult) -> (Vec<String>, Vec<Value>) {
+/// identical `QueryResult` row format. `pub(crate)` so an in-place dashboard
+/// preview reuses the one cell conversion rather than writing a second one.
+pub(crate) fn trino_result_to_rows(result: &TrinoResult) -> (Vec<String>, Vec<Value>) {
     let columns: Vec<String> = result.columns.iter().map(|c| c.name.clone()).collect();
     let rows: Vec<Value> = result
         .rows
@@ -2819,9 +2993,11 @@ pub async fn estimate(
     };
     let (parameters, definitions) = parameter_inputs(parsed.parameters, parsed.definitions)?;
     // `QS-6` (`LH-QS-4-08`): the estimate reads the engine the request names,
-    // exactly as `run` does, so a Trino tab's placeholders are filled and its
-    // statement is judged by Trino's rules rather than ClickHouse's.
-    let engine = parsed.engine.as_deref().unwrap_or("clickhouse").to_owned();
+    // exactly as `run` does (including `BI-44`'s installation default and its
+    // refusal of the inactive engine), so a Trino tab's placeholders are
+    // filled and its statement is judged by Trino's rules rather than
+    // ClickHouse's.
+    let engine = resolve_request_engine(&state, parsed.engine.as_deref())?;
     // `query-parameters.md`, decision 13: the estimate explains the statement the run would send, so
     // it fills the placeholders first, with the run's function and before
     // every guard below. A refusal is the run's 400 sentence; the estimate
@@ -3948,6 +4124,7 @@ pub async fn download(
         // `BI-34` covers the dashboard's downloads; Query Studio's keeps the
         // engine's default until it has its own decision.
         max_memory_usage: None,
+        params: Vec::new(),
     };
     let statement = download_statement(&rewritten);
 
@@ -7683,7 +7860,7 @@ mod sec50_gate_tests {
 
     use super::{
         CLICKHOUSE_DIALECT, GateActor, JOB_NEEDS_CATALOG_TENANT, StatementGate, TenantReach,
-        catalog_tenant_reach, gate_statement, ownerless_reach, reach_for_actor,
+        catalog_tenant_reach, gate_statement, reach_for_actor,
     };
     use crate::config::Config;
     use crate::state::AppState;
@@ -7964,69 +8141,6 @@ mod sec50_gate_tests {
         Ok(())
     }
 
-    /// `SEC-50` slice 2 M8: a site whose owner is gone reaches everything
-    /// in a deployment with one tenant — there is no other tenant's table
-    /// to reach — and nothing at all in a deployment with several.
-    #[test]
-    fn an_ownerless_site_reaches_everything_in_a_one_tenant_deployment() {
-        assert_eq!(
-            ownerless_reach(Some(1)).expect("a deployment with one tenant"),
-            TenantReach::All
-        );
-    }
-
-    #[test]
-    fn an_ownerless_site_reaches_nothing_in_a_deployment_with_several_tenants() {
-        assert_eq!(
-            ownerless_reach(Some(4)).expect("a deployment with several tenants"),
-            TenantReach::NoTenant
-        );
-    }
-
-    /// `SEC-50` slice 2 M8 with R5: a deployment that cannot count its
-    /// tenants refuses, with `SEC-20`'s own sentence for that state (a
-    /// 503) — not D6's, which names a setting to set.
-    #[test]
-    fn an_ownerless_site_is_refused_in_a_deployment_that_cannot_count_its_tenants() {
-        let err = ownerless_reach(None)
-            .expect_err("a deployment that cannot say how many tenants it holds");
-        assert_eq!(err.status(), 503);
-        assert_eq!(
-            err.to_string(),
-            crate::routes::catalog::COULD_NOT_VERIFY_TENANT_COUNT
-        );
-    }
-
-    /// `SEC-50` slice 2 M8, over a real deployment: the ownerless actor
-    /// refuses another tenant's upload table, and lets a deployment with
-    /// one tenant through.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn an_ownerless_site_is_refused_for_another_tenants_upload_table(
-        pool: PgPool,
-    ) -> sqlx::Result<()> {
-        let mut env = HashMap::new();
-        env.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
-        env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
-        env.insert("CATALOG_TENANT_ID".to_owned(), CATALOG_TENANT.to_string());
-        let state = AppState::new(Config::from_map(&env).expect("valid config from a map"));
-
-        let claimed = claim_table(&pool, OTHER_TENANT, CLAIMED_TABLE, "upload-other")
-            .await
-            .expect("claim the upload table for the other tenant");
-        assert!(claimed, "the other tenant must hold the claim");
-
-        let refused = gate_statement(
-            &state,
-            STATEMENT,
-            &sqlparser::dialect::ClickHouseDialect {},
-            GateActor::Ownerless,
-        )
-        .await
-        .expect_err("another tenant's upload table");
-        assert_eq!(refused.to_string(), REFUSAL);
-        Ok(())
-    }
-
     /// `SEC-50` slice 2 T1: the unrestricted gate reaches everything without
     /// a database — a `*:*` principal passes `SEC-20`'s own rule — so a test
     /// that is about the runner and not about the gate needs no deployment.
@@ -8048,7 +8162,7 @@ mod sec50_gate_tests {
     #[tokio::test]
     async fn the_gate_resolves_the_reach_once_for_a_request() {
         let state = state_without_a_database();
-        let gate = StatementGate::new(&state, GateActor::Ownerless, &CLICKHOUSE_DIALECT);
+        let gate = StatementGate::new(&state, GateActor::CatalogTenant, &CLICKHOUSE_DIALECT);
         assert!(!gate.reach_resolved(), "the reach is resolved lazily");
         // A statement that names no table asks the deployment nothing.
         gate.check("SELECT 1")
@@ -8068,7 +8182,7 @@ mod sec50_gate_tests {
     #[tokio::test]
     async fn a_refused_gate_refuses_the_next_statement_the_same_way() {
         let state = state_without_a_database();
-        let gate = StatementGate::new(&state, GateActor::Ownerless, &CLICKHOUSE_DIALECT);
+        let gate = StatementGate::new(&state, GateActor::CatalogTenant, &CLICKHOUSE_DIALECT);
         let first = gate
             .check(STATEMENT)
             .await
@@ -8317,5 +8431,72 @@ mod claim_reads_tests {
         assert_eq!(batch["bronze.mine"], TableClaim::Ours);
         assert_eq!(batch["bronze.theirs"], TableClaim::Theirs);
         assert_eq!(batch["silver.mine"], TableClaim::Unclaimed);
+    }
+}
+
+#[cfg(test)]
+mod install_mode_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::HashMap;
+
+    use super::resolve_request_engine;
+    use crate::config::Config;
+    use crate::state::AppState;
+
+    fn state_for(env: &[(&str, &str)]) -> AppState {
+        let map: HashMap<String, String> = env
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        AppState::new(Config::from_map(&map).unwrap())
+    }
+
+    /// The full stack keeps the old `ClickHouse` default and both engines,
+    /// including an unknown name that falls through to `ClickHouse`.
+    #[test]
+    fn the_full_stack_keeps_both_engines_and_the_clickhouse_default() {
+        let state = state_for(&[]);
+        assert_eq!(resolve_request_engine(&state, None).unwrap(), "clickhouse");
+        assert_eq!(
+            resolve_request_engine(&state, Some("trino")).unwrap(),
+            "trino"
+        );
+        assert_eq!(
+            resolve_request_engine(&state, Some("typo")).unwrap(),
+            "typo"
+        );
+    }
+
+    /// A `bi-only` installation defaults to its chosen engine and refuses
+    /// the other one, with a message that names the configured engine and
+    /// says plainly that nothing was dialed.
+    #[test]
+    fn a_bi_only_installation_defaults_to_and_permits_only_its_configured_engine() {
+        let state = state_for(&[
+            ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+            ("LAKEHOUSE_QUERY_ENGINE", "trino"),
+            ("TRINO_URL", "http://trino:8080"),
+        ]);
+        assert_eq!(resolve_request_engine(&state, None).unwrap(), "trino");
+        assert_eq!(
+            resolve_request_engine(&state, Some("   ")).unwrap(),
+            "trino"
+        );
+        let err = resolve_request_engine(&state, Some("clickhouse")).unwrap_err();
+        assert_eq!(err.status(), 400);
+        assert!(err.to_string().contains("trino"));
+        assert!(!err.to_string().contains("clickhouse"));
+        let err = resolve_request_engine(&state, Some("typo")).unwrap_err();
+        assert_eq!(err.status(), 400);
+
+        let state = state_for(&[("LAKEHOUSE_INSTALL_MODE", "bi-only")]);
+        assert_eq!(resolve_request_engine(&state, None).unwrap(), "clickhouse");
+        assert_eq!(
+            resolve_request_engine(&state, Some("trino"))
+                .unwrap_err()
+                .status(),
+            400
+        );
     }
 }

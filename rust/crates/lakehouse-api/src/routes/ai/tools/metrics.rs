@@ -262,8 +262,16 @@ pub(super) async fn run(
         "update_metric" => {
             let who = principal.cloned().map(Extension);
             with_id(
-                api_result_to_value(routes::update(State(state.clone()), who, body(args)).await)
+                api_result_to_value(
+                    routes::update(
+                        State(state.clone()),
+                        who,
+                        axum::http::HeaderMap::new(),
+                        body(args),
+                    )
                     .await,
+                )
+                .await,
             )
         }
         "delete_metric" => {

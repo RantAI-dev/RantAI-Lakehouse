@@ -268,3 +268,86 @@ describe("ShareDialog: layout and copying", () => {
     expect(screen.queryByText("Copied")).toBeNull()
   })
 })
+
+describe("ShareDialog: embed publisher coverage guard (SEC-90)", () => {
+  // SEC-90 Opus R1 review fix (SHOULD-FIX 4): pinned verbatim to
+  // `dashboard_visibility::EMBED_COVERAGE_OBLIGATIONS`.
+  const COVERAGE_REASON =
+    "Signed embeds read as the Dashboard Viewer role, which does not apply your account's column masks or row filters on this dashboard."
+
+  it("shows the coverage refusal reason instead of 'not configured', omits the sample token, and disables turning embedding on", async () => {
+    stub({
+      enabled: false,
+      supported: false,
+      reason: COVERAGE_REASON,
+      maxLifetimeSeconds: 86400,
+      revokedBefore: null,
+      allowedOrigins: [],
+    })
+    open()
+    await screen.findByText(COVERAGE_REASON)
+    expect(screen.queryByText(/EMBED_SECRET/)).toBeNull()
+    expect(screen.queryByLabelText("Sample token")).toBeNull()
+    expect(screen.queryByText("Withdraw all embed tokens")).toBeNull()
+    const toggle = screen.getByLabelText("Signed embedding") as HTMLButtonElement
+    expect(toggle.getAttribute("aria-disabled") === "true" || toggle.disabled).toBe(true)
+  })
+
+  it("still allows turning embedding off and withdrawing tokens when it is already enabled and the caller is narrower (SHOULD-FIX 3)", async () => {
+    const calls = stub(
+      {
+        enabled: true,
+        supported: false,
+        reason: COVERAGE_REASON,
+        maxLifetimeSeconds: 86400,
+        revokedBefore: null,
+        allowedOrigins: [],
+      },
+      (call) => {
+        if ((call.body as Record<string, unknown> | undefined)?.embedRevokeAll) {
+          return json({ ok: true, embedRevokedBefore: 1_700_000_000 })
+        }
+        return json({ ok: true })
+      },
+    )
+    open()
+    await screen.findByText(COVERAGE_REASON)
+    expect(screen.queryByLabelText("Sample token")).toBeNull()
+    expect(screen.getByText("Withdraw tokens")).toBeDefined()
+
+    fireEvent.click(screen.getByText("Withdraw all embed tokens"))
+    fireEvent.click(await screen.findByText("Withdraw all"))
+    await screen.findByText(/All embed tokens issued so far are withdrawn/)
+    expect(writes(calls)[0]).toEqual({
+      url: "/api/dashboard/boards",
+      method: "PUT",
+      body: { id: "b_1", embedRevokeAll: true },
+    })
+
+    const toggle = screen.getByLabelText("Signed embedding") as HTMLButtonElement
+    expect(Boolean(toggle.getAttribute("aria-disabled") === "true" || toggle.disabled)).toBe(false)
+    fireEvent.click(toggle)
+    await waitFor(() => expect(writes(calls)).toHaveLength(2))
+    expect(writes(calls)[1]).toEqual({
+      url: "/api/dashboard/boards",
+      method: "PUT",
+      body: { id: "b_1", embed: false },
+    })
+  })
+
+  it("renders a 403 refusal from enabling embedding without the permission_denied prefix", async () => {
+    stub(
+      { ...INFO, enabled: false, sampleToken: undefined },
+      () => json({ error: `permission_denied: ${COVERAGE_REASON}` }, 403),
+    )
+    open()
+    const toggle = await screen.findByLabelText("Signed embedding")
+    await waitFor(() => {
+      expect(Boolean(toggle.getAttribute("aria-disabled") === "true" || (toggle as HTMLButtonElement).disabled)).toBe(false)
+    })
+    fireEvent.click(toggle)
+    await screen.findByText(COVERAGE_REASON)
+    expect(document.body.textContent).not.toMatch(/permission_denied/)
+  })
+})
+

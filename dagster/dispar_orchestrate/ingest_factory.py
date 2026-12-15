@@ -193,11 +193,22 @@ from dispar_orchestrate.adapters import sftp as sftp_adapter
 from dispar_orchestrate.adapters import sheets as sheets_adapter
 from dispar_orchestrate.adapters import sink as sink_adapter
 from dispar_orchestrate.adapters import sql as sql_adapter
-from dispar_orchestrate.adapters.kafka import consume_one_batch
+from dispar_orchestrate.adapters.kafka import check_brokers, consume_one_batch
+from dispar_orchestrate.adapters.kafka import topic_id as kafka_topic_id
 from dispar_orchestrate.adapters.sink import LoadPlan, UnsupportedLoadMode, load_via_sink
-from dispar_orchestrate.bronze_catalog import record_ingest_offset, record_ingest_run
+from dispar_orchestrate.bronze_catalog import (
+    ClickHouseTarget,
+    last_committed_offset,
+    record_ingest_offset,
+    record_ingest_run,
+)
 from dispar_orchestrate.column_gate import UnsupportedColumnType, reject_unsupported_column_types
-from dispar_orchestrate.ingest_errors import KafkaTargetMissing, UnknownAdapter, UnsupportedKafkaAuth
+from dispar_orchestrate.ingest_errors import (
+    KafkaTargetMissing,
+    StoreUnreachable,
+    UnknownAdapter,
+    UnsupportedKafkaAuth,
+)
 from dispar_orchestrate.op_metadata import source_metadata
 from dispar_orchestrate.saas import vendors as saas_vendors
 from dispar_orchestrate.secret_map import secret_field_names
@@ -339,6 +350,10 @@ SERIAL_TAG = "lakehouse/serial"
 SERIAL_JOB_NAMES = frozenset(
     {
         "bronze_maintenance_job",
+        # DATA-68 (LH-GOV-6-04 / LH-EXTRA-14): two concurrent catalog
+        # reconciliations would inspect and insert into the same
+        # `lake.bronze_meta.*` tables, so runs serialize behind one another.
+        "bronze_registry_reconcile_job",
         "capacity_snapshot_job",
         "discover_job",
         "gold_export_job",
@@ -492,7 +507,9 @@ def _resolve_object_secrets(connector: dict, adapter_name: str, dial: dict) -> d
             # One that is missing or cannot be opened is a connector nobody has
             # signed in to (or whose token was removed): "sign in again", not a
             # rejected setting. The reason is not carried (decision 12).
-            raise rest_adapter.OAuthSignInRefused() from None
+            # SRC-50: said as `OAuthNotSignedIn`, not `OAuthSignInRefused`: no
+            # token was sent, so the provider refused nothing.
+            raise rest_adapter.OAuthNotSignedIn() from None
     return dict(zip(fields, values))
 
 
@@ -891,8 +908,8 @@ def _run_one_object(
     except SecretRefRejected as exc:
         _record(rows=None, status="rejected", error=str(exc))
         raise
-    except rest_adapter.OAuthSignInRefused as exc:
-        # SRC-12 part C: nobody has signed in (no refresh token to read). A failure,
+    except rest_adapter.OAuthNotSignedIn as exc:
+        # SRC-12 part C / SRC-50: nobody has signed in (no refresh token to read). A failure,
         # not a rejected setting; the row names the type only, like every other.
         _record(rows=None, status="failed", error=_classify_exception(exc))
         raise
@@ -1116,6 +1133,74 @@ def kafka_security_kwargs(spec: dict, secrets: dict) -> dict:
     raise UnsupportedKafkaAuth(f"kafka auth type {auth_type!r} is not supported by this consumer")
 
 
+def _store_did_not_answer(exc: requests.RequestException) -> bool:
+    """A connection error, a timeout or a 5xx: the store did not ANSWER. A 4xx is
+    an answer (a refused query) and keeps its own class."""
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(exc.response, "status_code", None)
+        return isinstance(status, int) and status >= 500
+    return isinstance(exc, (requests.ConnectionError, requests.Timeout))
+
+
+def _resume_lost_group_offsets(consumer, *, connector_id: str, topic: str, group_id: str) -> dict[int, int]:
+    """`SRC-58` (QA `LH-SRC-6-43`): give the group back the position it lost.
+
+    Kafka drops the offsets of an idle group after `offsets.retention.minutes`, and
+    a re-created broker drops them all. A group with no offset reads from
+    `auto_offset_reset="earliest"`, which for a connector that had loaded the topic
+    was a silent second copy of it in Bronze. The BROKER's offset wins: for every
+    partition where `consumer.committed` is `None` (kafka-python returns `None`
+    only for "no offset"; every fetch error is raised), the platform's own record
+    (`bronze_meta.ingest_offset`) is read, and when it is for this group and this
+    topic incarnation `recorded + 1` is committed to the group, BEFORE the
+    subscribe. No rebalance listener: kafka-python swallows a listener's
+    exception. A commit made while unsubscribed carries no generation, which a
+    group without live members accepts; a group with live members refuses it and
+    that failure surfaces as a failed run, not swallowed.
+
+    The store is read ONLY when a partition lost its offset, so a run whose broker
+    has them never touches ClickHouse. When the store does not answer the run fails
+    (`StoreUnreachable`, retried): "could not read the record" is not "first run".
+    The broker calls run under the checking resolver (the SSRF layer of
+    `consume_one_batch`); the ClickHouse call must not, it is an internal address.
+
+    Returns the next offset committed per partition (empty: nothing resumed).
+
+    # Errors
+
+    `StoreUnreachable` when ClickHouse did not answer; `ssrf_guard.SsrfBlocked` for
+    a refused broker; any other broker or store error as it came.
+    """
+    with ssrf_guard.checking_resolver():
+        partitions = sorted(consumer.partitions_for_topic(topic) or ())
+        check_brokers(consumer)
+        lost = [p for p in partitions if consumer.committed(TopicPartition(topic, p)) is None]
+    if not lost:
+        return {}
+    tid = kafka_topic_id(consumer, topic)
+    resume: dict[int, int] = {}
+    try:
+        target = ClickHouseTarget.from_env()
+        for partition in lost:
+            recorded = last_committed_offset(target, connector_id, topic, partition, group_id=group_id, topic_id=tid)
+            if recorded is not None:
+                resume[partition] = recorded + 1
+    except requests.RequestException as exc:
+        if not _store_did_not_answer(exc):
+            raise
+        raise StoreUnreachable("the platform's own offset record could not be read") from None
+    if resume:
+        with ssrf_guard.checking_resolver():
+            consumer.commit({TopicPartition(topic, p): OffsetAndMetadata(nxt) for p, nxt in resume.items()})
+        # Numbers only: no broker address, no group ID.
+        logger.warning(
+            "kafka run resumed from the platform's record: the broker had lost the group's offsets; "
+            "committed next offsets by partition %s",
+            dict(sorted(resume.items())),
+        )
+    return resume
+
+
 def run_kafka_stream_batch(
     *,
     connector_id: str,
@@ -1135,7 +1220,13 @@ def run_kafka_stream_batch(
     =False` so nothing commits on its own) AND to `bronze_meta.ingest_offset`
     (`record_ingest_offset`, this build's own durable record, since a
     fresh `KafkaConsumer` is constructed per scheduled run rather than kept
-    alive between runs). A crash between the sink write and either commit
+    alive between runs). SRC-58: that record is also READ, by
+    `_resume_lost_group_offsets`, before the subscribe: when the broker has
+    lost the group's offset for a partition (idle-group expiry, a re-created
+    broker) the record's `offset + 1` is committed back to the group, so the
+    topic is not read from its start a second time. The broker's own offset
+    always wins, and the record is not read at all while the broker has
+    them. A crash between the sink write and either commit
     call re-delivers the same batch on the next scheduled run -- a
     deliberate, documented at-least-once gap (`adapters/sink.py`'s Iceberg
     append path is not deduplicated), never a silent skip.
@@ -1206,8 +1297,8 @@ def run_kafka_stream_batch(
             value_deserializer=lambda v: v,  # raw bytes -- consume_one_batch does its own json.loads
             **kafka_security_kwargs(spec, secrets),
         )
-        consumer.subscribe([spec["topic"]])
     topic = spec.get("topic", "")
+    group_id = spec.get("groupId") or ""
     job_name = "ingest_job"
     object_name = target
     started_at = datetime.now(timezone.utc).isoformat()
@@ -1226,6 +1317,12 @@ def run_kafka_stream_batch(
 
     try:
         try:
+            # SRC-58: before the subscribe, and inside this `try`, so an SSRF refusal is
+            # recorded `rejected` and any other failure `failed`, once each. A caller-
+            # supplied consumer gets the same step; only an owned one is subscribed here.
+            _resume_lost_group_offsets(consumer, connector_id=connector_id, topic=topic, group_id=group_id)
+            if owns_consumer:
+                consumer.subscribe([topic])
             batch = consume_one_batch(consumer, topic=topic, max_seconds=spec.get("microBatchSeconds", 60))
             if not batch.rows:
                 return 0
@@ -1245,8 +1342,9 @@ def run_kafka_stream_batch(
                     for partition, offset in batch.offsets_to_commit.items()
                 }
             )
+            tid = kafka_topic_id(consumer, topic)
             for partition, offset in batch.offsets_to_commit.items():
-                record_ingest_offset(connector_id, topic, partition, offset)
+                record_ingest_offset(connector_id, topic, partition, offset, group_id=group_id, topic_id=tid)
             _record(rows=outcome.rows, status="succeeded")
             # The same Catalog entry every batch adapter's table gets
             # (`_run_one_object`): without it a topic's Bronze table held

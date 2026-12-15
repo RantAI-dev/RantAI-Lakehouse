@@ -15,6 +15,14 @@ export type Capability = {
   icon: LucideIcon;
   write?: boolean;
   tools: string[]; // tool names in services/clients/ai-tools.ts
+  /**
+   * The read tools of a write capability (`write: true`). Ask mode sends these
+   * and no others: the menu hides the whole capability there, but its reads
+   * are questions (`list_saved_queries`, `run_saved_query`). The server keeps
+   * writes out of an Ask turn by the registry's risk, so the list here only
+   * has to name the reads.
+   */
+  readTools?: string[];
 };
 
 export const CAPABILITIES: Capability[] = [
@@ -38,6 +46,9 @@ export const CAPABILITIES: Capability[] = [
       // offers it here; enabling, the filter modes and the withdrawal are
       // writes and live in the Dashboard Builder.
       "get_embed_snippet",
+      // AI-11: who can see a dashboard is a read, so Ask mode offers it here;
+      // the link writes live in the Dashboard Builder.
+      "list_dashboard_access",
       // BI-18 D review round 1, SHOULD-FIX 2: listing the reports one may read is a question.
       "list_reports",
       // AI-2 AC1: "show only 2026" narrows the person's own view of the page
@@ -91,12 +102,30 @@ export const CAPABILITIES: Capability[] = [
       // Query Data for Ask mode too). None of them signs or shows a token: the
       // customer's server does, with the embedding secret.
       "enable_embed", "set_embed_filter_modes", "withdraw_embed_tokens", "get_embed_snippet",
+      // AI-11: sharing a dashboard with the world. Making or re-expiring the
+      // public link waits in Approvals and ending it needs the chat's Confirm;
+      // both live here (the composer sends this list as the allowlist, see
+      // BI-8 R1). Saying who can see a dashboard is a read, on Query Data for
+      // Ask mode too. No tool here changes the access rules — Share > People
+      // does, and the server's guard test pins that absence.
+      "create_public_link", "revoke_public_link", "list_dashboard_access",
       // BI-18 part D (T4): written reports with live charts, and dashboard templates. Writing
       // a report and starting from a template wait for the Confirm button; deleting either
       // waits in Approvals. Listing templates is a read, but needs `dashboard:write` like
       // its route, so it lives here and not in Query Data.
       "list_reports", "create_report", "update_report", "delete_report",
-      "list_templates", "create_dashboard_from_template", "delete_template"],
+      "list_templates", "create_dashboard_from_template", "delete_template",
+      // AI-21 follow-up: "undo that" takes the dashboard back. Without this entry
+      // the console never offered the tool, whatever the words said.
+      "undo_last_change"],
+    // Ask mode sends these: the reads of this capability (see the type's `readTools`).
+    readTools: [
+      "describe_mart", "suggest_join", "list_sql_sources", "list_charts", "list_boards", "suggest_dashboard",
+      "list_formula_functions", "list_calculated_fields", "validate_formula", "list_hierarchies", "list_parameters",
+      "list_metrics", "describe_metric", "query_metric", "set_board_view_filters", "export_dashboard",
+      "export_chart", "list_dashboard_comments", "list_report_subscriptions", "find_report_recipients", "list_maps",
+      "get_embed_snippet", "list_dashboard_access", "list_reports",
+    ],
   },
   {
     key: "pipeline",
@@ -114,6 +143,12 @@ export const CAPABILITIES: Capability[] = [
       "pause_pipeline",
       "resume_pipeline",
       "cancel_pipeline_run",
+      // AI-16 follow-up: creating and reading one pipeline and its target lag.
+      "create_pipeline", "get_pipeline", "mark_pipeline_ready", "set_pipeline_target_lag",
+    ],
+    // Ask mode sends these: the reads of this capability (see the type's `readTools`).
+    readTools: [
+      "get_build_status", "list_pipelines", "list_pipeline_runs", "get_pipeline",
     ],
   },
   {
@@ -129,6 +164,10 @@ export const CAPABILITIES: Capability[] = [
       "delete_alert_rule",
       "run_alert_rule",
     ],
+    // Ask mode sends these: the reads of this capability (see the type's `readTools`).
+    readTools: [
+      "list_alert_rules",
+    ],
   },
   {
     key: "connectors",
@@ -136,7 +175,18 @@ export const CAPABILITIES: Capability[] = [
     desc: "Register, test & remove source/sink connectors",
     icon: Plug,
     write: true,
-    tools: ["list_connectors", "create_connector", "test_connector", "delete_connector"],
+    tools: [
+      "list_connectors", "create_connector", "test_connector", "delete_connector",
+      // AI-16 follow-up: the connector flow the assistant builds (`discover_source`
+      // reads the saved dial, `set_ingest_spec` saves the spec, `run_ingest` loads).
+      // Missing here, the console never offered them.
+      "discover_source", "get_ingest_spec", "set_ingest_spec", "run_ingest", "list_ingest_runs",
+      "rotate_connector_credential",
+    ],
+    // Ask mode sends these: the reads of this capability (see the type's `readTools`).
+    readTools: [
+      "list_connectors", "discover_source", "get_ingest_spec", "list_ingest_runs",
+    ],
   },
   {
     key: "queries",
@@ -145,6 +195,10 @@ export const CAPABILITIES: Capability[] = [
     icon: Bookmark,
     write: true,
     tools: ["save_query", "list_saved_queries", "run_saved_query"],
+    // Ask mode sends these: the reads of this capability (see the type's `readTools`).
+    readTools: [
+      "list_saved_queries", "run_saved_query",
+    ],
   },
   {
     key: "governance",
@@ -156,12 +210,18 @@ export const CAPABILITIES: Capability[] = [
       "get_audit_history",
       "list_classification_rules",
       "list_quality_rules",
+      "list_quality_incidents",
       "get_cdc_health",
       "get_maintenance_metrics",
       "run_bronze_maintenance",
       "draft_policy",
       "draft_classification_rule",
       "draft_quality_rule",
+    ],
+    // Ask mode sends these: the reads of this capability (see the type's `readTools`).
+    readTools: [
+      "get_audit_history", "list_classification_rules", "list_quality_rules", "list_quality_incidents",
+      "get_cdc_health", "get_maintenance_metrics",
     ],
   },
   {
@@ -170,7 +230,17 @@ export const CAPABILITIES: Capability[] = [
     desc: "Inspect running workloads, kill queries, export & read back Gold marts",
     icon: Server,
     write: true,
-    tools: ["list_workloads", "kill_query", "export_gold_mart", "get_gold_export"],
+    tools: [
+      "list_workloads", "kill_query", "export_gold_mart", "get_gold_export",
+      // AI-16 follow-up: Iceberg tables, their maintenance and the capacity and overview reads.
+      "list_iceberg_tables", "describe_iceberg_table", "get_table_maintenance", "set_table_maintenance",
+      "get_capacity", "lakehouse_overview",
+    ],
+    // Ask mode sends these: the reads of this capability (see the type's `readTools`).
+    readTools: [
+      "list_workloads", "get_gold_export", "list_iceberg_tables", "describe_iceberg_table", "get_table_maintenance",
+      "get_capacity", "lakehouse_overview",
+    ],
   },
 ];
 
@@ -179,11 +249,19 @@ export function capsForMode(mode: Mode): Capability[] {
   return mode === "build" ? CAPABILITIES : CAPABILITIES.filter((c) => !c.write);
 }
 
-/** Union of tool names from the enabled capabilities that fit the mode. */
+/**
+ * The tool names a request carries for the enabled capabilities. Build mode
+ * sends every tool of each one; Ask mode sends the read-only tools of the
+ * write capabilities too (`readTools`), so a question about saved queries or
+ * connectors reaches the model. The menu (`capsForMode`) still hides the
+ * write capabilities in Ask mode.
+ */
 export function toolsFromCaps(enabled: Set<string>, mode: Mode): string[] {
   const names = new Set<string>();
-  for (const cap of capsForMode(mode)) {
-    if (enabled.has(cap.key)) cap.tools.forEach((t) => names.add(t));
+  for (const cap of CAPABILITIES) {
+    if (!enabled.has(cap.key)) continue;
+    if (mode === "build" || !cap.write) cap.tools.forEach((t) => names.add(t));
+    else (cap.readTools ?? []).forEach((t) => names.add(t));
   }
   return [...names];
 }

@@ -19,7 +19,9 @@
 //! - [`written`] — the report and template tools (`BI-18` part D, with `AI-9`).
 //! - [`calc_fields`] — the calculated-field tools (`BI-8`, with `AI-4`).
 //! - [`embed`] — the signed-embed tools (`BI-26` slice 2, with `AI-11-AC3`):
-//!   enable, filter modes, withdraw, and the snippet.//! - [`pipelines`] — `trigger_lakehouse_build`, `get_build_status`, plus
+//!   enable, filter modes, withdraw, and the snippet.
+//! - [`sharing`] — the dashboard-sharing tools (`AI-11`): the public link
+//!   (approval), ending it (confirm), and who can see a dashboard.//! - [`pipelines`] — `trigger_lakehouse_build`, `get_build_status`, plus
 //!   the Tier 1 pipeline-operations tools (T1.3).
 //! - [`alerts`] — Tier 1 alert-rule tools (T1.1).
 //! - [`connectors`] — Tier 1 connector tools (T1.2).
@@ -41,6 +43,7 @@ mod embed;
 mod export;
 pub(super) use export::with_screen_filters;
 mod maps;
+mod sharing;
 // `pub(in crate::routes)` (not merely `mod`) so `routes::lineage` — a
 // SIBLING module of `routes::ai`, not a descendant — can reuse
 // `data::CATALOG_UNION`, the SAME bronze-catalog query `list_datasets`
@@ -62,7 +65,10 @@ mod propose;
 mod queries;
 mod reports;
 pub(in crate::routes) use reports::{approval_args, report_audience};
+// AI-11 decision 6: the move_chart elevation fact, loaded before the gate.
+pub(in crate::routes) use boards::move_widens;
 mod tabs;
+mod undo;
 mod written;
 
 use axum::response::{IntoResponse, Response};
@@ -70,6 +76,7 @@ use lakehouse_auth::Principal;
 use lakehouse_bi::access::{Level, Viewer};
 use serde_json::{Map, Value, json};
 
+use super::gate;
 use super::registry;
 use crate::error::ApiResult;
 use crate::state::AppState;
@@ -166,7 +173,7 @@ pub(in crate::routes) async fn run_tool(
         "lakehouse_overview" => data::lakehouse_overview(state, principal).await,
         "describe_dataset" => data::describe_dataset(state, principal, args).await,
         "get_lineage" => data::get_lineage(state, principal, args).await,
-        "get_quality" => data::get_quality(ch).await,
+        "get_quality" => data::get_quality(state, principal).await,
         "trigger_lakehouse_build" => pipelines::trigger_build(state, principal).await,
         "get_build_status" => pipelines::get_build_status(&state.dagster).await,
         "describe_mart" => data::describe_mart(state, principal, args).await,
@@ -182,9 +189,9 @@ pub(in crate::routes) async fn run_tool(
                 return json!({ "error": "The reporting settings could not be read." });
             };
             if name == "create_chart" {
-                dashboards::create_chart(ch, viewer, principal, args, None, &time).await
+                dashboards::create_chart(state, viewer, principal, args, None, &time).await
             } else {
-                dashboards::update_chart(ch, viewer, principal, args, &time).await
+                dashboards::update_chart(state, viewer, principal, args, &time).await
             }
         }
         "create_board" => dashboards::create_board(ch, principal, args).await,
@@ -223,6 +230,8 @@ pub(in crate::routes) async fn run_tool(
         | "move_chart"
         | "set_board_view_filters"
         | "save_board_filters" => boards::run(state, principal, name, args).await,
+        // AI-21: the undo goes through the version history, not the board tools.
+        "undo_last_change" => undo::undo_last_change(state, principal, args).await,
         n if calc_fields::handles(n) => calc_fields::run(state, principal, name, args).await,
         "list_alert_rules" => alerts::list_alert_rules(state, principal).await,
         "create_alert_rule" => alerts::create_alert_rule(state, principal, args).await,
@@ -233,6 +242,7 @@ pub(in crate::routes) async fn run_tool(
             comments::list_dashboard_comments(state, principal, args).await
         }
         n if embed::handles(n) => embed::run(state, principal, name, args).await,
+        n if sharing::handles(n) => sharing::run(state, principal, name, args).await,
         // BI-18 part D (T4): reports and templates.
         n if written::handles(n) => written::run(state, principal, name, args).await,
         "list_connectors" => connectors::list_connectors(state, principal).await,
@@ -254,21 +264,24 @@ pub(in crate::routes) async fn run_tool(
             governance::list_classification_rules(state, principal).await
         }
         "list_quality_rules" => governance::list_quality_rules(state, principal).await,
+        "list_quality_incidents" => {
+            governance::list_quality_incidents(state, principal, args).await
+        }
         "get_cdc_health" => governance::get_cdc_health(state).await,
         "get_maintenance_metrics" => governance::get_maintenance_metrics(state, principal).await,
         "run_bronze_maintenance" => pipelines::run_bronze_maintenance(&state.dagster).await,
         "list_workloads" => ops::list_workloads(state).await,
         "kill_query" => ops::kill_query(state, args).await,
         "export_gold_mart" => gold::export_gold_mart(state, principal, args).await,
-        "get_gold_export" => gold::get_gold_export(state, args).await,
-        "draft_policy" => governance::draft_policy(state, args).await,
+        "get_gold_export" => gold::get_gold_export(state, principal, args).await,
+        "draft_policy" => governance::draft_policy(state, principal, args).await,
         "draft_classification_rule" => governance::draft_classification_rule(state, args).await,
         "draft_quality_rule" => governance::draft_quality_rule(state, principal, args).await,
-        "get_ingest_spec" => ingest::get_ingest_spec(state, args).await,
-        "set_ingest_spec" => ingest::set_ingest_spec(state, args).await,
-        "discover_source" => ingest::discover_source(state, args).await,
-        "run_ingest" => ingest::run_ingest(state, args).await,
-        "list_ingest_runs" => ingest::list_ingest_runs(state, args).await,
+        "get_ingest_spec" => ingest::get_ingest_spec(state, principal, args).await,
+        "set_ingest_spec" => ingest::set_ingest_spec(state, principal, args).await,
+        "discover_source" => ingest::discover_source(state, principal, args).await,
+        "run_ingest" => ingest::run_ingest(state, principal, args).await,
+        "list_ingest_runs" => ingest::list_ingest_runs(state, principal, args).await,
         "rotate_connector_credential" => {
             ingest::rotate_connector_credential(state, principal, args).await
         }
@@ -348,6 +361,51 @@ pub(in crate::routes) async fn dashboard_anywhere(
     principal: Option<&Principal>,
 ) -> Option<Level> {
     crate::routes::dashboard_access::highest_level(state, principal?).await
+}
+
+/// A routes function's [`ApiError`](crate::error::ApiError) as a tool reply —
+/// the same mapping the gate helpers below apply inline, and the reason
+/// `tests/sec11_guard.rs` allows the pattern in this file (SEC-11): the text
+/// was written in this repository — the routes' fixed refusal sentences, a
+/// store failure already `"database error"` through `From<StoreError>` — or
+/// it is already classified, as `settings::format_settings`'s store read,
+/// which goes through `upstream_error::internal_error` (fixed words plus a
+/// reference id; the raw text is under that id in the log). The sharing
+/// tools (`tools/sharing.rs`) reply through here so the sentence-producing
+/// line lives at this one reviewed spot instead of a fresh per-file
+/// allowlist entry.
+///
+/// # Errors
+///
+/// The tool-result JSON the model sees, as the routes' own sentence,
+/// whenever `result` is `Err`.
+pub(super) fn api_error_reply<T>(result: Result<T, lakehouse_core::ApiError>) -> Result<T, Value> {
+    result.map_err(|err| json!({ "error": err.to_string() }))
+}
+
+/// The sentence an approved replay answers with when the approver does not
+/// manage the board (`AI-11` follow-up, PR 0): the card under the approval
+/// already says the action ran and failed, so the reason must be a sentence
+/// a person can act on, never the `permission_denied: …` code the route
+/// guard's `ApiError` prints. Only the manage refusal maps here, matched by
+/// the typed variant and its payload — not by raw text — and every other
+/// refusal keeps the route's own sentence. The sentence is written in this
+/// repository, so SEC-11 holds either way; the default arm goes through
+/// [`api_error_reply`], the one reviewed spot, rather than stringifying the
+/// error again here.
+pub(super) const APPROVAL_COULD_NOT_RUN: &str = "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request.";
+
+pub(super) fn api_error_reply_on_replay<T>(
+    result: Result<T, lakehouse_core::ApiError>,
+) -> Result<T, Value> {
+    match result {
+        Err(lakehouse_core::ApiError::PermissionDenied(message))
+            if message.contains("manage on this dashboard") =>
+        {
+            Err(json!({ "error": APPROVAL_COULD_NOT_RUN }))
+        }
+        other => api_error_reply(other),
+    }
 }
 
 /// Who a dashboard tool reads as: the caller's viewer after their rules, the
@@ -493,6 +551,44 @@ pub(super) async fn require_edit_on_chart(
     Ok(())
 }
 
+/// The connector tools whose `id` argument names a connector by its id or its
+/// name (`AI-16`).
+const CONNECTOR_ID_TOOLS: [&str; 8] = [
+    "test_connector",
+    "delete_connector",
+    "rotate_connector_credential",
+    "get_ingest_spec",
+    "set_ingest_spec",
+    "discover_source",
+    "run_ingest",
+    "list_ingest_runs",
+];
+
+/// `AI-16`: the call's arguments with a connector tool's connector named by its
+/// real id. The approval, its evidence and its resource, and a confirm card
+/// store these arguments, so an approver and a card never see a name. Any
+/// other tool gets its arguments back unchanged.
+///
+/// # Errors
+///
+/// The tool-result JSON the model sees when the connector cannot be resolved:
+/// the answer for no match or for several matches. The caller then writes no
+/// approval and no card.
+pub(crate) async fn resolve_connector_target(
+    state: &AppState,
+    principal: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Map<String, Value>, Value> {
+    if !CONNECTOR_ID_TOOLS.contains(&name) {
+        return Ok(args.clone());
+    }
+    let id = connectors::resolve_connector_id(state, principal, &arg_str(args, "id")).await?;
+    let mut resolved = args.clone();
+    resolved.insert("id".to_owned(), Value::String(id));
+    Ok(resolved)
+}
+
 /// Checks the requester of a `WriteHigh` call before an approval is created
 /// (`BI-26` slice 2 D4, `DEC-8`). The gate answers "pending approval", and
 /// this runs before `request_approval`: an error goes to the model as the tool
@@ -516,8 +612,11 @@ pub(crate) async fn check_before_approval(
 ) -> Result<(), Value> {
     match name {
         "enable_embed" => {
-            let board = managed_embed_board(state, principal, args).await?;
+            let board = managed_embed_board(state, principal, args, false).await?;
             embed_configured(state)?;
+            // SEC-90 (LH-GOV-6-02): refuse before any approval row is written
+            // when the requester's own live view is narrower than `Dashboard Viewer`.
+            require_embed_publisher_coverage(state, principal, &board.id).await?;
             let sites = arg_string_list(args, "sites")?;
             let sites = lakehouse_bi::embed_access::validate_origins(&sites)
                 .map_err(|err| json!({ "error": err }))?;
@@ -526,26 +625,176 @@ pub(crate) async fn check_before_approval(
             // before an approval exists.
             merged_origins(&board, &sites)
                 .map(|_| ())
-                .map_err(|err| json!({ "error": err }))
+                .map_err(|err| json!({ "error": err }))?;
+            require_another_approver(state, principal, name, args, embed::NO_OTHER_APPROVER).await
         }
         "set_embed_filter_modes" => {
-            let board = managed_embed_board(state, principal, args).await?;
+            let board = managed_embed_board(state, principal, args, false).await?;
             embed_configured(state)?;
             let modes = arg_filter_modes(args)?;
             crate::routes::embed::check_filter_modes(&board, &modes)
-                .map_err(|err| json!({ "error": err.to_string() }))
+                .map_err(|err| json!({ "error": err.to_string() }))?;
+            require_another_approver(state, principal, name, args, embed::NO_OTHER_APPROVER).await
         }
+        // AI-11 decision 1: the sharing tool's own checks run before the
+        // approval row, so a call that could never run — a non-manager, an
+        // expiry outside the assistant's bound, public links switched off, a
+        // personal board — asks nobody. The module carries them, next to the
+        // tool that repeats them at execution (where the route re-checks).
+        "create_public_link" => sharing::check_before_create(state, principal, args).await,
         _ => Ok(()),
     }
+}
+
+/// `AI-21` follow-up: the pre-card hook for a `WriteLow` call that would draft a
+/// Confirm card (`gate::decide_with` returns `needs_confirmation`). It runs
+/// before [`check_draft`], at both dispatch sites, so a call that could never
+/// run is the tool result and no card is offered. Only `undo_last_change` is
+/// checked here: its checks read the version history, which is the one thing
+/// the card would promise. Every other tool is a no-op, and its card is
+/// unchanged. The Confirm runs the undo's checks again.
+///
+/// # Errors
+///
+/// The tool-result JSON the model sees, with the sentence the undo would give.
+pub(crate) async fn check_before_confirm(
+    state: &AppState,
+    principal: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<(), Value> {
+    match name {
+        "undo_last_change" => undo::check_before_confirm(state, principal, args).await,
+        _ => Ok(()),
+    }
+}
+
+/// `AI-11`: a request is refused, with `sentence` and no approval
+/// row, unless somebody other than the requester could decide it and run it
+/// as the approver. The approval route checks the approver's `agent:approve`
+/// and the tool's own permission at the approver's level on the board
+/// (`routes/agents.rs`, `decide_approval`); this counts the accounts that pass
+/// that same check, with the same `dashboard_reach` and `permission_granted`.
+///
+/// Any failure while counting counts as nobody, so the refusal is the answer:
+/// a call that may never run does not ask a person to approve it.
+pub(super) async fn require_another_approver(
+    state: &AppState,
+    requester: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+    sentence: &str,
+) -> Result<(), Value> {
+    if another_approver_exists(state, requester, name, args).await {
+        Ok(())
+    } else {
+        Err(json!({ "error": sentence }))
+    }
+}
+
+async fn another_approver_exists(
+    state: &AppState,
+    requester: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> bool {
+    let (Some(requester), Some(pg), Some(spec)) =
+        (requester, state.pg.as_deref(), registry::find(name))
+    else {
+        return false;
+    };
+    let Ok(ids) = lakehouse_auth::repository::active_user_ids(pg).await else {
+        return false;
+    };
+    let board = arg_str(args, "board");
+    // SEC-90 Opus R1 review fix (SHOULD-FIX 2): resolve board charts, SQL
+    // sources, and `ClickHouse` view definitions at most once across all
+    // candidate approvers instead of repeating `ClickHouse` reads per candidate.
+    let mut embed_coverage_input: Option<crate::dashboard_visibility::EmbedCoverageInput> = None;
+    for id in ids {
+        if id == requester.id.uuid() {
+            continue;
+        }
+        // A candidate who fails to load is skipped: that can only refuse the
+        // request, never let one through.
+        let Ok(candidate) = lakehouse_auth::repository::load_principal_for_user(
+            pg,
+            id,
+            requester.provider.clone(),
+            false,
+        )
+        .await
+        else {
+            continue;
+        };
+        if !candidate.has("agent:approve") {
+            continue;
+        }
+        // The replay runs as the approver and checks the board with the same
+        // guard the console uses (`managed_board`), so an approver without
+        // manage on the board cannot run the call and does not count. The
+        // tool-level permission is the one `decide_approval` checks too; these
+        // tools declare none, so it is granted and the board guard decides.
+        if crate::routes::public_links::managed_board(state, &candidate, Some(&board))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        // SEC-90 (LH-GOV-6-02): an approver whose own view is narrower than
+        // `Dashboard Viewer` cannot replay `enable_embed`, so they do not count.
+        if name == "enable_embed" {
+            let input = if let Some(cached) = embed_coverage_input.as_ref() {
+                cached
+            } else {
+                let Ok(resolved) =
+                    crate::dashboard_visibility::resolve_board_coverage_input(state, &board).await
+                else {
+                    return false;
+                };
+                if matches!(
+                    resolved,
+                    crate::dashboard_visibility::EmbedCoverageInput::Unverified
+                ) {
+                    return false;
+                }
+                embed_coverage_input.insert(resolved)
+            };
+            if !matches!(
+                crate::dashboard_visibility::publisher_covers_input(
+                    state,
+                    &candidate,
+                    &axum::http::HeaderMap::new(),
+                    input,
+                )
+                .await,
+                Ok(crate::dashboard_visibility::EmbedPublisherCoverage::Covered)
+            ) {
+                continue;
+            }
+        }
+        let reach = dashboard_reach(state, Some(&candidate), name, args).await;
+        if gate::permission_granted(spec, Some(&candidate.permissions), reach) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The dashboard an embed tool acts on: the caller must manage it, by the one
 /// guard the embed settings route uses (`BI-26` review fix R6). A call with no
 /// signed-in person is refused: the embed settings are managed as somebody.
+/// `replay` is set only for the two tools an approval replays
+/// (`enable_embed`, `set_embed_filter_modes`): the approver, not the
+/// requester, is the caller then, and a manage refusal is answered with the
+/// sentence a person can act on instead of the guard's code
+/// ([`api_error_reply_on_replay`]). The pre-approval checks and the other
+/// two embed tools keep the guard's own sentence.
 async fn managed_embed_board(
     state: &AppState,
     principal: Option<&Principal>,
     args: &Map<String, Value>,
+    replay: bool,
 ) -> Result<lakehouse_bi::store::Board, Value> {
     let Some(principal) = principal else {
         return Err(json!({
@@ -553,9 +802,44 @@ async fn managed_embed_board(
         }));
     };
     let board = arg_str(args, "board");
-    crate::routes::public_links::managed_board(state, principal, Some(&board))
-        .await
-        .map_err(|err| json!({ "error": err.to_string() }))
+    let result = crate::routes::public_links::managed_board(state, principal, Some(&board)).await;
+    if replay {
+        api_error_reply_on_replay(result)
+    } else {
+        api_error_reply(result)
+    }
+}
+
+/// `SEC-90` (`LH-GOV-6-02`): refuse `enable_embed` when the caller's live data
+/// view on `board_id` is narrower than `Dashboard Viewer`. Shared by
+/// [`check_before_approval`] (before an approval row is written) and
+/// [`embed::enable_embed`] (on approval replay).
+pub(super) async fn require_embed_publisher_coverage(
+    state: &AppState,
+    principal: Option<&Principal>,
+    board_id: &str,
+) -> Result<(), Value> {
+    let Some(principal) = principal else {
+        return Err(json!({
+            "supported": false,
+            "error": "enable_embed changes a dashboard as the signed-in person, and there is none."
+        }));
+    };
+    let coverage = api_error_reply(
+        crate::dashboard_visibility::publisher_covers_embed_viewer(
+            state,
+            principal,
+            &axum::http::HeaderMap::new(),
+            board_id,
+        )
+        .await,
+    )?;
+    match coverage {
+        crate::dashboard_visibility::EmbedPublisherCoverage::Covered => Ok(()),
+        crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) => {
+            Err(json!({ "supported": false, "error": reason }))
+        }
+    }
 }
 
 /// `SEC-12` D4: signed embedding cannot work without `EMBED_SECRET`, so every
@@ -620,15 +904,33 @@ fn arg_filter_modes(
     )
 }
 
+/// The builder's default chart cap, as the tools report it (`AI-36` F5).
+/// The turn reply and the marker in a tool result must read the same number,
+/// so neither carries a copy of it.
+pub(super) fn default_chart_limit() -> u32 {
+    dashboards::DEFAULT_CHART_LIMIT
+}
+
+/// The one sentence a capped chart adds to the turn reply (F5). It names the
+/// default from [`default_chart_limit`], never a copy.
+pub(super) fn default_cap_sentence() -> String {
+    format!(
+        "This chart shows at most {} values by default; set a `limit` to show more.",
+        default_chart_limit()
+    )
+}
+
 /// Checks a chart call before the gate offers it as a draft, and
 /// adds what the draft holds to it. `draft` is the gate's `needs_confirmation`
 /// answer; a call that is not a chart call is returned as it came. A chart
 /// call that builds comes back as the draft with a `definition` key, the
 /// digest of what the save would store (for an update the stored chart merged
-/// with the call): the card reads `args`, so the key changes nothing the
-/// person sees. The error otherwise, so a draft that the save would refuse (a
-/// mart or column that does not exist, a dashboard the caller may not edit, a
-/// SQL source they cannot see) is refused rather than offered. Writes nothing.
+/// with the call), and a `defaultCap` key when the chart relies on the
+/// builder's default cap: the card reads `args`, so the keys change nothing
+/// the person sees. The error otherwise, so a draft that the save would
+/// refuse (a mart or column that does not exist, a dashboard the caller may
+/// not edit, a SQL source they cannot see) is refused rather than offered.
+/// Writes nothing.
 ///
 /// The draft runs the save's checks, from the same code and in the save's
 /// order: [`require_chart_call_allowed`] here, then the preparation the save
@@ -664,9 +966,12 @@ pub(crate) async fn check_draft(
         return Err(json!({ "error": "The reporting settings could not be read." }));
     };
     let id = (name == "update_chart").then(|| arg_str(args, "id"));
-    let definition =
-        dashboards::check_chart_draft(&state.clickhouse, &scope.viewer, args, id, &time).await?;
-    draft["definition"] = Value::String(definition);
+    let chart =
+        dashboards::check_chart_draft(state, &scope.viewer, principal, args, id, &time).await?;
+    draft["definition"] = Value::String(chart.definition);
+    if let Some(cap) = chart.default_cap {
+        draft["defaultCap"] = json!(cap);
+    }
     Ok(draft)
 }
 
@@ -759,7 +1064,13 @@ mod tests {
     async fn check_before_approval_is_a_no_op_for_every_other_tool() {
         let state = dispatch_test_state();
         for spec in registry::TOOLS {
-            if spec.name == "enable_embed" || spec.name == "set_embed_filter_modes" {
+            if spec.name == "enable_embed"
+                || spec.name == "set_embed_filter_modes"
+                // AI-11 decision 1: the sharing write is checked for real
+                // (manage, days, switch, personal board), not a no-op. Its
+                // refusals are pinned in `tests/ai_public_link.rs`.
+                || spec.name == "create_public_link"
+            {
                 continue;
             }
             assert!(
@@ -789,6 +1100,43 @@ mod tests {
                 "{name}: {error}"
             );
         }
+    }
+
+    /// `AI-21` follow-up: the pre-card hook is a no-op for every tool but the
+    /// undo, so the other `WriteLow` cards are drafted as before.
+    #[tokio::test]
+    async fn check_before_confirm_is_a_no_op_for_every_other_tool() {
+        let state = dispatch_test_state();
+        for spec in registry::TOOLS {
+            if spec.name == "undo_last_change" {
+                continue;
+            }
+            assert!(
+                check_before_confirm(&state, None, spec.name, &Map::new())
+                    .await
+                    .is_ok(),
+                "{} was checked by the pre-card hook",
+                spec.name
+            );
+        }
+    }
+
+    /// `AI-21` follow-up: with nobody signed in the undo has no history to read
+    /// as anybody, so its card is refused with the undo's own sentence.
+    #[tokio::test]
+    async fn check_before_confirm_refuses_an_undo_with_nobody_signed_in() {
+        let state = dispatch_test_state();
+        let mut args = Map::new();
+        args.insert("board".to_owned(), json!("b1"));
+        let error = check_before_confirm(&state, None, "undo_last_change", &args)
+            .await
+            .expect_err("refused");
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("there is none")),
+            "{error}"
+        );
     }
 
     /// A stand-in `ClickHouse` that holds dashboards `b1` and `b2` (unfiled,
@@ -857,7 +1205,9 @@ mod tests {
                     })],
                     None => Vec::new(),
                 }
-            } else if sql.contains("SELECT is_deleted, owner_id FROM console.bi_board FINAL") {
+            } else if sql
+                .contains("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board FINAL")
+            {
                 // `board_row_state`: the dashboard exists, live, unowned.
                 ["b1", "b2"]
                     .iter()
@@ -1081,6 +1431,18 @@ mod tests {
             server.received_requests().await.unwrap().is_empty(),
             "{tool}: a refused call must not have asked the engine anything"
         );
+    }
+
+    /// `SEC-76`: the quality incident list is not narrowed for a headless
+    /// run, so it is refused for one.
+    #[tokio::test]
+    async fn the_quality_incident_list_refuses_a_run_with_no_principal_and_reads_nothing() {
+        Box::pin(a_run_with_no_principal_gets_the_refusal_and_no_rows(
+            "list_quality_incidents",
+            &Map::new(),
+            governance::QUALITY_INCIDENTS_NEED_A_USER,
+        ))
+        .await;
     }
 
     /// `SEC-76`: the quality list is not narrowed for a headless run,

@@ -41,12 +41,12 @@ use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lakehouse_auth::Principal;
-use lakehouse_clickhouse::ChClient;
+use lakehouse_clickhouse::{ChClient, ChTableEnsured, QueryOptions};
 use lakehouse_core::ApiError;
 use lakehouse_llm::{
     ChatOptions, HiddenSpans, LlmMessage, LlmMessageRole, StreamPiece, ToolCall, ToolCallFunction,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiResult;
@@ -115,6 +115,11 @@ pub async fn build_status(
 // ── POST /api/ai/chat ───────────────────────────────────────────────────
 
 const MAX_ITER: u32 = 8;
+
+/// The note the answer carries when the loop used all of its tool-calling
+/// rounds. Also the signal that the final answer followed the tool-call limit,
+/// so a chart claim in it can be checked against what the trace really did.
+const TOOL_LIMIT_NOTE: &str = "tool-call limit reached";
 
 /// How many times the same call with the same arguments may fail before the
 /// chat loop stops calling tools (plan 111, the parking lot's item 6).
@@ -314,10 +319,30 @@ struct ChatBody {
     view: Option<ScreenView>,
     #[serde(default)]
     messages: Vec<IncomingMessage>,
+    /// Tables the person pointed the chat at with `@` (`AI-26`). Only the
+    /// first five are read; an older client that sends no field gets none.
+    #[serde(default)]
+    mentions: Vec<Mention>,
     /// Answer as an NDJSON progress stream instead of one JSON body; see
     /// [`stream_chat`].
     #[serde(default)]
     stream: bool,
+}
+
+/// One `@` mention in [`ChatBody`]: a catalog table the person asked the
+/// chat about. `kind` is `"table"`; any other kind is ignored, so a future
+/// kind can be added without changing the body's shape.
+#[derive(Debug, Deserialize)]
+struct Mention {
+    kind: String,
+    key: String,
+}
+
+/// The client's page context and the tables it pointed at, carried together
+/// so the prompt builder does not grow a tenth argument (`AI-26`).
+struct PageContext<'a> {
+    raw: &'a str,
+    mentions: &'a [Mention],
 }
 
 /// `POST /api/ai/chat` — the agentic tool-calling loop: the LLM decides
@@ -436,6 +461,67 @@ fn page_context_line(raw: &str) -> String {
          answer from this context directly and say the numbers are from the screen; do not call tools for them. \
          Call tools only for data that is not shown here, or when the user asks you to verify or refresh it."
     )
+}
+
+/// The one block a mentioned table is added to the page context under
+/// (`AI-26`). It follows the client's own context, so it is the part that
+/// gives way at [`PAGE_CONTEXT_MAX_CHARS`].
+const MENTIONED_TABLES_HEADER: &str = "\nMENTIONED TABLES:\n";
+
+/// The page-context text for the tables a person pointed at with `@`
+/// (`AI-26`).
+///
+/// Each mention is checked with the catalog's OWN two reach helpers — never
+/// a second check here. One that either helper refuses is dropped without a
+/// trace, the same answer an unknown table gets, so a mention cannot name a
+/// table this caller could not read. The survivors' name and described
+/// columns come from the very pieces the data map rendered, not a separate
+/// description. Over the cap, whole trailing mentions are dropped before
+/// [`page_context_line`] would truncate anything by character.
+async fn mentioned_tables_context(
+    state: &AppState,
+    principal: &Principal,
+    headers: &axum::http::HeaderMap,
+    context: &str,
+    mentions: &[Mention],
+    pieces: &data_map::Pieces,
+) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for mention in mentions.iter().filter(|m| m.kind == "table").take(5) {
+        let readable = crate::routes::catalog::ensure_key_in_reach(
+            state,
+            principal,
+            headers,
+            Some(&mention.key),
+        )
+        .await
+        .is_ok()
+            && crate::routes::catalog::ensure_asset_readable(state, principal, &mention.key)
+                .await
+                .is_ok();
+        if readable && let Some(entry) = pieces.full_for_key(&mention.key) {
+            kept.push(entry);
+        }
+    }
+    while !kept.is_empty()
+        && context.chars().count()
+            + MENTIONED_TABLES_HEADER.chars().count()
+            + kept
+                .iter()
+                .map(|entry| entry.chars().count())
+                .sum::<usize>()
+            > PAGE_CONTEXT_MAX_CHARS
+    {
+        kept.pop();
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    let mut out = MENTIONED_TABLES_HEADER.to_owned();
+    for entry in kept {
+        out.push_str(entry);
+    }
+    out
 }
 
 /// What any policy withholds from the DATA MAP, for [`data_map::data_map`]:
@@ -591,6 +677,43 @@ fn data_map_access(principal: Option<&Principal>) -> MapAccess {
     }
 }
 
+/// The two Build-only rule toggles packed into one byte. `OfferedRules` keeps
+/// `asking` and `sql_help` as booleans; a fourth boolean for the connector
+/// rule would trip `clippy`'s `struct_excessive_bools`, so lineage and
+/// connector flow are independent bits of this newtype instead.
+#[derive(Clone, Copy)]
+struct RuleFlags(u8);
+
+impl RuleFlags {
+    const LINEAGE: Self = Self(0b0001);
+    const CONNECTOR_FLOW: Self = Self(0b0010);
+
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    const fn with(self, flag: Self) -> Self {
+        Self(self.0 | flag.0)
+    }
+
+    fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+}
+
+/// The optional rule blocks a chat's prompt carries, read from the tool list
+/// the chat offers (`AI-11`). Grouped so `system_prompt` keeps a short
+/// parameter list.
+#[derive(Clone, Copy)]
+struct OfferedRules {
+    /// `ask_user` is offered: the ask-back rules.
+    asking: bool,
+    /// `propose_sql` is offered: the SQL help rules.
+    sql_help: bool,
+    /// Build-only rule bits: `get_lineage` and connector-building tools.
+    flags: RuleFlags,
+}
+
 /// The system prompt: the rules for the mode, the rules for asking (when
 /// `AI_ASK_BACK` is on and `asking`, that is, `ask_user` is in the chat's
 /// tool list), the DATA MAP (when the caller may read the shared catalog:
@@ -608,6 +731,9 @@ fn data_map_access(principal: Option<&Principal>) -> MapAccess {
 /// existed. `AI_SEMANTIC_LAYER` adds [`prompt::DISTINCT_COUNT_RULES`] after
 /// the mode text and the ask-back rules, in both modes; with it off that
 /// block is absent.
+/// The prompt for a chat with no mentions. Kept as the seam the byte-pinning
+/// tests call; a chat that carries mentions uses [`system_prompt_with_mentions`].
+#[cfg(test)]
 async fn system_prompt(
     state: &AppState,
     principal: Option<&Principal>,
@@ -615,10 +741,129 @@ async fn system_prompt(
     is_build: bool,
     context: &str,
     user_messages: &[&str],
-    asking: bool,
-    sql_help: bool,
+    offered: OfferedRules,
 ) -> String {
+    system_prompt_with_mentions(
+        state,
+        principal,
+        headers,
+        is_build,
+        &PageContext {
+            raw: context,
+            mentions: &[],
+        },
+        user_messages,
+        offered,
+    )
+    .await
+}
+
+/// The map pieces for this request, or `None` when neither the map nor a
+/// mention needs them. One build and one role/tenant pass serve both
+/// (`AI-26`); with no mentions and a withheld map nothing is built at all.
+async fn map_pieces_for(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &axum::http::HeaderMap,
+    withheld: Option<&data_map::Withheld>,
+    map_access: MapAccess,
+    user_messages: &[&str],
+    terms: &[lakehouse_store::chat_term::ChatTerm],
+    needed: bool,
+) -> Option<(
+    std::sync::Arc<data_map::Pieces>,
+    std::collections::HashSet<String>,
+)> {
+    if !needed {
+        return None;
+    }
+    let notes = semantic_notes(state).await;
+    // Read per request and kept out of the shared cache: the
+    // question and the caller's terms are this chat's own.
+    let query_words = if state.config.ai_relevant_tables {
+        data_map::question_words(user_messages, terms)
+    } else {
+        std::collections::HashSet::new()
+    };
+    // A caller without `query:read` gets `None` here, which drops
+    // every range and sample (`data_map` lists tables and columns
+    // only) and skips the shared cache, so such a caller costs one
+    // rebuild of the map per turn.
+    let withheld = if map_access == MapAccess::Full {
+        withheld
+    } else {
+        None
+    };
+    // `GOV-7` D6: the map is built for the caller's table access
+    // BEFORE anything reaches the model. A store that cannot say
+    // which roles may read what hides every table (fail closed) —
+    // the map still renders, with none of its tables in it.
+    let table_access = match principal {
+        // SEC-68: a role-less service identity is not a wildcard
+        // admin. `for_principal` answers zero tables for it, keeps a
+        // genuine `*:*` admin at `All`, and degrades to `All` only
+        // for a non-empty role set with no Postgres pool.
+        Some(principal) => crate::table_access::for_principal(state.pg.as_deref(), principal)
+            .await
+            .unwrap_or_else(|_| crate::table_access::TableAccess::none()),
+        None => crate::table_access::TableAccess::none(),
+    };
+    // `SEC-20`, plan 97: the closing line of the map names registry
+    // datasets, which another tenant's upload is one of. The reach is
+    // the request's own (`X-Tenant`); a reach that cannot be resolved
+    // covers nothing.
+    let reach = match principal {
+        Some(principal) => tools::data::RegistryReach::of(state, principal, headers)
+            .await
+            .unwrap_or_else(|_| tools::data::RegistryReach::nothing(state)),
+        None => tools::data::RegistryReach::nothing(state),
+    };
+    Some((
+        data_map::pieces_for_state(
+            state,
+            withheld,
+            &notes,
+            state.config.ai_relevant_tables,
+            &table_access,
+            Some(&reach),
+        )
+        .await,
+        query_words,
+    ))
+}
+
+/// The system prompt, with any table mentions appended to the page context.
+/// A request with no mentions renders byte for byte what it did before the
+/// field existed (`AI-26`).
+async fn system_prompt_with_mentions(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &axum::http::HeaderMap,
+    is_build: bool,
+    context: &PageContext<'_>,
+    user_messages: &[&str],
+    offered: OfferedRules,
+) -> String {
+    let OfferedRules {
+        asking,
+        sql_help,
+        flags,
+    } = offered;
     let latest_user = user_messages.last().copied().unwrap_or_default();
+    // `BI-44` slice 3: a `bi-only` install has no lakehouse DATA MAP, and
+    // the map builder below reads `ClickHouse` and Lakekeeper, which that
+    // deployment never started. `full` mode never enters this helper, so
+    // its prompt stays byte for byte what `AI-32` pinned.
+    if state.config.is_bi_only() {
+        return bi_only_system_prompt(
+            state,
+            is_build,
+            offered.asking,
+            offered.sql_help,
+            context.raw,
+            latest_user,
+        );
+    }
     let withheld = withheld_by_policy(state).await;
     let terms = users_terms(state, principal).await;
     // The DATA MAP describes the shared, one-per-deployment catalog and
@@ -637,63 +882,29 @@ async fn system_prompt(
             .unwrap_or(Some("the shared-catalog rule could not be evaluated")),
         None => Some("no signed-in user"),
     };
+    // A caller the catalog refuses gets no map, but a mention they sent is
+    // still checked on its own by the catalog helpers, so the pieces are
+    // built for that check too. With no mentions this is the path it always
+    // was: nothing is built when the map is withheld.
+    let wants_mentions = context.mentions.iter().any(|m| m.kind == "table");
+    let pieces = map_pieces_for(
+        state,
+        principal,
+        headers,
+        withheld.as_ref(),
+        access,
+        user_messages,
+        &terms,
+        refusal.is_none() || wants_mentions,
+    )
+    .await;
     let schema = match refusal {
-        None => {
-            let notes = semantic_notes(state).await;
-            // Read per request and kept out of the shared cache: the
-            // question and the caller's terms are this chat's own.
-            let query_words = if state.config.ai_relevant_tables {
-                data_map::question_words(user_messages, &terms)
-            } else {
-                std::collections::HashSet::new()
-            };
-            // A caller without `query:read` gets `None` here, which drops
-            // every range and sample (`data_map` lists tables and columns
-            // only) and skips the shared cache, so such a caller costs one
-            // rebuild of the map per turn.
-            let withheld = if access == MapAccess::Full {
-                withheld.as_ref()
-            } else {
-                None
-            };
-            // `GOV-7` D6: the map is built for the caller's table access
-            // BEFORE anything reaches the model. A store that cannot say
-            // which roles may read what hides every table (fail closed) —
-            // the map still renders, with none of its tables in it.
-            let access = match principal {
-                Some(principal) => {
-                    crate::table_access::for_roles(state.pg.as_deref(), &principal.role_names)
-                        .await
-                        .unwrap_or_else(|_| {
-                            crate::table_access::TableAccess::Listed(
-                                std::collections::HashSet::new(),
-                                std::collections::HashSet::new(),
-                            )
-                        })
-                }
-                None => crate::table_access::TableAccess::All,
-            };
-            // `SEC-20`, plan 97: the closing line of the map names registry
-            // datasets, which another tenant's upload is one of. The reach is
-            // the request's own (`X-Tenant`); a reach that cannot be resolved
-            // covers nothing.
-            let reach = match principal {
-                Some(principal) => tools::data::RegistryReach::of(state, principal, headers)
-                    .await
-                    .unwrap_or_else(|_| tools::data::RegistryReach::nothing(state)),
-                None => tools::data::RegistryReach::nothing(state),
-            };
-            data_map::data_map(
-                &state.clickhouse,
-                withheld,
-                &notes,
-                &query_words,
-                state.config.ai_relevant_tables,
-                &access,
-                Some(&reach),
-            )
-            .await
-        }
+        None => pieces
+            .as_ref()
+            .map(|(pieces, words)| {
+                data_map::assemble_for(pieces, words, state.config.ai_relevant_tables)
+            })
+            .unwrap_or_default(),
         Some(reason) => format!("(withheld: {reason})"),
     };
     let base = if is_build {
@@ -714,8 +925,32 @@ async fn system_prompt(
     if state.config.ai_semantic_layer {
         rules.push_str(prompt::DISTINCT_COUNT_RULES);
     }
+    // `AI-13`: Build carries the lineage rule only where the tool
+    // is offered, so a viewer without `lineage:read` gets the prompt it had.
+    if is_build && flags.contains(RuleFlags::LINEAGE) {
+        rules.push_str(prompt::LINEAGE_RULE);
+    }
+    // `AI-16`: the connector flow rule follows the tools that can build one.
+    // Write tools are filtered out of Ask, so `offered` is already false there.
+    if flags.contains(RuleFlags::CONNECTOR_FLOW) {
+        rules.push_str(prompt::CONNECTOR_FLOW_RULE);
+    }
     let words = prompt::user_words_section(&terms);
-    let ctx_line = page_context_line(context);
+    let mentioned = match (&pieces, principal) {
+        (Some((pieces, _)), Some(principal)) => {
+            mentioned_tables_context(
+                state,
+                principal,
+                headers,
+                context.raw,
+                context.mentions,
+                pieces,
+            )
+            .await
+        }
+        _ => String::new(),
+    };
+    let ctx_line = page_context_line(&format!("{}{}", context.raw, mentioned));
     (if schema.is_empty() {
         format!(
             "{base}{rules}\n\nDATA MAP: unavailable right now (ClickHouse did not answer). Use describe_mart and run_sql to explore."
@@ -725,6 +960,41 @@ async fn system_prompt(
     } + &words
         + &ctx_line
         + &prompt::closing(latest_user, state.config.ai_default_reply_language))
+}
+
+/// The `bi-only` prompt: the measured base and the same switch-controlled
+/// rules, plus [`prompt::bi_only_engine_rules`] and an honest "no DATA MAP"
+/// line instead of the lakehouse catalog (which this install does not have).
+/// The reply-language line stays last, as in `full` mode.
+fn bi_only_system_prompt(
+    state: &AppState,
+    is_build: bool,
+    asking: bool,
+    sql_help: bool,
+    context: &str,
+    latest_user: &str,
+) -> String {
+    let base = if is_build {
+        format!("{}{}", prompt::SYSTEM_BASE, prompt::SYSTEM_BUILD_SUFFIX)
+    } else {
+        format!("{}{}", prompt::SYSTEM_BASE, prompt::SYSTEM_ASK_SUFFIX)
+    };
+    let mut rules = String::new();
+    if state.config.ai_ask_back && asking {
+        rules.push_str(prompt::ASK_BACK_RULES);
+    }
+    if state.config.ai_sql_help && sql_help {
+        rules.push_str(prompt::SQL_HELP_RULES);
+    }
+    if state.config.ai_semantic_layer {
+        rules.push_str(prompt::DISTINCT_COUNT_RULES);
+    }
+    format!(
+        "{base}{rules}{}\n\nDATA MAP: unavailable in a bi-only installation. Call list_datasets and describe_dataset to explore the external tables.{}{}",
+        prompt::bi_only_engine_rules(state.config.query_engine),
+        page_context_line(context),
+        prompt::closing(latest_user, state.config.ai_default_reply_language)
+    )
 }
 
 /// Plan 17: an Explain turn offers no tool. The console's Explain sends the
@@ -743,8 +1013,8 @@ fn without_tool_in_explain(tools: Vec<Value>, newest_user: Option<&str>) -> Vec<
         .collect()
 }
 
-/// R30: the note for a person who cannot change dashboards goes before the
-/// closing language line, which stays last.
+/// R30 and GOV-22: inserts every permission note that applies (the dashboard
+/// note and the query note) before the closing language line, which stays last.
 fn with_permission_note(
     state: &AppState,
     sys: String,
@@ -775,6 +1045,30 @@ fn history_of(messages: &[IncomingMessage]) -> Vec<LlmMessage> {
             name: None,
         })
         .collect()
+}
+
+/// The optional rule blocks this chat's offered tools turn on (`AI-11`,
+/// `AI-13`). Extracted from `prepare_chat` so that adding the `AI-26` page
+/// context to that assembly does not cross clippy's line budget: same tools,
+/// same three offers, and so the same prompt.
+fn offered_rules(tools: &[Value]) -> OfferedRules {
+    let offers = |name: &str| {
+        tools
+            .iter()
+            .any(|t| t["function"]["name"].as_str() == Some(name))
+    };
+    let mut flags = RuleFlags::empty();
+    if offers("get_lineage") {
+        flags = flags.with(RuleFlags::LINEAGE);
+    }
+    if offers("create_connector") || offers("set_ingest_spec") {
+        flags = flags.with(RuleFlags::CONNECTOR_FLOW);
+    }
+    OfferedRules {
+        asking: offers(registry::ASK_USER),
+        sql_help: offers(registry::PROPOSE_SQL),
+        flags,
+    }
 }
 
 /// Validates the body and assembles the system prompt, history and the tool
@@ -876,24 +1170,21 @@ async fn prepare_chat(
     // The rules for asking are written only for a chat that can ask: one
     // whose tool list holds `ask_user`. The SQL help rules follow the same
     // rule for `propose_sql`.
-    let asking = tools
-        .iter()
-        .any(|t| t["function"]["name"].as_str() == Some(registry::ASK_USER));
-    let sql_help = tools
-        .iter()
-        .any(|t| t["function"]["name"].as_str() == Some(registry::PROPOSE_SQL));
+    let offered = offered_rules(&tools);
     // plan 17: `sql_help` was read above, before this, so the SQL help rules
     // stay in the prompt while the tool is taken out of an Explain turn.
     let tools = without_tool_in_explain(tools, recent_user.last().copied());
-    let sys = system_prompt(
+    let sys = system_prompt_with_mentions(
         state,
         principal,
         headers,
         is_build,
-        parsed.context.as_deref().unwrap_or_default(),
+        &PageContext {
+            raw: parsed.context.as_deref().unwrap_or_default(),
+            mentions: &parsed.mentions,
+        },
         &recent_user,
-        asking,
-        sql_help,
+        offered,
     )
     .await;
     let sys = with_permission_note(state, sys, perms, &recent_user);
@@ -1429,9 +1720,17 @@ async fn run_chat(
             // RPT-1 review fix (BLOCKER) R2: who an update leaves receiving the
             // report is looked up here, before the gate, and given to it as a
             // server-side fact.
-            let (audience, reach) = gate_facts(state, principal, &call.function.name, &args).await;
-            let gate_result =
-                gate::decide_by_name(is_build, perms, &call.function.name, &args, audience, reach);
+            let (audience, reach, move_widens) =
+                gate_facts(state, principal, &call.function.name, &args).await;
+            let gate_result = gate::decide_by_name(
+                is_build,
+                perms,
+                &call.function.name,
+                &args,
+                audience,
+                reach,
+                move_widens,
+            );
             // plan 17: with an allowlist, the tools the console named are the
             // only ones a call may reach. The check is against the offered
             // list, not the request's strings, so a tool the switch removed,
@@ -1448,27 +1747,14 @@ async fn run_chat(
                     let Some(spec) = registry::find(&call.function.name) else {
                         unreachable!("is_write_high_pending only set for a registered tool")
                     };
-                    let (_, resource_id) =
-                        audit::resource_for(&call.function.name, &args, &json!({}));
                     // BI-26 slice 2 D4: the requester is checked before an
                     // approval exists, so a call that could never run does not
                     // ask anyone to approve it.
-                    approval_outcome(state, principal, spec, &args, resource_id.as_deref()).await
+                    approval_outcome(state, principal, spec, &args).await
                 } else {
                     let outcome = gate::outcome_of(&refusal);
                     if outcome == "needs_confirmation" {
-                        match tools::check_draft(
-                            state,
-                            principal,
-                            &call.function.name,
-                            &args,
-                            refusal,
-                        )
-                        .await
-                        {
-                            Ok(draft) => (draft, outcome, None, None),
-                            Err(error) => (error, "failed", None, None),
-                        }
+                        confirm_outcome(state, principal, &call.function.name, &args, refusal).await
                     } else {
                         (refusal, outcome, None, None)
                     }
@@ -1607,7 +1893,8 @@ async fn run_chat(
     // The iteration budget is exhausted, or the same call failed too many
     // times — ask once more for a final answer, tool-free.
     report(progress, json!({ "type": "status", "phase": "thinking" }));
-    let stop_note = stop_note.unwrap_or("tool-call limit reached");
+    let stop_note = stop_note.unwrap_or(TOOL_LIMIT_NOTE);
+    let hit_tool_limit = stop_note == TOOL_LIMIT_NOTE;
     let reason = if stop_note == REPEATED_CALL_NOTE {
         REPEATED_CALL_REASON
     } else {
@@ -1665,6 +1952,20 @@ async fn run_chat(
         };
         return Ok(chat_response_body(
             &reply,
+            &tool_trace,
+            build_run_id.as_deref(),
+            chart_created,
+            Some(stop_note),
+        ));
+    }
+    // AI-36 F1: a model that spent every round on chart writes that did not
+    // take effect may still claim it made a chart. The trace, not the model's
+    // wording, decides: no successful or drafted `create_chart`/`update_chart`
+    // means no chart exists, so the claim is replaced by a fixed sentence. The
+    // limit note stays, and a turn that drafted or saved a chart is untouched.
+    if hit_tool_limit && chart_write_attempted_without_effect(&tool_trace) {
+        return Ok(chat_response_body(
+            &chart_not_saved_reply(&tool_trace),
             &tool_trace,
             build_run_id.as_deref(),
             chart_created,
@@ -1775,10 +2076,10 @@ async fn before_turn_end<T>(
     tokio::time::timeout(remaining, round).await.ok()
 }
 
-/// The reply of a turn that stopped for time (`AI-34`): one sentence that
-/// says so, and names the tools that ran before the stop. Fixed text, and it
-/// claims nothing about what the results show.
-fn timed_out_reply(tool_trace: &[Value]) -> String {
+/// The tools a turn ran, each backticked, in the order they were first seen.
+/// Shared by the time-out reply and the chart-not-saved reply so both name
+/// the same trace the same way.
+fn ran_tool_names(tool_trace: &[Value]) -> String {
     let mut ran: Vec<&str> = Vec::new();
     for step in tool_trace {
         if let Some(tool) = step["tool"].as_str()
@@ -1787,14 +2088,75 @@ fn timed_out_reply(tool_trace: &[Value]) -> String {
             ran.push(tool);
         }
     }
-    if ran.is_empty() {
+    ran.iter()
+        .map(|tool| format!("`{tool}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The reply of a turn that stopped for time (`AI-34`): one sentence that
+/// says so, and names the tools that ran before the stop. Fixed text, and it
+/// claims nothing about what the results show.
+fn timed_out_reply(tool_trace: &[Value]) -> String {
+    let names = ran_tool_names(tool_trace);
+    if names.is_empty() {
         return "The question took too long to answer in the time allowed, and no tool ran before the time ran out.".to_owned();
     }
-    let names: Vec<String> = ran.iter().map(|tool| format!("`{tool}`")).collect();
     format!(
-        "The question took too long to answer in the time allowed, so it stops after these tools ran: {}.",
-        names.join(", ")
+        "The question took too long to answer in the time allowed, so it stops after these tools ran: {names}."
     )
+}
+
+/// Whether a chart write was attempted in the turn but none took effect. A
+/// call took effect when it succeeded (`ok`) or it is a `needs_confirmation`
+/// draft the console shows — the same draft test `take_next_step` reads.
+fn chart_write_attempted_without_effect(tool_trace: &[Value]) -> bool {
+    let mut attempted = false;
+    for step in tool_trace {
+        if !matches!(step["tool"].as_str(), Some("create_chart" | "update_chart")) {
+            continue;
+        }
+        attempted = true;
+        if step["ok"].as_bool() == Some(true)
+            || step["result"]["needs_confirmation"].as_bool() == Some(true)
+        {
+            return false;
+        }
+    }
+    attempted
+}
+
+/// The reply when a chart write was attempted but none took effect before the
+/// tool-call limit stopped the turn. Fixed text, never a claim the trace does
+/// not back. The caller has seen a chart tool in the trace, so a name is here.
+fn chart_not_saved_reply(tool_trace: &[Value]) -> String {
+    format!(
+        "No chart was made because the request used up its tool calls before the chart could be saved, after these tools ran: {}.",
+        ran_tool_names(tool_trace)
+    )
+}
+
+/// AI-36 F5: the reply says the builder's default cap when a chart write took
+/// effect and its result carries the marker. The trace decides, not the
+/// model's wording: no phrase check and no repeat suppression. One sentence
+/// per turn, even when several charts were capped.
+fn append_default_cap_note(answer: &str, tool_trace: &[Value]) -> String {
+    let cap = u64::from(tools::default_chart_limit());
+    let capped = tool_trace.iter().any(|step| {
+        matches!(step["tool"].as_str(), Some("create_chart" | "update_chart"))
+            && (step["ok"].as_bool() == Some(true)
+                || step["result"]["needs_confirmation"].as_bool() == Some(true))
+            && step["result"]["defaultCap"].as_u64() == Some(cap)
+    });
+    if !capped {
+        return answer.to_owned();
+    }
+    let sentence = tools::default_cap_sentence();
+    // An empty or blank answer gets the sentence alone, with no leading space.
+    if answer.trim().is_empty() {
+        return sentence;
+    }
+    format!("{answer} {sentence}")
 }
 
 /// The response body of a turn that stopped for time (`AI-34`).
@@ -1965,20 +2327,30 @@ struct ToolCallBody {
 /// moment ago is `args["confirmed"] == true`, which is precisely the
 /// signal a `WriteLow` call needs to actually execute (see [`gate::decide`]).
 ///
-/// The two facts the gate needs about a call, worked out on the server before it
-/// decides (`RPT-1` review fix (BLOCKER) R2 and `BI-37` D10): `audience` says
-/// whether a report update leaves anyone but the requester receiving it, and
-/// `reach` is the caller's own level on the dashboard a listed tool acts on.
-/// Neither is ever read from the arguments the model sent.
+/// The three facts the gate needs about a call, worked out on the server before
+/// it decides (`RPT-1` review fix (BLOCKER) R2, `BI-37` D10 and `AI-11`
+/// decision 6): `audience` says whether a report update leaves anyone but the
+/// requester receiving it, `reach` is the caller's own level on the dashboard
+/// a listed tool acts on, and `move_widens` says whether a `move_chart` call
+/// would widen who can see the chart. None is ever read from the arguments
+/// the model sent.
 async fn gate_facts(
     state: &AppState,
     principal: Option<&Principal>,
     name: &str,
     args: &Map<String, Value>,
-) -> (Option<bool>, Option<lakehouse_bi::access::Level>) {
+) -> (
+    Option<bool>,
+    Option<lakehouse_bi::access::Level>,
+    Option<bool>,
+) {
     (
         tools::report_audience(state, principal, name, args).await,
         tools::dashboard_reach(state, principal, name, args).await,
+        // AI-11 decision 6: whether a `move_chart` call widens who can see
+        // the chart. `None` for every other tool, and for a comparison the
+        // server cannot answer (the gate then fails closed to an approval).
+        tools::move_widens(state, principal, name, args).await,
     )
 }
 
@@ -2012,12 +2384,20 @@ pub async fn tool_call(
     let access = AssistantAccess::from_principal(caller);
     let is_build = !access.is_ask_only() && parsed.mode.as_deref() == Some("build");
 
-    // The two facts the gate needs beyond the arguments (see `gate_facts`).
-    let (audience, reach) = gate_facts(&state, caller, &parsed.tool, &parsed.args).await;
-    let gate_result = gate::decide_with(is_build, perms, spec, &parsed.args, audience, reach);
+    // The three facts the gate needs beyond the arguments (see `gate_facts`).
+    let (audience, reach, move_widens) =
+        gate_facts(&state, caller, &parsed.tool, &parsed.args).await;
+    let gate_result = gate::decide_with(
+        is_build,
+        perms,
+        spec,
+        &parsed.args,
+        audience,
+        reach,
+        move_widens,
+    );
     let (result, outcome, run_id, approval_id) = if let Some(refusal) = gate_result {
         if gate::is_write_high_pending(&refusal) {
-            let (_, resource_id) = audit::resource_for(&parsed.tool, &parsed.args, &json!({}));
             // BI-26 slice 2 D4: the requester is checked before an approval
             // exists, so a call that could never run writes no approval row.
             approval_outcome(
@@ -2025,17 +2405,12 @@ pub async fn tool_call(
                 principal.as_ref().map(|Extension(p)| p),
                 spec,
                 &parsed.args,
-                resource_id.as_deref(),
             )
             .await
         } else {
             let outcome = gate::outcome_of(&refusal);
             if outcome == "needs_confirmation" {
-                match tools::check_draft(&state, caller, &parsed.tool, &parsed.args, refusal).await
-                {
-                    Ok(draft) => (draft, outcome, None, None),
-                    Err(error) => (error, "failed", None, None),
-                }
+                confirm_outcome(&state, caller, &parsed.tool, &parsed.args, refusal).await
             } else {
                 (refusal, outcome, None, None)
             }
@@ -2088,6 +2463,37 @@ pub async fn tool_call(
         .into_response()
 }
 
+/// The `WriteLow` confirm arm both dispatch sites run, for a call the gate sent
+/// to `needs_confirmation`: the undo's check first (`AI-21` follow-up), then the
+/// card. A refused call is the tool result and no card is drafted, so the card
+/// never promises an undo that cannot run.
+async fn confirm_outcome(
+    state: &AppState,
+    principal: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+    refusal: Value,
+) -> (Value, &'static str, Option<String>, Option<String>) {
+    // AI-16: the card names the real id of a connector given by its name, and
+    // a name that resolves to no connector draws no card.
+    let args = match tools::resolve_connector_target(state, principal, name, args).await {
+        Ok(args) => args,
+        Err(error) => return (error, "failed", None, None),
+    };
+    let mut refusal = refusal;
+    if let Some(card) = refusal.as_object_mut() {
+        card.insert("args".to_owned(), Value::Object(args.clone()));
+    }
+    let drafted = match tools::check_before_confirm(state, principal, name, &args).await {
+        Ok(()) => tools::check_draft(state, principal, name, &args, refusal).await,
+        Err(error) => Err(error),
+    };
+    match drafted {
+        Ok(draft) => (draft, "needs_confirmation", None, None),
+        Err(error) => (error, "failed", None, None),
+    }
+}
+
 /// The `WriteHigh` arm both dispatch sites run: the requester's own checks
 /// first (`BI-26` slice 2 D4), then the approval. A failed check is the tool
 /// result and no approval row is written.
@@ -2096,12 +2502,20 @@ async fn approval_outcome(
     principal: Option<&Principal>,
     spec: &registry::ToolSpec,
     args: &Map<String, Value>,
-    resource_id: Option<&str>,
 ) -> (Value, &'static str, Option<String>, Option<String>) {
-    if let Err(error) = tools::check_before_approval(state, principal, spec.name, args).await {
+    // AI-16: a connector named by its name is resolved before the approval row
+    // is written, so the row, its evidence and its resource all name the real
+    // connector. An unresolvable name writes no approval.
+    let args = match tools::resolve_connector_target(state, principal, spec.name, args).await {
+        Ok(args) => args,
+        Err(error) => return (error, "failed", None, None),
+    };
+    if let Err(error) = tools::check_before_approval(state, principal, spec.name, &args).await {
         return (error, "failed", None, None);
     }
-    let approval_result = request_approval(state, principal, spec, args, resource_id).await;
+    let (_, resource_id) = audit::resource_for(spec.name, &args, &json!({}));
+    let approval_result =
+        request_approval(state, principal, spec, &args, resource_id.as_deref()).await;
     let (run_id, approval_id) = if approval_result
         .get("needs_approval")
         .and_then(Value::as_bool)
@@ -2176,6 +2590,9 @@ fn chat_response_body(
     note: Option<&str>,
 ) -> Value {
     let (answer, next_step) = take_next_step(answer, tool_trace);
+    // F5: the note follows the cleaned answer, so a pending `NEXT:` line stays
+    // in `nextStep` and the cap is the last thing the person reads.
+    let answer = append_default_cap_note(&answer, tool_trace);
     let mut body = Map::new();
     body.insert("answer".to_owned(), json!(answer));
     body.insert("toolTrace".to_owned(), json!(tool_trace));
@@ -2401,14 +2818,14 @@ const CHAT_SESSION_MIGRATIONS: [&str; 2] = [
 /// Longest title derived from a conversation's first message.
 const TITLE_MAX_CHARS: usize = 80;
 
-static CHAT_SESSION_TABLE_ENSURED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static CHAT_SESSION_TABLE_ENSURED: ChTableEnsured = ChTableEnsured::new();
 
 /// Create the `console` database and `chat_session` table if they don't
-/// already exist, and add later columns (idempotent, once per process —
-/// mirroring [`lakehouse_bi::store::ensure_bi_table`]'s pattern).
+/// already exist, and add later columns (idempotent, once per `ClickHouse`
+/// URL — same shared guard as the other `console.*` tables).
 async fn ensure_chat_session_table(ch: &ChClient) -> Result<(), lakehouse_clickhouse::ChError> {
     CHAT_SESSION_TABLE_ENSURED
-        .get_or_try_init(|| async {
+        .ensure(ch, || async {
             ch.exec("CREATE DATABASE IF NOT EXISTS console", None)
                 .await?;
             ch.exec(CREATE_CHAT_SESSION_TABLE, None).await?;
@@ -2418,12 +2835,18 @@ async fn ensure_chat_session_table(ch: &ChClient) -> Result<(), lakehouse_clickh
             Ok(())
         })
         .await
-        .map(drop)
 }
 
-/// `s.replace(/\\/g, "\\\\").replace(/'/g, "''")`.
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "''")
+/// A SQL fragment together with the values it binds.
+///
+/// SEC-60: the conversation store no longer hand-escapes values into its
+/// statements. SQL and parameters travel as one unit so a caller cannot pair
+/// a fragment with the wrong values, and a quote or a backslash in a value
+/// reaches the engine through `param_<name>` instead of through the text.
+#[derive(Debug, Default)]
+struct BoundSql {
+    sql: String,
+    params: Vec<(String, String)>,
 }
 
 /// The signed-in user every session operation is scoped to.
@@ -2491,22 +2914,33 @@ pub struct SessionIdQuery {
 }
 
 /// The list filters as a `WHERE` clause — owner always, then mode and search.
-fn session_filter(owner: &str, mode: Option<&str>, q: Option<&str>) -> String {
+///
+/// Every value is a `{name:Type}` placeholder filled by `ClickHouse` from the
+/// returned [`BoundSql::params`] (SEC-60). The search uses
+/// `positionCaseInsensitiveUTF8` rather than `LIKE`, so the value needs no
+/// wildcard escaping: `%` and `_` in a query are literal characters.
+fn session_filter(owner: &str, mode: Option<&str>, q: Option<&str>) -> BoundSql {
     let mut conditions = vec![
         "is_deleted = 0".to_owned(),
-        format!("owner_id = '{}'", esc(owner)),
+        "owner_id = {owner:String}".to_owned(),
     ];
+    let mut params = vec![("owner".to_owned(), owner.to_owned())];
     if let Some(m) = mode.filter(|m| matches!(*m, "ask" | "build")) {
-        conditions.push(format!("mode = '{m}'"));
+        conditions.push("mode = {mode:String}".to_owned());
+        params.push(("mode".to_owned(), m.to_owned()));
     }
     if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
-        let q = esc(q);
-        conditions.push(format!(
-            "(positionCaseInsensitiveUTF8(title, '{q}') > 0 \
-             OR positionCaseInsensitiveUTF8(messages_json, '{q}') > 0)"
-        ));
+        conditions.push(
+            "(positionCaseInsensitiveUTF8(title, {q:String}) > 0 \
+             OR positionCaseInsensitiveUTF8(messages_json, {q:String}) > 0)"
+                .to_owned(),
+        );
+        params.push(("q".to_owned(), q.to_owned()));
     }
-    conditions.join(" AND ")
+    BoundSql {
+        sql: conditions.join(" AND "),
+        params,
+    }
 }
 
 /// `GET /api/ai/sessions` — a page of the caller's sessions, or `?id=` for
@@ -2554,17 +2988,27 @@ async fn session_list(
     let limit = q.limit.unwrap_or(30).clamp(1, 100);
     let offset = q.offset.unwrap_or(0).min(100_000);
     let filter = session_filter(owner, q.mode.as_deref(), q.q.as_deref());
-    // One row past the page says whether another page exists.
+    // One row past the page says whether another page exists. SEC-60: the
+    // filter, the page size and the offset are all bound values; only the
+    // fixed column list and literals written in this file are SQL text.
+    let sql = format!(
+        "SELECT id, title, mode, toString(updated_at) AS updated_at, \
+         positionCaseInsensitive(messages_json, '\"chartCreated\":true') > 0 AS chart_created, \
+         substringUTF8(JSONExtractString(messages_json, -1, 'content'), 1, 240) AS preview \
+         FROM console.chat_session FINAL WHERE {filter_sql} \
+         ORDER BY updated_at DESC LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}",
+        filter_sql = filter.sql
+    );
+    let mut params = filter.params;
+    params.push(("limit".to_owned(), (limit + 1).to_string()));
+    params.push(("offset".to_owned(), offset.to_string()));
     let rows = ch
-        .rows(
-            &format!(
-                "SELECT id, title, mode, toString(updated_at) AS updated_at, \
-                 positionCaseInsensitive(messages_json, '\"chartCreated\":true') > 0 AS chart_created, \
-                 substringUTF8(JSONExtractString(messages_json, -1, 'content'), 1, 240) AS preview \
-                 FROM console.chat_session FINAL WHERE {filter} \
-                 ORDER BY updated_at DESC LIMIT {} OFFSET {offset}",
-                limit + 1
-            ),
+        .rows_with_options(
+            &sql,
+            &QueryOptions {
+                params,
+                ..QueryOptions::default()
+            },
             None,
         )
         .await?;
@@ -2584,11 +3028,16 @@ async fn session_list(
 
     let count_filter = session_filter(owner, None, q.q.as_deref());
     let count_rows = ch
-        .rows(
+        .rows_with_options(
             &format!(
                 "SELECT mode, count() AS n FROM console.chat_session FINAL \
-                 WHERE {count_filter} GROUP BY mode"
+                 WHERE {count_sql} GROUP BY mode",
+                count_sql = count_filter.sql
             ),
+            &QueryOptions {
+                params: count_filter.params,
+                ..QueryOptions::default()
+            },
             None,
         )
         .await?;
@@ -2620,15 +3069,21 @@ async fn session_row(
     owner: &str,
     id: &str,
 ) -> Result<Option<Map<String, Value>>, lakehouse_clickhouse::ChError> {
+    // SEC-60: both keys are bound by the engine. They used to be escaped by
+    // hand into the statement, which a quote or a backslash could break out
+    // of; the placeholders are filled from `param_id` / `param_owner` instead.
     let rows = ch
-        .rows(
-            &format!(
-                "SELECT id, title, mode, messages_json, title_locked, toString(updated_at) AS updated_at \
-                 FROM console.chat_session FINAL \
-                 WHERE is_deleted = 0 AND id = '{}' AND owner_id = '{}' LIMIT 1",
-                esc(id),
-                esc(owner)
-            ),
+        .rows_with_options(
+            "SELECT id, title, mode, messages_json, title_locked, toString(updated_at) AS updated_at \
+             FROM console.chat_session FINAL \
+             WHERE is_deleted = 0 AND id = {id:String} AND owner_id = {owner:String} LIMIT 1",
+            &QueryOptions {
+                params: vec![
+                    ("id".to_owned(), id.to_owned()),
+                    ("owner".to_owned(), owner.to_owned()),
+                ],
+                ..QueryOptions::default()
+            },
             None,
         )
         .await?;
@@ -2745,25 +3200,52 @@ fn derive_title(messages: &[Value]) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// The INSERT head for [`CREATE_CHAT_SESSION_TABLE`]. The data follows on the
+/// next line as `JSONEachRow`, so no caller value is ever part of the SQL.
+const INSERT_SESSION: &str = "INSERT INTO console.chat_session \
+     (id, title, mode, messages_json, owner_id, title_locked, is_deleted) FORMAT JSONEachRow";
+
+/// One row of [`CREATE_CHAT_SESSION_TABLE`] in `ClickHouse`'s `JSONEachRow`
+/// shape (the pattern `lakehouse_bi::geo::region_inserts` uses). The field
+/// names are the table's columns; `serde_json` quotes every value, so a
+/// quote, a backslash, a newline or Unicode in a conversation cannot end a
+/// field, and the whole row stays in the POST body instead of a URL
+/// parameter (`SEC-60` review: a 200 KB `messages_json` would overflow the
+/// URL once percent-encoded).
+#[derive(Serialize)]
+struct SessionJsonRow<'a> {
+    id: &'a str,
+    title: &'a str,
+    mode: &'a str,
+    messages_json: &'a str,
+    owner_id: &'a str,
+    title_locked: u8,
+    is_deleted: u8,
+}
+
 /// Insert one full version of a session row (`ReplacingMergeTree` keeps the
 /// newest by `updated_at`).
 async fn write_session(
     ch: &ChClient,
     row: &SessionWrite<'_>,
 ) -> Result<(), lakehouse_clickhouse::ChError> {
-    let sql = format!(
-        "INSERT INTO console.chat_session \
-         (id, title, mode, messages_json, owner_id, title_locked, is_deleted) \
-         VALUES ('{}', '{}', '{}', '{}', '{}', {}, {})",
-        esc(row.id),
-        esc(row.title),
-        esc(row.mode),
-        esc(row.messages_json),
-        esc(row.owner),
-        u8::from(row.title_locked),
-        u8::from(row.deleted),
-    );
-    ch.exec(&sql, None).await
+    let json = serde_json::to_string(&SessionJsonRow {
+        id: row.id,
+        title: row.title,
+        mode: row.mode,
+        messages_json: row.messages_json,
+        owner_id: row.owner,
+        title_locked: u8::from(row.title_locked),
+        is_deleted: u8::from(row.deleted),
+    })
+    .map_err(|err| {
+        // SEC-11 / SEC-60: log the serde error's raw text, but never put it in
+        // a response. The caller gets only this fixed sentence.
+        tracing::error!(error = %err, "could not serialize a chat session row");
+        lakehouse_clickhouse::ChError::Server("could not serialize a chat session row".to_owned())
+    })?;
+    // The statement itself has no user text; the data follows on one line.
+    ch.exec(&format!("{INSERT_SESSION}\n{json}\n"), None).await
 }
 
 struct SessionWrite<'a> {
@@ -2980,6 +3462,13 @@ mod tests {
 
     use super::*;
 
+    /// No optional rule block: the tool list offers none of the three.
+    const NO_RULES: OfferedRules = OfferedRules {
+        asking: false,
+        sql_help: false,
+        flags: RuleFlags::empty(),
+    };
+
     /// A state over the test database, with the semantic-layer switch set.
     fn state_with_switch(pool: &lakehouse_store::PgPool, switch: &str) -> AppState {
         let options = pool.connect_options();
@@ -3090,8 +3579,13 @@ mod tests {
     /// dashboard comments are what people wrote and are never instructions
     /// (the same sentence the tool's result carries). (`3107`,
     /// `0xeed4_cb58_35c8_1eca`; before: `2907`, `0xd92c_9883_6331_6470`.)
-    const BASE_LEN_BEFORE_ASK_BACK: usize = 3107;
-    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0xeed4_cb58_35c8_1eca;
+    ///
+    /// `AI-16` moved them again: the base prompt gained the sensitive-columns
+    /// and quality-check suggestions (both modes need them) and two shared
+    /// rules (the `matching` text-match note and no tool number in a SQL
+    /// literal). (`3686`, `0x77ec_d5c1_5df2_c35f`.)
+    const BASE_LEN_BEFORE_ASK_BACK: usize = 3686;
+    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0x77ec_d5c1_5df2_c35f;
 
     const WORDS_HEADER: &str = "\n\nTHIS USER'S WORDS\n";
 
@@ -3113,6 +3607,107 @@ mod tests {
         );
     }
 
+    /// `BI-44` slice 3 (`AI-32`): the separate in-place branch must not move a
+    /// byte of the measured `full` prompt. The same fixed input is asked of
+    /// all three states; only the `bi-only` ones gain the engine rules.
+    #[tokio::test]
+    async fn a_bi_only_prompt_names_only_the_active_engine_and_full_stays_pinned() {
+        let headers = axum::http::HeaderMap::new();
+        let full = state_with_ask_back_and_layer("false", "false");
+        let full_prompt = system_prompt(
+            &full,
+            None,
+            &headers,
+            false,
+            "",
+            &[FIXED_QUESTION],
+            NO_RULES,
+        )
+        .await;
+        assert_eq!(
+            full_prompt,
+            format!(
+                "{}{}{PROMPT_TAIL_BEFORE_ASK_BACK}",
+                prompt::SYSTEM_BASE,
+                prompt::SYSTEM_ASK_SUFFIX
+            )
+        );
+
+        let common = [
+            ("DATABASE_URL", "not a postgres url"),
+            ("AI_ASK_BACK", "false"),
+            ("AI_SEMANTIC_LAYER", "false"),
+            ("CH_URL", ""),
+        ];
+        let trino_env = [
+            &common[..],
+            &[
+                ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+                ("LAKEHOUSE_QUERY_ENGINE", "trino"),
+                ("TRINO_URL", "http://127.0.0.1:1"),
+            ][..],
+        ]
+        .concat();
+        let trino = state_with_env(&trino_env);
+        let trino_prompt = system_prompt(
+            &trino,
+            None,
+            &headers,
+            false,
+            "",
+            &[FIXED_QUESTION],
+            NO_RULES,
+        )
+        .await;
+        assert!(
+            trino_prompt.contains("BI-ONLY ENGINE RULES"),
+            "{trino_prompt}"
+        );
+        assert!(
+            trino_prompt.contains("This installation runs Trino SQL only."),
+            "{trino_prompt}"
+        );
+        assert!(
+            !trino_prompt.contains("This installation runs ClickHouse SQL"),
+            "the inactive engine is named only as not installed: {trino_prompt}"
+        );
+        assert!(
+            trino_prompt
+                .find("BI-ONLY ENGINE RULES")
+                .unwrap_or_default()
+                < trino_prompt.find("LANGUAGE:").unwrap_or_default(),
+            "the reply-language line stays last"
+        );
+
+        let ch_env = [
+            &common[..],
+            &[
+                ("LAKEHOUSE_INSTALL_MODE", "bi-only"),
+                ("LAKEHOUSE_QUERY_ENGINE", "clickhouse"),
+            ][..],
+        ]
+        .concat();
+        let clickhouse = state_with_env(&ch_env);
+        let ch_prompt = system_prompt(
+            &clickhouse,
+            None,
+            &headers,
+            false,
+            "",
+            &[FIXED_QUESTION],
+            NO_RULES,
+        )
+        .await;
+        assert!(
+            ch_prompt.contains("This installation runs ClickHouse SQL only."),
+            "{ch_prompt}"
+        );
+        assert!(
+            !ch_prompt.contains("This installation runs Trino SQL"),
+            "{ch_prompt}"
+        );
+    }
+
     #[tokio::test]
     async fn with_ask_back_off_the_prompt_is_the_text_it_was_before_the_switch() {
         // The layer is on by default and adds its own block; this test pins
@@ -3127,8 +3722,11 @@ mod tests {
                 false,
                 "",
                 &[FIXED_QUESTION],
-                asking,
-                false,
+                OfferedRules {
+                    asking,
+                    sql_help: false,
+                    flags: RuleFlags::empty(),
+                },
             )
             .await;
             assert_eq!(
@@ -3146,8 +3744,11 @@ mod tests {
                 true,
                 "",
                 &[FIXED_QUESTION],
-                asking,
-                false,
+                OfferedRules {
+                    asking,
+                    sql_help: false,
+                    flags: RuleFlags::empty(),
+                },
             )
             .await;
             assert_eq!(
@@ -3172,8 +3773,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         assert_eq!(
@@ -3207,8 +3811,11 @@ mod tests {
                 false,
                 "",
                 &[FIXED_QUESTION],
-                true,
-                false,
+                OfferedRules {
+                    asking: true,
+                    sql_help: false,
+                    flags: RuleFlags::empty(),
+                },
             )
             .await;
             assert_eq!(
@@ -3226,8 +3833,11 @@ mod tests {
                 true,
                 "",
                 &[FIXED_QUESTION],
-                true,
-                false,
+                OfferedRules {
+                    asking: true,
+                    sql_help: false,
+                    flags: RuleFlags::empty(),
+                },
             )
             .await;
             assert_eq!(
@@ -3256,8 +3866,7 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            false,
-            false,
+            NO_RULES,
         )
         .await;
         assert_eq!(
@@ -3276,8 +3885,7 @@ mod tests {
             true,
             "",
             &[FIXED_QUESTION],
-            false,
-            false,
+            NO_RULES,
         )
         .await;
         assert_eq!(
@@ -3338,8 +3946,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         assert_eq!(
@@ -3355,6 +3966,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_lineage_rule_reaches_build_only_where_the_tool_is_offered() {
+        // `AI-13`: admin Build offers `get_lineage`, so it gets the
+        // rule that names the connector; a Build turn that does not offer the
+        // tool keeps the prompt it had, and Ask is not changed by this block.
+        let state = state_with_ask_back_and_layer("false", "false");
+        let headers = axum::http::HeaderMap::new();
+        let with = system_prompt(
+            &state,
+            None,
+            &headers,
+            true,
+            "",
+            &[FIXED_QUESTION],
+            OfferedRules {
+                asking: false,
+                sql_help: false,
+                flags: RuleFlags::empty().with(RuleFlags::LINEAGE),
+            },
+        )
+        .await;
+        let without = system_prompt(
+            &state,
+            None,
+            &headers,
+            true,
+            "",
+            &[FIXED_QUESTION],
+            NO_RULES,
+        )
+        .await;
+        assert!(with.contains(prompt::LINEAGE_RULE.trim_start()), "{with}");
+        assert!(
+            !without.contains("connector and refresh times"),
+            "{without}"
+        );
+        assert_eq!(with.replacen(prompt::LINEAGE_RULE, "", 1), without);
+    }
+
+    #[tokio::test]
+    async fn the_connector_flow_rule_reaches_a_chat_that_offers_a_connector_tool() {
+        // `AI-16` decision 2: the rule travels with `create_connector` or
+        // `set_ingest_spec`. A chat that offers neither keeps its prompt. The
+        // rule carries no secret: the console is where values are entered
+        // (`SEC-14`).
+        let state = state_with_ask_back_and_layer("false", "false");
+        let headers = axum::http::HeaderMap::new();
+        let with = system_prompt(
+            &state,
+            None,
+            &headers,
+            true,
+            "",
+            &[FIXED_QUESTION],
+            OfferedRules {
+                asking: false,
+                sql_help: false,
+                flags: RuleFlags::empty().with(RuleFlags::CONNECTOR_FLOW),
+            },
+        )
+        .await;
+        let without = system_prompt(
+            &state,
+            None,
+            &headers,
+            true,
+            "",
+            &[FIXED_QUESTION],
+            NO_RULES,
+        )
+        .await;
+        assert!(
+            with.contains(prompt::CONNECTOR_FLOW_RULE.trim_start()),
+            "{with}"
+        );
+        assert!(
+            !without.contains("To build a connector: create_connector"),
+            "{without}"
+        );
+        assert_eq!(with.replacen(prompt::CONNECTOR_FLOW_RULE, "", 1), without);
+    }
+
+    #[test]
+    fn a_connector_building_tool_in_the_list_turns_on_the_connector_flow_rule() {
+        // A real chat reaches the rule through `offered_rules`, which reads
+        // tool names. Calling `system_prompt` with a hand-built `OfferedRules`
+        // would stay green even if that wiring were deleted, so exercise the
+        // seam a chat actually uses here.
+        let create = vec![json!({ "function": { "name": "create_connector" } })];
+        let ingest = vec![json!({ "function": { "name": "set_ingest_spec" } })];
+        let read_only = vec![json!({ "function": { "name": "list_connectors" } })];
+
+        assert!(
+            offered_rules(&create)
+                .flags
+                .contains(RuleFlags::CONNECTOR_FLOW)
+        );
+        assert!(
+            offered_rules(&ingest)
+                .flags
+                .contains(RuleFlags::CONNECTOR_FLOW)
+        );
+        assert!(
+            !offered_rules(&read_only)
+                .flags
+                .contains(RuleFlags::CONNECTOR_FLOW)
+        );
+        assert!(!offered_rules(&[]).flags.contains(RuleFlags::CONNECTOR_FLOW));
+    }
+
+    #[tokio::test]
     async fn a_chat_that_cannot_ask_is_not_told_to() {
         // The rules name a tool; a chat whose tool list lacks it (Query
         // Studio's allowlist, for one) must not be told to call it.
@@ -3367,8 +4088,7 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            false,
-            false,
+            NO_RULES,
         )
         .await;
         assert!(!text.contains("ask_user"), "{text}");
@@ -3443,8 +4163,7 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            false,
-            false,
+            NO_RULES,
         )
         .await;
         assert!(
@@ -3766,8 +4485,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         assert!(
@@ -3781,8 +4503,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         assert!(!his.contains("lodging"), "{his}");
@@ -3794,8 +4519,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         assert!(!nobody.contains("lodging"), "{nobody}");
@@ -3815,8 +4543,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         let map = text.find("\n\nDATA MAP\n").expect("a data map section");
@@ -3837,8 +4568,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         assert!(!text.contains("lodging"), "{text}");
@@ -3865,8 +4599,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         let words = text.split(WORDS_HEADER).nth(1).expect("a words section");
@@ -3918,8 +4655,11 @@ mod tests {
             false,
             "",
             &[FIXED_QUESTION],
-            true,
-            false,
+            OfferedRules {
+                asking: true,
+                sql_help: false,
+                flags: RuleFlags::empty(),
+            },
         )
         .await;
         assert!(!text.contains(WORDS_HEADER), "{text}");
@@ -3969,19 +4709,32 @@ mod tests {
     #[test]
     fn session_filter_always_scopes_to_the_owner() {
         let f = session_filter("u-1", None, None);
-        assert_eq!(f, "is_deleted = 0 AND owner_id = 'u-1'");
+        assert_eq!(f.sql, "is_deleted = 0 AND owner_id = {owner:String}");
+        assert_eq!(f.params, vec![("owner".to_owned(), "u-1".to_owned())]);
     }
 
     #[test]
-    fn session_filter_whitelists_mode_and_escapes_search() {
+    fn session_filter_whitelists_mode_and_binds_search() {
         let f = session_filter("u-1", Some("build"), Some(" it's "));
-        assert!(f.contains("mode = 'build'"));
-        assert!(f.contains("positionCaseInsensitiveUTF8(title, 'it''s')"));
+        assert!(f.sql.contains("mode = {mode:String}"));
+        assert!(
+            f.sql
+                .contains("positionCaseInsensitiveUTF8(title, {q:String}) > 0")
+        );
+        assert_eq!(
+            f.params,
+            vec![
+                ("owner".to_owned(), "u-1".to_owned()),
+                ("mode".to_owned(), "build".to_owned()),
+                ("q".to_owned(), "it's".to_owned()),
+            ]
+        );
         let f = session_filter("u-1", Some("x' OR 1=1 --"), None);
         assert!(
-            !f.contains("mode"),
-            "unknown modes are dropped, not quoted in"
+            !f.sql.contains("mode"),
+            "unknown modes are dropped, not bound in"
         );
+        assert_eq!(f.params, vec![("owner".to_owned(), "u-1".to_owned())]);
     }
 
     #[test]
@@ -4095,6 +4848,27 @@ mod tests {
         ];
         let reply = unfinished_reply(&trace, BUDGET_REASON);
         assert!(reply.contains("`create_chart`: no reason given"), "{reply}");
+    }
+
+    /// A chart write is unbacked only when `create_chart` or `update_chart`
+    /// was tried and no call of either succeeded or returned a draft. Other
+    /// tools, a saved chart and a draft all leave the model's text alone.
+    #[test]
+    fn an_unbacked_chart_write_ignores_other_tools_and_both_kinds_of_effect() {
+        let refused = vec![
+            json!({ "tool": "list_boards", "ok": true, "result": {} }),
+            json!({ "tool": "update_chart", "ok": false, "result": { "error": "no" } }),
+        ];
+        assert!(chart_write_attempted_without_effect(&refused));
+        let drafted = vec![
+            json!({ "tool": "create_chart", "ok": true, "result": { "needs_confirmation": true } }),
+        ];
+        assert!(!chart_write_attempted_without_effect(&drafted));
+        let saved = vec![json!({ "tool": "update_chart", "ok": true, "result": { "ok": true } })];
+        assert!(!chart_write_attempted_without_effect(&saved));
+        let no_write =
+            vec![json!({ "tool": "list_boards", "ok": false, "result": { "error": "no" } })];
+        assert!(!chart_write_attempted_without_effect(&no_write));
     }
 
     // AI-34: a turn that runs long on a slow model answers from what it
@@ -4462,6 +5236,94 @@ mod tests {
         assert_eq!(obj.get("note").unwrap(), "tool-call limit reached");
     }
 
+    /// AI-36 F5: a chart tool that took effect and reports the builder's
+    /// default cap makes the reply say the cap once, even though the model's
+    /// answer does not. The cap comes from the trace, not the model's wording.
+    #[test]
+    fn a_capped_chart_draft_makes_the_reply_end_with_the_fixed_cap_sentence() {
+        let trace = vec![json!({
+            "tool": "create_chart", "ok": true,
+            "result": { "needs_confirmation": true, "defaultCap": 20 },
+        })];
+        let body = chat_response_body("Visitors by bin.", &trace, None, false, None);
+        let sentence = "This chart shows at most 20 values by default; set a `limit` to show more.";
+        let answer = body["answer"].as_str().unwrap_or_default();
+        assert!(answer.ends_with(sentence), "{body}");
+        assert_eq!(answer.matches(sentence).count(), 1, "{body}");
+    }
+
+    /// AI-36 F5: a chart with a `limit`, a failed call that happens to carry
+    /// the marker, and a turn with no chart write all leave the answer alone.
+    #[test]
+    fn a_limit_a_failed_call_and_no_chart_add_no_cap_sentence() {
+        let sentence = "This chart shows at most 20 values by default; set a `limit` to show more.";
+        let traces: Vec<Vec<Value>> = vec![
+            vec![
+                json!({ "tool": "create_chart", "ok": true, "result": { "created": true, "limit": 10 } }),
+            ],
+            vec![
+                json!({ "tool": "update_chart", "ok": false, "result": { "error": "no", "defaultCap": 20 } }),
+            ],
+            vec![json!({ "tool": "list_boards", "ok": true, "result": { "defaultCap": 20 } })],
+            vec![],
+        ];
+        for trace in traces {
+            let body = chat_response_body("Visitors by bin.", &trace, None, false, None);
+            let answer = body["answer"].as_str().unwrap_or_default();
+            assert!(!answer.contains(sentence), "{body}");
+        }
+    }
+
+    /// AI-36 F5: several capped charts in one turn still give one sentence.
+    #[test]
+    fn two_capped_charts_in_one_turn_add_the_cap_sentence_once() {
+        let trace = vec![
+            json!({ "tool": "create_chart", "ok": true, "result": { "needs_confirmation": true, "defaultCap": 20 } }),
+            json!({ "tool": "update_chart", "ok": true, "result": { "updated": true, "defaultCap": 20 } }),
+        ];
+        let body = chat_response_body("Two charts.", &trace, None, false, None);
+        let sentence = "This chart shows at most 20 values by default; set a `limit` to show more.";
+        let answer = body["answer"].as_str().unwrap_or_default();
+        assert_eq!(answer.matches(sentence).count(), 1, "{body}");
+    }
+
+    /// AI-36 F5: the sentence is added to the cleaned answer, so a pending
+    /// `NEXT:` line stays in `nextStep` instead of being buried under the note.
+    #[test]
+    fn the_cap_sentence_follows_the_answer_after_the_next_step_is_split() {
+        let trace = vec![json!({
+            "tool": "create_chart", "ok": true,
+            "result": { "needs_confirmation": true, "defaultCap": 20 },
+        })];
+        let body = chat_response_body("Drafted.\nNEXT: Save it.", &trace, None, false, None);
+        assert_eq!(body["nextStep"], json!("Save it."), "{body}");
+        assert_eq!(
+            body["answer"],
+            json!(
+                "Drafted. This chart shows at most 20 values by default; set a `limit` to show more."
+            ),
+            "{body}"
+        );
+    }
+
+    /// AI-36 F5 (review round 2, NIT as a real bug): a capped turn whose answer
+    /// is empty or only spaces gets the sentence alone, with no leading space.
+    #[test]
+    fn a_capped_turn_with_an_empty_answer_gets_the_cap_sentence_with_no_leading_space() {
+        let trace = vec![json!({
+            "tool": "create_chart", "ok": true,
+            "result": { "needs_confirmation": true, "defaultCap": 20 },
+        })];
+        let sentence = "This chart shows at most 20 values by default; set a `limit` to show more.";
+        for answer in ["", "   ", "\n"] {
+            assert_eq!(
+                append_default_cap_note(answer, &trace),
+                sentence,
+                "answer {answer:?}"
+            );
+        }
+    }
+
     #[test]
     fn only_connection_failures_throttling_and_server_errors_are_retried() {
         for status in [
@@ -4515,9 +5377,239 @@ mod tests {
         assert_eq!(id.len(), 10);
     }
 
+    /// The values that used to be hand-escaped into the SQL (SEC-60) now
+    /// travel as a `param_<name>` map beside a statement of placeholders.
     #[test]
-    fn esc_doubles_backslashes_and_quotes() {
-        assert_eq!(esc("O'Brien\\x"), "O''Brien\\\\x");
+    fn session_filter_binds_values_instead_of_interpolating_them() {
+        let filter = session_filter("o'wner\\x", Some("ask"), Some("  sea'rch\\%  "));
+        assert_eq!(
+            filter.sql,
+            "is_deleted = 0 AND owner_id = {owner:String} AND mode = {mode:String} \
+             AND (positionCaseInsensitiveUTF8(title, {q:String}) > 0 \
+             OR positionCaseInsensitiveUTF8(messages_json, {q:String}) > 0)"
+        );
+        assert!(
+            !filter.sql.contains("o'wner") && !filter.sql.contains("sea'rch"),
+            "no raw value may be written into the SQL: {}",
+            filter.sql
+        );
+        assert_eq!(
+            filter.params,
+            vec![
+                ("owner".to_owned(), "o'wner\\x".to_owned()),
+                ("mode".to_owned(), "ask".to_owned()),
+                // The search value is trimmed, but its quote and backslash
+                // are preserved byte for byte, and `%` is an ordinary char.
+                ("q".to_owned(), "sea'rch\\%".to_owned()),
+            ]
+        );
+
+        let bare = session_filter("o'wner\\x", None, Some("   "));
+        assert!(!bare.sql.contains("mode ="), "{}", bare.sql);
+        assert!(
+            !bare.sql.contains("positionCaseInsensitiveUTF8"),
+            "{}",
+            bare.sql
+        );
+        assert_eq!(
+            bare.params,
+            vec![("owner".to_owned(), "o'wner\\x".to_owned())]
+        );
+    }
+
+    /// A `ChClient` whose requests land on `server`, for the store's own
+    /// wiremock tests below. No Postgres or `AppState` is involved: these are
+    /// the store functions themselves, called with hostile keys.
+    fn ch_client(server: &MockServer) -> ChClient {
+        ChClient::new(server.uri(), "default".to_owned(), String::new())
+    }
+
+    /// Only the `param_<name>` pairs of a request: `query_with_options` also
+    /// sends a fixed `cancel_http_readonly_queries_on_client_close` setting.
+    fn bound_pairs(request: &wiremock::Request) -> Vec<(String, String)> {
+        request
+            .url
+            .query_pairs()
+            .filter(|(name, _)| name.starts_with("param_"))
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_row_sends_the_id_and_owner_as_http_parameters() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"meta":[],"data":[],"rows":0}"#),
+            )
+            .mount(&server)
+            .await;
+
+        let row = session_row(&ch_client(&server), "o'w\\ner", "s'1\\2")
+            .await
+            .unwrap();
+        assert!(row.is_none(), "the mock returned no rows");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8(requests[0].body.clone()).unwrap();
+        assert!(body.contains("id = {id:String}"), "{body}");
+        assert!(body.contains("owner_id = {owner:String}"), "{body}");
+        assert!(
+            !body.contains("s'1\\2") && !body.contains("o'w\\ner"),
+            "raw keys must not be written into the SQL: {body}"
+        );
+        assert_eq!(
+            bound_pairs(&requests[0]),
+            vec![
+                ("param_id".to_owned(), "s'1\\2".to_owned()),
+                ("param_owner".to_owned(), "o'w\\ner".to_owned()),
+            ]
+        );
+    }
+
+    /// SEC-60 review: a 200 KB conversation must not go into the URL, where
+    /// percent-encoding can push it past the HTTP/ClickHouse URI limit. The
+    /// row goes in the POST body as one `JSONEachRow` object, and `serde_json`
+    /// — not hand-escaping — handles every tricky character.
+    #[tokio::test]
+    async fn write_session_sends_a_json_each_row_body_not_url_parameters() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let id = "s'1\\2";
+        let owner = "o'w\\ner\n☃";
+        let title = "a 'quoted' \\ title\nline 2";
+        let messages = serde_json::to_string(&json!([{
+            "role": "user",
+            "content": format!("it's \\ C:\\data\n100%_wild ☃ {}", "x".repeat(70_000)),
+        }]))
+        .unwrap();
+        assert!(messages.len() > 64 * 1024, "a large conversation body");
+        assert!(id.contains('\'') && id.contains('\\'), "a hostile id");
+        assert!(
+            owner.contains('\'') && owner.contains('\\') && owner.contains('\n'),
+            "a hostile owner"
+        );
+        write_session(
+            &ch_client(&server),
+            &SessionWrite {
+                id,
+                owner,
+                title,
+                title_locked: true,
+                mode: "ask",
+                messages_json: &messages,
+                deleted: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].url.query().is_none(),
+            "the whole row stays in the POST body, never in the URL: {:?}",
+            requests[0].url.query()
+        );
+
+        let body = String::from_utf8(requests[0].body.clone()).unwrap();
+        let (head, data) = body
+            .split_once('\n')
+            .expect("an INSERT head line then one JSONEachRow object");
+        assert_eq!(head, INSERT_SESSION);
+        assert!(data.ends_with('\n'), "one JSON object per line");
+        let row: Value = serde_json::from_str(data.trim_end()).expect("a JSONEachRow object");
+        assert_eq!(row.as_object().unwrap().len(), 7, "every column is named");
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(row["title"], json!(title));
+        assert_eq!(row["mode"], json!("ask"));
+        assert_eq!(row["messages_json"], json!(messages));
+        assert_eq!(row["owner_id"], json!(owner));
+        assert_eq!(row["title_locked"], json!(1));
+        assert_eq!(row["is_deleted"], json!(0));
+        assert!(
+            !head.contains(id) && !head.contains(owner) && !head.contains(title),
+            "no caller value may be part of the SQL: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_list_binds_the_search_mode_and_pagination() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"meta":[],"data":[],"rows":0}"#),
+            )
+            .mount(&server)
+            .await;
+
+        let query = SessionsQuery {
+            id: None,
+            q: Some("sea'rch\\%".to_owned()),
+            mode: Some("build".to_owned()),
+            limit: Some(5),
+            offset: Some(2),
+        };
+        let page = session_list(&ch_client(&server), "o'w\\ner", &query)
+            .await
+            .unwrap();
+        assert_eq!(page["sessions"], json!([]));
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "the page read and the per-mode counts");
+        let list = String::from_utf8(requests[0].body.clone()).unwrap();
+        assert!(
+            list.contains("owner_id = {owner:String} AND mode = {mode:String}"),
+            "{list}"
+        );
+        assert!(
+            list.contains("positionCaseInsensitiveUTF8(title, {q:String}) > 0"),
+            "{list}"
+        );
+        assert!(
+            list.contains("LIMIT {limit:UInt32} OFFSET {offset:UInt32}"),
+            "{list}"
+        );
+        assert!(
+            !list.contains("sea'rch") && !list.contains("o'w\\ner"),
+            "raw values must not be written into the SQL: {list}"
+        );
+        assert_eq!(
+            bound_pairs(&requests[0]),
+            vec![
+                ("param_owner".to_owned(), "o'w\\ner".to_owned()),
+                ("param_mode".to_owned(), "build".to_owned()),
+                ("param_q".to_owned(), "sea'rch\\%".to_owned()),
+                ("param_limit".to_owned(), "6".to_owned()),
+                ("param_offset".to_owned(), "2".to_owned()),
+            ]
+        );
+
+        let counts = String::from_utf8(requests[1].body.clone()).unwrap();
+        assert!(
+            counts.contains("WHERE is_deleted = 0 AND owner_id = {owner:String}"),
+            "{counts}"
+        );
+        assert!(
+            counts.contains("positionCaseInsensitiveUTF8(messages_json, {q:String}) > 0"),
+            "{counts}"
+        );
+        assert!(
+            !counts.contains("mode =") && !counts.contains("LIMIT"),
+            "the counts filter only by owner and search: {counts}"
+        );
+        assert_eq!(
+            bound_pairs(&requests[1]),
+            vec![
+                ("param_owner".to_owned(), "o'w\\ner".to_owned()),
+                ("param_q".to_owned(), "sea'rch\\%".to_owned()),
+            ]
+        );
     }
 
     /// One message with one tool step whose result carries `bytes` of text.
@@ -4632,5 +5724,243 @@ mod tests {
 
         let full_perms = holding("catalog:read, query:read");
         assert_eq!(data_map_access(Some(&full_perms)), MapAccess::Full);
+    }
+
+    // ── AI-26: a table mentioned in the chat ───────────────────────────────
+
+    const ORDERS_FULL: &str = "- serving.orders (5 rows)\n    order_id UInt32 — the order id\n    amount Float64 — the order total\n";
+
+    /// Two tenants, one owning the shared catalog. `state_with_pool` reads
+    /// its database URL from the same test pool, so the cache is cacheable
+    /// and the map a mention reads can be seeded without `ClickHouse`.
+    async fn seed_two_tenants(
+        pool: &lakehouse_store::PgPool,
+        catalog: uuid::Uuid,
+        other: uuid::Uuid,
+    ) {
+        for (id, name, slug) in [
+            (catalog, "Catalog owner", "catalog-owner"),
+            (other, "Other tenant", "other-tenant"),
+        ] {
+            sqlx::query(
+                "INSERT INTO tenant (id, name, slug, plan, residency) \
+                 VALUES ($1, $2, $3, 'Standard', 'US')",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(slug)
+            .execute(pool)
+            .await
+            .expect("a tenant row");
+        }
+    }
+
+    fn tenant_member(id: u128, tenant: uuid::Uuid) -> Principal {
+        Principal {
+            tenant_ids: vec![tenant],
+            ..analyst(id)
+        }
+    }
+
+    /// Seed the map's own rendered entries, so a mention reads exactly the
+    /// name and described columns the data map holds.
+    async fn seed_mention_tables(state: &AppState, tables: Vec<(&str, &str)>) {
+        state
+            .data_map_cache
+            .seed_pieces_for_test(data_map::Pieces::from_test_tables(
+                tables
+                    .into_iter()
+                    .map(|(key, full)| (key.to_owned(), full.to_owned()))
+                    .collect(),
+            ))
+            .await;
+    }
+
+    fn body_with_mentions(keys: &[&str]) -> ChatBody {
+        ChatBody {
+            messages: vec![IncomingMessage {
+                role: "user".to_owned(),
+                content: FIXED_QUESTION.to_owned(),
+            }],
+            mentions: keys
+                .iter()
+                .map(|key| Mention {
+                    kind: "table".to_owned(),
+                    key: (*key).to_owned(),
+                })
+                .collect(),
+            ..ChatBody::default()
+        }
+    }
+
+    /// The system message `prepare_chat` hands the model. This is the seam
+    /// the mention is observable at: no model call, no tool dispatch.
+    async fn system_message(state: &AppState, who: &Principal, body: ChatBody) -> String {
+        let prepared = prepare_chat(state, Some(who), &axum::http::HeaderMap::new(), body)
+            .await
+            .map_err(|_| "a valid body")
+            .expect("a prepared chat");
+        prepared.messages[0]
+            .content
+            .clone()
+            .expect("a system message")
+    }
+
+    /// Only the client's page-context text, not the instruction tail the
+    /// prompt adds below it.
+    fn mentioned_page_context(system: &str) -> String {
+        let (_, rest) = system
+            .split_once("CURRENT PAGE CONTEXT: ")
+            .expect("a page context");
+        rest.split_once("\nTailor your help")
+            .expect("the page-context tail")
+            .0
+            .to_owned()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn mention_of_a_readable_table_adds_its_name_and_columns_to_the_system_message(
+        pool: lakehouse_store::PgPool,
+    ) {
+        let (catalog, other) = (uuid::Uuid::from_u128(101), uuid::Uuid::from_u128(102));
+        seed_two_tenants(&pool, catalog, other).await;
+        let catalog_id = catalog.to_string();
+        let state = state_with_pool(&pool, &[("CATALOG_TENANT_ID", &catalog_id)]);
+        seed_mention_tables(&state, vec![("serving.orders", ORDERS_FULL)]).await;
+        let owner = tenant_member(11, catalog);
+        let with = system_message(&state, &owner, body_with_mentions(&["serving.orders"])).await;
+        let without = system_message(&state, &owner, body_with_mentions(&[])).await;
+        assert!(with.contains("CURRENT PAGE CONTEXT:"), "{with}");
+        assert!(with.contains(ORDERS_FULL), "{with}");
+        assert!(!without.contains("CURRENT PAGE CONTEXT:"), "{without}");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn mention_of_a_table_out_of_the_callers_reach_adds_nothing_to_the_system_message(
+        pool: lakehouse_store::PgPool,
+    ) {
+        let (catalog, other) = (uuid::Uuid::from_u128(201), uuid::Uuid::from_u128(202));
+        seed_two_tenants(&pool, catalog, other).await;
+        let catalog_id = catalog.to_string();
+        let state = state_with_pool(&pool, &[("CATALOG_TENANT_ID", &catalog_id)]);
+        seed_mention_tables(&state, vec![("serving.orders", ORDERS_FULL)]).await;
+        let stranger = tenant_member(21, other);
+        let with = system_message(&state, &stranger, body_with_mentions(&["serving.orders"])).await;
+        let without = system_message(&state, &stranger, body_with_mentions(&[])).await;
+        assert_eq!(with, without, "a refused mention leaves no trace");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_sixth_mention_is_ignored(pool: lakehouse_store::PgPool) {
+        let (catalog, other) = (uuid::Uuid::from_u128(301), uuid::Uuid::from_u128(302));
+        seed_two_tenants(&pool, catalog, other).await;
+        let catalog_id = catalog.to_string();
+        let state = state_with_pool(&pool, &[("CATALOG_TENANT_ID", &catalog_id)]);
+        let keys: Vec<String> = (1..=6).map(|i| format!("serving.t{i}")).collect();
+        let fulls: Vec<String> = (1..=6)
+            .map(|i| format!("- serving.t{i} ({i} rows)\n    col_{i} UInt32 — column {i}\n"))
+            .collect();
+        let pairs: Vec<(&str, &str)> = keys
+            .iter()
+            .zip(&fulls)
+            .map(|(key, full)| (key.as_str(), full.as_str()))
+            .collect();
+        seed_mention_tables(&state, pairs).await;
+        let owner = tenant_member(31, catalog);
+        let body = ChatBody {
+            mentions: keys
+                .iter()
+                .map(|key| Mention {
+                    kind: "table".to_owned(),
+                    key: key.clone(),
+                })
+                .collect(),
+            ..body_with_mentions(&[])
+        };
+        let context = mentioned_page_context(&system_message(&state, &owner, body).await);
+        for i in 1..=5 {
+            assert!(
+                context.contains(&fulls[i - 1]),
+                "mention {i} is kept: {context}"
+            );
+        }
+        assert!(
+            !context.contains(&fulls[5]),
+            "the sixth mention is dropped: {context}"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn mention_cap_drops_whole_entries_from_the_end_until_the_page_context_fits(
+        pool: lakehouse_store::PgPool,
+    ) {
+        let (catalog, other) = (uuid::Uuid::from_u128(401), uuid::Uuid::from_u128(402));
+        seed_two_tenants(&pool, catalog, other).await;
+        let catalog_id = catalog.to_string();
+        let state = state_with_pool(&pool, &[("CATALOG_TENANT_ID", &catalog_id)]);
+        let long = "v".repeat(2_000);
+        let keys: Vec<String> = (1..=3).map(|i| format!("serving.long{i}")).collect();
+        let fulls: Vec<String> = (1..=3)
+            .map(|i| format!("- serving.long{i} ({i} rows)\n    col_{i} String — {long}\n"))
+            .collect();
+        let pairs: Vec<(&str, &str)> = keys
+            .iter()
+            .zip(&fulls)
+            .map(|(key, full)| (key.as_str(), full.as_str()))
+            .collect();
+        seed_mention_tables(&state, pairs).await;
+        let owner = tenant_member(41, catalog);
+        let mut body = body_with_mentions(&["serving.long1", "serving.long2", "serving.long3"]);
+        body.context = Some("short context".to_owned());
+        let context = mentioned_page_context(&system_message(&state, &owner, body).await);
+        assert!(
+            context.chars().count() <= PAGE_CONTEXT_MAX_CHARS,
+            "{context}"
+        );
+        assert!(
+            context.contains(&fulls[0]),
+            "the first mention is kept whole"
+        );
+        assert!(
+            context.contains(&fulls[1]),
+            "the second mention is kept whole"
+        );
+        assert!(
+            !context.contains(&fulls[2]),
+            "the last mention gives way whole"
+        );
+        assert!(
+            !context.contains("col_3 String"),
+            "no part of the last mention is kept"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn mention_no_field_leaves_the_chat_body_unchanged(pool: lakehouse_store::PgPool) {
+        let (catalog, other) = (uuid::Uuid::from_u128(501), uuid::Uuid::from_u128(502));
+        seed_two_tenants(&pool, catalog, other).await;
+        let catalog_id = catalog.to_string();
+        let state = state_with_pool(&pool, &[("CATALOG_TENANT_ID", &catalog_id)]);
+        seed_mention_tables(&state, vec![("serving.orders", ORDERS_FULL)]).await;
+        let owner = tenant_member(51, catalog);
+        let parsed: ChatBody = serde_json::from_value(json!({
+            "messages": [{ "role": "user", "content": FIXED_QUESTION }],
+            "context": "short context"
+        }))
+        .expect("a body with no mentions field");
+        assert!(parsed.mentions.is_empty());
+        let with_empty = ChatBody {
+            mentions: Vec::new(),
+            ..body_with_mentions(&[])
+        };
+        let with_empty = ChatBody {
+            context: Some("short context".to_owned()),
+            ..with_empty
+        };
+        assert_eq!(
+            system_message(&state, &owner, parsed).await,
+            system_message(&state, &owner, with_empty).await,
+            "an absent field and an empty list render the same bytes"
+        );
     }
 }

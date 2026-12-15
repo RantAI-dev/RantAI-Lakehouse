@@ -122,6 +122,7 @@ async fn create_quality_rule_reports_no_verdict_or_run_time(pool: PgPool) -> sql
     let rule = create_quality_rule(
         &pool,
         &CreateQualityRuleInput {
+            blocks_publish: false,
             name: "new_rule".to_owned(),
             asset: "gold.revenue".to_owned(),
             dimension: "completeness".to_owned(),
@@ -205,6 +206,7 @@ async fn list_quality_rules_surfaces_an_authored_rule(pool: PgPool) -> sqlx::Res
     create_quality_rule(
         &pool,
         &CreateQualityRuleInput {
+            blocks_publish: false,
             name: "gap_fix_test_rule".to_owned(),
             asset: "serving.demo".to_owned(),
             dimension: "completeness".to_owned(),
@@ -381,6 +383,7 @@ async fn delete_quality_rule_returns_the_rule_and_only_once(pool: PgPool) -> sql
     let created = create_quality_rule(
         &pool,
         &CreateQualityRuleInput {
+            blocks_publish: false,
             name: "orders_id_unique".to_owned(),
             asset: "silver.orders".to_owned(),
             dimension: "uniqueness".to_owned(),
@@ -418,6 +421,7 @@ async fn update_quality_rule_rewrites_it_in_place(pool: PgPool) -> sqlx::Result<
     let created = create_quality_rule(
         &pool,
         &CreateQualityRuleInput {
+            blocks_publish: false,
             name: "email_complete".to_owned(),
             asset: "serving.mart_customer_segment".to_owned(),
             dimension: "completeness".to_owned(),
@@ -428,6 +432,7 @@ async fn update_quality_rule_rewrites_it_in_place(pool: PgPool) -> sqlx::Result<
     .await
     .unwrap();
     let rewrite = UpdateQualityRuleInput {
+        blocks_publish: None,
         asset: "silver.customers".to_owned(),
         threshold: "email not null >= 95%".to_owned(),
         severity: "medium".to_owned(),
@@ -448,6 +453,7 @@ async fn update_quality_rule_rewrites_it_in_place(pool: PgPool) -> sqlx::Result<
     assert!(listed.contains(&updated));
 
     let with_dimension = UpdateQualityRuleInput {
+        blocks_publish: None,
         dimension: Some("validity".to_owned()),
         ..rewrite.clone()
     };
@@ -630,5 +636,74 @@ async fn delete_dataset_sla_removes_one_tables_target(pool: PgPool) -> sqlx::Res
             .unwrap()
             .is_none()
     );
+    Ok(())
+}
+
+/// BLD-17 P11: a rule's `blocks_publish` is stored on create, read back on
+/// the list, and an update that does not send it keeps it — an editor that
+/// does not know the switch cannot silently stop blocking.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rule_is_stored_with_blocks_publish_and_an_update_without_it_keeps_it(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let created = create_quality_rule(
+        &pool,
+        &CreateQualityRuleInput {
+            blocks_publish: true,
+            name: "publishing_gate".to_owned(),
+            asset: "silver.orders_clean".to_owned(),
+            dimension: "completeness".to_owned(),
+            threshold: "rows >= 1".to_owned(),
+            severity: "high".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        created.blocks_publish,
+        "a rule created with the switch on must read back on"
+    );
+    let listed = list_quality_rules(&pool).await.unwrap();
+    let stored = listed
+        .iter()
+        .find(|rule| rule.id == created.id)
+        .expect("the created rule is listed");
+    assert!(stored.blocks_publish);
+
+    let updated = update_quality_rule(
+        &pool,
+        &created.id,
+        &UpdateQualityRuleInput {
+            blocks_publish: None,
+            asset: "silver.orders_clean".to_owned(),
+            threshold: "rows >= 2".to_owned(),
+            severity: "medium".to_owned(),
+            dimension: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("the rule exists");
+    assert_eq!(updated.threshold, "rows >= 2");
+    assert!(
+        updated.blocks_publish,
+        "an update without the field keeps the stored switch"
+    );
+
+    let cleared = update_quality_rule(
+        &pool,
+        &created.id,
+        &UpdateQualityRuleInput {
+            blocks_publish: Some(false),
+            asset: updated.asset.clone(),
+            threshold: updated.threshold.clone(),
+            severity: updated.severity.clone(),
+            dimension: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("the rule exists");
+    assert!(!cleared.blocks_publish, "Some(false) turns the switch off");
     Ok(())
 }

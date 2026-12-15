@@ -69,6 +69,22 @@ All seven defaults signed by the product owner on 2026-10-08 ("run everything as
 - Batch MongoDB, Kafka and SFTP connectors cannot be tested from the
   console. A wrong credential shows on the first load, not on save. (Oracle
   can, since `SRC-4`.)
+- A Kafka connector keeps its place in the topic in two records: the broker's
+  (the consumer group's offset) and the platform's own (`bronze_meta.ingest_offset`,
+  written after every loaded batch). When the broker has lost the group's offset
+  (Kafka drops an idle group's offsets after its retention, and a re-created
+  broker drops them all) the next run commits the platform's record back to the
+  group before it reads, so the topic is not loaded a second time
+  (`SRC-58`, QA `LH-SRC-6-43`). The broker's offset wins when it has one, and
+  the platform's record is then not read. The record counts only for the same
+  group ID and the same topic: a new group ID reads the topic from its start
+  again, on purpose, and so does a topic that was deleted and made again. A
+  group ID that is put back after another group has loaded does not resume
+  either, because the record holds one group per topic. If the platform's store
+  cannot be read when the broker has lost the offset, the run fails and is
+  retried; it never starts from the beginning of the topic. Delivery stays
+  at-least-once: a batch loaded just before a crash can load twice, and rows
+  already doubled are not repaired.
 - A MongoDB source must run MongoDB 4.4 or later: the driver (`pymongo`
   4.18, `SEC-52`) no longer supports 4.0 and 4.2.
 - An object-storage connector is tested only when it has an endpoint.

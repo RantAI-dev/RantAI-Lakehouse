@@ -51,6 +51,8 @@ export type ToolStep = {
    * never saved into the conversation — the next open reads it again.
    */
   approvalState?: ApprovalState;
+  /** The sentence an approved call returned when it failed (`AI-11`); read from the run like `approvalState`. */
+  approvalError?: string;
 };
 
 export const TOOL_LABEL: Record<string, string> = {
@@ -237,6 +239,38 @@ function QualityChips({ summary }: { summary: { verdict: string; n: string }[] }
   );
 }
 
+/**
+ * The values a `run_saved_query` step ran with, as `[name, value]` pairs. The
+ * result's `parameters` hold the effective values after the saved defaults;
+ * an older result has none, so the call's own `parameters` stand in.
+ */
+function savedQueryValues(step: ToolStep): [string, string][] {
+  const fromResult = asObj(step.result).parameters;
+  const source =
+    fromResult && typeof fromResult === "object"
+      ? asObj(fromResult)
+      : asObj(asObj(step.args).parameters);
+  return Object.entries(source).map(([name, value]) => [name, formatParamValue(value)]);
+}
+
+/**
+ * One parameter value as the person reads it. A date range is `{start, end}`
+ * and reads "start to end"; a multi-select is an array and reads comma-separated.
+ * Any other object has no reading of its own, so it prints as JSON rather than
+ * "[object Object]".
+ */
+function formatParamValue(value: unknown): string {
+  if (Array.isArray(value)) return value.map(formatParamValue).join(", ");
+  if (value !== null && typeof value === "object") {
+    const range = value as { start?: unknown; end?: unknown };
+    if ("start" in range && "end" in range) {
+      return `${formatParamValue(range.start)} to ${formatParamValue(range.end)}`;
+    }
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
 function StepBody({ step }: { step: ToolStep }) {
   const res = asObj(step.result);
   // AI-2 (plan 20): read `set_board_view_filters` needs the page's own URL,
@@ -279,6 +313,7 @@ function StepBody({ step }: { step: ToolStep }) {
         <p className="text-muted-foreground">
           {APPROVAL_STATE_TEXT[step.approvalState ?? "pending"].line}
         </p>
+        {step.approvalError ? <p className="text-muted-foreground">{step.approvalError}</p> : null}
         <Link
           href={approvalId ? `/governance/approvals?id=${encodeURIComponent(approvalId)}` : "/governance/approvals"}
           className="inline-flex items-center gap-1 font-medium text-amber-700 underline underline-offset-2 dark:text-amber-400"
@@ -305,6 +340,26 @@ function StepBody({ step }: { step: ToolStep }) {
         <ErrorWithReference message={failure.message} errorId={failure.errorId} />
       </p>
     );
+  }
+
+  // QS-5: a saved-query run names its title and the values it ran with. The
+  // raw view (`View raw`) still shows the whole result.
+  if (step.tool === "run_saved_query") {
+    const saved = asObj(res.savedQuery);
+    const title = typeof saved.title === "string" ? saved.title : "";
+    const values = savedQueryValues(step);
+    if (title || values.length > 0) {
+      return (
+        <div className="mt-1 space-y-1 text-[11px]">
+          {title ? <p className="font-medium text-foreground">{title}</p> : null}
+          {values.map(([name, value]) => (
+            <p key={name}>
+              <span className="text-muted-foreground">{name}</span> = {value}
+            </p>
+          ))}
+        </div>
+      );
+    }
   }
 
   if (step.tool === "run_sql") {

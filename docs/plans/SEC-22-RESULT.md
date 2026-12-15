@@ -48,7 +48,12 @@ cannot catch an abort.
 The `.xls` reader does not read the shared-string table's count (`calamine` 0.37, `src/xls.rs`,
 `parse_sst`), so a false count there costs nothing.
 
-**2026-11-04:** calamine is 0.38; the code paths these numbers measure are unchanged (`src/xlsx/mod.rs` still reserves from `uniqueCount`; `src/xls.rs` `parse_sst` still skips `cstTotal`/`cstUnique`).
+**2026-11-04:** calamine was 0.38, and this statement is about 0.38: the code paths these numbers measure were unchanged then (`src/xlsx/mod.rs` still reserved from `uniqueCount`; `src/xls.rs` `parse_sst` still skipped `cstTotal`/`cstUnique`). In 0.39 only the `.xlsx` reservation changed (see the note below); `parse_sst` still skips them.
+
+Note (`SEC-87`, 2026-12-04): the `huge_shared_strings.xlsx` row was measured on `calamine` 0.37, and
+0.38 reserves the same way. `calamine` 0.39 reserves at most 8192 strings up front, so on 0.39 this
+file is read (child exit 0, its five sheets listed) and no longer aborts. The other two rows are
+unchanged: the `huge_list_footer.parquet` row is a `parquet` measurement.
 
 ## 2. Which limit (T2, debug build, the same VM)
 
@@ -56,6 +61,10 @@ The `.xls` reader does not read the shared-string table's count (`calamine` 0.37
 | --- | --- | --- |
 | `RLIMIT_AS` = 64 MiB | dies of SIGSEGV (exit 139) before reading | dies the same way |
 | `RLIMIT_DATA` = 64 MiB | read | aborts (exit 134), "memory allocation of 48000000000 bytes failed" |
+
+The table is a 2026-10-28 measurement with `calamine` 0.37, as §1 says. The abort row
+(`huge_shared_strings.xlsx` under `RLIMIT_DATA`) was not re-measured on `calamine` 0.39 (`SEC-87`);
+on 0.39 that reservation is capped and the same file is read (§1 note).
 
 `RLIMIT_AS` counts the binary's mappings, the stacks and the allocator's arenas, so it kills a
 child that has done nothing yet. The child therefore sets `RLIMIT_DATA` and `RLIMIT_CPU`.
@@ -76,6 +85,10 @@ ranges (plan P1: the file's tail plus that row group).
 | `preview-parquet`, 2,000 rows | 163.5 MiB | 0.18 s | 0.21 s | 0 | 0 |
 
 "The product's limits" are 1,280 MiB of `RLIMIT_DATA` and 60 s of `RLIMIT_CPU`.
+
+**SEC-87 (2026-12-04):** the figures of this section were measured with `calamine` 0.37 and were
+not re-measured on 0.39. The shared-strings row (801.5 MiB) is the one a reservation change
+affects, so the 1,280 MiB limit rests on a 0.37 measurement until a new run says otherwise.
 
 Under the first default, 896 MiB, which came from a debug-build measurement of the inline-strings
 workbook (T5, `546ed291`), the shared-strings workbook **aborted** (exit 134). That default

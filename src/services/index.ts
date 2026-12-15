@@ -49,7 +49,7 @@ export const assetService = clickhouseAssetService
  * exported here so a feature imports it from `@/services` rather than from
  * the contract module (`GOV-7 S2 review 2 R2-S1`).
  */
-export type { Asset } from "./contracts/assets"
+export type { Asset, BronzeListingStatus, CatalogListing } from "./contracts/assets"
 // Pipelines is now fully real — list/get/runs/trigger from Dagster,
 // create/generate from Postgres + LLM, cancel/retry/pause/resume are
 // real Dagster mutations. mock/pipelines.ts has been deleted.
@@ -73,8 +73,9 @@ export const governanceService = clickhouseGovernanceService
  */
 export type { RowFilterGrammar } from "./contracts/governance"
 // Ops is real — the service list from ClickHouse+Dagster. WEB-3 slice 1
-// removed the observability and workloads reads with their pages; the
-// backend routes stay registered (WEB-4 retires them).
+// removed the observability and workloads reads with their pages. WEB-4
+// retired `/api/ops/observability`; `/api/ops/workloads` stays because the
+// assistant's `list_workloads`/`kill_query` tools still read it.
 export const opsService = clickhouseOpsService
 // Identity is now real — users/roles/tenants/service identities live in
 // Postgres. Every contract method is served, so mock/identity.ts has been

@@ -83,7 +83,7 @@ use lakehouse_bi::params::{
 };
 use lakehouse_core::ident::SqlLiteral;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::sql_lex::{SpanKind, lex};
 pub use crate::sql_rewrite::Engine;
@@ -252,12 +252,39 @@ pub fn substitute(
     parameters: &Map<String, Value>,
     definitions: &[QueryParamDef],
 ) -> Result<String, ParamError> {
+    substitute_with_values(engine, sql, parameters, definitions).map(|(filled, _)| filled)
+}
+
+/// [`substitute`] with the values that actually filled each placeholder,
+/// keyed by parameter name.
+///
+/// This is the same one resolution pass, not a second computation: a value
+/// is recorded at the point [`resolve`] chose it (the supplied one, else the
+/// saved default) and checked it, so what a caller reports cannot disagree
+/// with the literal in the statement. For a dropdown or multi-select
+/// [`check_value`] returns the definition's own entry rather than the
+/// request's text, so the reported value is that stored entry too. A date
+/// range is reported as `{"start": …, "end": …}` and a multi-select as a
+/// list. A statement with no placeholders gives an empty map.
+///
+/// # Errors
+///
+/// The same [`ParamError`] as [`substitute`]: a `{{` that is not a
+/// parameter, a placeholder inside quotes, a missing or invalid value, or a
+/// limit passed.
+pub fn substitute_with_values(
+    engine: Engine,
+    sql: &str,
+    parameters: &Map<String, Value>,
+    definitions: &[QueryParamDef],
+) -> Result<(String, Map<String, Value>), ParamError> {
     if parameters.len() > MAX_QUERY_PARAMS || definitions.len() > MAX_QUERY_PARAMS {
         return Err(ParamError::TooManyParams);
     }
     let found = scan(engine, sql)?;
+    let mut values = Map::new();
     if found.is_empty() {
-        return Ok(sql.to_owned());
+        return Ok((sql.to_owned(), values));
     }
     let names = distinct_names(&found);
     if names.len() > MAX_QUERY_PARAMS {
@@ -280,6 +307,9 @@ pub fn substitute(
             check_part(&def, f.part)?;
         }
         let value = resolve(&def, list.as_ref(), parameters.get(*name))?;
+        // QS-5: record the value this pass chose; a second lookup would
+        // have to repeat `resolve`'s default and `check_value`'s list rule.
+        values.insert((*name).to_owned(), checked_to_value(&value));
         resolved.insert(name, value);
     }
 
@@ -291,7 +321,7 @@ pub fn substitute(
         at = f.end;
     }
     out.push_str(&sql[at..]);
-    Ok(out)
+    Ok((out, values))
 }
 
 /// Whether `sql` holds a well-formed `{{name}}` placeholder outside comments,
@@ -523,6 +553,18 @@ enum Checked {
     One(ParamValue),
     Range(ParamValue, ParamValue),
     Many(Vec<ParamValue>),
+}
+
+/// The checked value as JSON, for a caller that reports what filled a
+/// placeholder (`QS-5`). `ParamValue::to_json` hands back the parsed form —
+/// for a list entry that is the stored value, which is also what the printer
+/// writes into the statement.
+fn checked_to_value(value: &Checked) -> Value {
+    match value {
+        Checked::One(v) => v.to_json(),
+        Checked::Range(start, end) => json!({ "start": start.to_json(), "end": end.to_json() }),
+        Checked::Many(vs) => Value::Array(vs.iter().map(ParamValue::to_json).collect()),
+    }
 }
 
 /// The definition a placeholder without one gets, read from the value the
@@ -2114,5 +2156,29 @@ mod tests {
             json!([]),
         );
         assert_eq!(got, "SELECT '1'");
+    }
+
+    #[test]
+    fn the_effective_values_report_a_range_as_start_and_end_and_a_list_as_an_array() {
+        let d = defs(json!([
+            {"name": "period", "type": "dateRange"},
+            {"name": "regions", "type": "multiSelect",
+             "options": [{"value": "EU"}, {"value": "US"}, {"value": "APAC"}]}
+        ]));
+        let (_, values) = substitute_with_values(
+            Engine::ClickHouse,
+            "d BETWEEN {{period.start}} AND {{period.end}} AND r IN ({{regions}})",
+            &map(json!({
+                "period": {"start": "2026-01-01", "end": "2026-01-31"},
+                "regions": ["EU", "US"]
+            })),
+            &d,
+        )
+        .unwrap();
+        assert_eq!(
+            values["period"],
+            json!({"start": "2026-01-01", "end": "2026-01-31"})
+        );
+        assert_eq!(values["regions"], json!(["EU", "US"]));
     }
 }

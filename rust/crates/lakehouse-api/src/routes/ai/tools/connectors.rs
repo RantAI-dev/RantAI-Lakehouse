@@ -33,10 +33,96 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use lakehouse_auth::Principal;
+use lakehouse_core::ApiError;
+use lakehouse_store::connectors::{self, ConnectorFilter};
 use serde_json::{Map, Value, json};
 
 use super::{api_result_to_value, arg_str};
+use crate::error::ApiResult;
 use crate::state::AppState;
+
+/// The answer to a connector id or name that matches no connector the caller
+/// may reach. It is the same for an unknown name and for another tenant's
+/// connector, so it says nothing about which connectors exist (`AI-16`).
+const NO_CONNECTOR: &str = "No connector has that id or name; call list_connectors to see yours.";
+
+/// The answer to a name that more than one connector the caller may reach
+/// carries (`AI-16`).
+const SEVERAL_CONNECTORS: &str =
+    "Several connectors have that name; call list_connectors and use the id.";
+
+/// The connector id a tool call names, resolved from an id or a name (`AI-16`).
+///
+/// A connector with id `given` in the caller's tenants is the one named. Any
+/// other `given` is looked up as a name: the connectors of each tenant the
+/// caller belongs to are listed with the store's tenant-scoped query, never
+/// the unscoped one, so a connector of another tenant is not found by its
+/// name either. Exactly one match gives its id.
+///
+/// The tenant check the tool then makes (`ensure_connector_in_tenants`) still
+/// runs on the id this returns.
+///
+/// # Errors
+///
+/// The tool-result JSON the model sees: the sign-in refusal with no principal,
+/// a refusal from the tenant check or a failed read, the answer for no match,
+/// or the answer for several matches.
+pub(super) async fn resolve_connector_id(
+    state: &AppState,
+    principal: Option<&Principal>,
+    given: &str,
+) -> Result<String, Value> {
+    let Some(caller) = principal else {
+        return Err(api_result_to_value::<()>(Err(ApiError::unauthorized().into())).await);
+    };
+    match crate::routes::connectors::ensure_connector_in_tenants(state, Some(caller), given).await {
+        Ok(()) => return Ok(given.to_owned()),
+        Err(ApiError::NotFound(_)) => {}
+        Err(err) => return Err(api_result_to_value::<()>(Err(err.into())).await),
+    }
+    match connectors_named(state, caller, given).await {
+        Ok(ids) => only_named(&ids),
+        Err(err) => Err(api_result_to_value::<()>(Err(err)).await),
+    }
+}
+
+/// The ids of the connectors the caller may reach that are named `name`,
+/// each listed once. One tenant-scoped listing per tenant of the caller.
+async fn connectors_named(
+    state: &AppState,
+    caller: &Principal,
+    name: &str,
+) -> ApiResult<Vec<String>> {
+    let pool = crate::routes::connectors::pool(state)?;
+    let mut ids: Vec<String> = Vec::new();
+    for tenant in &caller.tenant_ids {
+        let filter = ConnectorFilter {
+            tenant_id: Some(*tenant),
+        };
+        for connector in connectors::list_connectors(pool, &filter).await? {
+            if same_name(&connector.name, name) && !ids.contains(&connector.id) {
+                ids.push(connector.id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Whether a stored connector `name` is the name a call gave: equal once both
+/// are trimmed, ignoring ASCII case. An empty name matches nothing.
+fn same_name(stored: &str, given: &str) -> bool {
+    let given = given.trim();
+    !given.is_empty() && stored.trim().eq_ignore_ascii_case(given)
+}
+
+/// The one id a name matched, or the answer for no match or for several.
+fn only_named(ids: &[String]) -> Result<String, Value> {
+    match ids {
+        [only] => Ok(only.clone()),
+        [] => Err(json!({ "error": NO_CONNECTOR })),
+        _ => Err(json!({ "error": SEVERAL_CONNECTORS })),
+    }
+}
 
 /// `headers: HeaderMap::new()` — no `X-Tenant` selection from the copilot
 /// dispatcher today, so `tenant_scope::resolve` falls back to the
@@ -113,10 +199,14 @@ pub(super) async fn test_connector(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = arg_str(args, "id");
-    if id.is_empty() {
+    let given = arg_str(args, "id");
+    if given.is_empty() {
         return json!({ "error": "id is required" });
     }
+    let id = match resolve_connector_id(state, principal, &given).await {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
     // Called without the router, so without its tenant route layer: the
     // same rule, applied here.
     if let Err(err) =
@@ -136,10 +226,14 @@ pub(super) async fn delete_connector(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let id = arg_str(args, "id");
-    if id.is_empty() {
+    let given = arg_str(args, "id");
+    if given.is_empty() {
         return json!({ "error": "id is required" });
     }
+    let id = match resolve_connector_id(state, principal, &given).await {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
     if let Err(err) =
         crate::routes::connectors::ensure_connector_in_tenants(state, principal, &id).await
     {
@@ -314,5 +408,26 @@ mod tests {
         assert!(managed_credential_refusal(&values).is_some());
         let env = args(&json!({ "credential": { "source": "env", "primary": "password" } }));
         assert!(managed_credential_refusal(&env).is_none());
+    }
+
+    /// AI-16: a name matches a stored name after trimming and ignoring ASCII
+    /// case, and an empty name matches nothing.
+    #[test]
+    fn a_name_matches_ignoring_surrounding_space_and_ascii_case() {
+        assert!(same_name("zz-named", " ZZ-Named "));
+        assert!(!same_name("zz-named", "zz-other"));
+        assert!(!same_name("zz-named", "   "));
+    }
+
+    /// AI-16: one match gives its id; no match and several matches each give
+    /// their own sentence, and neither names a connector.
+    #[test]
+    fn a_name_with_several_matches_is_refused_and_one_match_gives_its_id() {
+        assert_eq!(only_named(&["conn-a".to_owned()]), Ok("conn-a".to_owned()));
+        assert_eq!(only_named(&[]), Err(json!({ "error": NO_CONNECTOR })));
+        assert_eq!(
+            only_named(&["conn-a".to_owned(), "conn-b".to_owned()]),
+            Err(json!({ "error": SEVERAL_CONNECTORS }))
+        );
     }
 }

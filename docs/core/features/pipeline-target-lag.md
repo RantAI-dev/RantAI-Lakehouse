@@ -57,6 +57,7 @@ The AI team reviews that part.
 - The smallest lag is 1 minute, the target, and it was measured: in the final 1-minute gate run every sample was within 60 s (worst 32.70 s, average 25.64 s; `docs/plans/BLD-2-TARGET-LAG-RESULT.md`, run on `29d889340b1a`).
 - Each refresh rebuilds the whole output table.
 - Lag is counted from when a Bronze input was loaded (its snapshot's commit time), and from the first check that saw the change for a Silver or Gold input (up to 30 s later).
+- **Cutover note (`BLD-24`, #818/#819):** Per-pipeline `_lag`, `_after`, and `_chain` sensors were consolidated into three fleet-wide sensors (`authored_lag_sensor`, `authored_dependency_sensor`, `authored_chain_sensor`). Pre-cutover per-pipeline sensor tick history is not migrated.
 
 ## Acceptance checklist
 

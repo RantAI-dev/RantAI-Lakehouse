@@ -64,13 +64,15 @@ async fn the_public_dashboard_link_never_carries_the_database_text() {
     // (SEC-11). A live link without a password sends the request on to the
     // board read, which fails over the stand-in.
     let token = "p_sec11_live_link_token";
+    let creator =
+        common::create_principal_with_permissions(&pool, "dashboard:read,dashboard:write").await;
     lakehouse_store::public_links::replace(
         &pool,
         "b_sec11",
         token,
         time::OffsetDateTime::now_utc() + time::Duration::days(1),
         None,
-        None,
+        Some(creator),
         None,
     )
     .await

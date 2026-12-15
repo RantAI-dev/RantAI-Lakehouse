@@ -230,11 +230,10 @@ pub(crate) async fn run_spec_sql(
     gate: &crate::routes::query::StatementGate<'_>,
     id: &str,
     sql: &str,
-    roles: &[String],
-    placeholders: &crate::sql_rewrite::PlaceholderValues,
+    read_as: &crate::policy_engine::ReadAs,
     obligations: &crate::policy_engine::PolicyEngineObligations<'_>,
 ) -> (String, Value) {
-    let result = match try_run_spec_sql(ch, gate, sql, roles, placeholders, obligations).await {
+    let result = match try_run_spec_sql(ch, gate, sql, read_as, obligations).await {
         Ok(result) => result,
         Err(SpecRunFailure::Refused(message)) => json!({ "error": message }),
         Err(SpecRunFailure::Tile(answer)) => answer,
@@ -334,6 +333,100 @@ pub(crate) async fn describe_columns(
         .collect())
 }
 
+/// The fixed words for a dashboard SQL-source preview on the one engine a
+/// `bi-only` install started. Trino's own text goes to the log under a
+/// reference id only (SEC-11); a caller never sees it in a response.
+pub(crate) const PREVIEW_TRINO: upstream_error::Context = upstream_error::Context::new(
+    "dashboard SQL source preview",
+    "The SQL source failed to run.",
+    "The query engine is unavailable.",
+);
+
+/// Classifies a `Trino` failure of an in-place preview. A query the engine
+/// refused is the caller's failed request (422); transport, timeout and row
+/// cap failures mean the engine could not serve it (503).
+fn classify_trino_preview_error(err: &lakehouse_trino::TrinoError) -> lakehouse_core::ApiError {
+    use upstream_error::{Class, FailedAs};
+
+    let class = match err {
+        lakehouse_trino::TrinoError::Query(_)
+        | lakehouse_trino::TrinoError::HttpStatus(_)
+        | lakehouse_trino::TrinoError::TooManyRows { .. } => Class::Failed,
+        lakehouse_trino::TrinoError::Transport(_) | lakehouse_trino::TrinoError::Timeout => {
+            Class::Unavailable
+        }
+    };
+    upstream_error::report(&PREVIEW_TRINO, class, &err.to_string())
+        .into_api_error(FailedAs::Unprocessable)
+}
+
+/// The `Trino` user a preview runs as: the same `console-<id>` form Query
+/// Studio uses, so the engine's audit log names the real caller.
+fn trino_preview_user(principal: &lakehouse_auth::Principal) -> String {
+    format!("console-{}", principal.id.uuid())
+}
+
+/// Probe the columns of a governed SQL source on `Trino` without reading
+/// rows. `DESCRIBE` has no subquery form in `Trino`, so a zero-row execution
+/// of the rewritten statement supplies the engine's own column names and
+/// types — the same source [`describe_columns`] reads from `ClickHouse`'s
+/// `DESCRIBE`. No other engine is dialed.
+///
+/// # Errors
+///
+/// A classified 422/503 when `Trino` refuses or cannot be reached, or 422
+/// when the statement returns no columns (nothing a dashboard could draw).
+pub(crate) async fn describe_trino_preview_columns(
+    state: &crate::state::AppState,
+    principal: &lakehouse_auth::Principal,
+    rewritten: &str,
+) -> Result<Vec<lakehouse_bi::sources::SourceColumn>, lakehouse_core::ApiError> {
+    let sql = format!("SELECT * FROM (\n{rewritten}\n) AS src LIMIT 0");
+    let result = state
+        .trino
+        .run_statement(&sql, &trino_preview_user(principal))
+        .await
+        .map_err(|err| classify_trino_preview_error(&err))?;
+    let columns: Vec<lakehouse_bi::sources::SourceColumn> = result
+        .columns
+        .iter()
+        .map(|c| lakehouse_bi::sources::SourceColumn {
+            name: c.name.clone(),
+            ty: c.type_signature.clone(),
+        })
+        .collect();
+    if columns.is_empty() {
+        return Err(lakehouse_core::ApiError::Unprocessable(
+            "the SQL source returns no columns.".to_owned(),
+        ));
+    }
+    Ok(columns)
+}
+
+/// Run one already-rewritten preview statement on the active `Trino`
+/// installation, returning the `{columns, rows}` shape the dashboard builder
+/// reads. The client bounds the rows; the wrapper around this call adds the
+/// preview's own `LIMIT`. Upstream text is classified before it reaches a
+/// response (`SEC-11`).
+///
+/// # Errors
+///
+/// A classified 422/503 when `Trino` refuses the statement or cannot be
+/// reached.
+pub(crate) async fn run_trino_preview(
+    state: &crate::state::AppState,
+    principal: &lakehouse_auth::Principal,
+    sql: &str,
+) -> Result<Value, lakehouse_core::ApiError> {
+    let result = state
+        .trino
+        .run_statement(sql, &trino_preview_user(principal))
+        .await
+        .map_err(|err| classify_trino_preview_error(&err))?;
+    let (columns, rows) = crate::routes::query::trino_result_to_rows(&result);
+    Ok(json!({ "columns": columns, "rows": rows }))
+}
+
 /// [`crate::policy_engine::enforcement_error_message`], with the sentence
 /// above for a refused `dictGet*` call in a statement that does a `RegionOf`
 /// lookup (it names a `console.geo_dict_` dictionary); every other refusal
@@ -383,7 +476,7 @@ pub(crate) fn enforcement_refusal(
     }
 }
 
-/// The body of [`run_spec_sql`]: the rewrite for `roles`, then the query, as
+/// The body of [`run_spec_sql`]: the rewrite for `read_as`, then the query, as
 /// `{"columns", "rows"}`. An empty `sql` (text tiles) needs no query.
 ///
 /// # Errors
@@ -396,8 +489,7 @@ pub(crate) async fn try_run_spec_sql(
     ch: &ChClient,
     gate: &crate::routes::query::StatementGate<'_>,
     sql: &str,
-    roles: &[String],
-    placeholders: &crate::sql_rewrite::PlaceholderValues,
+    read_as: &crate::policy_engine::ReadAs,
     obligations: &crate::policy_engine::PolicyEngineObligations<'_>,
 ) -> Result<Value, SpecRunFailure> {
     if sql.is_empty() {
@@ -408,12 +500,11 @@ pub(crate) async fn try_run_spec_sql(
     // prefetch asks the engine about that table, before the result cache is
     // looked up, and before the engine is asked at all.
     gate.check(sql).await.map_err(SpecRunFailure::Gated)?;
-    let rewritten = crate::policy_engine::rewrite_sql_for_roles(
+    let rewritten = crate::policy_engine::rewrite_sql_for_read_as(
         sql,
         &sqlparser::dialect::ClickHouseDialect {},
         crate::sql_rewrite::Engine::ClickHouse,
-        roles,
-        placeholders,
+        read_as,
         obligations,
     )
     .await
@@ -665,13 +756,14 @@ pub(crate) fn failure_as_api_error(
 pub(crate) async fn insert_chart_checked(
     ch: &ChClient,
     spec: &store::StoredChartSpec,
+    tenant_id: &str,
 ) -> Result<(), SpecRunFailure> {
     if !spec.spec.sql.is_empty() {
         // The rows are dropped: a save asks whether the statement executes
         // under the limit, not what it returns.
         run_statement_limited(ch, &spec.spec.sql).await?;
     }
-    store::insert_chart_unchecked(ch, spec)
+    store::insert_chart_unchecked(ch, spec, tenant_id)
         .await
         .map_err(SpecRunFailure::Clickhouse)
 }
@@ -1103,8 +1195,7 @@ pub(crate) async fn annotate_bins(
     tile: &mut Value,
     reads: &[lakehouse_bi::builder::BinRead],
     context: (
-        &[String],
-        &crate::sql_rewrite::PlaceholderValues,
+        &crate::policy_engine::ReadAs,
         &crate::policy_engine::PolicyEngineObligations<'_>,
     ),
 ) {
@@ -1118,9 +1209,8 @@ async fn add_bins(
     gate: &crate::routes::query::StatementGate<'_>,
     tile: &mut Map<String, Value>,
     reads: &[lakehouse_bi::builder::BinRead],
-    (roles, placeholders, obligations): (
-        &[String],
-        &crate::sql_rewrite::PlaceholderValues,
+    (read_as, obligations): (
+        &crate::policy_engine::ReadAs,
         &crate::policy_engine::PolicyEngineObligations<'_>,
     ),
 ) {
@@ -1129,7 +1219,7 @@ async fn add_bins(
     }
     let mut out = Map::new();
     for read in reads {
-        match try_run_spec_sql(ch, gate, &read.sql, roles, placeholders, obligations).await {
+        match try_run_spec_sql(ch, gate, &read.sql, read_as, obligations).await {
             Ok(result) => {
                 let row = &result["rows"][0];
                 let mut entry = json!({
@@ -1216,9 +1306,8 @@ pub(crate) async fn annotate_table(
     gate: &crate::routes::query::StatementGate<'_>,
     tile: &mut Value,
     filtered: &FilteredSql,
-    (roles, placeholders, obligations): (
-        &[String],
-        &crate::sql_rewrite::PlaceholderValues,
+    (read_as, obligations): (
+        &crate::policy_engine::ReadAs,
         &crate::policy_engine::PolicyEngineObligations<'_>,
     ),
 ) {
@@ -1229,17 +1318,10 @@ pub(crate) async fn annotate_table(
     if !tile.contains_key("rows") {
         return;
     }
-    add_bins(
-        ch,
-        gate,
-        tile,
-        &filtered.bins,
-        (roles, placeholders, obligations),
-    )
-    .await;
+    add_bins(ch, gate, tile, &filtered.bins, (read_as, obligations)).await;
     match &filtered.table {
         Some(TableRead::Rows { count_sql }) => {
-            match try_run_spec_sql(ch, gate, count_sql, roles, placeholders, obligations).await {
+            match try_run_spec_sql(ch, gate, count_sql, read_as, obligations).await {
                 Ok(counted) => {
                     let total = counted["rows"][0]["n"].as_u64().or_else(|| {
                         counted["rows"][0]["n"]
@@ -1278,7 +1360,7 @@ pub(crate) async fn annotate_table(
         // BI-16 part C1: the Gantt chart's reversed rows, counted through the
         // same role rewrite; a failed count only leaves the note out.
         Some(TableRead::Reversed { count_sql }) => {
-            match try_run_spec_sql(ch, gate, count_sql, roles, placeholders, obligations).await {
+            match try_run_spec_sql(ch, gate, count_sql, read_as, obligations).await {
                 Ok(counted) => {
                     let n = counted["rows"][0]["n"].as_u64().or_else(|| {
                         counted["rows"][0]["n"]
@@ -1375,9 +1457,8 @@ pub(crate) async fn preview_rows(
     gate: &crate::routes::query::StatementGate<'_>,
     chart: &store::StoredChartSpec,
     result: &Value,
-    (roles, placeholders, obligations): (
-        &[String],
-        &crate::sql_rewrite::PlaceholderValues,
+    (read_as, obligations): (
+        &crate::policy_engine::ReadAs,
         &crate::policy_engine::PolicyEngineObligations<'_>,
     ),
 ) -> Option<Value> {
@@ -1394,7 +1475,7 @@ pub(crate) async fn preview_rows(
             limit,
             u32::try_from(cap + 1).ok()?,
         )?;
-        shown = match try_run_spec_sql(ch, gate, &sql, roles, placeholders, obligations).await {
+        shown = match try_run_spec_sql(ch, gate, &sql, read_as, obligations).await {
             Ok(rows) => rows,
             // `SEC-50` slice 2 M3: a statement the gate refused shows no
             // rows, exactly as a refused statement does.
@@ -1677,7 +1758,7 @@ mod limited_run {
             .await;
         let ch = clickhouse(&server);
 
-        let Err(err) = insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n")).await else {
+        let Err(err) = insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n"), "").await else {
             panic!("a statement the limit ended must not be saved");
         };
 
@@ -1712,7 +1793,7 @@ mod limited_run {
             .await;
         let ch = clickhouse(&server);
 
-        insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n"))
+        insert_chart_checked(&ch, &stored_chart("SELECT 1 AS n"), "")
             .await
             .expect("a statement that runs is saved");
 
@@ -1898,7 +1979,7 @@ mod run_spec_sql_enforcement {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::run_spec_sql;
-    use crate::policy_engine::PolicyEngineObligations;
+    use crate::policy_engine::{PolicyEngineObligations, ReadAs};
     use crate::sql_rewrite::PlaceholderValues;
 
     /// `SEC-50` slice 2 T1: the state the unrestricted gate is built from.
@@ -1908,6 +1989,10 @@ mod run_spec_sql_enforcement {
     /// no deployment.
     fn gate_state() -> crate::state::AppState {
         crate::state::AppState::without_a_database()
+    }
+
+    fn read_as(roles: &[String]) -> ReadAs {
+        ReadAs::for_roles(roles, PlaceholderValues::none())
     }
 
     /// Mounts the `system.columns` response `PolicyEngineObligations`
@@ -1988,8 +2073,7 @@ mod run_spec_sql_enforcement {
             &crate::routes::query::StatementGate::unrestricted(&state),
             "chart1",
             "SELECT id, email FROM silver.customers",
-            &["Analyst".to_owned()],
-            &PlaceholderValues::none(),
+            &read_as(&["Analyst".to_owned()]),
             &obligations,
         )
         .await;
@@ -2084,6 +2168,7 @@ mod run_spec_sql_enforcement {
                     lakehouse_bi::cache_rule::CacheRule::Follow,
                     crate::result_cache::Fresh::No,
                 );
+                let subject = read_as(roles);
                 let (_, val) = crate::result_cache::scoped(
                     scope,
                     run_spec_sql(
@@ -2091,8 +2176,7 @@ mod run_spec_sql_enforcement {
                         &crate::routes::query::StatementGate::unrestricted(&gate_state()),
                         "chart1",
                         "SELECT id, email FROM silver.customers",
-                        roles,
-                        &PlaceholderValues::none(),
+                        &subject,
                         &obligations,
                     ),
                 )
@@ -2147,8 +2231,7 @@ mod run_spec_sql_enforcement {
             &crate::routes::query::StatementGate::unrestricted(&state),
             "chart1",
             "SELECT 1 AS n",
-            &[],
-            &PlaceholderValues::none(),
+            &read_as(&[]),
             &obligations,
         )
         .await;
@@ -2198,8 +2281,7 @@ mod run_spec_sql_enforcement {
                 &crate::routes::query::StatementGate::unrestricted(&state),
                 "c",
                 "SELECT 1 AS n",
-                &[],
-                &PlaceholderValues::none(),
+                &read_as(&[]),
                 &obligations,
             )
             .await;
@@ -2243,8 +2325,7 @@ mod run_spec_sql_enforcement {
             &crate::routes::query::StatementGate::unrestricted(&state),
             "c",
             &sql,
-            &[],
-            &PlaceholderValues::none(),
+            &read_as(&[]),
             &obligations,
         )
         .await;
@@ -2312,6 +2393,7 @@ mod run_spec_sql_enforcement {
             let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
             let obligations = PolicyEngineObligations::new(Some(&pool), &ch);
             let state = gate_state();
+            let empty = read_as(&[]);
             let (_, val) = super::with_tile_rows(
                 kind,
                 sql,
@@ -2320,8 +2402,7 @@ mod run_spec_sql_enforcement {
                     &crate::routes::query::StatementGate::unrestricted(&state),
                     "c",
                     sql,
-                    &[],
-                    &PlaceholderValues::none(),
+                    &empty,
                     &obligations,
                 ),
             )
@@ -2355,13 +2436,13 @@ mod run_spec_sql_enforcement {
         let obligations = PolicyEngineObligations::new(Some(&pool), &ch);
         let run = crate::query_limits::QueryRun::detached();
         let id = uuid::Uuid::parse_str(run.run_id()).unwrap();
-        let none = PlaceholderValues::none();
+        let empty = read_as(&[]);
         let state = gate_state();
         let gate = crate::routes::query::StatementGate::unrestricted(&state);
         crate::query_limits::mark_stopped(uuid::Uuid::nil(), id);
         let (_, val) = crate::query_limits::scope(
             run,
-            run_spec_sql(&ch, &gate, "c", "SELECT 1 AS n", &[], &none, &obligations),
+            run_spec_sql(&ch, &gate, "c", "SELECT 1 AS n", &empty, &obligations),
         )
         .await;
         assert_eq!(val["error"], "Stopped");
@@ -2369,7 +2450,7 @@ mod run_spec_sql_enforcement {
         // Another run of the same person is not affected.
         let (_, other) = crate::query_limits::scope(
             crate::query_limits::QueryRun::detached(),
-            run_spec_sql(&ch, &gate, "c", "SELECT 1 AS n", &[], &none, &obligations),
+            run_spec_sql(&ch, &gate, "c", "SELECT 1 AS n", &empty, &obligations),
         )
         .await;
         assert_eq!(other["rows"].as_array().map(Vec::len), Some(1));
@@ -2394,8 +2475,7 @@ mod run_spec_sql_enforcement {
             &crate::routes::query::StatementGate::unrestricted(&state),
             "chart1",
             "SELECT 1 AS n",
-            &[],
-            &PlaceholderValues::none(),
+            &read_as(&[]),
             &obligations,
         )
         .await;
@@ -2426,8 +2506,7 @@ mod run_spec_sql_enforcement {
             &crate::routes::query::StatementGate::unrestricted(&state),
             "chart1",
             "SELECT * FROM url('h', 'CSV')",
-            &[],
-            &PlaceholderValues::none(),
+            &read_as(&[]),
             &obligations,
         )
         .await;

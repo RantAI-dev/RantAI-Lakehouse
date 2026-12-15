@@ -52,6 +52,10 @@ pub struct CachedTableStats {
     pub total_bytes: Option<u64>,
     /// The current snapshot's commit timestamp, in epoch milliseconds.
     pub last_updated_ms: Option<i64>,
+    /// Number of non-`_dlt_*` columns in the table's current `Iceberg` schema.
+    /// Used to populate `columnCount` for `Lakekeeper` Bronze tables that have
+    /// no `bronze_meta.dataset_column` rows (`DATA-67`).
+    pub column_count: Option<usize>,
 }
 
 struct StatsEntry {
@@ -159,6 +163,14 @@ impl BronzeStatsCache {
             fetched_at: now,
         });
     }
+
+    /// Drops the cached `bronze` namespace listing so the next catalog read
+    /// asks `Lakekeeper` immediately (for example, right after an upload
+    /// finishes ingesting or a table is dropped/restored — `DATA-67`).
+    pub fn invalidate_table_names(&self) {
+        let mut guard = recover(self.table_names.lock());
+        *guard = None;
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +183,7 @@ mod tests {
         CachedTableStats {
             total_bytes: Some(total_bytes),
             last_updated_ms: Some(1_000),
+            column_count: Some(3),
         }
     }
 
@@ -253,5 +266,17 @@ mod tests {
             cache.get_bronze_table_names(t0 + Duration::from_secs(60)),
             None
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidating_bronze_table_names_clears_a_fresh_entry() {
+        let cache = BronzeStatsCache::new();
+        let t0 = Instant::now();
+        let names: HashSet<String> = ["orders".to_owned()].into_iter().collect();
+        cache.put_bronze_table_names(names, t0);
+        assert!(cache.get_bronze_table_names(t0).is_some());
+
+        cache.invalidate_table_names();
+        assert!(cache.get_bronze_table_names(t0).is_none());
     }
 }

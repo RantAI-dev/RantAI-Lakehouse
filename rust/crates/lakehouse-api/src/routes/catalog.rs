@@ -268,6 +268,13 @@ pub async fn list(
     headers: HeaderMap,
     Query(params): Query<ListQuery>,
 ) -> Response {
+    // `BI-44` slice 2: a `bi-only` install has no lakehouse registry to
+    // list. The active engine's own catalog is the source of truth, so this
+    // branch must return before any Lakekeeper or `ClickHouse` registry
+    // dial. `full` mode never enters it and keeps its byte-shaped answer.
+    if state.config.is_bi_only() {
+        return in_place_list(&state, params.limit).await;
+    }
     match catalog_tenant_refusal(&state, &principal, &headers).await {
         Ok(Some(reason)) => {
             return (
@@ -339,13 +346,16 @@ pub async fn list(
                 if snapshot.column_search_partial {
                     body["columnSearch"] = json!("partial");
                 }
+                if snapshot.bronze_listing_partial {
+                    body["bronzeListing"] = json!("partial");
+                }
                 (StatusCode::OK, ApiJson(body)).into_response()
             }
             Err(err) => list_unavailable(err),
         };
     }
     match assemble_catalog(&state).await {
-        Ok((mut body, _bronze_pairs)) => {
+        Ok((mut body, _bronze_pairs, _bronze_status)) => {
             // `DATA-41` D3: the same limit on the live registry, and the
             // same count of what it held.
             let mut assets = body
@@ -370,19 +380,145 @@ pub async fn list(
     }
 }
 
-/// The catalog as `list` serves it: [`list_body`] and the four enrichment
-/// steps, none of which takes a `Principal`. The one assembly behind the
-/// live list, the live `query`, and the search copy
-/// ([`build_search_snapshot`]); also hands back the Bronze `(slug,
-/// table_name)` pairs the use ranking needs.
-async fn assemble_catalog(state: &AppState) -> Result<(Value, Vec<(String, String)>), ChError> {
-    let (mut body, bronze_pairs) =
-        list_body(&state.clickhouse, state.config.iceberg_query_db.is_some()).await?;
+/// `GET /api/catalog` for a `bi-only` installation: the active engine's own
+/// external tables, in the same `assets`/`namespaces` shape the console
+/// already reads (`BI-44` slice 2).
+///
+/// Everything unmeasured is `null` rather than a guessed number: there are
+/// no parts to count rows or bytes from, no watermark to turn into
+/// `freshnessLagSeconds`, and no lineage to claim. Each asset is marked
+/// `zone: "external"` so the console can tell an in-place source from a
+/// loaded lakehouse table.
+async fn in_place_list(state: &AppState, requested: Option<u32>) -> Response {
+    // The limit is checked here because the `full` path validates it later;
+    // a `bi-only` answer must refuse the same bad values in the same words.
+    let limit = match requested_limit(requested) {
+        Ok(limit) => limit,
+        Err(err) => return ApiRejection(err).into_response(),
+    };
+    let engine = state.config.query_engine;
+    let cap = limit.unwrap_or(200).clamp(1, 200);
+    let outcome: Result<Vec<crate::in_place::InPlaceTable>, crate::in_place::IntrospectionError> =
+        match engine {
+            crate::config::QueryEngine::Trino => {
+                crate::in_place::introspect_trino_tables(&state.trino, cap).await
+            }
+            crate::config::QueryEngine::ClickHouse => {
+                crate::in_place::introspect_clickhouse_external_tables(&state.clickhouse, cap).await
+            }
+        };
+    let tables = match outcome {
+        Ok(tables) => tables,
+        Err(err) => return ApiRejection(err.into_api_error()).into_response(),
+    };
+    let assets: Vec<Value> = tables
+        .iter()
+        .map(|table| {
+            let namespace = match (&table.catalog, engine) {
+                (Some(catalog), crate::config::QueryEngine::Trino) => {
+                    format!("{catalog}.{}", table.schema)
+                }
+                _ => table.schema.clone(),
+            };
+            json!({
+                "id": table.full_name,
+                "name": table.name,
+                "namespace": namespace,
+                "type": "table",
+                "layer": "external",
+                "tier": "external",
+                "classification": "external",
+                "owner": "",
+                "domain": "",
+                "description": format!(
+                    "External table read in place through {}. No lakehouse copy exists.",
+                    engine.name()
+                ),
+                "format": format!("{} external table", engine.name()),
+                "engine": engine.name(),
+                "rows": Value::Null,
+                "sizeBytes": Value::Null,
+                "columnCount": Value::Null,
+                "freshnessLagSeconds": Value::Null,
+                "lastUpdated": Value::Null,
+                "health": "unknown",
+                "residency": "",
+                "zone": "external",
+            })
+        })
+        .collect();
+    let namespaces: Vec<Value> = {
+        let mut order: Vec<String> = Vec::new();
+        let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        for asset in &assets {
+            let ns = asset["namespace"].as_str().unwrap_or_default().to_owned();
+            if !counts.contains_key(&ns) {
+                order.push(ns.clone());
+            }
+            *counts.entry(ns).or_insert(0) += 1;
+        }
+        order
+            .into_iter()
+            .map(|name| {
+                json!({
+                    "id": name,
+                    "name": name,
+                    "description": "External schema read in place, not copied into the lakehouse.",
+                    "assetCount": counts[&name],
+                    "owner": "",
+                    "residency": "",
+                    "sourceEngine": engine.name(),
+                })
+            })
+            .collect()
+    };
+    (
+        StatusCode::OK,
+        ApiJson(json!({
+            "assets": assets,
+            "namespaces": namespaces,
+            "supported": true,
+        })),
+    )
+        .into_response()
+}
+
+/// The catalog as `list` serves it: [`list_body_with_inventory`] (merging
+/// `Lakekeeper`'s authoritative `bronze` namespace with `ClickHouse`
+/// `bronze_meta`, `DATA-67`) and the four enrichment steps, none of which
+/// takes a `Principal`. The one assembly behind the live list, the live
+/// `query`, and the search copy ([`build_search_snapshot`]); also hands back
+/// the Bronze `(slug, table_name)` pairs the use ranking needs and whether
+/// `Lakekeeper` was reachable.
+async fn assemble_catalog(
+    state: &AppState,
+) -> Result<
+    (
+        Value,
+        Vec<(String, String)>,
+        crate::bronze_inventory::BronzeListingStatus,
+    ),
+    ChError,
+> {
+    let inventory = crate::bronze_inventory::list_bronze_tables(state).await;
+    let (mut body, bronze_pairs) = list_body_with_inventory(
+        &state.clickhouse,
+        state.config.iceberg_query_db.is_some(),
+        &inventory,
+    )
+    .await?;
     apply_sla_targets(state, &mut body, &bronze_pairs).await;
-    enrich_bronze_assets(state, &mut body, bronze_pairs.clone()).await;
+    if inventory.status.is_partial() {
+        // Principle 2: when `Lakekeeper` could not be listed, tell callers the
+        // Bronze inventory fell back to `bronze_meta` and skip a second doomed
+        // dial to `Lakekeeper` for Iceberg stats enrichment.
+        body["bronzeListing"] = json!(inventory.status.as_str());
+    } else {
+        enrich_bronze_assets(state, &mut body, bronze_pairs.clone()).await;
+    }
     apply_annotations(state, &mut body).await;
     apply_badges(state, &mut body, &bronze_pairs).await;
-    Ok((body, bronze_pairs))
+    Ok((body, bronze_pairs, inventory.status))
 }
 
 /// `catch (e) { return NextResponse.json({ error: String(e), assets:
@@ -446,6 +582,31 @@ const DEFAULT_PAGE_SIZE: u32 = 50;
 /// differently. A refusal answers the paged-response shape with an empty
 /// page rather than the whole-registry shape [`list`] uses, so the client
 /// never has to special-case which endpoint it called.
+/// Loads the catalog asset slice for [`query`], returning `(assets,
+/// column_search_partial, bronze_listing_partial)`.
+async fn load_query_assets(
+    state: &AppState,
+    term: Option<&str>,
+) -> Result<(Vec<Value>, bool, bool), ChError> {
+    if let Some(term) = term {
+        let snapshot = search_snapshot(state).await?;
+        Ok((
+            catalog_search::search(&snapshot.index, &snapshot.usage, term, None).assets,
+            snapshot.column_search_partial,
+            snapshot.bronze_listing_partial,
+        ))
+    } else {
+        let (body, _bronze_pairs, bronze_status) = assemble_catalog(state).await?;
+        let assets = body
+            .get("assets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok((assets, false, bronze_status.is_partial()))
+    }
+}
+
+/// `GET /api/catalog/query` — paginated, filtered, sorted, grouped catalog list.
 pub async fn query(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -508,26 +669,11 @@ pub async fn query(
         )
             .into_response())
     };
-    let (mut filtered, column_search_partial) = if let Some(term) = term {
-        match search_snapshot(&state).await {
-            Ok(snapshot) => (
-                catalog_search::search(&snapshot.index, &snapshot.usage, term, None).assets,
-                snapshot.column_search_partial,
-            ),
-            Err(err) => return unavailable(err),
-        }
-    } else {
-        let body = match assemble_catalog(&state).await {
-            Ok((body, _bronze_pairs)) => body,
+    let (mut filtered, column_search_partial, bronze_listing_partial) =
+        match load_query_assets(&state, term).await {
+            Ok(loaded) => loaded,
             Err(err) => return unavailable(err),
         };
-        let assets = body
-            .get("assets")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        (assets, false)
-    };
 
     // The sort runs over the rows the route holds, before the filters:
     // sorting the whole set and keeping the matches leaves them in the
@@ -583,6 +729,10 @@ pub async fn query(
     if column_search_partial {
         // Principle 2: a caller can see column search was cut short.
         response["columnSearch"] = json!("partial");
+    }
+    if bronze_listing_partial {
+        // Principle 2: a caller can see Lakekeeper could not be listed.
+        response["bronzeListing"] = json!("partial");
     }
     Ok((StatusCode::OK, ApiJson(response)).into_response())
 }
@@ -641,6 +791,22 @@ const CLASH_SQL: &str = "SELECT toString((SELECT count() FROM (
     SELECT slug FROM lake.`bronze_meta_sec.dataset_catalog` FINAL
     LIMIT 5)) slugs";
 
+/// Returns the catalog body plus every Bronze row's `(slug, table_name)`
+/// pair from `ClickHouse` `bronze_meta` alone (degraded `BronzeInventory::partial`).
+/// Kept for unit tests that exercise registry-only `ClickHouse` reads.
+#[cfg(test)]
+async fn list_body(
+    ch: &ChClient,
+    bronze_is_readable: bool,
+) -> Result<(Value, Vec<(String, String)>), ChError> {
+    list_body_with_inventory(
+        ch,
+        bronze_is_readable,
+        &crate::bronze_inventory::BronzeInventory::partial(),
+    )
+    .await
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one straight-line port of a single TS handler; splitting it up \
@@ -649,8 +815,8 @@ const CLASH_SQL: &str = "SELECT toString((SELECT count() FROM (
               readability of the port"
 )]
 /// Returns the catalog body plus every Bronze row's `(slug, table_name)`
-/// pair, straight from the `cat` registry rows — `list` hands these to
-/// [`enrich_bronze_assets`] rather than re-deriving slugs from table names.
+/// pair, merging `ClickHouse` `bronze_meta` metadata with `Lakekeeper`'s
+/// authoritative `bronze` namespace (`inventory`, `DATA-67`).
 ///
 /// `bronze_is_readable` says whether this deployment can read a Bronze
 /// table itself (`Config::iceberg_query_db`). When it can, a Bronze
@@ -658,9 +824,10 @@ const CLASH_SQL: &str = "SELECT toString((SELECT count() FROM (
 /// name is listed as the asset it is. When it cannot, the dataset's page
 /// reads that Silver model (`catalog_source`), and the model stays folded
 /// into the dataset rather than listed beside it as a second copy.
-async fn list_body(
+async fn list_body_with_inventory(
     ch: &ChClient,
     bronze_is_readable: bool,
+    inventory: &crate::bronze_inventory::BronzeInventory,
 ) -> Result<(Value, Vec<(String, String)>), ChError> {
     // DATA-40 D3/D4: the primary registry wins everywhere, and every read
     // asks for the merged row.
@@ -732,12 +899,14 @@ async fn list_body(
     // assembly, and the assets are read out of the index.
     let mut assets: Vec<Value> = assemble_bronze_rows(&cat, &sync_rows, &col_rows);
 
-    let bronze_table_names: HashSet<&str> = cat.iter().map(|c| str_col(c, "table_name")).collect();
+    let mut bronze_table_names: HashSet<&str> =
+        cat.iter().map(|c| str_col(c, "table_name")).collect();
+    let registered_slugs: HashSet<&str> = cat.iter().map(|c| str_col(c, "slug")).collect();
     // Handed back to `list` for `enrich_bronze_assets` — taken from `cat`
     // directly rather than re-derived from the `assets` rows above, so a
     // future change to `bronze_catalog_row`'s shape can never silently
     // break the slug/table_name pairing this depends on.
-    let bronze_pairs: Vec<(String, String)> = cat
+    let mut bronze_pairs: Vec<(String, String)> = cat
         .iter()
         .map(|c| {
             (
@@ -746,6 +915,34 @@ async fn list_body(
             )
         })
         .collect();
+    // `DATA-67`: every Bronze `Iceberg` table in `Lakekeeper` that has no
+    // `bronze_meta` registry row still appears in the catalog with its
+    // canonical slug, `rows: null` (never fabricated `0`), and `tableKey:
+    // "bronze.<table>"` so tenant scoping and Roles grants apply identically.
+    for (slug, table_name) in crate::bronze_inventory::unregistered_bronze_tables(
+        &inventory.tables,
+        &bronze_table_names,
+        &registered_slugs,
+    ) {
+        let title = prettify(&table_name);
+        assets.push(bronze_catalog_row(
+            &slug,
+            &table_name,
+            &title,
+            false,
+            "",
+            "",
+            None,
+            0,
+            None,
+        ));
+        bronze_pairs.push((slug, table_name));
+    }
+    for table in &inventory.tables {
+        if !table.is_empty() {
+            bronze_table_names.insert(table.as_str());
+        }
+    }
 
     let parts_sql = format!(
         "SELECT database db, table, {PART_STATS_COLUMNS}
@@ -920,9 +1117,9 @@ fn assemble_bronze_rows(
                 sekunder,
                 owner,
                 description,
-                rows,
+                Some(rows),
                 registry.column_count_of(slug),
-                updated_at,
+                Some(updated_at),
             );
             if let Some(seconds) = registry.frequency_of(slug) {
                 set_freshness_target(&mut row, seconds, "frequency");
@@ -1020,8 +1217,14 @@ pub fn spawn_startup_search_copy(state: &AppState) -> tokio::task::JoinHandle<()
 async fn build_search_snapshot(
     state: &AppState,
 ) -> Result<crate::catalog_search_cache::CatalogSearchSnapshot, ChError> {
-    let (body, bronze_pairs) = assemble_catalog(state).await?;
-    let (columns, column_search_partial) = search_column_index(&state.clickhouse).await?;
+    let (body, bronze_pairs, bronze_status) = assemble_catalog(state).await?;
+    let (mut columns, column_search_partial) = search_column_index(&state.clickhouse).await?;
+    if !bronze_status.is_partial() {
+        let extra =
+            crate::bronze_inventory::load_unregistered_columns(state, &bronze_pairs, &columns)
+                .await;
+        columns.extend(extra);
+    }
     let assets = body
         .get("assets")
         .and_then(Value::as_array)
@@ -1041,6 +1244,7 @@ async fn build_search_snapshot(
         columns,
         usage,
         column_search_partial,
+        bronze_listing_partial: bronze_status.is_partial(),
     })
 }
 
@@ -1261,6 +1465,21 @@ fn apply_iceberg_enrichment(
             "freshnessLagSeconds".to_owned(),
             lag_seconds.map_or(Value::Null, |lag| json!(lag)),
         );
+        if obj.get("columnCount").and_then(Value::as_i64) == Some(0)
+            && let Some(cols) = stats.column_count
+        {
+            obj.insert(
+                "columnCount".to_owned(),
+                json!(i64::try_from(cols).unwrap_or(i64::MAX)),
+            );
+        }
+        if obj.get("lastUpdated") == Some(&Value::Null)
+            && let Some(ts) = stats
+                .last_updated_ms
+                .and_then(crate::bronze_inventory::format_epoch_ms_rfc3339)
+        {
+            obj.insert("lastUpdated".to_owned(), json!(ts));
+        }
     }
 }
 
@@ -1273,6 +1492,29 @@ fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+// DATA-67 review fix (SHOULD-FIX S1, S2): build `CachedTableStats` from the
+// lightweight `TableSummary` so catalog list and search-copy enrichment read
+// `current_snapshot()`'s timestamp and visible column count without
+// materializing full snapshot history, schema versions, or table properties.
+fn cached_stats_from_summary(summary: &lakehouse_iceberg::rest::TableSummary) -> CachedTableStats {
+    CachedTableStats {
+        total_bytes: summary.stats.total_bytes,
+        last_updated_ms: summary.last_updated_ms,
+        column_count: Some(summary.column_count),
+    }
+}
+
+// DATA-67 review fix (SHOULD-FIX S1): read `current_snapshot()`'s timestamp
+// (`current_snapshot_ms`) rather than `snapshots.last()` so a rollback reports
+// the snapshot the table actually serves.
+fn cached_stats_from_detail(detail: &lakehouse_iceberg::rest::TableDetail) -> CachedTableStats {
+    CachedTableStats {
+        total_bytes: detail.stats.total_bytes,
+        last_updated_ms: crate::bronze_inventory::current_snapshot_ms(detail),
+        column_count: Some(crate::bronze_inventory::visible_iceberg_columns(detail).len()),
+    }
 }
 
 /// The bounded, budgeted, cache-aware core of Bronze Iceberg enrichment.
@@ -1385,13 +1627,12 @@ where
             let client = client.clone();
             let ident = TableIdent::new(bronze_ns.clone(), table_name);
             async move {
+                // DATA-67 review fix (SHOULD-FIX S2): lightweight summary read
+                // instead of `load_table_detail`.
                 rest::load_table_summary(&client, &ident)
                     .await
                     .ok()
-                    .map(|summary| CachedTableStats {
-                        total_bytes: summary.stats.total_bytes,
-                        last_updated_ms: summary.last_updated_ms,
-                    })
+                    .map(|summary| cached_stats_from_summary(&summary))
             }
         }
     })
@@ -1525,9 +1766,9 @@ fn bronze_catalog_row(
     sekunder: bool,
     owner: &str,
     description: &str,
-    rows: i64,
+    rows: Option<i64>,
     col_count: i64,
-    last_updated: &str,
+    last_updated: Option<&str>,
 ) -> Value {
     json!({
         "id": slug,
@@ -1542,11 +1783,11 @@ fn bronze_catalog_row(
         "description": description,
         "format": "Apache Iceberg (Parquet)",
         "engine": "hot-store",
-        "rows": rows,
+        "rows": rows.map_or(Value::Null, |n| json!(n)),
         "sizeBytes": Value::Null,
         "columnCount": col_count,
         "freshnessLagSeconds": Value::Null,
-        "lastUpdated": last_updated,
+        "lastUpdated": last_updated.map_or(Value::Null, |ts| json!(ts)),
         "health": "unknown",
         "residency": TENANT_RESIDENCY.as_str(),
         // The key the rule and the other reads address this dataset by. It
@@ -2348,6 +2589,7 @@ async fn apply_badges(state: &AppState, body: &mut Value, bronze_pairs: &[(Strin
 async fn mark_governance(
     state: &AppState,
     principal: &Principal,
+    headers: &HeaderMap,
     body: &mut Value,
     tables: &[String],
     names: &[String],
@@ -2357,7 +2599,10 @@ async fn mark_governance(
     let checks = catalog_governance::QualityIndex::load(state, Some(names))
         .await
         .checks_for(names);
-    let dependents = catalog_governance::dependents(state, principal, tables).await;
+    // SEC-54 review fix: the detail route's real headers travel here so
+    // the "used by" list is scoped to the tenant `X-Tenant` selects,
+    // not always the caller's first tenant.
+    let dependents = catalog_governance::dependents(state, principal, headers, tables).await;
     let (usage, recent_queries) =
         catalog_governance::usage(state, principal, tables, columns).await;
     if let Some(o) = body.as_object_mut() {
@@ -2697,6 +2942,7 @@ async fn clickhouse_asset_detail(
     mark_governance(
         state,
         principal,
+        headers,
         &mut body,
         std::slice::from_ref(&key),
         &[key.clone(), table.clone()],
@@ -2729,7 +2975,12 @@ async fn bronze_asset_detail_body(
     id: &str,
 ) -> Result<Option<Value>, ChError> {
     let ch = &state.clickhouse;
-    let escaped_id = SqlLiteral::from(id);
+    let filter_clause = match id.strip_prefix("bronze.") {
+        Some(raw_table) if !raw_table.is_empty() => {
+            format!("table_name = {}", SqlLiteral::from(raw_table))
+        }
+        _ => format!("slug = {}", SqlLiteral::from(id)),
+    };
     // DATA-40 D3: the secondary branch drops the slugs the primary
     // registry holds (see [`NOT_IN_PRIMARY`]), so a slug that is in both
     // registries has ONE header row — the primary's — instead of one that
@@ -2763,21 +3014,29 @@ async fn bronze_asset_detail_body(
              FROM lake.`bronze_meta_sec.dataset_sync` AS s FINAL
              LEFT JOIN lake.`bronze_meta_sec.dataset_catalog` AS c FINAL ON c.slug = s.slug
              WHERE s.slug {NOT_IN_PRIMARY}
-         ) WHERE slug = {escaped_id} LIMIT 1"
+         ) WHERE {filter_clause} LIMIT 1"
     );
     let sync_rows = ch.rows(&sync_sql, None).await?;
     let Some(sync) = sync_rows.first() else {
-        return Ok(None);
+        let Some(lk) = crate::bronze_inventory::load_lakekeeper_table_for_id(state, id).await
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            unregistered_bronze_detail_body(state, principal, headers, scope, lk).await,
+        ));
     };
 
+    let slug = str_col(sync, "slug");
+    let escaped_slug = SqlLiteral::from(slug);
     // DATA-40 D3: the primary registry's columns, and only those: the
     // secondary branch drops the slugs the primary holds, so the page's
     // column count and its columns are the primary's (the detail page used
     // to count both registries' columns, and disagreed with the list).
     let cols_sql = format!(
-        "SELECT key_asli, tipe, deskripsi FROM lake.`bronze_meta.dataset_column` FINAL WHERE slug={escaped_id}
+        "SELECT key_asli, tipe, deskripsi FROM lake.`bronze_meta.dataset_column` FINAL WHERE slug={escaped_slug}
        UNION ALL SELECT key_asli, tipe, deskripsi FROM lake.`bronze_meta_sec.dataset_column` FINAL
-       WHERE slug={escaped_id} AND slug {NOT_IN_PRIMARY}"
+       WHERE slug={escaped_slug} AND slug {NOT_IN_PRIMARY}"
     );
     // `PR #101 CI run 2` (G6, SRC-8 step 4): `FINAL`, because the registry is a
     // `ReplacingMergeTree ORDER BY (slug, key_asli)` that every run of a
@@ -2873,7 +3132,6 @@ async fn bronze_asset_detail_body(
 
     let rows = num_or_zero(Some(sync), "total");
     let sekunder = str_col(sync, "tier") == "sekunder";
-    let slug = str_col(sync, "slug");
     let owner = str_col(sync, "author");
     let description = str_col(sync, "description");
     let updated_at = str_col(sync, "updated_at");
@@ -2887,9 +3145,9 @@ async fn bronze_asset_detail_body(
         sekunder,
         owner,
         description,
-        rows,
+        Some(rows),
         col_count,
-        updated_at,
+        Some(updated_at),
         &schema,
         &sample,
         &downstream,
@@ -2935,6 +3193,7 @@ async fn bronze_asset_detail_body(
     mark_governance(
         state,
         principal,
+        headers,
         &mut body,
         &tables,
         &names,
@@ -2944,6 +3203,145 @@ async fn bronze_asset_detail_body(
     mark_badges(state, &mut body, &names).await;
     mark_annotation_and_history(state, scope, &mut body, slug, &tables).await;
     Ok(Some(body))
+}
+
+/// Builds the catalog detail `schema` array for an unregistered `Lakekeeper`
+/// Bronze table from its visible `Iceberg` columns, preferring `ClickHouse`
+/// column types when a readable source exists.
+fn build_unregistered_schema(
+    iceberg_cols: &[(String, String)],
+    source: Option<&ReadSource>,
+    masked: &HashSet<String>,
+) -> Vec<Value> {
+    let type_of: HashMap<String, String> = source
+        .map(|s| s.columns.iter().cloned().collect())
+        .unwrap_or_default();
+    iceberg_cols
+        .iter()
+        .map(|(col_name, iceberg_type)| {
+            let data_type = type_of
+                .get(col_name)
+                .map_or(iceberg_type.as_str(), String::as_str);
+            let mut o = Map::new();
+            o.insert("name".to_owned(), json!(col_name));
+            o.insert("dataType".to_owned(), json!(data_type));
+            if masked.contains(col_name.as_str()) {
+                o.insert("masked".to_owned(), json!(true));
+            }
+            o.insert("inactiveSince".to_owned(), Value::Null);
+            Value::Object(o)
+        })
+        .collect()
+}
+
+/// Asset detail for a Bronze `Iceberg` table that lives in `Lakekeeper`'s
+/// `bronze` namespace without a matching `ClickHouse` `bronze_meta` registry
+/// row (`DATA-67`).
+///
+/// Uses `rows: null` (never fabricated `0`), schema columns derived directly
+/// from `Iceberg` metadata (excluding `_dlt_*`), and Iceberg snapshot stats
+/// already fetched in `lk.detail`.
+async fn unregistered_bronze_detail_body(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    scope: &AuditScope,
+    lk: crate::bronze_inventory::LakekeeperBronzeTable,
+) -> Value {
+    let ch = &state.clickhouse;
+    let slug = lk.slug.as_str();
+    let table = lk.table_name.as_str();
+    let title = prettify(table);
+    let source = catalog_source::bronze_source(state, table)
+        .await
+        .unwrap_or_default();
+    let has_silver = match source.as_ref() {
+        Some(s) if s.kind == SourceKind::ClickHouse => true,
+        _ => catalog_source::clickhouse_source(ch, "silver", table)
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+    };
+    let (sample, masked) = governed_sample(
+        state,
+        principal,
+        headers,
+        source.as_ref(),
+        DETAIL_SAMPLE_ROWS,
+    )
+    .await;
+    let iceberg_cols = crate::bronze_inventory::visible_iceberg_columns(&lk.detail);
+    let mut schema = build_unregistered_schema(&iceberg_cols, source.as_ref(), &masked);
+    mark_inactive_columns(state, table, &mut schema).await;
+
+    let col_count = schema.len();
+    let cached_stats = cached_stats_from_detail(&lk.detail);
+    let last_updated = cached_stats
+        .last_updated_ms
+        .and_then(crate::bronze_inventory::format_epoch_ms_rfc3339);
+    let downstream = silver_downstream(table, has_silver);
+
+    let mut body = bronze_detail_body(
+        slug,
+        &title,
+        false,
+        "",
+        "",
+        None,
+        col_count,
+        last_updated.as_deref(),
+        &schema,
+        &sample,
+        &downstream,
+        "",
+        "",
+        "",
+        table,
+    );
+    mark_sample_restricted(&mut body, principal);
+    mark_query_table(&mut body, source.as_ref());
+
+    state
+        .bronze_stats_cache
+        .put_stats(table.to_owned(), cached_stats, Instant::now());
+    let mut by_slug = HashMap::with_capacity(1);
+    by_slug.insert(slug.to_owned(), cached_stats);
+    apply_iceberg_enrichment(std::slice::from_mut(&mut body), &by_slug, now_millis());
+
+    if let Some(seconds) =
+        catalog_governance::sla_target_seconds(state, &format!("bronze.{table}")).await
+    {
+        set_freshness_target(&mut body, seconds, "sla");
+    }
+
+    let mut tables = vec![format!("bronze.{table}")];
+    if let Some(key) = source.as_ref().map(|s| s.policy_key.clone())
+        && !tables.contains(&key)
+    {
+        tables.push(key);
+    }
+    let mut names = tables.clone();
+    names.push(slug.to_owned());
+    names.push(table.to_owned());
+    let column_names = if let Some(src) = source.as_ref() {
+        source_column_names(Some(src))
+    } else {
+        iceberg_cols.iter().map(|(name, _)| name.clone()).collect()
+    };
+    mark_governance(
+        state,
+        principal,
+        headers,
+        &mut body,
+        &tables,
+        &names,
+        &column_names,
+    )
+    .await;
+    mark_badges(state, &mut body, &names).await;
+    mark_annotation_and_history(state, scope, &mut body, slug, &tables).await;
+    body
 }
 
 /// Sets `inactiveSince` on the columns of a Bronze table that the connector
@@ -3167,9 +3565,9 @@ fn bronze_detail_body(
     sekunder: bool,
     owner: &str,
     description: &str,
-    rows: i64,
+    rows: Option<i64>,
     col_count: usize,
-    last_updated: &str,
+    last_updated: Option<&str>,
     schema: &[Value],
     sample: &[Value],
     downstream: &[Value],
@@ -3191,11 +3589,11 @@ fn bronze_detail_body(
         "description": description,
         "format": "Apache Iceberg (Parquet)",
         "engine": "hot-store",
-        "rows": rows,
+        "rows": rows.map_or(Value::Null, |n| json!(n)),
         "sizeBytes": Value::Null,
         "columnCount": col_count,
         "freshnessLagSeconds": Value::Null,
-        "lastUpdated": last_updated,
+        "lastUpdated": last_updated.map_or(Value::Null, |ts| json!(ts)),
         "health": "unknown",
         "residency": TENANT_RESIDENCY.as_str(),
         "schema": schema,
@@ -3231,10 +3629,19 @@ fn not_found() -> ApiRejection {
     asset_not_found().into()
 }
 
+/// The one sentence every not-found asset answers with, on every catalog
+/// route (`SEC-97`, PR #830 review 1). Three producers answer it — the reach
+/// and table-access refusals ([`asset_not_found`]), [`ensure_asset_exists`],
+/// and the Bronze resolution in [`crate::bronze_inventory`] — and an unknown
+/// slug, an unknown `serving.`/`silver.` table and another tenant's asset must
+/// be indistinguishable on each route, so they all name this one constant
+/// rather than three near-copies.
+pub(crate) const ASSET_NOT_FOUND: &str = "Asset not found";
+
 /// `GOV-7` D2/D6: an asset a role's table access hides answers the SAME 404
 /// an unknown id answers, so the refusal is not an oracle.
-fn asset_not_found() -> ApiError {
-    ApiError::NotFound("Asset not found".to_owned())
+pub(super) fn asset_not_found() -> ApiError {
+    ApiError::NotFound(ASSET_NOT_FOUND.to_owned())
 }
 
 /// The principal's table access for a catalog read (`GOV-7` D6). A store that
@@ -3244,7 +3651,11 @@ pub(crate) async fn table_access_for(
     state: &AppState,
     principal: &Principal,
 ) -> Result<crate::table_access::TableAccess, ApiError> {
-    Ok(crate::table_access::for_roles(state.pg.as_deref(), &principal.role_names).await?)
+    // SEC-68: a role-less service identity is NOT a wildcard admin — only a
+    // real `*:*` grant reads every table. `for_principal` also leaves a
+    // platform admin (whose wildcard is a permission, not a role name) and
+    // Postgres-optional reads with non-empty roles unchanged.
+    Ok(crate::table_access::for_principal(state.pg.as_deref(), principal).await?)
 }
 
 /// The canonical `schema.table` key a catalog row or detail body names, or
@@ -3275,7 +3686,7 @@ pub(crate) fn asset_table_key(asset: &Value) -> Option<&str> {
 /// stays out of the list row, where it made the R11 text guard read a
 /// `count(` of `system.parts` as a count of a Bronze table (`GOV-7` S2, CI
 /// on #468).
-fn bronze_table_key(table_name: &str) -> Option<String> {
+pub(crate) fn bronze_table_key(table_name: &str) -> Option<String> {
     (!table_name.is_empty()).then(|| format!("bronze.{table_name}"))
 }
 
@@ -3516,6 +3927,7 @@ pub(crate) async fn prime_search_copy_for_test(state: &AppState, assets: Vec<Val
         columns: HashMap::new(),
         usage: HashMap::new(),
         column_search_partial: false,
+        bronze_listing_partial: false,
     };
     let built = state
         .catalog_search_cache
@@ -3825,16 +4237,14 @@ fn validate_annotation_body(body: &AnnotationBody) -> Result<(), ApiError> {
 ///
 /// # Errors
 ///
-/// [`ApiError::NotFound`] (`Asset not found.`) when no asset has that id;
+/// [`ApiError::NotFound`] ([`ASSET_NOT_FOUND`]) when no asset has that id;
 /// [`ApiError::Unavailable`] with a fixed sentence when the catalog cannot be
 /// asked, so the answer fails closed and never carries upstream text.
 async fn ensure_asset_exists(state: &AppState, id: &str) -> Result<(), ApiError> {
     let by_table = id.starts_with("silver.") || id.starts_with("serving.");
     match super::catalog_profile::resolve_source(state, id).await {
         Ok(source) if !by_table || source.is_some() => Ok(()),
-        Ok(_) | Err(ApiError::NotFound(_)) => {
-            Err(ApiError::NotFound("Asset not found.".to_owned()))
-        }
+        Ok(_) | Err(ApiError::NotFound(_)) => Err(ApiError::NotFound(ASSET_NOT_FOUND.to_owned())),
         Err(err) => {
             tracing::warn!(%err, "the catalog could not be asked whether an asset exists");
             Err(ApiError::Unavailable(
@@ -3853,8 +4263,10 @@ async fn ensure_asset_exists(state: &AppState, id: &str) -> Result<(), ApiError>
 /// `SEC-16`: the tenant gate runs first, as for the write. It answers
 /// [`ApiError::PermissionDenied`] (`403`) with the gate's fixed reason, and
 /// passes through the [`ApiError::NotFound`] (`404`) of a malformed or
-/// foreign `X-Tenant`. Then `400` for an `id` over the bound; `404`
-/// (`Asset not found.`) when the catalog holds no asset of that id, `503`
+/// foreign `X-Tenant`. Then `SEC-97`: `404` when the asset's table is out of
+/// the caller's reach ([`ensure_asset_in_reach`]), so an upload another
+/// tenant claimed answers as an unknown id; `400` for an `id` over the bound;
+/// `404` ([`ASSET_NOT_FOUND`]) when the catalog holds no asset of that id, `503`
 /// when it cannot be asked ([`ensure_asset_exists`]); then
 /// [`ApiError::Unavailable`] if no Postgres pool is configured; a
 /// classified [`lakehouse_store::StoreError`] on any other database
@@ -3872,6 +4284,11 @@ pub async fn get_annotation(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
+    // QA LH-ADM-18-02 (SEC-97): the catalog's own tenant passes the gate
+    // above, but an upload another tenant claimed is still that tenant's. The
+    // reach check runs before any row is read, so the annotation of a foreign
+    // asset answers the 404 an unknown id answers.
+    ensure_asset_in_reach(&state, &principal, &headers, &id).await?;
     // GOV-7 D6: a hidden asset's annotation answers the same 404 as an
     // unknown id, before any row is read.
     ensure_asset_readable(&state, &principal, &id).await?;
@@ -3919,7 +4336,9 @@ pub async fn get_annotation(
 /// [`ApiError::NotFound`] (`404`) that `tenant_scope::resolve` returns for an
 /// `X-Tenant` header that is malformed or names a tenant the caller does not
 /// belong to, again before the body is read. A caller the gate admits then gets
-/// `404` (`Asset not found.`) when the catalog holds no asset of that id and
+/// `404` ([`asset_not_found`]) when the asset's table is out of its reach
+/// (`SEC-97`, [`ensure_asset_in_reach`]) — the same 404 an unknown id answers —
+/// and `404` ([`ASSET_NOT_FOUND`]) when the catalog holds no asset of that id and
 /// `503` when it cannot be asked ([`ensure_asset_exists`]), before the body is
 /// read and with nothing written; then `400` if the body is not JSON,
 /// or if `id`/`owner`/`steward`/`description`/any `tags` entry exceeds its
@@ -3942,6 +4361,11 @@ pub async fn put_annotation(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
+    // QA LH-ADM-18-02 (SEC-97): the catalog's own tenant passes the gate
+    // above, but an upload another tenant claimed is still that tenant's. The
+    // reach check runs before the body is read, so a write on a foreign asset
+    // answers the 404 an unknown id answers and stores nothing.
+    ensure_asset_in_reach(&state, &principal, &headers, &id).await?;
     // SEC-16: an annotation for a table that is not in the catalog is
     // refused before anything is stored.
     ensure_asset_exists(&state, &id).await?;
@@ -4173,8 +4597,11 @@ fn validate_certification(
 /// # Errors
 /// The tenant gate runs first and answers [`ApiError::PermissionDenied`]
 /// (`403`) with a fixed reason, exactly as [`put_annotation`] does, before
-/// the body is read and with nothing written. Then `404` (`Asset not found.`)
-/// when the catalog holds no asset of that id and `503` when it cannot be asked
+/// the body is read and with nothing written. Then `SEC-97`: `404`
+/// ([`asset_not_found`]) when the asset's table is out of the caller's reach,
+/// as an unknown id answers, before the body is read. Then `404`
+/// ([`ASSET_NOT_FOUND`]) when the catalog holds no asset of that id and `503`
+/// when it cannot be asked
 /// ([`ensure_asset_exists`]); then `400` with a fixed
 /// sentence for each refusal of [`validate_certification`], for a
 /// replacement that is not a table in the catalog, and for a replacement
@@ -4197,6 +4624,11 @@ pub async fn put_certification(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
+    // QA LH-ADM-18-02 (SEC-97): the mark is part of the asset's annotation
+    // row, so it follows the same reach rule as the details write above: a
+    // foreign asset answers the 404 an unknown id answers, and nothing is
+    // stored.
+    ensure_asset_in_reach(&state, &principal, &headers, &id).await?;
     // PR #106 review R1 SHOULD-FIX DATA-12 1: ensure asset exists before mutating certification mark
     ensure_asset_exists(&state, &id).await?;
     let parsed: CertificationBody = serde_json::from_slice(&body).map_err(|_| {
@@ -4790,9 +5222,9 @@ mod tests {
             false,
             "owner",
             "desc",
-            42,
+            Some(42),
             3,
-            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:00:00Z"),
         );
         assert_eq!(bronze["rows"], json!(42));
         assert_eq!(bronze["sizeBytes"], Value::Null);
@@ -5284,9 +5716,9 @@ mod tests {
             false,
             "owner",
             "desc",
-            42,
+            Some(42),
             3,
-            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:00:00Z"),
             &[],
             &[],
             &[],
@@ -5317,9 +5749,9 @@ mod tests {
             false,
             "owner",
             "desc",
-            1,
+            Some(1),
             0,
-            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:00:00Z"),
             &[],
             &[],
             &[],
@@ -5392,9 +5824,9 @@ mod tests {
             false,
             "owner",
             "desc",
+            Some(1),
             1,
-            1,
-            "2026-01-01T00:00:00Z",
+            Some("2026-01-01T00:00:00Z"),
         )
     }
 
@@ -5407,6 +5839,7 @@ mod tests {
             CachedTableStats {
                 total_bytes: Some(1_000),
                 last_updated_ms: Some(500),
+                column_count: None,
             },
         );
         // now_ms - last_updated_ms = 60_500 ms = 60s.
@@ -5425,6 +5858,7 @@ mod tests {
             CachedTableStats {
                 total_bytes: Some(1),
                 last_updated_ms: Some(1),
+                column_count: None,
             },
         );
         apply_iceberg_enrichment(&mut assets, &by_slug, 1_000);
@@ -5441,6 +5875,7 @@ mod tests {
             CachedTableStats {
                 total_bytes: None,
                 last_updated_ms: Some(1),
+                column_count: None,
             },
         );
         apply_iceberg_enrichment(&mut assets, &by_slug, 1_000);
@@ -5458,6 +5893,7 @@ mod tests {
                 // last_updated_ms is AFTER now_ms — clock skew, not a
                 // negative-but-real lag.
                 last_updated_ms: Some(2_000),
+                column_count: None,
             },
         );
         apply_iceberg_enrichment(&mut assets, &by_slug, 1_000);
@@ -6271,7 +6707,7 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err.0, StatusCode::NOT_FOUND);
-            assert_eq!(err.1, "Asset not found.");
+            assert_eq!(err.1, crate::routes::catalog::ASSET_NOT_FOUND);
         }
 
         #[sqlx::test(migrations = "../../migrations")]
@@ -6603,7 +7039,11 @@ mod tests {
                 };
                 let (status, body) = response_json(rejection.into_response()).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
-                assert_eq!(body["error"], json!("Asset not found."), "{id}");
+                assert_eq!(
+                    body["error"],
+                    json!(crate::routes::catalog::ASSET_NOT_FOUND),
+                    "{id}"
+                );
             }
         }
 
@@ -6631,7 +7071,11 @@ mod tests {
                 };
                 let (status, body) = response_json(rejection.into_response()).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
-                assert_eq!(body["error"], json!("Asset not found."), "{id}");
+                assert_eq!(
+                    body["error"],
+                    json!(crate::routes::catalog::ASSET_NOT_FOUND),
+                    "{id}"
+                );
                 assert_eq!(annotation_rows(&pool, id).await, 0, "{id}: no row");
             }
         }
@@ -6688,6 +7132,7 @@ mod tests {
                 columns: std::collections::HashMap::new(),
                 usage: std::collections::HashMap::new(),
                 column_search_partial: false,
+                bronze_listing_partial: false,
             }
         }
 
@@ -9245,9 +9690,9 @@ mod tests {
                         sekunder,
                         owner.as_str(),
                         description,
-                        rows,
+                        Some(rows),
                         col_of(slug),
-                        updated_at,
+                        Some(updated_at),
                     );
                     if let Some(seconds) = frequency_of(slug) {
                         set_freshness_target(&mut row, seconds, "frequency");

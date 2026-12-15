@@ -86,6 +86,11 @@ async fn seed_lagged_pipeline(pool: &PgPool, name: &str, minutes: i32) -> String
     let created = pipelines::create_pipeline(
         pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             name: name.to_owned(),
@@ -152,6 +157,11 @@ async fn another_tenants_pipeline_and_an_unknown_id_answer_the_same_404() {
     let theirs = pipelines::create_pipeline(
         &app.pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             name: format!("lag-theirs-{}", uuid::Uuid::new_v4().simple()),
@@ -304,6 +314,11 @@ async fn unparseable_source_with_no_target_lag_does_not_persist_state() {
     let created = pipelines::create_pipeline(
         &app.pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             name: "no-target-unparseable".to_owned(),
@@ -424,4 +439,587 @@ async fn unparseable_source_preserves_existing_state() {
         stored.consumed_tokens.is_some(),
         "consumed_tokens must be preserved"
     );
+}
+
+/// Token reader that mutates `pipeline_lag_state` in `PostgreSQL` during
+/// Phase 2 (strictly after Phase 1 commits and before Phase 3 locks the rows),
+/// deterministically exercising the BLD-22 Phase 1 -> Phase 3 concurrency gap.
+struct ConcurrentWriterTokenReader {
+    pool: PgPool,
+    concurrent_update: lakehouse_store::pipelines::LagStateUpdate,
+    token_value: String,
+    applied: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl lakehouse_api::pipeline_lag::LagTokenReader for ConcurrentWriterTokenReader {
+    async fn token(
+        &self,
+        _input: &lakehouse_api::pipeline_lag::InputTable,
+    ) -> Result<Option<String>, lakehouse_api::pipeline_lag::TokenError> {
+        if !self.applied.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            pipelines::upsert_lag_state(&self.pool, &self.concurrent_update)
+                .await
+                .expect("concurrent writer upsert during Phase 2");
+        }
+        Ok(Some(self.token_value.clone()))
+    }
+}
+
+async fn mock_dagster_empty() -> (lakehouse_dagster::DgClient, wiremock::MockServer) {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "pipelineRunsOrError": { "__typename": "Runs", "results": [] },
+                    "runsOrError": { "__typename": "Runs", "results": [] },
+                }
+            })),
+        )
+        .mount(&server)
+        .await;
+    (
+        lakehouse_dagster::DgClient::new(format!("{}/graphql", server.uri())),
+        server,
+    )
+}
+
+/// BLD-22 review fix (BLOCKER B1): if another writer updates a pipeline's
+/// `pipeline_lag_state` row between Phase 1's snapshot read and Phase 3's
+/// locked write, Phase 3 detects the mismatch, rolls back without applying its
+/// stale staged update, returns a classified `"superseded"` `Wait` outcome,
+/// and leaves the concurrent writer's newer row intact.
+#[sqlx::test(migrations = "../../migrations")]
+async fn phase3_skips_stale_write_when_lag_state_changes_between_phase1_and_phase3(pool: PgPool) {
+    let tenant_id = provision_tenant(&pool, "lag-b1-race").await;
+    let pipeline = pipelines::create_pipeline(
+        &pool,
+        &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            name: "lag-b1-existing".to_owned(),
+            kind: "batch".to_owned(),
+            source_zone: "bronze".to_owned(),
+            source_table: "orders".to_owned(),
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            target_zone: "silver".to_owned(),
+            target_table: "orders_clean".to_owned(),
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            tenant_id: Some(tenant_id),
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: Some("pl-b1-existing".to_owned()),
+            target_lag: Some(TargetLag::Lag { minutes: 10 }),
+            run_as: None,
+        },
+        None,
+    )
+    .await
+    .expect("create pipeline");
+
+    let t0 = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10_000);
+    let t_concurrent = t0 + time::Duration::seconds(15);
+    let t_check = t0 + time::Duration::seconds(30);
+
+    // Seed Phase 1 initial state.
+    pipelines::upsert_lag_state(
+        &pool,
+        &pipelines::LagStateUpdate {
+            pipeline_id: pipeline.id.clone(),
+            tenant_id: Some(tenant_id),
+            consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-1"})),
+            consumed_at: Some(t0),
+            pending_since: None,
+            requested_run_key: None,
+            requested_tokens: None,
+            requested_at: None,
+            request_attempt: 0,
+            last_check_at: t0,
+            last_status: "met".to_owned(),
+            behind_streak: 0,
+        },
+    )
+    .await
+    .expect("seed phase 1 state");
+
+    // Concurrent writer commits a newer state during Phase 2.
+    let newer_update = pipelines::LagStateUpdate {
+        pipeline_id: pipeline.id.clone(),
+        tenant_id: Some(tenant_id),
+        consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-99"})),
+        consumed_at: Some(t_concurrent),
+        pending_since: None,
+        requested_run_key: Some("lag:pl-b1-existing:concurrent:0".to_owned()),
+        requested_tokens: Some(serde_json::json!({"bronze.orders": "snap-100"})),
+        requested_at: Some(t_concurrent),
+        request_attempt: 1,
+        last_check_at: t_concurrent,
+        last_status: "met".to_owned(),
+        behind_streak: 0,
+    };
+    let reader = ConcurrentWriterTokenReader {
+        pool: pool.clone(),
+        concurrent_update: newer_update.clone(),
+        token_value: "snap-2".to_owned(),
+        applied: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (dagster, _server) = mock_dagster_empty().await;
+    let inputs = vec![lakehouse_api::pipeline_lag::InputTable {
+        zone: "bronze".to_owned(),
+        table: "orders".to_owned(),
+    }];
+
+    let outcome = lakehouse_api::pipeline_lag::run_lag_check(
+        &pool, &dagster, &reader, &pipeline, &inputs, t_check,
+    )
+    .await
+    .expect("superseded lag check returns Ok(Wait), not an error");
+
+    assert_eq!(
+        outcome.decision,
+        lakehouse_api::pipeline_lag::Decision::Wait
+    );
+    assert_eq!(outcome.run_key, None);
+    assert_eq!(outcome.behind_streak, 0);
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("superseded")),
+        "expected classified superseded reason, got {:?}",
+        outcome.reason
+    );
+
+    // The concurrent writer's newer row must survive intact — not clobbered by Phase 2's stale decision.
+    let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+        .await
+        .expect("read lag state")
+        .expect("row still exists");
+    assert_eq!(
+        stored.consumed_tokens,
+        Some(serde_json::json!({"bronze.orders": "snap-99"}))
+    );
+    assert_eq!(
+        stored.requested_run_key.as_deref(),
+        Some("lag:pl-b1-existing:concurrent:0")
+    );
+    assert_eq!(stored.request_attempt, 1);
+    assert_eq!(stored.last_check_at, Some(t_concurrent));
+}
+
+/// BLD-22 review fix (BLOCKER B1 + SHOULD-FIX S4): when no `pipeline_lag_state`
+/// row exists in Phase 1 (`None` in snapshot) and a concurrent writer inserts a
+/// fresh row before Phase 3, Phase 3 detects `None != Some(...)`, rolls back,
+/// and preserves the newly inserted row intact.
+#[sqlx::test(migrations = "../../migrations")]
+async fn phase3_skips_stale_write_when_row_is_inserted_between_phase1_and_phase3(pool: PgPool) {
+    let tenant_id = provision_tenant(&pool, "lag-b1-insert").await;
+    let pipeline = pipelines::create_pipeline(
+        &pool,
+        &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            name: "lag-b1-fresh".to_owned(),
+            kind: "batch".to_owned(),
+            source_zone: "bronze".to_owned(),
+            source_table: "orders".to_owned(),
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            target_zone: "silver".to_owned(),
+            target_table: "orders_clean".to_owned(),
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            tenant_id: Some(tenant_id),
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: Some("pl-b1-fresh".to_owned()),
+            target_lag: Some(TargetLag::Lag { minutes: 10 }),
+            run_as: None,
+        },
+        None,
+    )
+    .await
+    .expect("create pipeline");
+
+    let t_concurrent = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20_000);
+    let t_check = t_concurrent + time::Duration::seconds(10);
+
+    let concurrent_insert = pipelines::LagStateUpdate {
+        pipeline_id: pipeline.id.clone(),
+        tenant_id: Some(tenant_id),
+        consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-inserted"})),
+        consumed_at: Some(t_concurrent),
+        pending_since: None,
+        requested_run_key: None,
+        requested_tokens: None,
+        requested_at: None,
+        request_attempt: 0,
+        last_check_at: t_concurrent,
+        last_status: "met".to_owned(),
+        behind_streak: 0,
+    };
+    let reader = ConcurrentWriterTokenReader {
+        pool: pool.clone(),
+        concurrent_update: concurrent_insert,
+        token_value: "snap-stale".to_owned(),
+        applied: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (dagster, _server) = mock_dagster_empty().await;
+    let inputs = vec![lakehouse_api::pipeline_lag::InputTable {
+        zone: "bronze".to_owned(),
+        table: "orders".to_owned(),
+    }];
+
+    let outcome = lakehouse_api::pipeline_lag::run_lag_check(
+        &pool, &dagster, &reader, &pipeline, &inputs, t_check,
+    )
+    .await
+    .expect("superseded lag check returns Ok(Wait)");
+
+    assert_eq!(
+        outcome.decision,
+        lakehouse_api::pipeline_lag::Decision::Wait
+    );
+    assert!(
+        outcome
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("superseded")),
+        "expected superseded reason, got {:?}",
+        outcome.reason
+    );
+
+    let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+        .await
+        .expect("read lag state")
+        .expect("concurrently inserted row survives");
+    assert_eq!(
+        stored.consumed_tokens,
+        Some(serde_json::json!({"bronze.orders": "snap-inserted"}))
+    );
+    assert_eq!(stored.last_status.as_deref(), Some("met"));
+    assert_eq!(stored.last_check_at, Some(t_concurrent));
+}
+
+/// BLD-24 D4a (`LH-BLD-1-12`): `POST /api/pipelines/runnable/lag-checks`
+/// rejects humans holding `pipeline:read` with 403, rejects invalid tokens
+/// with 401, and accepts the orchestrator bearer token returning a structured
+/// batch summary and recording a `pipeline_lag_check_cycle` row.
+#[tokio::test]
+async fn batch_lag_checks_route_requires_orchestrator_and_records_cycle() {
+    let app = spin_up().await;
+    let user = create_principal_with_permissions(&app.pool, "pipeline:read").await;
+    let cookie = session_cookie_for_user(&app.pool, user).await;
+
+    let post_batch = |headers: Vec<(&'static str, String)>| {
+        let router = app.router.clone();
+        async move {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/api/pipelines/runnable/lag-checks");
+            for (name, value) in headers {
+                builder = builder.header(name, value);
+            }
+            let response = router
+                .oneshot(builder.body(Body::empty()).expect("build request"))
+                .await
+                .expect("router answers");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let body = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+            };
+            (status, body)
+        }
+    };
+
+    // Human holding pipeline:read -> 403.
+    let (status, _) = post_batch(vec![("cookie", cookie)]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Unauthenticated -> 401.
+    let (status, _) = post_batch(Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Valid orchestrator token -> 200 with structured batch summary and cycle row.
+    let token = format!("batch-orc-{}", uuid::Uuid::new_v4().simple());
+    seed_orchestrator(&app.pool, &token).await;
+    let (status, body) = post_batch(vec![("authorization", format!("Bearer {token}"))]).await;
+    assert_eq!(status, StatusCode::OK, "unexpected response: {body}");
+    assert_eq!(body["waiting"], 0);
+    assert_eq!(body["budgetExhausted"], false);
+    assert!(body["decisions"].is_array());
+    assert!(body["checked"].is_u64());
+
+    let latest = pipelines::latest_lag_check_cycle(&app.pool)
+        .await
+        .expect("read latest lag check cycle")
+        .expect("POST /api/pipelines/runnable/lag-checks must record a cycle row");
+    assert_eq!(latest.waiting_count, 0);
+    assert!(!latest.budget_exhausted);
+}
+
+async fn seed_trigger_pipeline_with_status(
+    pool: &sqlx::PgPool,
+    name: &str,
+    target_table: &str,
+    status: Option<&str>,
+) -> String {
+    let input = CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
+        inputs: Vec::new(),
+        steps: Vec::new(),
+        name: name.to_owned(),
+        kind: "batch".to_owned(),
+        source_zone: "bronze".to_owned(),
+        source_table: "orders".to_owned(),
+        incremental_column: None,
+        transforms: Vec::new(),
+        fbic_enabled: false,
+        target_zone: "silver".to_owned(),
+        target_table: target_table.to_owned(),
+        schedule: "manual".to_owned(),
+        owner: None,
+        description: None,
+        max_retries: None,
+        tenant_id: None,
+        depends_on: vec!["ingest_job".to_owned()],
+        connector_id: None,
+        id: None,
+        target_lag: None,
+        run_as: None,
+    };
+    let created = pipelines::create_pipeline(pool, &input, None)
+        .await
+        .expect("create pipeline");
+    if let Some(st) = status {
+        pipelines::set_status(pool, &created.id, st)
+            .await
+            .expect("set pipeline status");
+    }
+    created.id
+}
+
+async fn bearer_json_call(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Value {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(payload) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(payload).expect("encode json"))
+        }
+        None => Body::empty(),
+    };
+    let resp = router
+        .clone()
+        .oneshot(builder.body(body).expect("build request"))
+        .await
+        .expect("dispatch request");
+    assert_eq!(resp.status(), StatusCode::OK, "{method} {uri}");
+    let bytes = to_bytes(resp.into_body(), 256 * 1024)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("parse json")
+}
+
+async fn start_mock_dagster_no_schedule() -> wiremock::MockServer {
+    let dagster = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_string_contains("scheduleOrError"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "scheduleOrError": {
+                        "__typename": "ScheduleNotFoundError",
+                        "message": "manual pipeline has no cron schedule"
+                    }
+                }
+            })),
+        )
+        .mount(&dagster)
+        .await;
+    dagster
+}
+
+async fn admin_get_json(router: &axum::Router, pool: &sqlx::PgPool, uri: &str) -> Value {
+    let admin = common::session_cookie_for_seeded_user(pool, "fajar@meridian.example").await;
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("cookie", admin)
+                .body(Body::empty())
+                .expect("build admin GET"),
+        )
+        .await
+        .expect("dispatch admin GET");
+    assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+    let bytes = to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("parse json")
+}
+
+fn assert_ready_trigger_entry(entry: &serde_json::Value) {
+    assert_eq!(entry["sourceZone"], "bronze");
+    assert_eq!(entry["sourceTable"], "orders");
+    assert_eq!(entry["targetZone"], "silver");
+    assert_eq!(entry["targetTable"], "orders_clean");
+    let created_at = entry["createdAt"]
+        .as_str()
+        .expect("createdAt string on runnable trigger");
+    time::OffsetDateTime::parse(created_at, &time::format_description::well_known::Rfc3339)
+        .expect("createdAt must be valid RFC 3339");
+    assert!(entry["inputs"].is_array());
+    assert!(entry["published"].is_array());
+}
+
+/// BLD-24 D4b (`LH-EXTRA-16`): `GET /api/pipelines/runnable/triggers` returns
+/// active `ready` pipelines with slim trigger fields while excluding `paused`
+/// and `draft` pipelines; `POST /api/pipelines/runnable/trigger-checks`
+/// persists ticks; and `GET /api/pipelines/{id}/schedule-ticks` merges those
+/// persisted checks with the exact `ScheduleTick` + `kind: "sensor"` JSON shape.
+#[tokio::test]
+async fn runnable_triggers_and_trigger_checks_round_trip_through_schedule_ticks() {
+    let dagster = start_mock_dagster_no_schedule().await;
+    let app = common::spin_up_with_env(&std::collections::HashMap::from([(
+        "DAGSTER_URL".to_owned(),
+        format!("{}/graphql", dagster.uri()),
+    )]))
+    .await;
+    let token = format!("trig-orc-{}", uuid::Uuid::new_v4().simple());
+    seed_orchestrator(&app.pool, &token).await;
+
+    let ready_id = seed_lagged_pipeline(&app.pool, "trig-ready-http", 10).await;
+    let tenant: uuid::Uuid = "11111111-1111-4111-8111-000000000001"
+        .parse()
+        .expect("seeded tenant uuid");
+    pipelines::assign_tenant(&app.pool, &ready_id, tenant)
+        .await
+        .expect("assign tenant");
+    pipelines::set_status(&app.pool, &ready_id, "ready")
+        .await
+        .expect("mark ready");
+    let paused_id = seed_trigger_pipeline_with_status(
+        &app.pool,
+        "trig-paused-http",
+        "orders_paused_http",
+        Some("paused"),
+    )
+    .await;
+    let draft_id =
+        seed_trigger_pipeline_with_status(&app.pool, "trig-draft-http", "orders_draft_http", None)
+            .await;
+
+    // 1. GET /api/pipelines/runnable/triggers returns ONLY the ready pipeline.
+    let body = bearer_json_call(
+        &app.router,
+        "GET",
+        "/api/pipelines/runnable/triggers",
+        &token,
+        None,
+    )
+    .await;
+    let list = body["pipelines"].as_array().expect("pipelines array");
+    let ids: Vec<&str> = list.iter().filter_map(|p| p["id"].as_str()).collect();
+    assert!(ids.contains(&ready_id.as_str()), "ready missing: {ids:?}");
+    assert!(!ids.contains(&paused_id.as_str()), "paused leaked: {ids:?}");
+    assert!(!ids.contains(&draft_id.as_str()), "draft leaked: {ids:?}");
+    let ready_entry = list
+        .iter()
+        .find(|p| p["id"] == ready_id)
+        .expect("ready entry");
+    assert_ready_trigger_entry(ready_entry);
+
+    // 2. POST /api/pipelines/runnable/trigger-checks persists dependency & chain ticks.
+    let post_body = serde_json::json!({
+        "checks": [
+            {
+                "pipelineId": ready_id,
+                "sensorKind": "dependency",
+                "status": "SKIPPED",
+                "checkedAt": 1_800_000_030.5,
+                "runId": null,
+                "skipReason": "waiting on upstream"
+            },
+            {
+                "pipelineId": ready_id,
+                "sensorKind": "chain",
+                "status": "SUCCESS",
+                "checkedAt": 1_800_000_060.0,
+                "runId": "run-chain-1",
+                "skipReason": null
+            }
+        ]
+    });
+    let rec_body = bearer_json_call(
+        &app.router,
+        "POST",
+        "/api/pipelines/runnable/trigger-checks",
+        &token,
+        Some(&post_body),
+    )
+    .await;
+    assert_eq!(rec_body["recorded"], 2);
+
+    // 3. GET /api/pipelines/{id}/schedule-ticks returns those ticks with exact
+    // ScheduleTick + kind: "sensor" JSON shape.
+    let ticks_body = admin_get_json(
+        &app.router,
+        &app.pool,
+        &format!("/api/pipelines/{ready_id}/schedule-ticks"),
+    )
+    .await;
+    let ticks = ticks_body["ticks"].as_array().expect("ticks array");
+    assert_eq!(ticks.len(), 2, "expected 2 sensor ticks: {ticks_body}");
+    assert_eq!(ticks[0]["kind"], "sensor");
+    assert_eq!(ticks[0]["status"], "SUCCESS");
+    assert_eq!(ticks[0]["runIds"], serde_json::json!(["run-chain-1"]));
+    assert_eq!(ticks[0]["failed"], false);
+    assert!(ticks[0]["tickId"].is_string());
+    assert_eq!(ticks[0]["timestamp"].as_f64(), Some(1_800_000_060.0));
+
+    assert_eq!(ticks[1]["kind"], "sensor");
+    assert_eq!(ticks[1]["status"], "SKIPPED");
+    assert_eq!(ticks[1]["skipReason"], "waiting on upstream");
+    assert_eq!(ticks[1]["runIds"], serde_json::json!([]));
+    assert_eq!(ticks[1]["failed"], false);
+    assert_eq!(ticks[1]["timestamp"].as_f64(), Some(1_800_000_030.5));
 }

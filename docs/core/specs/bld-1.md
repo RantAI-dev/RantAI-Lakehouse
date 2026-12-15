@@ -44,14 +44,14 @@ decision on the feature page. The product owner signed every number below on
 | Preview | None | First 100 rows of any input or step, as the person looking, within 30 seconds | 1 |
 | Existing pipelines | One table and five operations | Open in the editor as one input and one form step; run as before | 1 |
 | Target lag with several inputs | Follows the one source table | Follows every input | 1 |
-| The pipeline as text | The stored definition is shown as JSON, read-only | A text form that can be copied and used to make a pipeline | 1 |
+| The pipeline as text | The stored definition is shown as JSON, read-only | A YAML text form of the whole pipeline (every step kind, published steps, output, column choice, materialization, schedule, target lag) that can be copied, downloaded and used to make a pipeline (decisions 46 to 51) | 1 |
 | Assistant | Five operations | Inputs, steps and SQL steps through `create_pipeline`; tool schema fixture regenerated | 1 |
 | Join types as a form | None | Inner, left, right, full outer (Metabase's four); one or more column pairs, equality only | 2 |
 | Aggregation as a form | None | Group by any columns; `count`, `count distinct`, `sum`, `avg`, `min`, `max`; filter on an aggregated column | 2 |
 | Filter as a form | One comparison | Several conditions, all or any | 2 |
 | A form step as SQL | None | Shown as SQL; can be switched to a SQL step, one way | 2 |
-| A step as its own table | None | A step can be published as a table other pipelines read | 3 |
-| Output options | The output is rebuilt and takes the last step's columns | A choice of what a run does when the columns change; quality rules before the output is published | 3 |
+| A step as its own table | None | Any step but the last can be published as a Silver or Gold table other pipelines read, at most 5 per pipeline, computed as the author, an output for lineage and order (decisions 28 to 35) | 3 |
+| Output options | The output takes the last step's columns; quality rules run after the rows are live | Stop the run, Allow new columns or Take the new columns; rules marked as blocking run against the staged rows before any table of the run is made live (decisions 36 to 45) | 3 |
 
 ## Security rules for the SQL step
 
@@ -89,13 +89,15 @@ These are conditions of the feature, not options:
   filter on the result. Tableau Prep: join, aggregate and a custom SQL input.
 
 Where we stay behind after all three parts: Python and notebooks (`DEC-1`),
-dbt projects (`DEC-2`), refreshing only changed rows (`BLD-12`), pipelines
-kept in a Git repository.
+dbt projects (`DEC-2`), pipelines kept in a Git repository, incremental
+refresh of a published step's table, and column lineage of a published
+table. Refreshing only changed rows of the output is built (`BLD-12`).
 
 ## Acceptance checklist
 
-On the [feature page](../features/pipeline-joins-and-sql.md), `BLD-1-AC1` to
-`BLD-1-AC14` for part 1. Parts 2 and 3 add their own when they are planned.
+On the [feature page](../features/pipeline-joins-and-sql.md): `BLD-1-AC1` to
+`BLD-1-AC14` for part 1, `BLD-1-AC15` to `BLD-1-AC21` for part 2 and
+`BLD-1-AC22` to `BLD-1-AC30` for part 3, one checklist for the whole item.
 
 ## Asking the assistant
 
@@ -104,5 +106,8 @@ that part of the plan and the diff.
 
 ## Before anyone builds it
 
-The feature page holds the decisions. Decisions 1 to 18 are signed; parts 2
-and 3 add theirs, signed before each is built (`AGENTS.md`).
+The feature page holds the decisions. Decisions 1 to 18 are signed (8 and 18
+were later superseded by `BLD-12`). Decisions 19 to 27 (part 2) were built on
+the owner's order of 2026-11-20; decisions 28 to 51 (part 3 and the text form)
+are planner defaults the owner authorised on 2026-11-29 ("finish all of
+`BLD-1`"), to be confirmed or changed at acceptance.

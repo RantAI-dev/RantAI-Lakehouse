@@ -182,8 +182,8 @@ pub struct DgJob {
 /// Errors produced while talking to `Dagster`.
 #[derive(Debug, Error)]
 pub enum DgError {
-    /// A transport-level failure (connection refused, TLS error, timeout,
-    /// ...) surfaced by `reqwest`.
+    /// A transport-level failure (connection refused, TLS error, ...) surfaced
+    /// by `reqwest`.
     ///
     /// The `Display` impl deliberately does NOT include `reqwest`'s message:
     /// `reqwest::Error`'s `Display` appends `" for url (http://host:port/)"`,
@@ -199,6 +199,16 @@ pub enum DgError {
     /// logger) can still record the real cause/URL server-side.
     #[error("fetch failed")]
     Transport(#[source] reqwest::Error),
+    /// The HTTP request to `Dagster` exceeded its configured timeout (`BLD-23`).
+    ///
+    /// Kept distinct from [`DgError::Transport`] so callers can classify a
+    /// timed-out request directly without inspecting `reqwest::Error`. Like
+    /// [`DgError::Transport`], its `Display` is a fixed string that never
+    /// echoes `reqwest`'s URL (`AGENTS.md` principle 4 / `SEC-11`), while the
+    /// underlying `reqwest::Error` stays attached as `#[source]` for
+    /// server-side tracing.
+    #[error("request timed out")]
+    Timeout(#[source] reqwest::Error),
     /// `Dagster` answered with a non-2xx HTTP status, carrying that status
     /// code.
     ///
@@ -212,23 +222,35 @@ pub enum DgError {
     /// exactly as it did before.
     #[error("Dagster HTTP {0}")]
     Status(u16),
-    /// `Dagster` responded with a GraphQL error, or with a response this
+    /// `Dagster` responded with a `GraphQL` error, or with a response this
     /// client could not read (a body that is not `JSON`, a missing field).
     ///
-    /// When the failure is a GraphQL `errors` array, the message is the
+    /// When the failure is a `GraphQL` `errors` array, the message is the
     /// `JSON.stringify`-equivalent of that array, truncated to 300
     /// characters — reproducing `dagster.ts`'s
     /// `throw new Error(JSON.stringify(json.errors).slice(0, 300))`
     /// verbatim, including the truncation (a TS quirk kept intentionally:
-    /// a long GraphQL error list is silently cut off mid-JSON rather than
+    /// a long `GraphQL` error list is silently cut off mid-JSON rather than
     /// shown in full).
     #[error("{0}")]
     Server(String),
 }
 
+impl DgError {
+    /// Whether this error represents a request timeout (`BLD-23`).
+    #[must_use]
+    pub const fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+}
+
 impl From<reqwest::Error> for DgError {
     fn from(err: reqwest::Error) -> Self {
-        Self::Transport(err)
+        if err.is_timeout() {
+            Self::Timeout(err)
+        } else {
+            Self::Transport(err)
+        }
     }
 }
 
@@ -1038,7 +1060,177 @@ const JOB_NOT_LOADED_TYPENAME: &str = "PipelineNotFoundError";
 /// code location's gRPC process) cannot be reached, as during a reload.
 const CODE_LOCATION_UNREACHABLE_CLASS: &str = "DagsterUserCodeUnreachableError";
 
-/// HTTP client for `Dagster`'s GraphQL endpoint.
+/// Default timeout for [`DgClient::orchestrator_status`], matching
+/// `lakehouse-api`'s `PROBE_TIMEOUT` (3 s) and [`DgClient::is_alive`].
+pub const ORCHESTRATOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Typed outcome of `locationOrLoadError.__typename` in `Dagster`'s
+/// `workspaceOrError` query (`OPS-42`).
+///
+/// Only the GraphQL union's `__typename` is read — never `message` or stack
+/// traces — so raw upstream error prose cannot cross into health responses
+/// (`AGENTS.md` principle 4 / `SEC-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationLoadResult {
+    /// `locationOrLoadError` resolved to `RepositoryLocation`.
+    Loaded,
+    /// `locationOrLoadError` resolved to `PythonError` or any other
+    /// non-`RepositoryLocation` union member.
+    Error,
+}
+
+/// One code-location entry from `workspaceOrError.locationEntries` (`OPS-42`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeLocationStatus {
+    /// Code-location name (e.g. `"dispar_orchestrate.definitions"`).
+    pub name: String,
+    /// `Dagster` `RepositoryLocationLoadStatus` (e.g. `"LOADED"`, `"LOADING"`).
+    pub load_status: String,
+    /// Unix seconds when `Dagster` last updated this location entry.
+    pub updated_timestamp: f64,
+    /// Outcome of `locationOrLoadError.__typename`, or `None` when the field
+    /// is null (for example while the location is still `LOADING`).
+    pub load_result: Option<LocationLoadResult>,
+}
+
+/// One daemon's status from `instance.daemonHealth.allDaemonStatuses`
+/// (`OPS-42`).
+///
+/// Deliberately carries only the count of `lastHeartbeatErrors`, never their
+/// upstream message text (`AGENTS.md` principle 4 / `SEC-11`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonStatus {
+    /// `Dagster` daemon type (e.g. `"SCHEDULER"`, `"SENSOR"`,
+    /// `"QUEUED_RUN_COORDINATOR"`).
+    pub daemon_type: String,
+    /// Whether `Dagster` reports this daemon as required for the instance.
+    pub required: bool,
+    /// Unix seconds of the last heartbeat, or `None` when none has been
+    /// recorded.
+    pub last_heartbeat_time: Option<f64>,
+    /// Number of error entries reported on the last heartbeat (no raw text).
+    pub last_heartbeat_error_count: usize,
+}
+
+/// Combined orchestrator health snapshot returned by
+/// [`DgClient::orchestrator_status`] from a single GraphQL request (`OPS-42`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrchestratorStatus {
+    /// `true` when `workspaceOrError` resolved to `Workspace`; `false` when it
+    /// returned `PythonError` or another error union member.
+    pub workspace_ok: bool,
+    /// All code-location entries reported by the workspace.
+    pub locations: Vec<CodeLocationStatus>,
+    /// All daemon statuses reported by the instance.
+    pub daemons: Vec<DaemonStatus>,
+    /// Names of all non-internal jobs loaded across all repositories.
+    pub loaded_jobs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchestratorStatusData {
+    #[serde(rename = "workspaceOrError")]
+    workspace_or_error: WorkspaceOrErrorWire,
+    instance: InstanceDaemonHealthWire,
+    #[serde(rename = "repositoriesOrError")]
+    repositories_or_error: OrchestratorReposOrErrorWire,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceOrErrorWire {
+    #[serde(rename = "__typename")]
+    typename: String,
+    #[serde(default, rename = "locationEntries")]
+    location_entries: Option<Vec<LocationEntryWire>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocationEntryWire {
+    name: String,
+    #[serde(rename = "loadStatus")]
+    load_status: String,
+    #[serde(rename = "updatedTimestamp")]
+    updated_timestamp: f64,
+    #[serde(default, rename = "locationOrLoadError")]
+    location_or_load_error: Option<TypenameOnlyWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TypenameOnlyWire {
+    #[serde(rename = "__typename")]
+    typename: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstanceDaemonHealthWire {
+    #[serde(rename = "daemonHealth")]
+    daemon_health: DaemonHealthWire,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonHealthWire {
+    #[serde(default, rename = "allDaemonStatuses")]
+    all_daemon_statuses: Vec<DaemonStatusWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonStatusWire {
+    #[serde(rename = "daemonType")]
+    daemon_type: String,
+    required: bool,
+    #[serde(default, rename = "lastHeartbeatTime")]
+    last_heartbeat_time: Option<f64>,
+    #[serde(default, rename = "lastHeartbeatErrors")]
+    last_heartbeat_errors: Option<Vec<TypenameOnlyWire>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchestratorReposOrErrorWire {
+    #[serde(default)]
+    nodes: Option<Vec<OrchestratorRepoNodeWire>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchestratorRepoNodeWire {
+    #[serde(default)]
+    #[allow(
+        dead_code,
+        reason = "selected in GraphQL for Dagster schema parity; jobs across all repos are collected"
+    )]
+    name: Option<String>,
+    #[serde(default)]
+    jobs: Vec<JobName>,
+}
+
+/// Connect timeout applied to every `Dagster` HTTP connection (`BLD-23`).
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Default timeout for standard `Dagster` `GraphQL` queries and mutations (`BLD-23`).
+pub const GRAPHQL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Default timeout for `Dagster` code-location reloads (`BLD-23`), matching
+/// `Dagster`'s `DAGSTER_REPOSITORY_GRPC_TIMEOUT=180` default.
+pub const RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Build a bounded `reqwest::Client` with [`CONNECT_TIMEOUT`] and
+/// `default_timeout`, falling back cleanly to `Client::new()` without panicking
+/// if TLS initialization ever fails (per-request `.timeout(...)` still bounds
+/// every call).
+fn build_http_client(default_timeout: std::time::Duration) -> Client {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(default_timeout)
+        .build()
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                %err,
+                "failed to build bounded Dagster HTTP client; falling back to default"
+            );
+            Client::new()
+        })
+}
+
+/// HTTP client for `Dagster`'s `GraphQL` endpoint.
 pub struct DgClient {
     client: Client,
     url: String,
@@ -1048,10 +1240,14 @@ pub struct DgClient {
     /// Repository location used to target `launchRun`. Default
     /// `"dispar_orchestrate.definitions"` (`dagster.ts:8`).
     location: String,
+    /// Per-request timeout for standard `GraphQL` queries/mutations (`BLD-23`).
+    graphql_timeout: std::time::Duration,
+    /// Per-request timeout for `reload_location` mutations (`BLD-23`).
+    reload_timeout: std::time::Duration,
 }
 
 impl DgClient {
-    /// Build a client targeting `url` (the `Dagster` GraphQL endpoint),
+    /// Build a client targeting `url` (the `Dagster` `GraphQL` endpoint),
     /// with the default repository/location the TypeScript client falls
     /// back to when `DAGSTER_REPO`/`DAGSTER_LOCATION` are unset.
     #[must_use]
@@ -1065,14 +1261,58 @@ impl DgClient {
 
     /// Build a client targeting `url`, with an explicit repository name
     /// and location — used by [`DgClient::launch_run`]'s selector.
+    ///
+    /// Configures bounded [`CONNECT_TIMEOUT`] (10 s), [`GRAPHQL_TIMEOUT`]
+    /// (30 s), and [`RELOAD_TIMEOUT`] (180 s) defaults (`BLD-23`).
     #[must_use]
     pub fn with_repository(url: String, repo: String, location: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_http_client(GRAPHQL_TIMEOUT),
             url,
             repo,
             location,
+            graphql_timeout: GRAPHQL_TIMEOUT,
+            reload_timeout: RELOAD_TIMEOUT,
         }
+    }
+
+    /// Override the standard `GraphQL` request timeout and code-location reload
+    /// timeout (`BLD-23`, primarily for fast timeout tests).
+    #[must_use]
+    pub fn with_timeouts(
+        mut self,
+        graphql_timeout: std::time::Duration,
+        reload_timeout: std::time::Duration,
+    ) -> Self {
+        self.client = build_http_client(graphql_timeout);
+        self.graphql_timeout = graphql_timeout;
+        self.reload_timeout = reload_timeout;
+        self
+    }
+
+    /// The configured `Dagster` code-location name (e.g.
+    /// `"dispar_orchestrate.definitions"`).
+    #[must_use]
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
+    /// Configured timeout for standard `GraphQL` queries and mutations.
+    #[must_use]
+    pub const fn graphql_timeout(&self) -> std::time::Duration {
+        self.graphql_timeout
+    }
+
+    /// Configured timeout for `reload_location` mutations.
+    #[must_use]
+    pub const fn reload_timeout(&self) -> std::time::Duration {
+        self.reload_timeout
+    }
+
+    /// Build a POST request to the `Dagster` `GraphQL` endpoint with an
+    /// explicit per-request timeout so no call can hang indefinitely.
+    fn post_graphql(&self, body: &Value, timeout: std::time::Duration) -> reqwest::RequestBuilder {
+        self.client.post(&self.url).timeout(timeout).json(body)
     }
 
     /// List up to `limit` runs, most recent first, matching
@@ -1253,7 +1493,10 @@ impl DgClient {
                       __typename ... on Runs { results { runId status startTime \
                       stepStats { stepKey status startTime endTime } } } } }";
         let body = json!({ "query": query, "variables": { "job": job_name, "limit": limit } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -2187,7 +2430,11 @@ impl DgClient {
                       ... on PythonError { message } \
                       } }";
         let data: Value = self
-            .execute(query, Some(json!({ "name": self.location })))
+            .execute_with_timeout(
+                query,
+                Some(json!({ "name": self.location })),
+                Some(self.reload_timeout),
+            )
             .await?;
         Ok(reload_outcome_from(&data["reloadRepositoryLocation"]))
     }
@@ -2297,7 +2544,10 @@ impl DgClient {
         let query = "query($rid:ID!){ pipelineRunOrError(runId:$rid){ __typename \
                       ... on Run { pipelineName } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2341,7 +2591,10 @@ impl DgClient {
         let query = "query($rid:ID!){ pipelineRunOrError(runId:$rid){ __typename \
                       ... on Run { status startTime endTime stepStats { stepKey status } } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2418,7 +2671,10 @@ impl DgClient {
                       ... on IntMetadataEntry { label intValue } } } \
                       attempts { startTime endTime } } } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2457,7 +2713,10 @@ impl DgClient {
         let query = "query($rid:ID!){ runOrError(runId:$rid){ __typename \
                       ... on Run { runConfig } } }";
         let body = json!({ "query": query, "variables": { "rid": run_id } });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let text = resp.text().await?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| DgError::Server(e.to_string()))?;
@@ -2506,7 +2765,10 @@ impl DgClient {
                       ... on PythonError { message } } }";
         let variables = json!({ "rid": run_id, "after": after_cursor, "limit": limit });
         let body = json!({ "query": query, "variables": variables });
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let resp = self
+            .post_graphql(&body, self.graphql_timeout)
+            .send()
+            .await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -2567,16 +2829,145 @@ impl DgClient {
         resp.status().is_success()
     }
 
+    /// Query `Dagster`'s workspace code locations, daemon heartbeats, and
+    /// loaded repository jobs in a single GraphQL request bounded by
+    /// [`ORCHESTRATOR_PROBE_TIMEOUT`] (`OPS-42`, `LH-EXTRA-16`).
+    ///
+    /// Only `__typename` is selected on `locationOrLoadError` and
+    /// `lastHeartbeatErrors` so raw upstream error text is never read or
+    /// forwarded into health responses (`AGENTS.md` principle 4 / `SEC-11`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DgError::Transport`] on a network failure or timeout,
+    /// [`DgError::Status`] on a non-2xx HTTP status, or [`DgError::Server`]
+    /// on a GraphQL `errors` array or malformed JSON body.
+    pub async fn orchestrator_status(&self) -> Result<OrchestratorStatus, DgError> {
+        self.orchestrator_status_with_timeout(ORCHESTRATOR_PROBE_TIMEOUT)
+            .await
+    }
+
+    /// Same as [`DgClient::orchestrator_status`] with an explicit per-request
+    /// timeout (used by `lakehouse-api`'s health probe with `PROBE_TIMEOUT`
+    /// and by timeout tests).
+    ///
+    /// # Errors
+    ///
+    /// See [`DgClient::orchestrator_status`].
+    pub async fn orchestrator_status_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<OrchestratorStatus, DgError> {
+        // Matches `Dagster` 1.13.20 schema and `list_jobs`'s
+        // `repositoriesOrError` shape. Deliberately omits `message` / `stack`
+        // on error unions so raw upstream prose never enters the struct.
+        let query = "{ \
+            workspaceOrError { \
+                __typename \
+                ... on Workspace { \
+                    locationEntries { \
+                        name \
+                        loadStatus \
+                        updatedTimestamp \
+                        locationOrLoadError { __typename } \
+                    } \
+                } \
+            } \
+            instance { \
+                daemonHealth { \
+                    allDaemonStatuses { \
+                        daemonType \
+                        required \
+                        lastHeartbeatTime \
+                        lastHeartbeatErrors { __typename } \
+                    } \
+                } \
+            } \
+            repositoriesOrError { \
+                __typename \
+                ... on RepositoryConnection { \
+                    nodes { \
+                        name \
+                        jobs { name } \
+                    } \
+                } \
+            } \
+        }";
+        let data: OrchestratorStatusData = self
+            .execute_with_timeout(query, None, Some(timeout))
+            .await?;
+
+        let workspace_ok = data.workspace_or_error.typename == "Workspace";
+        let locations = data
+            .workspace_or_error
+            .location_entries
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| CodeLocationStatus {
+                name: entry.name,
+                load_status: entry.load_status,
+                updated_timestamp: entry.updated_timestamp,
+                load_result: entry.location_or_load_error.map(|t| {
+                    if t.typename == "RepositoryLocation" {
+                        LocationLoadResult::Loaded
+                    } else {
+                        LocationLoadResult::Error
+                    }
+                }),
+            })
+            .collect();
+
+        let daemons = data
+            .instance
+            .daemon_health
+            .all_daemon_statuses
+            .into_iter()
+            .map(|d| DaemonStatus {
+                daemon_type: d.daemon_type,
+                required: d.required,
+                last_heartbeat_time: d.last_heartbeat_time,
+                last_heartbeat_error_count: d.last_heartbeat_errors.as_ref().map_or(0, Vec::len),
+            })
+            .collect();
+
+        let loaded_jobs = data
+            .repositories_or_error
+            .nodes
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|repo| repo.jobs)
+            .map(|j| j.name)
+            .filter(|n| !n.starts_with("__"))
+            .collect();
+
+        Ok(OrchestratorStatus {
+            workspace_ok,
+            locations,
+            daemons,
+            loaded_jobs,
+        })
+    }
+
     async fn execute<T: for<'de> Deserialize<'de>>(
         &self,
         query: &str,
         variables: Option<Value>,
     ) -> Result<T, DgError> {
+        self.execute_with_timeout(query, variables, None).await
+    }
+
+    async fn execute_with_timeout<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: Option<Value>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<T, DgError> {
         let body = match variables {
             Some(v) => json!({ "query": query, "variables": v }),
             None => json!({ "query": query }),
         };
-        let resp = self.client.post(&self.url).json(&body).send().await?;
+        let req = self.post_graphql(&body, timeout.unwrap_or(self.graphql_timeout));
+        let resp = req.send().await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -5284,5 +5675,265 @@ mod tests {
             .unwrap();
         assert!(!outcome.ok);
         assert_eq!(outcome.error.as_deref(), Some("no such sensor"));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_status_parses_locations_daemons_and_jobs_in_one_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "workspaceOrError": {
+                        "__typename": "Workspace",
+                        "locationEntries": [
+                            {
+                                "name": "dispar_orchestrate.definitions",
+                                "loadStatus": "LOADED",
+                                "updatedTimestamp": 1_800_000_000.0,
+                                "locationOrLoadError": { "__typename": "RepositoryLocation" }
+                            }
+                        ]
+                    },
+                    "instance": {
+                        "daemonHealth": {
+                            "allDaemonStatuses": [
+                                {
+                                    "daemonType": "SCHEDULER",
+                                    "required": true,
+                                    "lastHeartbeatTime": 1_800_000_010.0,
+                                    "lastHeartbeatErrors": []
+                                },
+                                {
+                                    "daemonType": "SENSOR",
+                                    "required": true,
+                                    "lastHeartbeatTime": 1_800_000_012.0,
+                                    "lastHeartbeatErrors": [{ "__typename": "PythonError" }]
+                                },
+                                {
+                                    "daemonType": "QUEUED_RUN_COORDINATOR",
+                                    "required": true,
+                                    "lastHeartbeatTime": null,
+                                    "lastHeartbeatErrors": null
+                                }
+                            ]
+                        }
+                    },
+                    "repositoriesOrError": {
+                        "__typename": "RepositoryConnection",
+                        "nodes": [
+                            {
+                                "name": "__repository__",
+                                "jobs": [
+                                    { "name": "__ASSET_JOB" },
+                                    { "name": "ingest_job" },
+                                    { "name": "authored__pl_1" }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri()));
+        let status = client.orchestrator_status().await.unwrap();
+        assert!(status.workspace_ok);
+        assert_eq!(status.locations.len(), 1);
+        assert_eq!(status.locations[0].name, "dispar_orchestrate.definitions");
+        assert_eq!(status.locations[0].load_status, "LOADED");
+        assert_eq!(
+            status.locations[0].load_result,
+            Some(LocationLoadResult::Loaded)
+        );
+        assert_eq!(status.daemons.len(), 3);
+        assert_eq!(status.daemons[1].last_heartbeat_error_count, 1);
+        assert_eq!(status.daemons[2].last_heartbeat_time, None);
+        assert_eq!(status.loaded_jobs, vec!["ingest_job", "authored__pl_1"]);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_status_maps_python_error_location_without_capturing_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "workspaceOrError": {
+                        "__typename": "Workspace",
+                        "locationEntries": [
+                            {
+                                "name": "dispar_orchestrate.definitions",
+                                "loadStatus": "LOADED",
+                                "updatedTimestamp": 1_800_000_000.0,
+                                "locationOrLoadError": {
+                                    "__typename": "PythonError",
+                                    "message": "SECRET_TRACEBACK_DO_NOT_LEAK"
+                                }
+                            }
+                        ]
+                    },
+                    "instance": {
+                        "daemonHealth": { "allDaemonStatuses": [] }
+                    },
+                    "repositoriesOrError": {
+                        "__typename": "RepositoryConnection",
+                        "nodes": []
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri()));
+        let status = client.orchestrator_status().await.unwrap();
+        assert_eq!(
+            status.locations[0].load_result,
+            Some(LocationLoadResult::Error)
+        );
+        let debug_repr = format!("{status:?}");
+        assert!(
+            !debug_repr.contains("SECRET_TRACEBACK_DO_NOT_LEAK"),
+            "raw Dagster error prose must never be stored in OrchestratorStatus"
+        );
+    }
+
+    #[tokio::test]
+    async fn orchestrator_status_respects_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(json!({ "data": {} })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri()));
+        let err = client
+            .orchestrator_status_with_timeout(std::time::Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        match err {
+            DgError::Timeout(ref inner) => {
+                assert!(err.is_timeout());
+                assert!(inner.is_timeout(), "expected timeout: {inner}");
+                assert_eq!(err.to_string(), "request timed out");
+            }
+            other => panic!("expected classified timeout error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_query_times_out_at_configured_graphql_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(json!({ "data": { "repositoriesOrError": { "nodes": [] } } })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = DgClient::new(format!("{}/graphql", server.uri())).with_timeouts(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(500),
+        );
+        let started = std::time::Instant::now();
+        let err = client.list_jobs().await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, DgError::Timeout(_)) && err.is_timeout(),
+            "expected classified DgError::Timeout, got {err:?}"
+        );
+        assert_eq!(err.to_string(), "request timed out");
+        assert!(
+            !err.to_string().contains(&server.uri()),
+            "Display must not leak internal Dagster URL"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "query should time out near 100ms, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_location_times_out_at_configured_reload_timeout() {
+        // First prove reload_location uses reload_timeout rather than the
+        // shorter graphql_timeout: a 120ms reload succeeds when graphql_timeout
+        // is 50ms and reload_timeout is 350ms.
+        let fast_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(120))
+                    .set_body_json(json!({
+                        "data": {
+                            "reloadRepositoryLocation": {
+                                "__typename": "WorkspaceLocationEntry",
+                                "locationOrLoadError": { "__typename": "RepositoryLocation" }
+                            }
+                        }
+                    })),
+            )
+            .mount(&fast_server)
+            .await;
+
+        let fast_client = DgClient::new(format!("{}/graphql", fast_server.uri())).with_timeouts(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(350),
+        );
+        let ok = fast_client.reload_location().await.unwrap();
+        assert_eq!(ok.error, None);
+
+        // Next prove a hanging reload_location times out at reload_timeout
+        // (150ms) and surfaces DgError::Timeout.
+        let slow_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(json!({ "data": {} })),
+            )
+            .mount(&slow_server)
+            .await;
+
+        let slow_client = DgClient::new(format!("{}/graphql", slow_server.uri())).with_timeouts(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(150),
+        );
+        let started = std::time::Instant::now();
+        let err = slow_client.reload_location().await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, DgError::Timeout(_)) && err.is_timeout(),
+            "expected classified DgError::Timeout, got {err:?}"
+        );
+        assert_eq!(err.to_string(), "request timed out");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(120)
+                && elapsed < std::time::Duration::from_secs(1),
+            "reload should time out near reload_timeout (150ms), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn default_client_timeouts_match_bld23_constants() {
+        let client = DgClient::new("http://127.0.0.1:3000/graphql".to_owned());
+        assert_eq!(client.graphql_timeout(), GRAPHQL_TIMEOUT);
+        assert_eq!(client.reload_timeout(), RELOAD_TIMEOUT);
+        assert_eq!(GRAPHQL_TIMEOUT, std::time::Duration::from_secs(30));
+        assert_eq!(RELOAD_TIMEOUT, std::time::Duration::from_secs(180));
+        assert_eq!(CONNECT_TIMEOUT, std::time::Duration::from_secs(10));
     }
 }

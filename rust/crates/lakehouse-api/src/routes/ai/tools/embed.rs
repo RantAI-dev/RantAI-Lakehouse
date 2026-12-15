@@ -27,6 +27,10 @@ use serde_json::{Map, Value, json};
 use super::{api_result_to_value, arg_str};
 use crate::state::AppState;
 
+/// `AI-11`: the refusal when nobody other than the requester could
+/// approve and run an embed write, so no approval row is written.
+pub(super) const NO_OTHER_APPROVER: &str = "Only another manager of this dashboard can approve this, and it has none; make the change yourself in Share > Embed.";
+
 /// The placeholder in the address template, the same words the console's Share
 /// dialog uses (`embed-settings-panel.tsx`).
 const TOKEN_PLACEHOLDER: &str = "<TOKEN FROM YOUR SERVER>";
@@ -69,7 +73,7 @@ async fn enable_embed(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, true).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -79,6 +83,13 @@ async fn enable_embed(
     let Some(principal) = principal else {
         return json!({ "error": "enable_embed changes a dashboard as the signed-in person, and there is none." });
     };
+    // SEC-90 (LH-GOV-6-02): enforce the same publisher-coverage guard on
+    // approval replay as on submission so a narrow approver cannot publish.
+    if let Err(error) =
+        super::require_embed_publisher_coverage(state, Some(principal), &board.id).await
+    {
+        return error;
+    }
     let sites = match super::arg_string_list(args, "sites") {
         Ok(sites) => sites,
         Err(error) => return error,
@@ -94,9 +105,13 @@ async fn enable_embed(
     };
     let body = json!({ "id": board.id, "embed": true, "embedOrigins": merged });
     let result = api_result_to_value(
+        // PR #748 review BLOCKER 1: embed settings are not board content (AI-21 decision 3),
+        // so this save stays on the person route and its version is not labelled as the
+        // assistant's. An undo of an assistant change refuses past it.
         crate::routes::dashboard::boards_update(
             State(state.clone()),
             axum::Extension(principal.clone()),
+            axum::http::HeaderMap::new(),
             Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
         )
         .await,
@@ -121,7 +136,7 @@ async fn set_embed_filter_modes(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, true).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -167,7 +182,7 @@ async fn withdraw_embed_tokens(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, false).await {
         Ok(board) => board,
         Err(error) => return error,
     };
@@ -179,9 +194,13 @@ async fn withdraw_embed_tokens(
     };
     let body = json!({ "id": board.id, "embedRevokeAll": true });
     let result = api_result_to_value(
+        // PR #748 review BLOCKER 1: embed settings are not board content (AI-21 decision 3),
+        // so this save stays on the person route and its version is not labelled as the
+        // assistant's. An undo of an assistant change refuses past it.
         crate::routes::dashboard::boards_update(
             State(state.clone()),
             axum::Extension(principal.clone()),
+            axum::http::HeaderMap::new(),
             Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
         )
         .await,
@@ -206,7 +225,7 @@ async fn get_embed_snippet(
     principal: Option<&Principal>,
     args: &Map<String, Value>,
 ) -> Value {
-    let board = match super::managed_embed_board(state, principal, args).await {
+    let board = match super::managed_embed_board(state, principal, args, false).await {
         Ok(board) => board,
         Err(error) => return error,
     };

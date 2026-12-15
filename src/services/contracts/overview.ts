@@ -31,8 +31,7 @@ export type OverviewSummary = {
   policyViolations7d: Measured
   pendingApprovals: Measured
   agents: { activeRuns: Measured; budgetUsedRate: Measured }
-  // `healthy`/`unhealthy` are real probe counts; the API has
-  // no "degraded" probe state (only ok/not-ok), so it always reports 0.
+  // Real probe counts across configured services (`OPS-42` added degraded).
   services: { healthy: number; degraded: number; unhealthy: number }
 }
 

@@ -16,8 +16,10 @@
 #   CH_PASSWORD         password ClickHouse (default: kosong)
 #   SEED_FILE           file SQL yang dijalankan (default: skrip di sebelahnya)
 #
-# Aman dijalankan berulang: seluruh objek dibuat dengan `IF NOT EXISTS` dan
-# setiap tabel di-TRUNCATE sebelum diisi ulang.
+# Aman dijalankan berulang: seluruh objek dibuat dengan `IF NOT EXISTS`.
+# Tabel demo (`serving.*`, `silver.*`) di-TRUNCATE sebelum diisi ulang,
+# sedangkan tabel registri `lake.bronze_meta*` dipertahankan dan hanya diisi
+# untuk `slug` demo yang belum ada (OPS-41).
 set -euo pipefail
 
 CLICKHOUSE_SERVICE="${CLICKHOUSE_SERVICE:-clickhouse}"

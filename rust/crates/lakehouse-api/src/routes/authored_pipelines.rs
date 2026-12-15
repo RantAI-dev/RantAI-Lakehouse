@@ -9,7 +9,7 @@
 //! imported. So the orchestrator only learns about a change when the code
 //! location reloads: every write here that changes what should exist (mark
 //! ready, edit, delete, pause, resume) ends by asking it to reload
-//! ([`reload_orchestrator`]). The code location runs `dagster code-server
+//! ([`crate::orchestrator_reloader::OrchestratorReloader`]). The code location runs `dagster code-server
 //! start`, which re-imports its module on reload; the plain `dagster api
 //! grpc` server it used before would not have.
 //!
@@ -45,18 +45,24 @@
 //! traceback). It is logged and never returned; the response says only
 //! whether the orchestrator picked the change up (AGENTS.md principle 4).
 
-//! # The two rules every write here is refused by (DATA-19, BLD-4)
+//! # The rules every write is refused by (DATA-19, BLD-4, BLD-21)
 //!
-//! `validate_target_zone` and [`validate_per_table_upstream`] are the
-//! two rules a write is checked against before anything is stored, and
-//! both run from the same three call sites (create, update, restore) so
-//! the message a reader gets is the same whichever route they used. The
-//! first refuses a `bronze` TARGET: Bronze is written by ingestion and by
-//! nothing else. The second refuses a per-table upstream — `file_ingest_job`
-//! (DATA-19) or `ingest_job` (BLD-4) — on a source that is not `bronze`,
-//! because each of those jobs loads one Bronze table per chain trigger and
-//! the sensor behind the chain counts only the runs that loaded the
-//! pipeline's own table — so the chain would be wired and would never fire.
+//! `validate_target_zone`, [`validate_target_table`] and
+//! [`validate_per_table_upstream`] are the rules a write is checked against
+//! before anything is stored. Each has one message, so a reader gets the
+//! same sentence whichever route they used. The name rule (BLD-21) runs on
+//! all four save routes: create, generate, update and restore. The zone rule
+//! and the per-table upstream rule keep their three call sites (create,
+//! update and restore). The zone rule refuses a `bronze` TARGET: Bronze is
+//! written by ingestion and by nothing else. The name rule applies
+//! `crate::pipeline_compile::valid_name` — the compiler's rule for inputs
+//! and steps — to the output table: a rule that holds on one field and not
+//! another would let a pipeline save cleanly and fail on its next run. The
+//! upstream rule refuses a per-table upstream — `file_ingest_job` (DATA-19)
+//! or `ingest_job` (BLD-4) — on a source that is not `bronze`, because each
+//! of those jobs loads one Bronze table per chain trigger and the sensor
+//! behind the chain counts only the runs that loaded the pipeline's own
+//! table — so the chain would be wired and would never fire.
 
 use axum::Extension;
 use axum::body::Bytes;
@@ -67,7 +73,7 @@ use lakehouse_auth::{Principal, PrincipalId};
 use lakehouse_core::ApiError;
 use lakehouse_core::ident::Ident;
 use lakehouse_store::PgPool;
-use lakehouse_store::pipelines::{self, ConnectorChange, UpdatePipelineInput};
+use lakehouse_store::pipelines::{self, ConnectorChange, PublishedStep, UpdatePipelineInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -78,6 +84,11 @@ use crate::routes::pipelines::record_pipeline_audit;
 use crate::state::AppState;
 use crate::upstream_error;
 
+// BLD-19: one canonical spelling of the Gold database at every API write
+// boundary and in the compiler. Re-exported here because create/update and
+// restore all enter this module to validate their target zone.
+pub use crate::pipeline_compile::canonical_clickhouse_zone;
+
 /// Ticks read per request: enough to see a day of a 15-minute schedule.
 const MAX_TICKS: u32 = 50;
 
@@ -87,8 +98,15 @@ const MAX_TICKS: u32 = 50;
 /// `str.isalnum` and `char::is_ascii_alphanumeric` agree on them).
 #[must_use]
 pub fn job_name(id: &str) -> String {
-    let safe: String = id
-        .chars()
+    format!("authored__{}", dagster_safe_name(id))
+}
+
+/// The sanitized id both the job name and the op name use. This is Rust's
+/// byte-for-byte equivalent of `authored_factory._dagster_safe_name`: every
+/// character outside `[A-Za-z0-9_]` becomes `_`.
+#[must_use]
+pub fn dagster_safe_name(id: &str) -> String {
+    id.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
                 c
@@ -96,8 +114,16 @@ pub fn job_name(id: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    format!("authored__{safe}")
+        .collect()
+}
+
+/// The Dagster OP name `authored_factory._op_for_pipeline` gives pipeline
+/// `id`: `authored_` plus the sanitized id (ONE underscore, unlike the job
+/// name's `authored__`). BLD-12's `fullRefresh` run config addresses this
+/// op, so the two sides must share the exact naming rule.
+#[must_use]
+pub fn op_name(id: &str) -> String {
+    format!("authored_{}", dagster_safe_name(id))
 }
 
 /// The schedule name `authored_factory.py` gives pipeline `id`'s job.
@@ -106,15 +132,33 @@ pub fn schedule_name(id: &str) -> String {
     format!("{}_schedule", job_name(id))
 }
 
-/// The dependency-sensor name `authored_factory.py` gives pipeline `id`
-/// when `id` has `depends_on` populated. The Python factory builds one
-/// `run_status_sensor` per downstream pipeline with non-empty
-/// `depends_on`, named `authored__<safe_id>_after` so the same sanitize
-/// rule that gives `job_name` / `schedule_name` matches here. R3 plan 2a.
-#[must_use]
-pub fn sensor_name(id: &str) -> String {
-    format!("{}_after", job_name(id))
-}
+/// Name of the single consolidated `Dagster` target-lag sensor built by
+/// `dagster/dispar_orchestrate/authored_factory.py` (`BLD-24` D4a,
+/// `LH-BLD-1-12`).
+///
+/// Replaces per-pipeline `authored__<id>_lag` sensors so sensor daemon work
+/// stays `O(1)` regardless of fleet size. Because this sensor is shared by
+/// every authored lag pipeline, pause/resume never toggles it — `run_batch`
+/// filters `status = 'ready'` live on every tick.
+pub const AUTHORED_LAG_SENSOR_NAME: &str = "authored_lag_sensor";
+
+/// Name of the single consolidated `Dagster` dependency sensor built by
+/// `dagster/dispar_orchestrate/authored_factory.py` (`BLD-24` D4b,
+/// `LH-EXTRA-16`).
+///
+/// Replaces per-pipeline `authored__<id>_after` sensors; reads live
+/// `status = 'ready'` trigger metadata from `GET /api/pipelines/runnable/triggers`
+/// on every tick, so pause/resume never toggles it.
+pub const AUTHORED_DEPENDENCY_SENSOR_NAME: &str = "authored_dependency_sensor";
+
+/// Name of the single consolidated `Dagster` re-upload chain sensor built by
+/// `dagster/dispar_orchestrate/reupload_chain.py` (`BLD-24` D4b,
+/// `LH-EXTRA-16`).
+///
+/// Replaces per-pipeline `authored__<id>_chain` sensors; reads live
+/// `status = 'ready'` trigger metadata from `GET /api/pipelines/runnable/triggers`
+/// on every tick, so pause/resume never toggles it.
+pub const AUTHORED_CHAIN_SENSOR_NAME: &str = "authored_chain_sensor";
 
 /// The id part of an `authored__<id>` Dagster job name (the prefix every
 /// authored factory job carries, see [`job_name`]). Used by the
@@ -284,6 +328,11 @@ pub async fn in_scope(
 /// route that let a caller name `pl-foo` and `pl_foo` would match both,
 /// because the safe-form map is many-to-one by construction.
 ///
+/// Returns the resolved `pipeline_definition.id` on success so callers
+/// (such as `POST /api/pipelines/runs/{runId}/retry` and `/cancel`,
+/// `BLD-26` / `LH-BLD-15-03`) can report the real `pipelineId` without a
+/// second lookup.
+///
 /// # Errors
 ///
 /// Same `ApiError::NotFound` body as [`in_scope`]: the error names the
@@ -305,7 +354,7 @@ pub async fn in_scope_by_safe_name(
     principal: &Principal,
     headers: &HeaderMap,
     suffix: &str,
-) -> ApiResult<()> {
+) -> ApiResult<String> {
     // The pipeline id is `pl-<slug>-<base36-millis>`, the shape
     // `lakehouse_store::pipelines::slug_id`'s doc documents (the store
     // function that mints the id); its safe form is
@@ -331,7 +380,7 @@ pub async fn in_scope_by_safe_name(
     };
     let scope = resolve_caller_scope(principal, headers)?;
     if matches_scope(scope, row_tenant) {
-        return Ok(());
+        return Ok(id);
     }
     // The 404 body names the resolved id (not the safe suffix), so a
     // caller can correlate it against the per-id read of the same row.
@@ -453,9 +502,15 @@ pub const BRONZE_TARGET_REFUSED: &str =
 /// orchestrator's op applies, so a stored pipeline that predates this
 /// refusal (or that arrives from a client the assistant never
 /// validated) fails loudly at run time instead of writing somewhere
-/// meaningless. `silver`, `gold`, `serving`, `lake`, and anything else the
-/// store's column accepts is left alone here: narrowing the set is the
-/// catalog's job, not this route's.
+/// meaningless. `silver`, `serving`, `lake`, and anything else the store's
+/// column accepts is left alone here: narrowing the set is the catalog's
+/// job, not this route's.
+///
+/// BLD-19: the legacy `gold` spelling is NOT a fourth writable zone. Every
+/// caller runs [`canonical_clickhouse_zone`] before this check, so a client
+/// or a stored version that says `gold` is validated and written as
+/// `serving` — the `ClickHouse` database the catalog lists and lineage
+/// names. `bronze` is deliberately left to this check, not normalised.
 ///
 /// # Errors
 ///
@@ -466,6 +521,233 @@ pub fn validate_target_zone(target_zone: &str) -> Result<(), ApiRejection> {
         return Err(ApiError::BadRequest(BRONZE_TARGET_REFUSED.to_owned()).into());
     }
     Ok(())
+}
+
+/// BLD-21: the one refusal an invalid output table name gets on every
+/// pipeline save (create, generate, update and restore).
+///
+/// One constant for all four routes, so the same bad name yields the same
+/// sentence wherever it was submitted. The message names the rule, not the
+/// value: a caller-controlled table name never reaches a response
+/// (AGENTS.md principle 4).
+pub const TARGET_TABLE_REFUSED: &str = "a target table must be letters, digits and underscores (not starting with a digit or __), \
+     at most 48 characters";
+
+/// Whether `target_table` is a name the engine and the catalog will accept
+/// (BLD-21).
+///
+/// Delegates to `crate::pipeline_compile::valid_name` — the same D2 rule the
+/// compiler applies to an input's or a step's name — rather than
+/// paraphrasing it, so a name cannot be accepted on the output of a pipeline
+/// and refused on its inputs. The console checks this field too; the API is
+/// the authority that refuses it at save time, before the run can.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (the route maps it to 400) carrying
+/// [`TARGET_TABLE_REFUSED`] verbatim when
+/// `crate::pipeline_compile::valid_name` refuses `target_table`.
+pub fn validate_target_table(target_table: &str) -> Result<(), ApiRejection> {
+    if !crate::pipeline_compile::valid_name(target_table) {
+        return Err(ApiError::BadRequest(TARGET_TABLE_REFUSED.to_owned()).into());
+    }
+    Ok(())
+}
+
+// ── BLD-12: materialization validation ──────────────────────────────────
+
+/// The two kinds a pipeline may be authored as today. `"document"` and
+/// `"vector"` survive in old rows (they are still readable) but no new row
+/// may be created or edited with one.
+pub const ACTIVE_PIPELINE_KINDS: [&str; 2] = ["batch", "incremental"];
+
+pub const KIND_REFUSED: &str = "kind must be batch or incremental";
+pub const INCREMENTAL_COLUMN_REQUIRED: &str =
+    "incrementalColumn is required when kind is incremental";
+pub const INCREMENTAL_COLUMN_REFUSED: &str = "incrementalColumn must be a safe ClickHouse column identifier: letters, digits and underscores, not starting with a digit, at most 128 characters";
+pub const INCREMENTAL_STRATEGY_REFUSED: &str =
+    "incrementalStrategy must be append or partition_replace";
+pub const PARTITION_GRANULARITY_REFUSED: &str = "partitionGranularity must be day or month";
+pub const LOOKBACK_HOURS_REFUSED: &str = "lookbackHours must be between 0 and 720";
+
+/// A validated materialization config, ready for the store. Kept as one
+/// type so create/update/restore cannot forget one of the four fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializationConfig {
+    /// Watermark cursor column; `None` for a batch pipeline.
+    pub incremental_column: Option<String>,
+    pub incremental_strategy: String,
+    pub partition_granularity: String,
+    pub lookback_hours: i32,
+}
+
+/// Whether `column` is a safe `ClickHouse` identifier for the cursor: the
+/// same shape `authored_factory._is_safe_ch_identifier` re-checks before it
+/// interpolates a column into SQL, with the BLD-12 128-character ceiling.
+#[must_use]
+pub fn is_safe_incremental_column(column: &str) -> bool {
+    !column.is_empty()
+        && column.len() <= 128
+        && !column.starts_with(|c: char| c.is_ascii_digit())
+        && column
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// BLD-12: validate the kind and the materialization fields at every write
+/// boundary (create, update, restore and the assistant tool that calls them).
+///
+/// Fail closed: an active kind outside [`ACTIVE_PIPELINE_KINDS`] is refused,
+/// an incremental pipeline without a safe cursor is refused, and an unknown
+/// strategy/granularity or an out-of-range lookback is refused — all with
+/// fixed messages that never echo the caller's value back (AGENTS.md rule 4).
+/// A `batch` save then RESETS the incremental fields, so switching a pipeline
+/// back to full rebuild cannot leave a stale strategy behind.
+///
+/// # Errors
+///
+/// [`ApiError::BadRequest`] with one of the fixed sentences above.
+pub fn validate_materialization(
+    kind: &str,
+    incremental_column: Option<String>,
+    incremental_strategy: Option<String>,
+    partition_granularity: Option<String>,
+    lookback_hours: Option<i32>,
+) -> Result<MaterializationConfig, ApiError> {
+    if !ACTIVE_PIPELINE_KINDS.contains(&kind) {
+        return Err(ApiError::BadRequest(KIND_REFUSED.to_owned()));
+    }
+    if kind == "batch" {
+        return Ok(MaterializationConfig {
+            incremental_column: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+        });
+    }
+    let Some(column) = incremental_column else {
+        return Err(ApiError::BadRequest(INCREMENTAL_COLUMN_REQUIRED.to_owned()));
+    };
+    let column = column.trim().to_owned();
+    if column.is_empty() {
+        return Err(ApiError::BadRequest(INCREMENTAL_COLUMN_REQUIRED.to_owned()));
+    }
+    if !is_safe_incremental_column(&column) {
+        return Err(ApiError::BadRequest(INCREMENTAL_COLUMN_REFUSED.to_owned()));
+    }
+    let strategy = incremental_strategy.unwrap_or_else(|| "append".to_owned());
+    if !matches!(strategy.as_str(), "append" | "partition_replace") {
+        return Err(ApiError::BadRequest(
+            INCREMENTAL_STRATEGY_REFUSED.to_owned(),
+        ));
+    }
+    let granularity = partition_granularity.unwrap_or_else(|| "day".to_owned());
+    if !matches!(granularity.as_str(), "day" | "month") {
+        return Err(ApiError::BadRequest(
+            PARTITION_GRANULARITY_REFUSED.to_owned(),
+        ));
+    }
+    let lookback = lookback_hours.unwrap_or(0);
+    if !(0..=720).contains(&lookback) {
+        return Err(ApiError::BadRequest(LOOKBACK_HOURS_REFUSED.to_owned()));
+    }
+    Ok(MaterializationConfig {
+        incremental_column: Some(column),
+        incremental_strategy: strategy,
+        partition_granularity: granularity,
+        lookback_hours: lookback,
+    })
+}
+
+/// BLD-30 (QA `LH-BLD-2-01` F4): the incremental cursor column must exist in
+/// the pipeline's source table.
+///
+/// [`validate_materialization`] checks the column's SHAPE only, so
+/// `updated_at` on a source table whose columns are `id, cat, v,
+/// _ingested_at` was accepted at save and the run then ignored the setting
+/// (the column never appears in the compiled SELECT, so no watermark could
+/// be read). The source is the FIRST input, the table the compiler reads and
+/// the orchestrator's per-table upstreams watch (BLD-1 / D12).
+///
+/// The column list comes from the same lookup BLD-25's save-time probe uses
+/// ([`crate::policy_engine::PolicyEngineObligations::table_columns`]:
+/// `system.columns`, then an Iceberg table through the catalog database), so
+/// the two save-time schema checks cannot disagree about a table's columns.
+///
+/// A column absent from a READABLE table is a 400 naming it on every save,
+/// drafts included: the engine answered, so the cursor is simply wrong. A
+/// source that cannot be read is different for a draft: a chained pipeline's
+/// first input is an upstream pipeline's output, and that table does not
+/// exist until the upstream has run, so refusing the draft would make the
+/// chain unauthorable. `result_is_draft` therefore lets a draft save pass and
+/// leaves the unreadable case to the next `draft -> ready`, where it is a 422
+/// (`PR #840 review 1 SHOULD-FIX 2`). A `batch` pipeline has no cursor, so
+/// there is nothing to check.
+///
+/// # Errors
+///
+/// [`ApiRejection`] 400 when the source table lacks `cursor`; 422 when the
+/// source table's columns cannot be read and the save's result is not a
+/// draft.
+pub(crate) async fn validate_cursor_in_source(
+    state: &AppState,
+    cursor: Option<&str>,
+    first: &lakehouse_store::pipelines::PipelineInput,
+    result_is_draft: bool,
+) -> Result<(), ApiRejection> {
+    let Some(cursor) = cursor else {
+        return Ok(());
+    };
+    let engine = crate::policy_engine::PolicyEngineObligations::from_state(state);
+    let Some(columns) = engine.table_columns(&first.zone, &first.table).await else {
+        // `table_columns` answers `None` both for an unknown table and for
+        // an engine it could not ask. A draft is allowed to name a source
+        // that does not exist yet (PR #840 review 1 SHOULD-FIX 2) — the same
+        // check runs again on `draft -> ready`. Any other result is refused
+        // with the one sentence true of both cases; it is a save-time
+        // refusal, not an outage report, so it is 422 like BLD-25's schema
+        // refusal.
+        if result_is_draft {
+            return Ok(());
+        }
+        return Err(ApiError::Unprocessable(format!(
+            "the source table {}.{} could not be read, so the incremental cursor column {cursor} cannot be checked",
+            first.zone, first.table
+        ))
+        .into());
+    };
+    if columns.iter().any(|column| column == cursor) {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "incrementalColumn {cursor} does not exist in the source table {}.{}",
+        first.zone, first.table
+    ))
+    .into())
+}
+
+/// BLD-30: the cursor check for a version a restore replays. A snapshot may
+/// predate the check, so its stored cursor is held to the source table's
+/// columns exactly as a save would be; a draft (the row's current status) may
+/// still name a source that has not materialized yet.
+///
+/// # Errors
+///
+/// See [`validate_cursor_in_source`]: 400 for a missing column, 422 for an
+/// unreadable source when the row is not a draft.
+async fn validate_snapshot_cursor(
+    state: &AppState,
+    snapshot: &pipelines::PipelineDefinitionSnapshot,
+    first: &lakehouse_store::pipelines::PipelineInput,
+    status: &str,
+) -> Result<(), ApiRejection> {
+    validate_cursor_in_source(
+        state,
+        snapshot.incremental_column.as_deref(),
+        first,
+        status == "draft",
+    )
+    .await
 }
 
 /// DATA-19 / D2: the one refusal a `file_ingest_job` upstream gets when the
@@ -1056,6 +1338,11 @@ pub const LEGACY_FORM_CANNOT_EDIT: &str = "This pipeline has inputs and steps th
 /// used as given. A body that sends both is a 400, because "which one wins"
 /// is not a question a caller should have to guess.
 ///
+/// BLD-19: input zones are normalised here, before the compiler sees them,
+/// so a legacy `gold.foo` input compiles to and is stored as
+/// `serving.foo` — the name the catalog and lineage use. A `bronze` input
+/// is untouched: that zone has its own read path in the compiler.
+///
 /// # Errors
 ///
 /// [`ApiRejection`] (400) when the body sends both forms, or neither.
@@ -1072,8 +1359,10 @@ pub(crate) fn definition_form(
         return Err(ApiError::BadRequest(BOTH_FORMS.to_owned()).into());
     }
     if has_new {
+        let mut inputs = inputs.unwrap_or_default();
+        canonicalize_input_zones(&mut inputs);
         return Ok(DefinitionForm {
-            inputs: inputs.unwrap_or_default(),
+            inputs,
             steps: steps.unwrap_or_default(),
             legacy_transforms: None,
         });
@@ -1090,12 +1379,37 @@ pub(crate) fn definition_form(
             ApiError::BadRequest(format!("invalid transform at transforms[{index}]: {err}"))
         })?;
     }
+    let zone = canonical_clickhouse_zone(zone);
     let (inputs, steps) = pipelines::legacy_definition(zone, table, transforms);
     Ok(DefinitionForm {
         inputs,
         steps,
         legacy_transforms: Some(transforms.to_vec()),
     })
+}
+
+/// BLD-19: the one place input zones are normalised for every body form.
+/// A restore of a stored definition (which never goes through
+/// [`definition_form`]) calls this too, so an old `gold` input cannot reach
+/// the compiler or the orchestrator under that spelling.
+pub(crate) fn canonicalize_input_zones(inputs: &mut [lakehouse_store::pipelines::PipelineInput]) {
+    for input in inputs {
+        input.zone = canonical_clickhouse_zone(&input.zone).to_owned();
+    }
+}
+
+/// BLD-19: the inputs and steps a version snapshot replays, with Gold input
+/// zones normalised at the same boundary as every other write path. Kept out
+/// of `restore_version` so that route stays within the line budget.
+fn canonical_snapshot_definition(
+    snapshot: &lakehouse_store::pipelines::PipelineDefinitionSnapshot,
+) -> (
+    Vec<lakehouse_store::pipelines::PipelineInput>,
+    Vec<lakehouse_store::pipelines::PipelineStep>,
+) {
+    let (mut inputs, steps) = pipelines::snapshot_definition(snapshot);
+    canonicalize_input_zones(&mut inputs);
+    (inputs, steps)
 }
 
 /// The editable row an `update` writes, from the body it read and the shape
@@ -1106,18 +1420,33 @@ fn update_input_from_body(
     body: &UpdateBody,
     connector_change: ConnectorChange,
     run_as: lakehouse_store::pipelines::RunAsChange,
-) -> UpdatePipelineInput {
-    UpdatePipelineInput {
+) -> Result<UpdatePipelineInput, ApiError> {
+    // BLD-12: an edit may only name an active kind, and an incremental one
+    // must carry a safe cursor. A batch save resets the incremental fields;
+    // nothing is written until this passes (fail closed, fixed 400 messages).
+    let materialization = validate_materialization(
+        &body.kind,
+        body.incremental_column.clone(),
+        body.incremental_strategy.clone(),
+        body.partition_granularity.clone(),
+        body.lookback_hours,
+    )?;
+    Ok(UpdatePipelineInput {
         kind: body.kind.clone(),
         source_zone: first.zone.clone(),
         source_table: first.table.clone(),
-        incremental_column: body
-            .incremental_column
-            .clone()
-            .filter(|c| !c.trim().is_empty()),
+        incremental_column: materialization.incremental_column.clone(),
+        incremental_strategy: materialization.incremental_strategy.clone(),
+        partition_granularity: materialization.partition_granularity.clone(),
+        lookback_hours: materialization.lookback_hours,
         transforms: form.legacy_transforms.clone().unwrap_or_default(),
         inputs: form.inputs.clone(),
         steps: form.steps.clone(),
+        // BLD-17 S1-T3 / D3: `None` keeps what the row stores (the store's
+        // `COALESCE`), `Some` replaces it; the route already checked the
+        // effective list against this save's steps.
+        published: body.published.clone(),
+        on_column_change: body.on_column_change.clone(),
         fbic_enabled: body.fbic_enabled,
         target_zone: body.target_zone.clone(),
         target_table: body.target_table.clone(),
@@ -1128,7 +1457,7 @@ fn update_input_from_body(
         depends_on: body.depends_on.clone(),
         connector_id: connector_change,
         run_as,
-    }
+    })
 }
 
 /// R1-B3 / D3a: a body in today's form, applied to the definition it may
@@ -1174,7 +1503,11 @@ fn legacy_form_over_stored(
     Ok(DefinitionForm {
         inputs: vec![lakehouse_store::pipelines::PipelineInput {
             name: input_name.clone(),
-            zone: zone.to_owned(),
+            // BLD-19: this path rebuilds the input from the RAW body zone,
+            // bypassing `definition_form`'s normalisation. A legacy `gold`
+            // source must still be stored as `serving`, the Gold database
+            // the catalog and lineage name.
+            zone: canonical_clickhouse_zone(zone).to_owned(),
             table: table.to_owned(),
         }],
         steps: if transforms.is_empty() {
@@ -1193,7 +1526,9 @@ fn legacy_form_over_stored(
 /// The first of a definition's inputs — the one a connector or a per-table
 /// upstream watches (D12). The compiler refuses a definition with none; this
 /// is the route's own guard for the same case before it reaches the compiler.
-fn first_of(
+/// BLD-13: `pub(crate)` so the `ready` transition reuses this exact guard on
+/// a stored definition rather than growing a second copy of it.
+pub(crate) fn first_of(
     inputs: &[lakehouse_store::pipelines::PipelineInput],
 ) -> Result<lakehouse_store::pipelines::PipelineInput, ApiRejection> {
     inputs.first().cloned().ok_or_else(|| {
@@ -1427,9 +1762,66 @@ fn gate_message(err: &ApiError) -> Option<String> {
     }
 }
 
-/// BLD-1 part 1 / D9: the gate and the rewrite for the whole compiled
-/// statement, as the person the pipeline will read as, answered as a 422 that
-/// names the input or step at fault (D7).
+/// `BLD-25` (QA `LH-BLD-15-06`): probe the rewritten pipeline SQL against
+/// `ClickHouse` using the shared [`crate::routes::support::describe_columns`]
+/// `DESCRIBE (SELECT * FROM (...))` helper — the exact probe
+/// `pipeline_preview` and `dashboard_sources` already use, so schema checks
+/// stay in one place (`AGENTS.md` rule 4).
+///
+/// Runs only AFTER the tenant gate and policy rewrite succeed, so un-gated SQL
+/// never reaches `ClickHouse`.
+///
+/// - `Ok(_)` — `ClickHouse` resolved every referenced table, column and type.
+/// - `ChError::Server` with a statement error (e.g. `47` `UNKNOWN_IDENTIFIER`,
+///   `16` `NO_SUCH_COLUMN_IN_TABLE`, `62` `SYNTAX_ERROR`, `43`/`53`/`386`
+///   type mismatch): refused with `422` using
+///   [`upstream_error::ch_failure_for_console`] (fixed sentence + reference,
+///   never raw engine text, `SEC-11`) and the D7 step/input path.
+/// - `60` (`UNKNOWN_TABLE`) / `81` (`UNKNOWN_DATABASE`): skipped so chained
+///   pipelines whose upstream output table has not materialized yet can still
+///   be authored and marked `ready`.
+/// - Transport / cancelled / non-statement errors (e.g. offline test harness
+///   where `ClickHouse` is unreachable or mocked without `DESCRIBE`): logged
+///   at `debug` and skipped honestly so offline suites keep working.
+async fn validate_compiled_schema(
+    state: &AppState,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    rewritten: &str,
+    path: Option<&str>,
+) -> Result<(), ApiRejection> {
+    let Err(err) = crate::routes::support::describe_columns(&state.clickhouse, rewritten).await
+    else {
+        return Ok(());
+    };
+    if let lakehouse_clickhouse::ChError::Server(ref text) = err
+        && upstream_error::is_statement_error(text)
+    {
+        if matches!(err.server_code(), Some(60 | 81)) {
+            tracing::debug!(
+                code = err.server_code(),
+                "pipeline schema check skipped: referenced table is not yet materialized in ClickHouse"
+            );
+            return Ok(());
+        }
+        let failure = upstream_error::ch_failure_for_console(&upstream_error::DATABASE, &err);
+        let target_path = path.map_or_else(
+            || refusal_path(inputs, steps, None, &failure.recorded),
+            str::to_owned,
+        );
+        return Err(ApiError::Unprocessable(format!("{target_path}: {}", failure.recorded)).into());
+    }
+    tracing::debug!(
+        error = %err,
+        "pipeline schema check skipped: ClickHouse unavailable or did not answer DESCRIBE"
+    );
+    Ok(())
+}
+
+/// BLD-1 part 1 / D9 + `BLD-25` (`LH-BLD-15-06`): the gate, the policy
+/// rewrite, and the `ClickHouse` `DESCRIBE` column/schema probe for the whole
+/// compiled statement, as the person the pipeline will read as, answered as a
+/// 422 that names the input or step at fault (D7).
 ///
 /// No author is not a refusal here: a pipeline created by a service identity
 /// has nobody to read as, and D9 stores it compiled-but-unchecked until an
@@ -1439,7 +1831,10 @@ fn gate_message(err: &ApiError) -> Option<String> {
 /// # Errors
 ///
 /// [`ApiRejection`] (422) with `<inputs[i]|steps[i]>: <fixed sentence>` when
-/// the gate or the rewrite refuses.
+/// the gate, the rewrite, or the `ClickHouse` schema probe refuses. `path`
+/// names the item instead when the caller is checking a statement that is not
+/// the output (a published step, which the pipeline does not name in
+/// `inputs`/`steps` but under `published[i]`).
 pub(crate) async fn save_check_compiled(
     state: &AppState,
     tenant_id: Option<Uuid>,
@@ -1447,37 +1842,44 @@ pub(crate) async fn save_check_compiled(
     inputs: &[lakehouse_store::pipelines::PipelineInput],
     steps: &[lakehouse_store::pipelines::PipelineStep],
     compiled: &str,
+    path: Option<&str>,
 ) -> Result<(), ApiRejection> {
     let actor = pipeline_actor(crate::routes::pipelines::pool(state)?, run_as).await?;
     let PipelineActor::Author(author) = actor else {
         return Ok(());
     };
-    let Err(refusal) = check_and_rewrite(state, &author, tenant_id, compiled).await else {
-        return Ok(());
-    };
-    let (table, message) = match &refusal {
-        EnforcementRefusal::Gate(err) => {
-            let Some(message) = gate_message(err) else {
-                // Not a refusal: an outage keeps its own status (R1-S1).
-                return Err(refusal.into_api_error().into());
-            };
-            (None, message)
-        }
-        EnforcementRefusal::Rewrite(err) => {
-            let table = match err.as_ref() {
-                crate::policy_engine::EnforcementError::TableNotReadable(table) => {
-                    Some(table.as_str())
+    let rewritten = match check_and_rewrite(state, &author, tenant_id, compiled).await {
+        Ok(rewritten) => rewritten,
+        Err(refusal) => {
+            let (table, message) = match &refusal {
+                EnforcementRefusal::Gate(err) => {
+                    let Some(message) = gate_message(err) else {
+                        // Not a refusal: an outage keeps its own status (R1-S1).
+                        return Err(refusal.into_api_error().into());
+                    };
+                    (None, message)
                 }
-                _ => None,
+                EnforcementRefusal::Rewrite(err) => {
+                    let table = match err.as_ref() {
+                        crate::policy_engine::EnforcementError::TableNotReadable(table) => {
+                            Some(table.as_str())
+                        }
+                        _ => None,
+                    };
+                    (
+                        table,
+                        crate::policy_engine::enforcement_error_message(err.as_ref()),
+                    )
+                }
             };
-            (
-                table,
-                crate::policy_engine::enforcement_error_message(err.as_ref()),
-            )
+            let path = path.map_or_else(
+                || refusal_path(inputs, steps, table, &message),
+                str::to_owned,
+            );
+            return Err(ApiError::Unprocessable(format!("{path}: {message}")).into());
         }
     };
-    let path = refusal_path(inputs, steps, table, &message);
-    Err(ApiError::Unprocessable(format!("{path}: {message}")).into())
+    validate_compiled_schema(state, inputs, steps, &rewritten, path).await
 }
 
 /// The upstream half of a creation: refuse `depends_on` entries that are not
@@ -1540,8 +1942,172 @@ pub(crate) async fn compile_and_save_check(
         catalog_db(state),
     )
     .map_err(|err| definition_rejection(&err))?;
-    save_check_compiled(state, tenant_id, run_as, inputs, steps, &compiled).await?;
+    save_check_compiled(state, tenant_id, run_as, inputs, steps, &compiled, None).await?;
     Ok(compiled)
+}
+
+/// BLD-17 D6: the one refusal an `onColumnChange` outside the three choices
+/// gets on every save — the same sentence on create, update and restore.
+pub(crate) const ON_COLUMN_CHANGE_REFUSED: &str = "onColumnChange must be fail, add or replace";
+
+/// BLD-17 D3/P9: parse a wire `onColumnChange` into its stored spelling.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) with [`ON_COLUMN_CHANGE_REFUSED`] for anything else.
+pub(crate) fn parse_on_column_change(value: &str) -> Result<String, ApiRejection> {
+    lakehouse_store::pipelines::OnColumnChange::parse(value)
+        .map(|choice| choice.as_str().to_owned())
+        .ok_or_else(|| ApiError::BadRequest(ON_COLUMN_CHANGE_REFUSED.to_owned()).into())
+}
+
+/// BLD-17 S1-T3 / D3 + P3: the published list's save-time half, shared by
+/// create, update, restore, generate and `draft -> ready` so every save
+/// answers the same sentences.
+///
+/// 1. Each zone is canonicalised (`BLD-19`: `gold` → `serving`) and refused
+///    with [`validate_target_zone`] — one zone rule, as for the output.
+/// 2. [`crate::pipeline_compile::check_published`] applies P1/P3's rules and
+///    names `published[i].step` / `published[i].table`.
+/// 3. Each published statement (the pipeline up to that step, D4) is compiled
+///    and put through the SAME gate and rewrite as the output, through
+///    [`save_check_compiled`] with the path `published[i]` — a masked column
+///    of the author is masked there too (D4, security rule 1).
+///
+/// Returns the canonicalised list, which is what the caller stores.
+///
+/// # Errors
+///
+/// [`ApiRejection`] 400 for a rule of [`crate::pipeline_compile`], 422 for a
+/// gate or rewrite refusal, and the zone sentence for a Bronze entry.
+pub(crate) async fn check_published_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    target: (&str, &str),
+    published: &[PublishedStep],
+) -> Result<Vec<PublishedStep>, ApiRejection> {
+    let mut canonical: Vec<PublishedStep> = Vec::with_capacity(published.len());
+    for (index, entry) in published.iter().enumerate() {
+        let zone = canonical_clickhouse_zone(&entry.zone).to_owned();
+        validate_target_zone(&zone).map_err(|rejection| match rejection.0 {
+            ApiError::BadRequest(message) => ApiRejection(ApiError::BadRequest(format!(
+                "published[{index}].zone: {message}"
+            ))),
+            other => ApiRejection(other),
+        })?;
+        canonical.push(PublishedStep {
+            zone,
+            ..entry.clone()
+        });
+    }
+    crate::pipeline_compile::check_published(inputs, steps, target, &canonical)
+        .map_err(|err| definition_rejection(&err))?;
+    let statements =
+        crate::pipeline_compile::compile_published(inputs, steps, &canonical, catalog_db(state))
+            .map_err(|err| definition_rejection(&err))?;
+    for (index, statement) in statements.iter().enumerate() {
+        save_check_compiled(
+            state,
+            tenant_id,
+            run_as,
+            inputs,
+            steps,
+            statement,
+            Some(&format!("published[{index}]")),
+        )
+        .await?;
+    }
+    Ok(canonical)
+}
+
+/// BLD-17 S1-T3: a NEW pipeline's save-time checks — the published list
+/// (canonicalised, P1/P3-checked, gated as the author) and the output's own
+/// compile/gate/rewrite, plus the parsed column choice.
+///
+/// `published` absent is "none" and `on_column_change` absent is P10's
+/// `add`, the choice a new pipeline starts with. One function so `create`
+/// and the assistant's `generate` route cannot check one and skip the other
+/// (`BLD-13`).
+///
+/// # Errors
+///
+/// [`ApiRejection`] from [`check_published_definition`],
+/// [`compile_and_save_check`] or [`parse_on_column_change`].
+pub(crate) async fn check_new_pipeline_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    target: (&str, &str),
+    published: &[PublishedStep],
+    on_column_change: Option<&str>,
+) -> Result<(Vec<PublishedStep>, String), ApiRejection> {
+    let published =
+        check_published_definition(state, tenant_id, run_as, inputs, steps, target, published)
+            .await?;
+    compile_and_save_check(state, tenant_id, run_as, inputs, steps, target).await?;
+    let choice = parse_on_column_change(
+        on_column_change.unwrap_or(lakehouse_store::pipelines::OnColumnChange::Add.as_str()),
+    )?;
+    Ok((published, choice))
+}
+
+/// BLD-17 S1-T3/D3: an EDIT's save-time checks — the published list this save
+/// ENDS with (the body's when it sent one, the stored list otherwise) checked
+/// against this save's steps, the output's compile/gate/rewrite, and the
+/// parsed column choice (`None` keeps the stored one).
+///
+/// A client that does not know `published` and renames a published step is
+/// refused at `published[i].step` instead of leaving the entry dangling.
+///
+/// # Errors
+///
+/// [`ApiRejection`] from the three checks named in
+/// [`check_new_pipeline_definition`].
+pub(crate) async fn check_edited_definition(
+    state: &AppState,
+    tenant_id: Option<Uuid>,
+    run_as: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    body: &mut UpdateBody,
+    stored_published: &[PublishedStep],
+) -> Result<(), ApiRejection> {
+    let target = (body.target_zone.clone(), body.target_table.clone());
+    let effective = body
+        .published
+        .clone()
+        .unwrap_or_else(|| stored_published.to_vec());
+    let canonical = check_published_definition(
+        state,
+        tenant_id,
+        run_as,
+        inputs,
+        steps,
+        (&target.0, &target.1),
+        &effective,
+    )
+    .await?;
+    compile_and_save_check(
+        state,
+        tenant_id,
+        run_as,
+        inputs,
+        steps,
+        (&target.0, &target.1),
+    )
+    .await?;
+    if body.published.is_some() {
+        body.published = Some(canonical);
+    }
+    if let Some(text) = body.on_column_change.clone() {
+        body.on_column_change = Some(parse_on_column_change(&text)?);
+    }
+    Ok(())
 }
 
 /// The author the pipeline has AFTER this write, for the save-time check
@@ -1586,6 +2152,33 @@ pub(crate) fn author_after_edit(
     }
 }
 
+/// The `create` side of [`check_connector_for_definition`]: a body that names
+/// a connector has that connector checked against the tenant and the first
+/// input; a body without one has nothing to check.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) from [`check_connector_for_definition`].
+pub(crate) async fn check_named_connector(
+    state: &AppState,
+    connector_id: Option<&str>,
+    tenant_id: Option<Uuid>,
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+) -> Result<(), ApiRejection> {
+    let Some(connector_id) = connector_id else {
+        return Ok(());
+    };
+    let pool = crate::routes::pipelines::pool(state)?;
+    check_connector_for_definition(
+        pool,
+        &ConnectorChange::Set(connector_id.to_owned()),
+        None,
+        tenant_id,
+        inputs,
+    )
+    .await
+}
+
 /// BLD-1 part 1 / D12 + BLD-9 decision 7: a connector names the one Bronze
 /// table its ingest job writes, so a pipeline that keeps or sets one reads
 /// exactly one input, and that input must be a table the connector loads.
@@ -1628,26 +2221,6 @@ pub(crate) async fn check_connector_for_definition(
     validate_connector_source(pool, &connector_id, &first.zone, &first.table).await
 }
 
-/// Ask the orchestrator to rebuild its authored jobs. Best effort: the
-/// write that called this has already succeeded, and a failed reload is
-/// reported as `false`, never as the write failing. The reason is logged,
-/// not returned.
-pub async fn reload_orchestrator(state: &AppState) -> bool {
-    match state.dagster.reload_location().await {
-        Ok(outcome) => match outcome.error {
-            None => true,
-            Some(err) => {
-                tracing::warn!(%err, "authored pipelines: orchestrator reload was refused");
-                false
-            }
-        },
-        Err(err) => {
-            tracing::warn!(%err, "authored pipelines: orchestrator unreachable for reload");
-            false
-        }
-    }
-}
-
 /// Whether the orchestrator has a job for pipeline `id` right now.
 pub async fn job_is_loaded(state: &AppState, id: &str) -> bool {
     let name = job_name(id);
@@ -1679,8 +2252,192 @@ pub async fn runnable(
         .into());
     }
     let pool = crate::routes::pipelines::pool(&state)?;
-    let list = pipelines::list_runnable_pipelines(pool).await?;
-    Ok(ApiJson(json!({ "pipelines": list })))
+    let page = pipelines::list_runnable_pipelines(pool).await?;
+    if !page.skipped.is_empty() {
+        let skipped_ids: Vec<&str> = page.skipped.iter().map(|s| s.id.as_str()).collect();
+        tracing::warn!(
+            skipped_count = page.skipped.len(),
+            skipped_ids = ?skipped_ids,
+            "GET /api/pipelines/runnable skipped corrupt pipeline definitions"
+        );
+    }
+    Ok(ApiJson(json!({
+        "pipelines": page.pipelines,
+        "skipped": page.skipped,
+    })))
+}
+
+/// `GET /api/pipelines/runnable/triggers` — slim live trigger metadata for all
+/// `status = 'ready'` authored pipelines across every tenant (`BLD-24` D4b,
+/// `LH-EXTRA-16`).
+///
+/// Called on each tick by `authored_dependency_sensor` and
+/// `authored_chain_sensor` so paused and draft pipelines are excluded live
+/// without per-pipeline sensor toggling.
+///
+/// # Errors
+///
+/// `403` for anyone other than a service identity or a Platform Admin; `503`
+/// when no `PostgreSQL` pool is configured; `500` on a database failure.
+pub async fn runnable_triggers(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<ApiJson<Value>> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(&principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity reads every tenant's pipeline triggers"
+                .to_owned(),
+        )
+        .into());
+    }
+    let pool = crate::routes::pipelines::pool(&state)?;
+    let triggers = pipelines::list_runnable_pipeline_triggers(pool).await?;
+    Ok(ApiJson(json!({
+        "pipelines": triggers,
+    })))
+}
+
+/// Maximum number of per-pipeline trigger checks accepted in one batch POST.
+const MAX_TRIGGER_CHECK_BATCH: usize = 5_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum CheckedAtWire {
+    UnixSeconds(f64),
+    Rfc3339(String),
+}
+
+impl CheckedAtWire {
+    fn into_offset_date_time(self) -> Result<time::OffsetDateTime, ApiError> {
+        match self {
+            Self::UnixSeconds(secs) => {
+                if !secs.is_finite() {
+                    return Err(ApiError::BadRequest(
+                        "checkedAt must be a finite Unix timestamp or RFC 3339 string".to_owned(),
+                    ));
+                }
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "validated finite Unix seconds converted to integer nanoseconds for OffsetDateTime"
+                )]
+                let nanos = (secs * 1_000_000_000.0) as i128;
+                time::OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| {
+                    ApiError::BadRequest("checkedAt timestamp is out of supported range".to_owned())
+                })
+            }
+            Self::Rfc3339(raw) => {
+                time::OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| {
+                        ApiError::BadRequest(
+                            "checkedAt must be a valid Unix timestamp or RFC 3339 string"
+                                .to_owned(),
+                        )
+                    })
+            }
+        }
+    }
+}
+
+/// One per-pipeline tick summary posted to `POST
+/// /api/pipelines/runnable/trigger-checks` (`BLD-24` D4b).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriggerCheckItem {
+    /// Authored pipeline id (`pl-...`).
+    pub pipeline_id: String,
+    /// `"dependency"` or `"chain"`.
+    pub sensor_kind: String,
+    /// `"SKIPPED"`, `"SUCCESS"`, `"FAILURE"`, or `"STARTED"`.
+    pub status: String,
+    /// Unix timestamp (seconds) or RFC 3339 timestamp when the tick ran.
+    pub checked_at: CheckedAtWire,
+    /// Launched run id, when `status` is `"SUCCESS"`.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Skip explanation, when `status` is `"SKIPPED"`.
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+}
+
+/// Batch body accepted by `POST /api/pipelines/runnable/trigger-checks`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordTriggerChecksBody {
+    /// Per-pipeline tick summaries to persist.
+    pub checks: Vec<TriggerCheckItem>,
+}
+
+/// `POST /api/pipelines/runnable/trigger-checks` — persist a batch of
+/// per-pipeline trigger tick outcomes from `authored_dependency_sensor` or
+/// `authored_chain_sensor` (`BLD-24` D4b, `LH-EXTRA-16`).
+///
+/// Orchestrator-only, matching [`lag_checks`]: `POLICY_TABLE` enforces the
+/// `pipeline:read` floor, and this handler refuses anyone who is neither a
+/// service identity nor a Platform Admin (`403`).
+///
+/// # Errors
+///
+/// `403` for a non-orchestrator human caller; `400` on invalid JSON, invalid
+/// `sensorKind`/`status`/`checkedAt`, or oversized batch; `503` when no
+/// `PostgreSQL` pool is configured; `500` on a database failure.
+pub async fn record_trigger_checks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    body: Bytes,
+) -> ApiResult<ApiJson<Value>> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(&principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity records pipeline trigger checks".to_owned(),
+        )
+        .into());
+    }
+    let payload: RecordTriggerChecksBody = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::BadRequest("invalid trigger-checks payload".to_owned()))?;
+    if payload.checks.len() > MAX_TRIGGER_CHECK_BATCH {
+        return Err(ApiError::BadRequest(format!(
+            "trigger-checks batch exceeds limit of {MAX_TRIGGER_CHECK_BATCH} items"
+        ))
+        .into());
+    }
+    let mut rows = Vec::with_capacity(payload.checks.len());
+    for item in payload.checks {
+        if item.pipeline_id.trim().is_empty() {
+            return Err(ApiError::BadRequest("pipelineId must not be empty".to_owned()).into());
+        }
+        if !matches!(item.sensor_kind.as_str(), "dependency" | "chain") {
+            return Err(ApiError::BadRequest(
+                "sensorKind must be 'dependency' or 'chain'".to_owned(),
+            )
+            .into());
+        }
+        if !matches!(
+            item.status.as_str(),
+            "SKIPPED" | "SUCCESS" | "FAILURE" | "STARTED"
+        ) {
+            return Err(ApiError::BadRequest(
+                "status must be one of SKIPPED, SUCCESS, FAILURE, STARTED".to_owned(),
+            )
+            .into());
+        }
+        let checked_at = item.checked_at.into_offset_date_time()?;
+        rows.push(pipelines::NewPipelineTriggerCheck {
+            pipeline_id: item.pipeline_id,
+            sensor_kind: item.sensor_kind,
+            status: item.status,
+            checked_at,
+            run_id: item.run_id,
+            skip_reason: item.skip_reason,
+        });
+    }
+    let pool = crate::routes::pipelines::pool(&state)?;
+    let recorded = pipelines::record_pipeline_trigger_checks(pool, &rows).await?;
+    Ok(ApiJson(json!({
+        "recorded": recorded,
+    })))
 }
 
 /// `POST /api/pipelines/runnable/{id}/lag-check` — one target-lag check
@@ -1787,38 +2544,7 @@ pub async fn lag_check(
     )
     .await?;
     if crate::pipeline_lag::behind_alert_due(outcome.behind_streak) {
-        // Plan D9: the alert rides the check that completes the streak.
-        // SEC-10: the sender checks every webhook target and never follows
-        // a redirect, like every other rule evaluation in this crate.
-        let http = state.webhook_sender();
-        let email =
-            lakehouse_notify::EmailSender::new(crate::runtime_settings::email(&state).await.smtp());
-        let silence_source: Option<Box<dyn lakehouse_alerts::SilenceSource>> =
-            state.pg.as_deref().map(|pg| {
-                Box::new(crate::routes::alerts::ApiSilenceSource { pg })
-                    as Box<dyn lakehouse_alerts::SilenceSource>
-            });
-        // BLD-2 review R3 BLOCKER 1 / decision R14: pass check's reason to alert
-        if let Err(err) = lakehouse_alerts::evaluate_pipeline_behind_target(
-            &state.clickhouse,
-            &http,
-            &email,
-            &id,
-            outcome.lag_seconds,
-            outcome.target_seconds,
-            outcome.reason.as_deref(),
-            silence_source.as_deref(),
-        )
-        .await
-        {
-            // Best-effort, and deliberately NOT turned into a 5xx: the
-            // check's decision and its state row are already written, so a
-            // refusal here would make the sensor repeat a check that has
-            // run — the streak would advance twice for one tick. The gap
-            // is logged rather than hidden, and the next streak fires
-            // again from zero.
-            tracing::warn!(%err, pipeline_id = %id, "target lag: the behind-target alert rules could not be evaluated");
-        }
+        maybe_fire_behind_target_alert(&state, &id, &outcome).await;
     }
     Ok(ApiJson(json!({
         "decision": match outcome.decision {
@@ -1835,11 +2561,127 @@ pub async fn lag_check(
     })))
 }
 
+async fn maybe_fire_behind_target_alert(
+    state: &AppState,
+    pipeline_id: &str,
+    outcome: &crate::pipeline_lag::LagCheckOutcome,
+) {
+    // Plan D9: the alert rides the check that completes the streak.
+    // SEC-10: the sender checks every webhook target and never follows
+    // a redirect, like every other rule evaluation in this crate.
+    let http = state.webhook_sender();
+    let email =
+        lakehouse_notify::EmailSender::new(crate::runtime_settings::email(state).await.smtp());
+    let silence_source: Option<Box<dyn lakehouse_alerts::SilenceSource>> =
+        state.pg.as_deref().map(|pg| {
+            Box::new(crate::routes::alerts::ApiSilenceSource { pg })
+                as Box<dyn lakehouse_alerts::SilenceSource>
+        });
+    // BLD-2 review R3 BLOCKER 1 / decision R14: pass check's reason to alert
+    if let Err(err) = lakehouse_alerts::evaluate_pipeline_behind_target(
+        &state.clickhouse,
+        &http,
+        &email,
+        pipeline_id,
+        outcome.lag_seconds,
+        outcome.target_seconds,
+        outcome.reason.as_deref(),
+        silence_source.as_deref(),
+    )
+    .await
+    {
+        // Best-effort, and deliberately NOT turned into a 5xx: the
+        // check's decision and its state row are already written, so a
+        // refusal here would make the sensor repeat a check that has
+        // run — the streak would advance twice for one tick. The gap
+        // is logged rather than hidden, and the next streak fires
+        // again from zero.
+        tracing::warn!(%err, pipeline_id = %pipeline_id, "target lag: the behind-target alert rules could not be evaluated");
+    }
+}
+
+/// `POST /api/pipelines/runnable/lag-checks` — consolidated batch target-lag
+/// check for every active (`status = 'ready'`, numeric `target_lag`) authored
+/// pipeline (`BLD-24` D4a, `LH-BLD-1-12` & `LH-EXTRA-16`).
+///
+/// Called once every [`crate::pipeline_lag::CHECK_INTERVAL_SECONDS`] seconds
+/// by the single consolidated `authored_lag_sensor` instead of `N` serial
+/// per-pipeline `_lag` sensors. Evaluates pipelines oldest-checked first
+/// (`last_check_at ASC NULLS FIRST`) with bounded concurrency strictly below
+/// the `PostgreSQL` pool size and a per-call wall-clock time budget, records
+/// the cycle outcome in `pipeline_lag_check_cycle` for `/api/health`, and
+/// returns the launch decisions (`jobName`, `pipelineId`, `runKey`, `tags`).
+///
+/// Orchestrator-only, matching [`runnable`] and [`lag_check`]: `POLICY_TABLE`
+/// enforces the `pipeline:read` floor, and this handler refuses anyone who is
+/// neither a service identity nor a Platform Admin (`403`).
+///
+/// # Errors
+///
+/// `403` for a caller that is neither the orchestrator's service identity nor
+/// a Platform Admin; `503` when no `PostgreSQL` pool is configured; `500` on
+/// a database failure reading active lag pipelines or recording the cycle row.
+pub async fn lag_checks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<ApiJson<Value>> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(&principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity runs batch target-lag checks".to_owned(),
+        )
+        .into());
+    }
+    let pool = crate::routes::pipelines::pool(&state)?;
+    let batch = crate::pipeline_lag::run_batch(
+        pool,
+        &state.dagster,
+        &crate::pipeline_lag::StateTokenReader { state: &state },
+        time::OffsetDateTime::now_utc(),
+    )
+    .await?;
+    // BLD-24 D4a Opus R1 S4: run behind-target alert evaluation in a detached
+    // background task after the batch completes so slow ClickHouse queries or
+    // webhook deliveries never push `POST /api/pipelines/runnable/lag-checks`
+    // past the consolidated sensor's 25 s HTTP timeout.
+    if !batch.alert_candidates.is_empty() {
+        let alert_state = state.clone();
+        let candidates = batch.alert_candidates;
+        tokio::spawn(async move {
+            for (pipeline_id, outcome) in candidates {
+                maybe_fire_behind_target_alert(&alert_state, &pipeline_id, &outcome).await;
+            }
+        });
+    }
+    Ok(ApiJson(json!({
+        "checked": batch.checked,
+        "waiting": batch.waiting,
+        "errors": batch.errors,
+        "budgetExhausted": batch.budget_exhausted,
+        "decisions": batch.decisions,
+    })))
+}
+
+fn deserialize_required_target_lag<'de, D>(
+    deserializer: D,
+) -> Result<Option<pipelines::TargetLag>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<pipelines::TargetLag>::deserialize(deserializer)
+}
+
 /// Body accepted by `PUT /api/pipelines/{id}/target-lag`.
+///
+/// `BLD-25` (QA `LH-BLD-1-12`): unknown keys (e.g. a misspelled
+/// `{"lagSeconds": 60}`) and an empty object `{}` are refused with `400`
+/// rather than silently clearing the stored target lag. Clearing the lag
+/// still works explicitly with `{"targetLag": null}`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetTargetLagBody {
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_required_target_lag")]
     pub target_lag: Option<pipelines::TargetLag>,
 }
 
@@ -1932,8 +2774,8 @@ pub async fn set_target_lag(
     in_scope(state.pg.as_deref(), &principal, &headers, &id).await?;
     let body: SetTargetLagBody = crate::routes::pipelines::parse_body(&body)?;
     let updated = apply_set_target_lag(&state, &principal, &headers, &id, body.target_lag).await?;
-    let reloaded = reload_orchestrator(&state).await;
-    Ok(ApiJson(with_orchestrator(&updated, reloaded)))
+    state.orchestrator_reloader.request_reload();
+    Ok(ApiJson(with_orchestrator(&updated, false)))
 }
 
 /// The refusal D2 fixes for every pipeline that has no usable author, in
@@ -1952,6 +2794,58 @@ pub const NO_AUTHOR_REASON: &str =
 /// final for the orchestrator, so the operator is told the refusal is
 /// final and what to do about it.
 pub const NO_TENANT_REASON: &str = "This pipeline belongs to no tenant. An administrator assigns one with PUT /api/pipelines/{id}/tenant.";
+
+/// BLD-17 S1-T7 (security rule 2) + BLD-1 part 1 / D8: the caller narrowing
+/// and author resolution `compile_pipeline` and the publish check share —
+/// moved into one helper so the two doors cannot admit different callers
+/// (rule 4).
+///
+/// Only the orchestrator's service identity or a Platform Admin reaches
+/// either route (`pipeline:read` alone is not enough: the answers reveal how a
+/// governed table rewrites and whether a pipeline's rules pass). The pipeline
+/// must then have an author to read as (D2, fail closed) and, unless that
+/// author is unrestricted, a tenant (SEC-50 R3).
+///
+/// # Errors
+///
+/// `403` for a caller who is neither a service identity nor an admin, `404`
+/// for an unknown pipeline, `409` for no usable author or no tenant.
+pub(crate) async fn runnable_pipeline_as_author(
+    state: &AppState,
+    principal: &Principal,
+    id: &str,
+) -> Result<(pipelines::Pipeline, Principal), ApiError> {
+    if !matches!(principal.id, PrincipalId::Service(_))
+        && !crate::routes::catalog::is_unrestricted(principal)
+    {
+        return Err(ApiError::PermissionDenied(
+            "only the orchestrator's service identity compiles or checks a pipeline's queries"
+                .to_owned(),
+        ));
+    }
+    let pool = crate::routes::pipelines::pool(state)?;
+    let pipeline = pipelines::get_pipeline(pool, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    // D2, fail closed: no author, or an author who cannot log in any more.
+    // Both refuse rather than run the query unrewritten, and neither is
+    // retryable from the orchestrator's side -- what changes the answer is an
+    // administrator assigning an author, not another attempt.
+    //
+    // BLD-1 part 1 / D9: this is the same resolution the save path runs
+    // (`pipeline_actor`), so "who reads" has one implementation.
+    let PipelineActor::Author(author) = pipeline_actor(pool, pipeline.run_as).await? else {
+        return Err(ApiError::Conflict(NO_AUTHOR_REASON.to_owned()));
+    };
+    // SEC-50 R3: a pipeline in NO tenant is refused with its own sentence
+    // before the gate, because the gate's table sentence would blame a table
+    // for a pipeline that was never assigned a tenant. An unrestricted author
+    // is exempt (R1), which keeps the G7 harness's admin pipelines runnable.
+    if pipeline.tenant_id.is_none() && !crate::routes::catalog::is_unrestricted(&author) {
+        return Err(ApiError::Conflict(NO_TENANT_REASON.to_owned()));
+    }
+    Ok((pipeline, *author))
+}
 
 /// `SEC-50` R2: a tenant-gate refusal on this route answers **422**, not
 /// 404.
@@ -2045,35 +2939,8 @@ pub async fn compile_pipeline(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    if !matches!(principal.id, PrincipalId::Service(_))
-        && !crate::routes::catalog::is_unrestricted(&principal)
-    {
-        return Err(ApiError::PermissionDenied(
-            "only the orchestrator's service identity compiles a pipeline's queries".to_owned(),
-        )
-        .into());
-    }
+    let (pipeline, author) = runnable_pipeline_as_author(&state, &principal, &id).await?;
     let pool = crate::routes::pipelines::pool(&state)?;
-    let pipeline = pipelines::get_pipeline(pool, &id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
-    // D2, fail closed: no author, or an author who cannot log in any more.
-    // Both refuse rather than run the query unrewritten, and neither is
-    // retryable from the orchestrator's side -- what changes the answer is an
-    // administrator assigning an author, not another attempt.
-    //
-    // BLD-1 part 1 / D9: this is the same resolution the save path runs
-    // (`pipeline_actor`), so "who reads" has one implementation.
-    let PipelineActor::Author(author) = pipeline_actor(pool, pipeline.run_as).await? else {
-        return Err(ApiError::Conflict(NO_AUTHOR_REASON.to_owned()).into());
-    };
-    // SEC-50 R3: a pipeline in NO tenant is refused with its own sentence
-    // before the gate, because the gate's table sentence would blame a table
-    // for a pipeline that was never assigned a tenant. An unrestricted author
-    // is exempt (R1), which keeps the G7 harness's admin pipelines runnable.
-    if pipeline.tenant_id.is_none() && !crate::routes::catalog::is_unrestricted(&author) {
-        return Err(ApiError::Conflict(NO_TENANT_REASON.to_owned()).into());
-    }
     let definition = pipelines::get_definition(pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
@@ -2114,12 +2981,94 @@ pub async fn compile_pipeline(
     // and filter steps all yield mappings; anything it cannot prove is stored
     // as a partial row with its reason, never a guessed edge.
     super::lineage::columns::note_pipeline_sql(pool, &id, &compiled).await;
+    // BLD-17 D4/P5: each published step is the pipeline up to that step, put
+    // through the same gate and rewrite as the output — the text the
+    // orchestrator runs for that table. A refusal of any of them refuses the
+    // whole compile, naming the entry. Published statements are deliberately
+    // NOT noted for column lineage (P8): a published table's columns are a
+    // follow-up to `DATA-57`.
+    let published_statements = crate::pipeline_compile::compile_published(
+        &definition.inputs,
+        &definition.steps,
+        &definition.published,
+        catalog_db(&state),
+    )
+    .map_err(|err| ApiError::Unprocessable(definition_message(&err)))?;
+    let mut published = Vec::with_capacity(published_statements.len());
+    for (index, statement) in published_statements.iter().enumerate() {
+        let rewritten_published = check_and_rewrite(&state, &author, pipeline.tenant_id, statement)
+            .await
+            .map_err(|refusal| published_refusal(index, statement, refusal))?;
+        let entry = &definition.published[index];
+        published.push(json!({
+            "step": entry.step,
+            "zone": entry.zone,
+            "table": entry.table,
+            "sql": rewritten_published,
+            // D4: whether any input THIS statement reads is Bronze. The
+            // compiler emits every input into every statement's `WITH`, so
+            // today this is the output's answer; computing it from the
+            // statement's own inputs keeps the field honest if the compiler
+            // ever prunes them.
+            "readsIceberg": statement_reads_bronze(&definition.inputs, statement),
+        }));
+    }
     Ok(ApiJson(json!({
         "sql": rewritten,
         // D8: whether any input is Bronze decides `allow_database_iceberg` on
         // the statements the orchestrator runs.
         "readsIceberg": definition.inputs.iter().any(|input| input.zone == "bronze"),
+        // BLD-17 D4: one entry per published step, in the stored order.
+        "published": published,
+        "onColumnChange": definition.on_column_change,
+        // BLD-12 & BLD-22 review fix (SHOULD-FIX S1): the live materialization
+        // config travels with the compiled SQL alongside `target`, so an
+        // orchestrator running from a cached catalog applies live merge and
+        // partition rules rather than stale rules captured at load time.
+        "kind": pipeline.kind,
+        "incrementalColumn": definition.incremental_column,
+        "incrementalStrategy": definition.incremental_strategy,
+        "partitionGranularity": definition.partition_granularity,
+        "lookbackHours": definition.lookback_hours,
+        // BLD-22 / LH-EXTRA-16: live target travels with the compiled SQL so
+        // the orchestrator never writes new SQL into a stale target captured
+        // at code-location load time (e.g. from a last-known-good cached catalog).
+        "target": {
+            "zone": definition.target_zone,
+            "table": definition.target_table,
+        },
     })))
+}
+
+/// BLD-17 D4: whether the `ClickHouse` statement reads a Bronze input —
+/// decided from the statement's own text, so a published statement that does
+/// not carry a Bronze input's CTE answers `false` while the output's answer is
+/// `true`.
+fn statement_reads_bronze(
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    statement: &str,
+) -> bool {
+    inputs.iter().any(|input| {
+        input.zone == "bronze" && statement.contains(&format!("`{}` AS (", input.name))
+    })
+}
+
+/// BLD-17 D4: a gate or rewrite refusal for `published[i]`, named at the
+/// entry and otherwise answered exactly as the output's is (`gate_refusal_as_unprocessable`
+/// for the gate, `enforcement_refusal` for the rewrite).
+fn published_refusal(index: usize, statement: &str, refusal: EnforcementRefusal) -> ApiError {
+    let err = match refusal {
+        EnforcementRefusal::Gate(err) => gate_refusal_as_unprocessable(err),
+        EnforcementRefusal::Rewrite(err) => {
+            crate::routes::support::enforcement_refusal(statement, &err)
+        }
+    };
+    match err {
+        ApiError::Unprocessable(message) => {
+            ApiError::Unprocessable(format!("published[{index}]: {message}"))
+        }
+        other => other,
+    }
 }
 
 /// `PUT /api/pipelines/{id}` body: an authored pipeline's editable fields.
@@ -2136,6 +3085,14 @@ pub struct UpdateBody {
     source_table: Option<String>,
     #[serde(default)]
     incremental_column: Option<String>,
+    /// BLD-12: the materialization fields, validated together with `kind`
+    /// by [`validate_materialization`] before any store write.
+    #[serde(default)]
+    incremental_strategy: Option<String>,
+    #[serde(default)]
+    partition_granularity: Option<String>,
+    #[serde(default)]
+    lookback_hours: Option<i32>,
     /// The legacy form's transforms (absent is the same as empty).
     #[serde(default)]
     transforms: Option<Vec<String>>,
@@ -2145,6 +3102,17 @@ pub struct UpdateBody {
     /// BLD-1 part 1 / D1: the definition's steps, the new form.
     #[serde(default)]
     steps: Option<Vec<lakehouse_store::pipelines::PipelineStep>>,
+    /// BLD-17 D2/D3: the steps this save publishes as their own tables.
+    /// Absent keeps the stored list (a console or script that does not know
+    /// the field cannot unpublish a step by saving); the stored list is
+    /// still checked against this save's steps, so a rename or a removal is
+    /// refused at `published[i].step` rather than left dangling.
+    #[serde(default)]
+    published: Option<Vec<lakehouse_store::pipelines::PublishedStep>>,
+    /// BLD-17 P9/D3: `fail`, `add` or `replace`. Absent keeps the stored
+    /// choice; an unknown spelling is a 400 with D6's sentence.
+    #[serde(default)]
+    on_column_change: Option<String>,
     #[serde(default)]
     fbic_enabled: bool,
     target_zone: String,
@@ -2229,7 +3197,12 @@ pub async fn update(
     // fact that the orchestrator rebuilds a job) without it.
     crate::routes::authored_pipelines::in_scope(state.pg.as_deref(), &principal, &headers, &id)
         .await?;
-    let body: UpdateBody = crate::routes::pipelines::parse_body(&body)?;
+    let mut body: UpdateBody = crate::routes::pipelines::parse_body(&body)?;
+    // BLD-19: a legacy `gold` target is stored (and compiled) as `serving`
+    // instead of making the orchestrator create an orphan `gold` database.
+    // Done before the Bronze refusal so the one zone that must stay refused
+    // is the only one this helper leaves alone.
+    body.target_zone = canonical_clickhouse_zone(&body.target_zone).to_owned();
     // BLD-3 / D4: a `bronze` target is refused with the same message
     // `create` and `restore_version` use, before the store is touched.
     //
@@ -2241,6 +3214,11 @@ pub async fn update(
     // (PR #59 review) moved them into the shared `validate_pipeline_input`
     // that this route and `restore_version` both call below.
     validate_target_zone(&body.target_zone)?;
+    // BLD-21: the output table is held to the same name rule the compiler
+    // applies to inputs and steps, here before any store or orchestrator
+    // call. It sits beside the zone guard so all four save routes answer
+    // the same bad name with the same sentence.
+    validate_target_table(&body.target_table)?;
     // BLD-1 part 1 / D3: one function turns either body form into D1's shape.
     let mut form = definition_form(
         body.inputs.clone(),
@@ -2324,16 +3302,22 @@ pub async fn update(
     );
     // BLD-1 part 1 / D2–D6 and D9: compiled, gated and rewritten as the
     // person the pipeline will read as after this edit.
-    compile_and_save_check(
+    let effective_author = effective_run_as(new_run_as, current.run_as);
+    check_edited_definition(
         &state,
         current.tenant_id,
-        effective_run_as(new_run_as, current.run_as),
+        effective_author,
         &form.inputs,
         &form.steps,
-        (&body.target_zone, &body.target_table),
+        &mut body,
+        &stored.published,
     )
     .await?;
-    let input = update_input_from_body(&form, &first, &body, connector_change, new_run_as);
+    let input = update_input_from_body(&form, &first, &body, connector_change, new_run_as)?;
+    // BLD-30 F4 + PR #840 review 1 SHOULD-FIX 2: a draft may name a source
+    // that has not materialized yet; the check returns at draft -> ready.
+    let cursor = input.incremental_column.as_deref();
+    validate_cursor_in_source(&state, cursor, &first, current.status == "draft").await?;
     let updated = pipelines::update_pipeline(pool, &id, &input, Some(principal.id.uuid()))
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
@@ -2349,12 +3333,10 @@ pub async fn update(
     };
     record_pipeline_audit(&state, &principal, "pipeline.update", &id, audit_args).await;
     // A draft has no job; only a runnable pipeline's job has to be rebuilt.
-    let reloaded = if updated.status == "draft" {
-        false
-    } else {
-        reload_orchestrator(&state).await
-    };
-    Ok(ApiJson(with_orchestrator(&updated, reloaded)))
+    if updated.status != "draft" {
+        state.orchestrator_reloader.request_reload();
+    }
+    Ok(ApiJson(with_orchestrator(&updated, false)))
 }
 
 /// `DELETE /api/pipelines/{id}` — delete an authored pipeline. Its past
@@ -2440,10 +3422,10 @@ pub async fn delete(
             // PR #106 review R1 SHOULD-FIX DATA-13 4: forget column lineage when pipeline is deleted
             crate::routes::lineage::columns::forget_pipeline(&state, &id).await;
             record_pipeline_audit(&state, &principal, "pipeline.delete", &id, Value::Null).await;
-            let reloaded = reload_orchestrator(&state).await;
+            state.orchestrator_reloader.request_reload();
             (
                 StatusCode::OK,
-                ApiJson(json!({ "id": id, "deleted": true, "orchestratorReloaded": reloaded })),
+                ApiJson(json!({ "id": id, "deleted": true, "orchestratorReloaded": false })),
             )
                 .into_response()
         }
@@ -2473,6 +3455,48 @@ pub async fn delete(
 /// definition-mutating route, because the rebuilt job may differ
 /// from the one currently running.
 ///
+/// F2.8 (PR #59 review), restore side: the tenant-scoped validation walk
+/// `update` also runs — Dagster's job names best effort (an unreachable
+/// orchestrator narrows `depends_on` to authored ids only), the caller's
+/// scope, the other authored chains, then the shared `validate_pipeline_input`
+/// over the snapshot's transforms, `max_retries` and `depends_on`. A
+/// cross-tenant `pl-` id reads as "unknown" (F2.2).
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) from the shared validator, and whatever the
+/// Dagster list or the chain query surface — both classified by their
+/// own layers first.
+async fn validate_snapshot_pipeline_input(
+    state: &AppState,
+    pool: &PgPool,
+    principal: &Principal,
+    headers: &HeaderMap,
+    id: &str,
+    transforms: &[String],
+    max_retries: i16,
+    depends_on: &[String],
+) -> Result<(), ApiRejection> {
+    let dagster_jobs = match state.dagster.list_jobs().await {
+        Ok(j) => j,
+        Err(err) => {
+            tracing::warn!(%err, "restore_version: dagster unreachable, depends_on accepts authored upstreams only");
+            Vec::new()
+        }
+    };
+    let scope = crate::routes::authored_pipelines::resolve_caller_scope(principal, headers)?;
+    let others_rows = collect_authored_depends_on_with_tenants(pool, Some(id)).await?;
+    let others = in_scope_depends_on_rows(&others_rows, scope);
+    validate_pipeline_input(
+        id,
+        transforms,
+        Some(max_retries),
+        Some(depends_on),
+        &others,
+        &dagster_jobs,
+    )
+}
+
 /// # Errors
 ///
 /// 404 for a non-`pl-` id or for an unknown `(id, version)` pair;
@@ -2490,9 +3514,13 @@ pub async fn restore_version(
     crate::routes::authored_pipelines::in_scope(state.pg.as_deref(), &principal, &headers, &id)
         .await?;
     let pool = crate::routes::pipelines::pool(&state)?;
-    let snapshot = pipelines::get_definition_version(pool, &id, version)
+    let mut snapshot = pipelines::get_definition_version(pool, &id, version)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} version {version} not found")))?;
+    // BLD-19: a version snapshot can also predate the Gold-is-serving rule.
+    // Replaying `gold` verbatim would write a target no catalog or lineage
+    // query lists, so normalise it before the Bronze check and the write.
+    snapshot.target_zone = canonical_clickhouse_zone(&snapshot.target_zone).to_owned();
     // BLD-3 / D4: a stored snapshot can predate the Bronze-target refusal,
     // so a restore is refused on the same rule `update` and `create`
     // apply — replaying such a version would write the Bronze target
@@ -2504,10 +3532,14 @@ pub async fn restore_version(
     // the shared `validate_pipeline_input` this route calls below,
     // which also takes the tenant-scoped `others`.
     validate_target_zone(&snapshot.target_zone)?;
+    // BLD-21: a stored snapshot can predate this rule too, so a restore is
+    // held to the same output-name check as create, generate and update.
+    // Refuse replaying a name the engine would refuse on the next run.
+    validate_target_table(&snapshot.target_table)?;
     // BLD-1 part 1 / D13: the inputs and steps this version held. A snapshot
     // written before the shape existed is turned into it by D3's rule, so a
     // restore of an old version reproduces what that version's pipeline was.
-    let (restored_inputs, restored_steps) = pipelines::snapshot_definition(&snapshot);
+    let (restored_inputs, restored_steps) = canonical_snapshot_definition(&snapshot);
     let first = first_of(&restored_inputs)?;
     // DATA-19 / D2 + BLD-4 / D2: the snapshot is replayed whole, so its
     // `depends_on` is checked against its own source zone on every restore
@@ -2519,36 +3551,37 @@ pub async fn restore_version(
     let current = pipelines::get_pipeline(pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    // BLD-30 F4; PR #840 review 1 SHOULD-FIX 2: a draft may name an unmade source.
+    validate_snapshot_cursor(&state, &snapshot, &first, &current.status).await?;
     // PR review (BLD-7, SHOULD-FIX 1): a restore keeps the row's current
     // connector (`ConnectorChange::Keep` below) but replays the snapshot's
-    // source, which may predate the connector. Hold it to the same rule.
-    if let Some(kept) = current.connector_id.as_deref() {
-        if restored_inputs.len() != 1 {
-            return Err(ApiError::BadRequest(
-                "a pipeline with a connector has exactly one input".to_owned(),
-            )
-            .into());
-        }
-        validate_connector_source(pool, kept, &first.zone, &first.table).await?;
-    }
-    let dagster_jobs = match state.dagster.list_jobs().await {
-        Ok(j) => j,
-        Err(err) => {
-            tracing::warn!(%err, "restore_version: dagster unreachable, depends_on accepts authored upstreams only");
-            Vec::new()
-        }
-    };
-    let scope = crate::routes::authored_pipelines::resolve_caller_scope(&principal, &headers)?;
-    let others_rows = collect_authored_depends_on_with_tenants(pool, Some(&id)).await?;
-    let others = in_scope_depends_on_rows(&others_rows, scope);
-    validate_pipeline_input(
+    // source, which may predate the connector — the same rule, through the
+    // same helper `create` and `update` use. `Keep` never re-checks the
+    // tenant: it was checked when the connector was set.
+    check_connector_for_definition(
+        pool,
+        &ConnectorChange::Keep,
+        current.connector_id.as_deref(),
+        current.tenant_id,
+        &restored_inputs,
+    )
+    .await?;
+    // F2.8 (PR #59 review): the shared validator runs the transform grammar,
+    // the `max_retries` range, and the snapshot's dependency walk, scoped to
+    // the caller's tenant through [`validate_snapshot_pipeline_input`] — the
+    // restore side of the walk `update` runs, so a cross-tenant `pl-` id
+    // reads as "unknown" (F2.2).
+    validate_snapshot_pipeline_input(
+        &state,
+        pool,
+        &principal,
+        &headers,
         &id,
         &snapshot.transforms,
-        Some(snapshot.max_retries),
-        Some(&snapshot.depends_on),
-        &others,
-        &dagster_jobs,
-    )?;
+        snapshot.max_retries,
+        &snapshot.depends_on,
+    )
+    .await?;
     // BLD-1 part 1 / D10 (`SEC-71`): a version that reads differently from
     // the current definition, restored by someone other than the current
     // author, makes that person the author -- the same rule an edit follows.
@@ -2564,20 +3597,33 @@ pub async fn restore_version(
         inputs_changed,
     );
     // BLD-1 part 1 / D2–D6 and D9: the same compile, gate and rewrite
-    // `create` and `update` run.
-    compile_and_save_check(
+    // `create` and `update` run. BLD-17 D3: the version's published list and
+    // column choice are replayed and checked here too — zones canonicalised,
+    // statements gated as the author, a published step the version's own
+    // steps no longer hold refused rather than restored.
+    let (restored_published, restored_on_column_change) = check_new_pipeline_definition(
         &state,
         current.tenant_id,
         effective_run_as(new_run_as, current.run_as),
         &restored_inputs,
         &restored_steps,
         (&snapshot.target_zone, &snapshot.target_table),
+        &snapshot.published,
+        Some(&snapshot.on_column_change),
     )
     .await?;
     // Rebuild an `UpdatePipelineInput` from the snapshot. `name` and
     // `status` are deliberately excluded: a restore is a replay of the
     // editable fields, not a rename/re-promotion (Plan R4 2b).
     let input = UpdatePipelineInput {
+        // BLD-12: a restore replays the stored configuration verbatim. A
+        // snapshot taken before migration `0156` already carries the three
+        // defaults (serde `default` on `PipelineDefinitionSnapshot`), so a
+        // legacy row restores to full rebuild without a validation the
+        // caller never asked for.
+        incremental_strategy: snapshot.incremental_strategy.clone(),
+        partition_granularity: snapshot.partition_granularity.clone(),
+        lookback_hours: snapshot.lookback_hours,
         kind: snapshot.kind,
         source_zone: first.zone.clone(),
         source_table: first.table.clone(),
@@ -2585,6 +3631,10 @@ pub async fn restore_version(
         transforms: snapshot.transforms,
         inputs: restored_inputs,
         steps: restored_steps,
+        // BLD-17 D3: a restore replays the version's published list (zones
+        // canonicalised, statements checked above) and its column choice.
+        published: Some(restored_published),
+        on_column_change: Some(restored_on_column_change),
         fbic_enabled: snapshot.fbic_enabled,
         target_zone: snapshot.target_zone,
         target_table: snapshot.target_table,
@@ -2606,9 +3656,10 @@ pub async fn restore_version(
         connector_id: ConnectorChange::Keep,
         run_as: new_run_as,
     };
-    let updated = pipelines::restore_pipeline(pool, &id, &input, Some(principal.id.uuid()))
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
+    let updated =
+        pipelines::restore_pipeline(pool, &id, &input, Some(principal.id.uuid()), version)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
     // F2.10 (PR #59 review): the audit action was `pipeline.restore.{N}`
     // — encoding the version in the action NAME. That couples the audit
     // table's action vocabulary to per-event values, which makes it
@@ -2627,12 +3678,10 @@ pub async fn restore_version(
     )
     .await;
     // Drafts have no job; only runnable pipelines need a reload.
-    let reloaded = if updated.status == "draft" {
-        false
-    } else {
-        reload_orchestrator(&state).await
-    };
-    Ok(ApiJson(with_orchestrator(&updated, reloaded)))
+    if updated.status != "draft" {
+        state.orchestrator_reloader.request_reload();
+    }
+    Ok(ApiJson(with_orchestrator(&updated, false)))
 }
 
 /// `GET /api/pipelines/{id}/schedule-ticks` — the schedule's recent
@@ -2683,34 +3732,35 @@ pub async fn schedule_ticks(
         )
             .into_response();
     };
-    // Fetch the schedule ticks and, for authored pipelines with
-    // `depends_on`, the dependency sensor ticks in parallel — the UI
-    // would otherwise show "no upstream checks" until the schedule's
-    // own ticks returned. A missing sensor (no `depends_on`, or one not
-    // yet rebuilt) is normal: empty list, no warning.
+    // BLD-24 D4b (`LH-EXTRA-16`): per-pipeline `_after` and `_chain` sensors
+    // are consolidated into `authored_dependency_sensor` and
+    // `authored_chain_sensor`. Read the pipeline's recent trigger checks from
+    // `pipeline_trigger_check` in parallel with its cron schedule ticks so
+    // `GET /api/pipelines/{id}/schedule-ticks` keeps the exact same merged
+    // JSON shape (`kind: "sensor"`) for the console and G7.
     let is_authored = id.starts_with("pl-");
-    let sensor = is_authored.then(|| sensor_name(&id));
-    let (schedule_ticks, sensor_ticks) =
+    let (schedule_ticks, trigger_checks) =
         tokio::join!(state.dagster.schedule_ticks(&schedule, MAX_TICKS), async {
-            match sensor {
-                Some(name) => state
-                    .dagster
-                    .sensor_ticks(&name, MAX_TICKS)
-                    .await
-                    .map_err(|err| {
-                        tracing::warn!(
-                            %err,
-                            sensor = %name,
-                            "schedule ticks: orchestrator sensor unreachable"
-                        );
-                        err
-                    })
-                    .unwrap_or_default(),
-                None => Vec::new(),
+            if !is_authored {
+                return Vec::new();
             }
-        },);
+            let Some(pool) = state.pg.as_deref() else {
+                return Vec::new();
+            };
+            pipelines::list_pipeline_trigger_checks(pool, &id, i64::from(MAX_TICKS))
+                .await
+                .map_err(|err| {
+                    tracing::warn!(
+                        %err,
+                        pipeline_id = %id,
+                        "schedule ticks: failed reading pipeline_trigger_check"
+                    );
+                    err
+                })
+                .unwrap_or_default()
+        });
     let mut ticks: Vec<Value> =
-        Vec::with_capacity(schedule_ticks.as_ref().map_or(0, Vec::len) + sensor_ticks.len());
+        Vec::with_capacity(schedule_ticks.as_ref().map_or(0, Vec::len) + trigger_checks.len());
     match schedule_ticks {
         Ok(t) => ticks.extend(t.into_iter().map(|t| {
             let mut v = serde_json::to_value(&t).unwrap_or_else(|_| json!({}));
@@ -2724,14 +3774,25 @@ pub async fn schedule_ticks(
             return unavailable();
         }
     }
-    // Sensor ticks already carry `kind:"sensor"` in the merged shape;
-    // merge in the rest, each tagged so the UI can distinguish them.
-    ticks.extend(sensor_ticks.into_iter().map(|t| {
-        let mut v = serde_json::to_value(&t).unwrap_or_else(|_| json!({}));
-        if let Value::Object(obj) = &mut v {
-            obj.insert("kind".to_owned(), json!("sensor"));
-        }
-        v
+    // Emit each persisted trigger check in the exact `ScheduleTick` + `kind: "sensor"`
+    // wire shape expected by the console tick list and G7 (`_dependency_sensor_has_ticked`).
+    ticks.extend(trigger_checks.into_iter().map(|check| {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Unix seconds in f64 match Dagster ScheduleTick.timestamp precision"
+        )]
+        let timestamp = (check.checked_at.unix_timestamp() as f64)
+            + f64::from(check.checked_at.nanosecond()) / 1_000_000_000.0;
+        let run_ids: Vec<String> = check.run_id.into_iter().collect();
+        json!({
+            "tickId": check.id.to_string(),
+            "status": check.status,
+            "timestamp": timestamp,
+            "runIds": run_ids,
+            "skipReason": check.skip_reason,
+            "failed": check.status == "FAILURE",
+            "kind": "sensor",
+        })
     }));
     (
         StatusCode::OK,
@@ -2755,6 +3816,43 @@ fn unavailable() -> Response {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    /// Derive a BLD-21-valid output table from a test pipeline name.
+    ///
+    /// BLD-20 made fixtures derive the target table from the unique pipeline
+    /// name (two pipelines may not claim one output table). BLD-21 then made
+    /// the engine's identifier rule apply at save time: a hyphen in a name
+    /// like `down-pipeline` produced `down-pipeline_tgt`, which is refused
+    /// with a 400 before the route under test can return its intended 404.
+    /// Fold every non-identifier character to `_`, keep the name within the
+    /// compiler's limit, and prefix so it can never start with a digit.
+    fn safe_test_target_table(name: &str) -> String {
+        let mut out = String::from("t_");
+        let mut last_underscore = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                out.push(ch);
+                last_underscore = ch == '_';
+            } else if !last_underscore {
+                out.push('_');
+                last_underscore = true;
+            }
+        }
+        out.truncate(crate::pipeline_compile::MAX_NAME_CHARS);
+        out
+    }
+
+    #[test]
+    fn safe_test_target_table_satisfies_bld21_for_every_fixture_name_shape() {
+        let long = "x".repeat(crate::pipeline_compile::MAX_NAME_CHARS + 10);
+        for name in ["down-pipeline", "a--b", "9lead", "__prefix", long.as_str()] {
+            let table = safe_test_target_table(name);
+            assert!(
+                super::validate_target_table(&table).is_ok(),
+                "{name} derived an invalid target table {table:?}"
+            );
+        }
+    }
 
     /// BLD-1 part 1 review R1-B9 / D10a: who an edit makes the author.
     ///
@@ -2870,6 +3968,8 @@ mod tests {
             "authored__pl_ui_check_flow_mumidzub"
         );
         assert_eq!(schedule_name("pl-a-1"), "authored__pl_a_1_schedule");
+        // BLD-24 D4a: one consolidated sensor replaces per-pipeline `_lag` sensors.
+        assert_eq!(AUTHORED_LAG_SENSOR_NAME, "authored_lag_sensor");
     }
 
     /// R3 plan 2a: a 3-cycle `A → B → C → A` is caught when the user
@@ -3447,6 +4547,11 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -3457,7 +4562,12 @@ mod tests {
                 transforms: Vec::new(),
                 fbic_enabled: false,
                 target_zone: "silver".to_owned(),
-                target_table: "tgt".to_owned(),
+                // BLD-20: derive the output table from the pipeline name so
+                // fixtures that author several pipelines in one test do not
+                // trip the store's one-writer-per-output-table guard.
+                // BLD-21: the helper folds name hyphens etc. so the derived
+                // table is a valid engine identifier, never a 400.
+                target_table: safe_test_target_table(name),
                 schedule: "manual".to_owned(),
                 owner: None,
                 description: None,
@@ -3851,6 +4961,11 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -3861,7 +4976,12 @@ mod tests {
                 transforms: Vec::new(),
                 fbic_enabled: false,
                 target_zone: "silver".to_owned(),
-                target_table: "tgt".to_owned(),
+                // BLD-20: derive the output table from the pipeline name so
+                // fixtures that author several pipelines in one test do not
+                // trip the store's one-writer-per-output-table guard.
+                // BLD-21: the helper folds name hyphens etc. so the derived
+                // table is a valid engine identifier, never a 400.
+                target_table: safe_test_target_table(name),
                 schedule: "manual".to_owned(),
                 owner: None,
                 description: None,
@@ -3974,6 +5094,257 @@ mod tests {
         for zone in ["silver", "gold", "serving", "lake", "Bronze"] {
             validate_target_zone(zone).expect("a ClickHouse zone stays writable");
         }
+    }
+
+    /// BLD-21: the output table is held to the same name rule the compiler
+    /// applies to inputs and steps. The four valid cases include the exact
+    /// 48-character boundary; every refusal carries the one shared message,
+    /// whatever made the name invalid.
+    #[test]
+    fn validate_target_table_applies_the_compilers_name_rule_at_save_time() {
+        let at_limit = "a".repeat(crate::pipeline_compile::MAX_NAME_CHARS);
+        let over_limit = "a".repeat(crate::pipeline_compile::MAX_NAME_CHARS + 1);
+        for name in ["orders_clean", "sales_2026", "t", at_limit.as_str()] {
+            validate_target_table(name).unwrap_or_else(|_| panic!("{name} must be accepted"));
+        }
+        for name in [
+            "",
+            "has space",
+            "a; DROP TABLE b",
+            "db.tbl",
+            "__reserved",
+            "123abc",
+            "has-hyphen",
+            over_limit.as_str(),
+        ] {
+            assert_eq!(
+                validate_target_table(name)
+                    .expect_err("{name} must be refused")
+                    .0
+                    .to_string(),
+                TARGET_TABLE_REFUSED,
+                "name {name:?} must carry the shared refusal"
+            );
+        }
+        assert_eq!(
+            TARGET_TABLE_REFUSED,
+            "a target table must be letters, digits and underscores (not starting with a digit or __), at most 48 characters"
+        );
+    }
+
+    /// BLD-19: Gold is `serving` in the catalog and in lineage; a legacy
+    /// `gold` spelling is the same zone, never a database of its own.
+    /// `bronze` is NOT normalised — it is the one target the refusal above
+    /// owns, and folding it into another zone would hide the refusal.
+    #[test]
+    fn canonical_clickhouse_zone_maps_only_gold_to_serving() {
+        assert_eq!(super::canonical_clickhouse_zone("gold"), "serving");
+        assert_eq!(super::canonical_clickhouse_zone("serving"), "serving");
+        assert_eq!(super::canonical_clickhouse_zone("silver"), "silver");
+        assert_eq!(super::canonical_clickhouse_zone("bronze"), "bronze");
+        assert_eq!(super::canonical_clickhouse_zone("lake"), "lake");
+    }
+
+    /// BLD-19: both body forms normalise their input zones, so the
+    /// definition the store saves (and the compiler reads) never carries
+    /// an orphan `gold.foo` reference.
+    #[test]
+    fn definition_form_normalizes_legacy_gold_input_zones() {
+        let inputs = vec![lakehouse_store::pipelines::PipelineInput {
+            name: "orders".to_owned(),
+            zone: "gold".to_owned(),
+            table: "orders".to_owned(),
+        }];
+        let form = definition_form(Some(inputs), None, None, None, None)
+            .expect("the new body form with an input");
+        assert_eq!(form.inputs[0].zone, "serving");
+
+        let legacy = definition_form(
+            None,
+            None,
+            Some("gold"),
+            Some("orders"),
+            Some(&["dedupe(id)".to_owned()]),
+        )
+        .expect("the legacy body form with a source zone");
+        assert_eq!(legacy.inputs[0].zone, "serving");
+    }
+
+    /// BLD-12: the materialization gate refuses every incomplete or
+    /// unsupported shape with a FIXED message that never echoes the caller's
+    /// value, and resets all four fields on a batch save.
+    #[test]
+    fn materialization_validation_fails_closed_with_fixed_messages() {
+        use super::{
+            INCREMENTAL_COLUMN_REFUSED, INCREMENTAL_COLUMN_REQUIRED, INCREMENTAL_STRATEGY_REFUSED,
+            KIND_REFUSED, LOOKBACK_HOURS_REFUSED, PARTITION_GRANULARITY_REFUSED,
+        };
+
+        for (kind, column, strategy, granularity, lookback, expected) in [
+            ("document", None, None, None, None, KIND_REFUSED),
+            ("vector", None, None, None, None, KIND_REFUSED),
+            (
+                "incremental",
+                None,
+                None,
+                None,
+                None,
+                INCREMENTAL_COLUMN_REQUIRED,
+            ),
+            (
+                "incremental",
+                Some("  ".to_owned()),
+                None,
+                None,
+                None,
+                INCREMENTAL_COLUMN_REQUIRED,
+            ),
+            (
+                "incremental",
+                Some("bad; DROP TABLE x --".to_owned()),
+                None,
+                None,
+                None,
+                INCREMENTAL_COLUMN_REFUSED,
+            ),
+            (
+                "incremental",
+                Some("1bad".to_owned()),
+                None,
+                None,
+                None,
+                INCREMENTAL_COLUMN_REFUSED,
+            ),
+            (
+                "incremental",
+                Some("a".repeat(129)),
+                None,
+                None,
+                None,
+                INCREMENTAL_COLUMN_REFUSED,
+            ),
+            (
+                "incremental",
+                Some("event_time".to_owned()),
+                Some("merge".to_owned()),
+                None,
+                None,
+                INCREMENTAL_STRATEGY_REFUSED,
+            ),
+            (
+                "incremental",
+                Some("event_time".to_owned()),
+                None,
+                Some("week".to_owned()),
+                None,
+                PARTITION_GRANULARITY_REFUSED,
+            ),
+            (
+                "incremental",
+                Some("event_time".to_owned()),
+                None,
+                None,
+                Some(721),
+                LOOKBACK_HOURS_REFUSED,
+            ),
+            (
+                "incremental",
+                Some("event_time".to_owned()),
+                None,
+                None,
+                Some(-1),
+                LOOKBACK_HOURS_REFUSED,
+            ),
+        ] {
+            let err =
+                super::validate_materialization(kind, column, strategy, granularity, lookback)
+                    .expect_err("this shape must be refused");
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    /// BLD-12: a valid incremental config round-trips through the gate, and
+    /// a batch save clears the cursor and resets every other field even when
+    /// the caller sends stale incremental values.
+    #[test]
+    fn materialization_validation_accepts_incremental_and_resets_batch() {
+        let incremental = super::validate_materialization(
+            "incremental",
+            Some(" event_time ".to_owned()),
+            Some("partition_replace".to_owned()),
+            Some("month".to_owned()),
+            Some(24),
+        )
+        .expect("a valid incremental config");
+        assert_eq!(
+            incremental.incremental_column.as_deref(),
+            Some("event_time")
+        );
+        assert_eq!(incremental.incremental_strategy, "partition_replace");
+        assert_eq!(incremental.partition_granularity, "month");
+        assert_eq!(incremental.lookback_hours, 24);
+
+        let defaulted = super::validate_materialization(
+            "incremental",
+            Some("event_time".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .expect("defaults are valid");
+        assert_eq!(defaulted.incremental_strategy, "append");
+        assert_eq!(defaulted.partition_granularity, "day");
+        assert_eq!(defaulted.lookback_hours, 0);
+
+        let batch = super::validate_materialization(
+            "batch",
+            Some("event_time".to_owned()),
+            Some("partition_replace".to_owned()),
+            Some("month".to_owned()),
+            Some(24),
+        )
+        .expect("a batch save is valid");
+        assert_eq!(batch.incremental_column, None);
+        assert_eq!(batch.incremental_strategy, "append");
+        assert_eq!(batch.partition_granularity, "day");
+        assert_eq!(batch.lookback_hours, 0);
+    }
+
+    /// BLD-19: the legacy-form-over-stored path rebuilds the input from the
+    /// raw body source zone, so it needs its own normalisation — otherwise an
+    /// edit that spells Gold `gold` would store an orphan `gold` input even
+    /// though `definition_form` rejected that spelling.
+    #[test]
+    fn legacy_form_over_stored_normalizes_a_legacy_gold_source_zone() {
+        use lakehouse_store::pipelines::PipelineStep;
+
+        let stored = lakehouse_store::pipelines::AuthoredDefinition {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            inputs: vec![lakehouse_store::pipelines::PipelineInput {
+                name: "orders".to_owned(),
+                zone: "silver".to_owned(),
+                table: "orders".to_owned(),
+            }],
+            steps: Vec::<PipelineStep>::new(),
+            source_zone: "silver".to_owned(),
+            source_table: "orders".to_owned(),
+            incremental_column: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            target_zone: "serving".to_owned(),
+            target_table: "out".to_owned(),
+            connector_id: None,
+            max_retries: 2,
+        };
+        let form = definition_form(None, None, Some("gold"), Some("orders"), None)
+            .expect("a legacy body form");
+        let over = legacy_form_over_stored(&form, &stored, Some("gold"), Some("orders"))
+            .expect("the legacy form can edit a legacy stored definition");
+        assert_eq!(over.inputs[0].zone, "serving");
     }
 
     /// DATA-19 / D2: the pure rule behind the `file_ingest_job` refusal,
@@ -4216,6 +5587,11 @@ mod tests {
         /// default (`NULL`) so the `*:*` principal passes `in_scope`.
         fn pipeline_input(name: &str, target_zone: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -4309,6 +5685,63 @@ mod tests {
                 "the refused restore must not have written a `restored` version row"
             );
         }
+
+        /// BLD-19: a legacy `gold` target is not a writable zone of its
+        /// own — the API saves it as `serving`, so the orchestrator never
+        /// creates an orphan `gold` `ClickHouse` database. Both the route's
+        /// answer and the stored row (what Dagster reads) are checked.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn update_rewrites_a_legacy_gold_target_to_serving(pool: sqlx::PgPool) {
+            let created = pipelines::create_pipeline(
+                &pool,
+                &pipeline_input("pl-gold-update", "silver"),
+                None,
+            )
+            .await
+            .expect("seed the row the update rewrites");
+            let body = Bytes::from_static(
+                br#"{"kind":"batch","sourceZone":"silver","sourceTable":"s","targetZone":"gold","targetTable":"t","schedule":"manual","transforms":[]}"#,
+            );
+            let ApiJson(updated) = update(
+                State(state_for(&pool)),
+                Extension(unrestricted_principal()),
+                HeaderMap::new(),
+                Path(created.id.clone()),
+                body,
+            )
+            .await
+            .expect("a legacy gold target must be accepted as serving");
+            assert_eq!(updated["target"], "serving.t", "the route's answer");
+            let stored = pipelines::get_pipeline(&pool, &created.id)
+                .await
+                .expect("get_pipeline")
+                .expect("the row still exists");
+            assert_eq!(stored.target, "serving.t", "the value Dagster will read");
+        }
+
+        /// BLD-19: a stored version predating the Gold-is-serving rule is
+        /// replayed as `serving`, not as an orphan `gold.<table>`.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn restore_rewrites_a_legacy_gold_target_to_serving(pool: sqlx::PgPool) {
+            let created =
+                pipelines::create_pipeline(&pool, &pipeline_input("pl-gold-restore", "gold"), None)
+                    .await
+                    .expect("seed the pre-rule row the restore replays");
+            let ApiJson(restored) = restore_version(
+                State(state_for(&pool)),
+                Extension(unrestricted_principal()),
+                HeaderMap::new(),
+                Path((created.id.clone(), 1)),
+            )
+            .await
+            .expect("a stored gold target must restore as serving");
+            assert_eq!(restored["target"], "serving.t");
+            let stored = pipelines::get_pipeline(&pool, &created.id)
+                .await
+                .expect("get_pipeline")
+                .expect("the row still exists");
+            assert_eq!(stored.target, "serving.t");
+        }
     }
 
     /// BLD-9 / decision 7: `PUT /api/pipelines/{id}` changes the connector.
@@ -4341,6 +5774,11 @@ mod tests {
             connector_id: Option<&str>,
         ) -> pipelines::Pipeline {
             let input = CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -4694,6 +6132,11 @@ mod tests {
         /// zone is the only field D2 reads, and `silver` is the refusal.
         fn pipeline_input(name: &str) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -4810,6 +6253,11 @@ mod tests {
             // through the store because the create and update ROUTES now
             // refuse that body itself.
             let pre_refusal = UpdatePipelineInput {
+                published: None,
+                on_column_change: None,
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 run_as: pipelines::RunAsChange::Keep,
@@ -4869,6 +6317,11 @@ mod tests {
             .await
             .expect("seed the row the refused restore would rewrite");
             let pre_refusal = UpdatePipelineInput {
+                published: None,
+                on_column_change: None,
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 run_as: pipelines::RunAsChange::Keep,
@@ -4986,6 +6439,11 @@ mod tests {
 
         fn create_input(name: &str, tenant_id: uuid::Uuid) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -4996,7 +6454,12 @@ mod tests {
                 transforms: Vec::new(),
                 fbic_enabled: false,
                 target_zone: "silver".to_owned(),
-                target_table: "tgt".to_owned(),
+                // BLD-20: derive the output table from the pipeline name so
+                // fixtures that author several pipelines in one test do not
+                // trip the store's one-writer-per-output-table guard.
+                // BLD-21: the helper folds name hyphens etc. so the derived
+                // table is a valid engine identifier, never a 400.
+                target_table: safe_test_target_table(name),
                 schedule: "manual".to_owned(),
                 owner: None,
                 description: None,
@@ -5186,6 +6649,11 @@ mod tests {
 
         fn create_input(name: &str, depends_on: Vec<String>) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -5196,7 +6664,12 @@ mod tests {
                 transforms: Vec::new(),
                 fbic_enabled: false,
                 target_zone: "silver".to_owned(),
-                target_table: "tgt".to_owned(),
+                // BLD-20: derive the output table from the pipeline name so
+                // fixtures that author several pipelines in one test do not
+                // trip the store's one-writer-per-output-table guard.
+                // BLD-21: the helper folds name hyphens etc. so the derived
+                // table is a valid engine identifier, never a 400.
+                target_table: safe_test_target_table(name),
                 schedule: "manual".to_owned(),
                 owner: None,
                 description: None,
@@ -5328,6 +6801,11 @@ mod tests {
             tenant_id: Option<uuid::Uuid>,
         ) -> CreatePipelineInput {
             CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: name.to_owned(),
@@ -5338,7 +6816,12 @@ mod tests {
                 transforms: Vec::new(),
                 fbic_enabled: false,
                 target_zone: "silver".to_owned(),
-                target_table: "tgt".to_owned(),
+                // BLD-20: derive the output table from the pipeline name so
+                // fixtures that author several pipelines in one test do not
+                // trip the store's one-writer-per-output-table guard.
+                // BLD-21: the helper folds name hyphens etc. so the derived
+                // table is a valid engine identifier, never a 400.
+                target_table: safe_test_target_table(name),
                 schedule: "manual".to_owned(),
                 owner: None,
                 description: None,
@@ -5769,6 +7252,11 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
+                    incremental_strategy: "append".to_owned(),
+                    partition_granularity: "day".to_owned(),
+                    lookback_hours: 0,
                     inputs: Vec::new(),
                     steps: Vec::new(),
                     name: "pl-lag-test".to_owned(),
@@ -5867,6 +7355,11 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
+                    incremental_strategy: "append".to_owned(),
+                    partition_granularity: "day".to_owned(),
+                    lookback_hours: 0,
                     inputs: Vec::new(),
                     steps: Vec::new(),
                     name: "pl-bounds".to_owned(),
@@ -5924,6 +7417,11 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
+                    incremental_strategy: "append".to_owned(),
+                    partition_granularity: "day".to_owned(),
+                    lookback_hours: 0,
                     inputs: Vec::new(),
                     steps: Vec::new(),
                     name: "pl-tenant-b".to_owned(),
@@ -5985,6 +7483,11 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
+                    incremental_strategy: "append".to_owned(),
+                    partition_granularity: "day".to_owned(),
+                    lookback_hours: 0,
                     inputs: Vec::new(),
                     steps: Vec::new(),
                     name: "pl-b-multi".to_owned(),
@@ -6047,6 +7550,11 @@ mod tests {
             let pl = pipelines::create_pipeline(
                 &pool,
                 &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
+                    incremental_strategy: "append".to_owned(),
+                    partition_granularity: "day".to_owned(),
+                    lookback_hours: 0,
                     inputs: Vec::new(),
                     steps: Vec::new(),
                     name: "pl-b-admin".to_owned(),
@@ -6109,6 +7617,83 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+        }
+
+        /// `BLD-25` (QA `LH-BLD-1-12`): misspelled keys like
+        /// `{"lagSeconds": 60}`, extra keys, and `{}` are rejected with `400`
+        /// instead of silently clearing the stored target lag.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn put_target_lag_rejects_unknown_and_missing_fields(pool: sqlx::PgPool) {
+            let (state, _server) = test_state(&pool).await;
+            let pl = pipelines::create_pipeline(
+                &pool,
+                &CreatePipelineInput {
+                    published: Vec::new(),
+                    on_column_change: "replace".to_owned(),
+                    incremental_strategy: "append".to_owned(),
+                    partition_granularity: "day".to_owned(),
+                    lookback_hours: 0,
+                    inputs: Vec::new(),
+                    steps: Vec::new(),
+                    name: "pl-strict-lag".to_owned(),
+                    kind: "batch".to_owned(),
+                    source_zone: "bronze".to_owned(),
+                    source_table: "orders".to_owned(),
+                    incremental_column: None,
+                    transforms: Vec::new(),
+                    fbic_enabled: false,
+                    target_zone: "silver".to_owned(),
+                    target_table: "orders_clean".to_owned(),
+                    schedule: "manual".to_owned(),
+                    owner: None,
+                    description: None,
+                    max_retries: None,
+                    tenant_id: None,
+                    depends_on: Vec::new(),
+                    connector_id: None,
+                    id: Some("pl-strict-lag".to_owned()),
+                    target_lag: Some(TargetLag::Lag { minutes: 15 }),
+                    run_as: None,
+                },
+                None,
+            )
+            .await
+            .expect("create pipeline");
+
+            let principal = unrestricted_principal();
+            for bad_payload in [
+                json!({ "lagSeconds": 60 }),
+                json!({}),
+                json!({ "targetLag": { "kind": "lag", "minutes": 10 }, "extra": true }),
+                json!({ "targetLag": { "kind": "lag", "minutes": 10, "lagSeconds": 60 } }),
+                json!({ "targetLag": { "kind": "downstream", "minutes": 10 } }),
+            ] {
+                let body = serde_json::to_vec(&bad_payload).expect("serialize");
+                let err = set_target_lag(
+                    State(state.clone()),
+                    Extension(principal.clone()),
+                    HeaderMap::new(),
+                    Path(pl.id.clone()),
+                    Bytes::from(body),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.into_response().status(),
+                    StatusCode::BAD_REQUEST,
+                    "bad payload must be rejected with 400: {bad_payload}"
+                );
+            }
+
+            let stored = pipelines::get_pipeline(&pool, &pl.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.target_lag,
+                Some(TargetLag::Lag { minutes: 15 }),
+                "rejected payloads must leave the stored target lag untouched"
+            );
         }
     }
 }

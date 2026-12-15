@@ -2500,7 +2500,7 @@ async fn the_assistant_answers_another_persons_personal_query_as_an_unknown_id()
     .await;
     assert_eq!(
         theirs,
-        json!({ "error": "saved query tidak ditemukan" }),
+        json!({ "error": "No saved query has that id or title; call list_saved_queries to see yours." }),
         "another person's personal query is not found"
     );
     assert_eq!(

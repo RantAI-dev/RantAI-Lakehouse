@@ -13,7 +13,10 @@ import type {
   CreatePipelineInput,
   GeneratePipelineInput,
   ScheduleTicks,
+  ReuploadChainStep,
   UpdatePipelineInput,
+  PipelineVersion,
+  PipelineDefinitionSnapshot,
 } from "../contracts/pipelines";
 import { apiFetch } from "../http";
 import { ServiceError, deniedFor } from "../errors";
@@ -96,6 +99,14 @@ export const dagsterPipelineService: PipelineService = {
   },
   async triggerRun(id, signal) {
     return getJson<PipelineRun>(`/api/pipelines/${encodeURIComponent(id)}/trigger`, { method: "POST", signal });
+  },
+  async triggerPipeline(id, options) {
+    const { fullRefresh, signal } = options ?? {};
+    return postJson<PipelineRun>(
+      `/api/pipelines/${encodeURIComponent(id)}/trigger`,
+      fullRefresh ? { fullRefresh: true } : undefined,
+      signal
+    );
   },
   // WS4 item F1: `GET /api/pipelines/{id}` now returns the real detail
   // (engine, op graph, config, authored definition) directly — no more
@@ -189,6 +200,37 @@ export const dagsterPipelineService: PipelineService = {
       "PUT",
       `/api/pipelines/${encodeURIComponent(id)}/target-lag`,
       { targetLag },
+      signal
+    );
+  },
+  // BLD-14 D8: the page's one-sentence reason. Through `apiFetch` like every
+  // other read; the route's `in_scope` gate answers another tenant's id as 404.
+  async getReuploadChain(id, signal) {
+    return getJson<{ last: ReuploadChainStep | null }>(
+      `/api/pipelines/${encodeURIComponent(id)}/reupload-chain`,
+      { signal }
+    );
+  },
+  // BLD-30 (QA LH-BLD-15-04): the definition's version history. Reads through
+  // `getJson` so a 404 (another tenant's id, or an unknown version) keeps the
+  // API's own sentence and the `not_found` code the page shows.
+  listPipelineVersions(id, signal) {
+    return getJson<PipelineVersion[]>(`/api/pipelines/${encodeURIComponent(id)}/versions`, {
+      signal,
+    });
+  },
+  getPipelineVersion(id, version, signal) {
+    return getJson<PipelineDefinitionSnapshot>(
+      `/api/pipelines/${encodeURIComponent(id)}/versions/${version}`,
+      { signal }
+    );
+  },
+  // Through `postJson` like every other mutation: a 400/409/422 keeps the
+  // route's own sentence (the restore re-runs the save-time checks).
+  restorePipelineVersion(id, version, signal) {
+    return postJson<Pipeline>(
+      `/api/pipelines/${encodeURIComponent(id)}/versions/${version}/restore`,
+      undefined,
       signal
     );
   },

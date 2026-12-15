@@ -245,6 +245,21 @@ pub struct DigitalEmployee {
     /// (see `lakehouse_auth::permissions::PermissionSet::parse`). Empty
     /// means authenticated-only, no permissioned tools.
     pub permissions: String,
+    /// Explicit table-access grant (`SEC-68`, migration `0155`): the NAMES of
+    /// the roles this agent may read as, regardless of who triggers a run.
+    /// Empty means NO grant, so a run reads ZERO tables (fail closed) —
+    /// never `TableAccess::All`. Serialized as `readRoles`. An unknown name
+    /// contributes nothing at read time; the write path refuses one with 400.
+    pub read_roles: Vec<String>,
+    /// The organisation this agent works in (`SEC-76`, migration `0160`).
+    /// `None` means no organisation is set yet, and a run of the agent is
+    /// refused with 409 before any tool or model call. Serialized as
+    /// `tenantId`.
+    pub tenant_id: Option<Uuid>,
+    /// The identity a scheduled run of this agent acts as (`SEC-76`). Tool
+    /// rows the run writes name it, so an operator can map a UUID back to
+    /// the agent. Serialized as `principalId`.
+    pub principal_id: Uuid,
 }
 
 // WS7 item G3: budget_spent/approval_rate/success_rate/recent_runs are
@@ -258,7 +273,8 @@ pub struct DigitalEmployee {
 // `get_employee_with_metrics` (below) is the FULL projection, used by the
 // single-row DETAIL route where the cost is free.
 const EMPLOYEE_COLUMNS: &str = "id, name, purpose, owner, autonomy, status, budget_limit, \
-     allowed_tools, data_scope, prompt, schedule_cron, mode, permissions";
+     allowed_tools, data_scope, prompt, schedule_cron, mode, permissions, read_roles, \
+     tenant_id, principal_id";
 
 /// The narrow [`EMPLOYEE_COLUMNS`] projection, row-for-row — kept as its
 /// own `FromRow` type (rather than reusing [`DigitalEmployee`] directly)
@@ -283,6 +299,14 @@ struct EmployeeListRow {
     schedule_cron: Option<String>,
     mode: String,
     permissions: String,
+    // `SEC-68`: the explicit read grant travels with every employee
+    // projection (list, detail and run config), so no read path can forget
+    // it and fall back to "no restriction".
+    read_roles: Vec<String>,
+    // `SEC-76`: the organisation and the run identity travel with every
+    // projection too, so a read never shows an agent without them.
+    tenant_id: Option<Uuid>,
+    principal_id: Uuid,
 }
 
 impl EmployeeListRow {
@@ -312,6 +336,9 @@ impl EmployeeListRow {
             schedule_cron: self.schedule_cron,
             mode: self.mode,
             permissions: self.permissions,
+            read_roles: self.read_roles,
+            tenant_id: self.tenant_id,
+            principal_id: self.principal_id,
         }
     }
 }
@@ -319,8 +346,8 @@ impl EmployeeListRow {
 /// [`EMPLOYEE_COLUMNS`] plus the four real metric columns WS7 item G3
 /// recomputes — backs [`get_employee_with_metrics`] only.
 const FULL_EMPLOYEE_COLUMNS: &str = "id, name, purpose, owner, autonomy, status, budget_limit, allowed_tools, data_scope, \
-     prompt, schedule_cron, mode, permissions, budget_spent, approval_rate, success_rate, \
-     recent_runs";
+     prompt, schedule_cron, mode, permissions, read_roles, tenant_id, principal_id, budget_spent, \
+     approval_rate, success_rate, recent_runs";
 
 /// List every digital employee, newest first. Metric columns
 /// (`budgetSpent`/`successRate`/`approvalRate`/`recentRuns`) are `None` —
@@ -331,9 +358,28 @@ const FULL_EMPLOYEE_COLUMNS: &str = "id, name, purpose, owner, autonomy, status,
 ///
 /// Returns [`StoreError::Database`] if the query fails.
 pub async fn list_employees(pool: &PgPool) -> Result<Vec<DigitalEmployee>, StoreError> {
-    let sql = format!("SELECT {EMPLOYEE_COLUMNS} FROM agent_employee ORDER BY created_at DESC");
+    list_employees_in(pool, None).await
+}
+
+/// [`list_employees`] narrowed to the agents in `tenants` (`SEC-76`, decision
+/// 1). `None` lists every agent, one with no organisation included. `Some`
+/// lists only the agents whose `tenant_id` is in the list, so an agent with no
+/// organisation never appears in a narrowed list. The filter runs in SQL.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn list_employees_in(
+    pool: &PgPool,
+    tenants: Option<&[Uuid]>,
+) -> Result<Vec<DigitalEmployee>, StoreError> {
+    let sql = format!(
+        "SELECT {EMPLOYEE_COLUMNS} FROM agent_employee \
+         WHERE ($1::uuid[] IS NULL OR tenant_id = ANY($1)) ORDER BY created_at DESC"
+    );
     // safe: only the constant `EMPLOYEE_COLUMNS` is formatted in; values are bound.
     let rows: Vec<EmployeeListRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(tenants.map(<[Uuid]>::to_vec))
         .fetch_all(pool)
         .await?;
     Ok(rows
@@ -372,10 +418,30 @@ pub async fn get_employee_with_metrics(
     pool: &PgPool,
     id: &str,
 ) -> Result<Option<DigitalEmployee>, StoreError> {
-    let sql = format!("SELECT {FULL_EMPLOYEE_COLUMNS} FROM agent_employee WHERE id = $1");
+    get_employee_with_metrics_in(pool, id, None).await
+}
+
+/// [`get_employee_with_metrics`] for an agent in `tenants` only (`SEC-76`,
+/// decision 1): `None` finds any agent, `Some` finds the agent only if its
+/// `tenant_id` is in the list, so an agent with no organisation is not found
+/// by a narrowed read. The filter runs in SQL.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn get_employee_with_metrics_in(
+    pool: &PgPool,
+    id: &str,
+    tenants: Option<&[Uuid]>,
+) -> Result<Option<DigitalEmployee>, StoreError> {
+    let sql = format!(
+        "SELECT {FULL_EMPLOYEE_COLUMNS} FROM agent_employee WHERE id = $1 \
+         AND ($2::uuid[] IS NULL OR tenant_id = ANY($2))"
+    );
     // safe: only the constant `FULL_EMPLOYEE_COLUMNS` is formatted in; values are bound.
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
+        .bind(tenants.map(<[Uuid]>::to_vec))
         .fetch_optional(pool)
         .await?)
 }
@@ -432,6 +498,16 @@ pub struct EmployeeRunConfig {
     /// Ceiling on what this employee's runs may do, in `role.permissions`
     /// format.
     pub permissions: String,
+    /// Explicit read grant (`SEC-68`): role NAMES this agent may read as.
+    /// Empty means no grant, so the run is narrowed to zero tables rather
+    /// than falling back to `TableAccess::All`.
+    pub read_roles: Vec<String>,
+    /// The organisation this agent works in (`SEC-76`). `None` means a run
+    /// is refused with 409 before anything runs.
+    pub tenant_id: Option<Uuid>,
+    /// The identity a scheduled run acts as (`SEC-76`), from
+    /// `agent_employee.principal_id`.
+    pub principal_id: Uuid,
     /// Token ceiling for a headless run of this employee (WS7 item G2:
     /// `budget_limit`/`budget_consumed` are measured in tokens, not
     /// currency — `lakehouse-llm` has no price table, see
@@ -451,8 +527,8 @@ pub async fn get_employee_run_config(
     id: &str,
 ) -> Result<Option<EmployeeRunConfig>, StoreError> {
     let row: Option<EmployeeRunConfig> = sqlx::query_as(
-        "SELECT id, name, status, prompt, mode, permissions, budget_limit \
-         FROM agent_employee WHERE id = $1",
+        "SELECT id, name, status, prompt, mode, permissions, read_roles, tenant_id, principal_id, \
+         budget_limit FROM agent_employee WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -488,6 +564,10 @@ pub struct CreateEmployeeInput {
     /// Ceiling on what this employee's runs may do, in `role.permissions`
     /// format; defaults to `""` (authenticated-only) when absent.
     pub permissions: Option<String>,
+    /// Explicit read grant (`SEC-68`): role NAMES this agent may read as.
+    /// Empty means no grant — a run reads zero tables (fail closed). The
+    /// API route validates names and the privilege ceiling before storing.
+    pub read_roles: Vec<String>,
 }
 
 const DEFAULT_MODE: &str = "build";
@@ -508,8 +588,8 @@ pub async fn create_employee(
     let permissions = input.permissions.as_deref().unwrap_or("");
     let sql = format!(
         "INSERT INTO agent_employee (id, name, purpose, owner, autonomy, status, budget_limit, \
-         allowed_tools, data_scope, prompt, schedule_cron, mode, permissions) \
-         VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, $11, $12) \
+         allowed_tools, data_scope, prompt, schedule_cron, mode, permissions, read_roles) \
+         VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, $11, $12, $13) \
          RETURNING {EMPLOYEE_COLUMNS}"
     );
     // safe: only the constant `EMPLOYEE_COLUMNS` is formatted in; values are bound.
@@ -526,9 +606,95 @@ pub async fn create_employee(
         .bind(&input.schedule_cron)
         .bind(mode)
         .bind(permissions)
+        .bind(&input.read_roles)
         .fetch_one(pool)
         .await?;
     Ok(row.without_metrics())
+}
+
+/// Replace an employee's explicit read grant (`SEC-68`) and return the
+/// updated row. This is a whole-set replacement, matching `set_user_roles`:
+/// the endpoint sends the complete grant, so an absent role is revoked and
+/// an empty list means "reads no tables" (fail closed), never "all".
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] if `id` is unknown.
+pub async fn set_employee_read_roles(
+    pool: &PgPool,
+    id: &str,
+    read_roles: &[String],
+) -> Result<DigitalEmployee, StoreError> {
+    let sql = format!(
+        "UPDATE agent_employee SET read_roles = $2 WHERE id = $1 RETURNING {EMPLOYEE_COLUMNS}"
+    );
+    // safe: only the constant `EMPLOYEE_COLUMNS` is formatted in; values are bound.
+    let row: Option<EmployeeListRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(id)
+        .bind(read_roles)
+        .fetch_optional(pool)
+        .await?;
+    row.map(EmployeeListRow::without_metrics)
+        .ok_or(StoreError::NotFound)
+}
+
+/// What [`set_employee_tenant`] changed: the agent's name and the
+/// organisation it worked in before, for the audit row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmployeeTenantChange {
+    /// The agent's display name.
+    pub name: String,
+    /// The organisation the agent worked in before, `None` if it had none.
+    pub old_tenant_id: Option<Uuid>,
+}
+
+/// Set the organisation an agent works in (`SEC-76`).
+///
+/// `expected_old` is the organisation the caller checked against before it
+/// asked for the change. The row is locked and read in the same transaction
+/// that writes the new value, so the change lands only if the agent still has
+/// `expected_old`. The audit row then names the organisation that was really
+/// replaced. When it has moved, nothing is written and the answer is `None`.
+///
+/// The caller checks that `tenant_id` names an existing tenant: an unknown
+/// id would otherwise surface as a foreign-key failure.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] if `id` is unknown, or
+/// [`StoreError::Database`] if a query fails.
+pub async fn set_employee_tenant(
+    pool: &PgPool,
+    id: &str,
+    expected_old: Option<Uuid>,
+    tenant_id: Uuid,
+) -> Result<Option<EmployeeTenantChange>, StoreError> {
+    let mut tx = pool.begin().await?;
+    // `FOR UPDATE` holds the row while the old value is read, so a second
+    // change cannot slip in between the read and the write.
+    let current: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT name, tenant_id FROM agent_employee WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((name, old_tenant_id)) = current else {
+        return Err(StoreError::NotFound);
+    };
+    if old_tenant_id != expected_old {
+        // The transaction is dropped unchanged: the organisation moved since
+        // the caller checked it.
+        return Ok(None);
+    }
+    sqlx::query("UPDATE agent_employee SET tenant_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(EmployeeTenantChange {
+        name,
+        old_tenant_id,
+    }))
 }
 
 /// Set an employee's `status` and return the updated row. Metric columns
@@ -805,10 +971,36 @@ pub async fn list_runs(
 ///
 /// Returns [`StoreError::Database`] if a query fails.
 pub async fn get_run(pool: &PgPool, id: &str) -> Result<Option<AgentRun>, StoreError> {
-    let sql = format!("SELECT {RUN_COLUMNS} FROM agent_run WHERE id = $1");
+    get_run_in(pool, id, None).await
+}
+
+/// [`get_run`] for a run whose agent is in `tenants` (`SEC-76`, decision 4):
+/// `None` finds any run, `Some` finds the run only if the agent that ran it is
+/// in the list, or is the copilot's own run. The filter runs in SQL, in the same
+/// query as the lookup.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if a query fails.
+pub async fn get_run_in(
+    pool: &PgPool,
+    id: &str,
+    tenants: Option<&[Uuid]>,
+) -> Result<Option<AgentRun>, StoreError> {
+    // The copilot (`emp-copilot`) serves every organisation and has none of its
+    // own (NULL), so its runs are found as before (SEC-76, decisions 1 and 4:
+    // the copilot exemption). Every other run needs its agent's organisation.
+    let sql = format!(
+        "SELECT {RUN_COLUMNS} FROM agent_run WHERE id = $1 AND ($2::uuid[] IS NULL OR \
+         agent_run.employee_id = $3 OR EXISTS (\
+         SELECT 1 FROM agent_employee e WHERE e.id = agent_run.employee_id \
+         AND e.tenant_id = ANY($2)))"
+    );
     // safe: only the constant `RUN_COLUMNS` is formatted in; values are bound.
     let row: Option<RunRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
+        .bind(tenants.map(<[Uuid]>::to_vec))
+        .bind(COPILOT_EMPLOYEE_ID)
         .fetch_optional(pool)
         .await?;
     match row {
@@ -1006,14 +1198,39 @@ pub async fn list_approvals(
     pool: &PgPool,
     employee_id: Option<&str>,
 ) -> Result<Vec<ApprovalItem>, StoreError> {
+    list_approvals_in(pool, employee_id, None).await
+}
+
+/// [`list_approvals`] narrowed to the agents in `tenants` (`SEC-76`, decision
+/// 4). A `tool_call` approval is listed only when its agent is in `tenants`;
+/// an `access` approval has no agent and is listed as before, and so is the
+/// copilot's own approval. `None` applies no
+/// narrowing. The filter runs in SQL.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn list_approvals_in(
+    pool: &PgPool,
+    employee_id: Option<&str>,
+    tenants: Option<&[Uuid]>,
+) -> Result<Vec<ApprovalItem>, StoreError> {
+    // The copilot (`emp-copilot`) serves every organisation and has none of its
+    // own (NULL), so its approvals are shown as before (SEC-76, decisions 1 and
+    // 4: the copilot exemption). Every other tool-call approval needs its
+    // agent's organisation.
     let sql = format!(
         "SELECT {APPROVAL_COLUMNS_QUALIFIED} {APPROVAL_AUDIT_JOIN} WHERE ($1::text IS NULL OR \
-         a.employee_id = $1) ORDER BY a.requested_at DESC"
+         a.employee_id = $1) AND ($2::uuid[] IS NULL OR a.kind <> 'tool_call' OR a.employee_id = $3 \
+         OR EXISTS (SELECT 1 FROM agent_employee e WHERE e.id = a.employee_id \
+         AND e.tenant_id = ANY($2))) ORDER BY a.requested_at DESC"
     );
     // safe: only the constants `APPROVAL_COLUMNS_QUALIFIED`, `APPROVAL_AUDIT_JOIN` are formatted
     // in; values are bound.
     let rows: Vec<ApprovalRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(employee_id)
+        .bind(tenants.map(<[Uuid]>::to_vec))
+        .bind(COPILOT_EMPLOYEE_ID)
         .fetch_all(pool)
         .await?;
     Ok(rows.into_iter().map(ApprovalItem::from).collect())
@@ -2375,6 +2592,121 @@ mod access_request_tests {
             .expect("found by username");
         assert_eq!(found2.id, u2_id);
 
+        Ok(())
+    }
+}
+
+// ── SEC-68: explicit per-agent read grant ───────────────────────────────
+#[cfg(test)]
+mod read_roles_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    // Links the ctor-started Postgres testcontainer into this `--lib` test
+    // binary (same idiom `access_request_tests` uses above).
+    use lakehouse_test_support as _;
+
+    fn input(name: &str, read_roles: Vec<String>) -> CreateEmployeeInput {
+        CreateEmployeeInput {
+            name: name.to_owned(),
+            purpose: "p".to_owned(),
+            autonomy: "L1".to_owned(),
+            allowed_tools: Vec::new(),
+            data_scope: "d".to_owned(),
+            budget_limit: 0.0,
+            owner: None,
+            prompt: None,
+            schedule_cron: None,
+            mode: None,
+            permissions: None,
+            read_roles,
+        }
+    }
+
+    /// SEC-68: the grant is stored verbatim and returned by both employee
+    /// reads (list and detail projections share `EMPLOYEE_COLUMNS`).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_employee_persists_the_read_grant(pool: PgPool) -> sqlx::Result<()> {
+        let created = create_employee(
+            &pool,
+            &input(
+                "granted-agent",
+                vec!["Finance".to_owned(), "Analyst".to_owned()],
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created.read_roles,
+            vec!["Finance".to_owned(), "Analyst".to_owned()]
+        );
+        assert_eq!(
+            get_employee(&pool, &created.id)
+                .await
+                .unwrap()
+                .expect("the employee exists")
+                .read_roles,
+            created.read_roles
+        );
+        assert_eq!(
+            get_employee_with_metrics(&pool, &created.id)
+                .await
+                .unwrap()
+                .expect("the employee exists")
+                .read_roles,
+            created.read_roles
+        );
+        Ok(())
+    }
+
+    /// SEC-68: no grant means an EMPTY role list, which the runtime resolves
+    /// to zero tables — never `All`. The migration's `'{}'` default makes an
+    /// upgrade fail closed for every pre-existing employee.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_employee_created_without_a_grant_has_no_read_roles(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        let created = create_employee(&pool, &input("ungranted-agent", Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(created.read_roles, Vec::<String>::new());
+        let config = get_employee_run_config(&pool, &created.id)
+            .await
+            .unwrap()
+            .expect("the run config exists");
+        assert_eq!(config.read_roles, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// SEC-68: the grant is a whole-set replacement and `set_employee_read_roles`
+    /// reports an unknown id as `NotFound`, so the route answers 404 rather
+    /// than silently creating a grant for nobody.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn setting_read_roles_replaces_the_grant(pool: PgPool) -> sqlx::Result<()> {
+        let created = create_employee(&pool, &input("replace-agent", vec!["Finance".to_owned()]))
+            .await
+            .unwrap();
+        let updated = set_employee_read_roles(&pool, &created.id, &["HR".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(updated.read_roles, vec!["HR".to_owned()]);
+        assert_eq!(
+            get_employee(&pool, &created.id)
+                .await
+                .unwrap()
+                .expect("the employee exists")
+                .read_roles,
+            vec!["HR".to_owned()]
+        );
+        // Clearing the grant is allowed and yields the empty (zero-table) set.
+        let cleared = set_employee_read_roles(&pool, &created.id, &[])
+            .await
+            .unwrap();
+        assert_eq!(cleared.read_roles, Vec::<String>::new());
+        assert!(matches!(
+            set_employee_read_roles(&pool, "emp-nope", &[]).await,
+            Err(StoreError::NotFound)
+        ));
         Ok(())
     }
 }

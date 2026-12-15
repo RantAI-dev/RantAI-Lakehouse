@@ -32,7 +32,10 @@
 //! deployment with no tenant column; they are included only when
 //! `catalog::catalog_tenant_refusal` allows this caller to read the shared
 //! catalog, the same single rule the catalog route applies (`SEC-20`, plan
-//! 96: the charts too, on every route that draws them).
+//! 96: the charts too, on every route that draws them). A registry row whose
+//! table an upload of another tenant claimed is not drawn even for the
+//! catalog's own tenant (`SEC-97`): the row's label and its `serving.`
+//! mapping are that tenant's alone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -151,12 +154,17 @@ fn referenced_tables(sql: &str, known: &BTreeSet<String>) -> BTreeSet<String> {
 }
 
 /// Every shared, one-per-deployment record (see the module doc).
-async fn add_shared(state: &AppState, g: &mut Graph) {
+async fn add_shared(
+    state: &AppState,
+    reach: crate::routes::query::TenantReach,
+    g: &mut Graph,
+) -> Result<(), ApiError> {
     let ch = &state.clickhouse;
     add_tables_and_views(ch, g).await;
-    add_catalog(ch, g).await;
+    add_catalog(state, reach, g).await?;
     add_exports(ch, g).await;
     builds::add(ch, g).await;
+    Ok(())
 }
 
 /// `silver`/`serving` tables, and each view's edges from the tables its
@@ -220,8 +228,27 @@ async fn add_tables_and_views(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph
 
 /// Datasets from the catalog registry, the Gold table each is served
 /// from, and each dataset's publisher.
-async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
-    let catalog = ch
+///
+/// QA `LH-ADM-18-03` (`SEC-97`): the registry is shared, but an upload's row
+/// names the Bronze table its tenant claimed — the registry's own
+/// `table_name`, which is the key the catalog list filters on too. A row whose
+/// `bronze.<table_name>` another tenant holds is not drawn at all — the
+/// dataset node and its label, and the `serving.` node its row would map to —
+/// so `?focus=` on that slug or table answers exactly as an unknown one. One
+/// claims read for the whole registry ([`held_by_others`], the rule the graph
+/// already applies to every Bronze node). A row with no table name has no
+/// claim to look up and stays, as it does in the catalog list.
+///
+/// # Errors
+///
+/// 503 when the claims cannot be read: the datasets are not drawn on a guess.
+async fn add_catalog(
+    state: &AppState,
+    reach: crate::routes::query::TenantReach,
+    g: &mut Graph,
+) -> Result<(), ApiError> {
+    let catalog = state
+        .clickhouse
         .rows(
             &format!(
                 "SELECT slug, title, table_name FROM {}",
@@ -230,14 +257,28 @@ async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
             None,
         )
         .await;
+    let mut held_slugs: BTreeSet<String> = BTreeSet::new();
     match catalog {
         Ok(rows) => {
+            let keys: Vec<String> = rows
+                .iter()
+                .filter_map(|row| {
+                    crate::routes::catalog::bronze_table_key(&text(row, "table_name"))
+                })
+                .collect();
+            let held = held_by_others(state, reach, &keys).await?;
             for row in &rows {
                 let (slug, title, table) = (
                     text(row, "slug"),
                     text(row, "title"),
                     text(row, "table_name"),
                 );
+                if crate::routes::catalog::bronze_table_key(&table)
+                    .is_some_and(|key| held.contains(&key))
+                {
+                    held_slugs.insert(slug);
+                    continue;
+                }
                 let dataset = format!("dataset:{slug}");
                 g.node(
                     &dataset,
@@ -279,10 +320,16 @@ async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
          UNION ALL SELECT slug, author FROM lake.`bronze_meta_sec.dataset_sync` FINAL
          WHERE slug {NOT_IN_PRIMARY}"
     );
-    let publishers = ch.rows(&publishers_sql, None).await.unwrap_or_default();
+    let publishers = state
+        .clickhouse
+        .rows(&publishers_sql, None)
+        .await
+        .unwrap_or_default();
     for row in &publishers {
         let (slug, author) = (text(row, "slug"), text(row, "author"));
-        if author.is_empty() {
+        // A held dataset's publisher would name it (and its own source node)
+        // even though the dataset row itself was left out.
+        if author.is_empty() || held_slugs.contains(&slug) {
             continue;
         }
         let source = format!("source:{author}");
@@ -294,6 +341,7 @@ async fn add_catalog(ch: &lakehouse_clickhouse::ChClient, g: &mut Graph) {
             "dataset sync record (bronze_meta.dataset_sync.author)",
         );
     }
+    Ok(())
 }
 
 /// Gold tables exported to Iceberg by a successful Gold export.
@@ -459,12 +507,13 @@ async fn add_tenant_owned(
         // BLD-1 part 1 / D11 and review R1-B7: a pipeline reads EVERY input,
         // so it draws one edge per input. `input_tables_of` is the store's one
         // rule for a row that predates the column.
+        let inputs = lakehouse_store::pipelines::input_tables_of(pipeline);
         let Some((to, to_label, to_kind)) = zone_node(&pipeline.target) else {
             continue;
         };
         g.node(&to, &to_label, to_kind);
-        for table in lakehouse_store::pipelines::input_tables_of(pipeline) {
-            let Some((from, from_label, from_kind)) = zone_node(&table) else {
+        for table in &inputs {
+            let Some((from, from_label, from_kind)) = zone_node(table) else {
                 continue;
             };
             g.node(&from, &from_label, from_kind);
@@ -474,6 +523,31 @@ async fn add_tenant_owned(
                 "pipeline",
                 &format!("authored pipeline {} ({})", pipeline.name, pipeline.id),
             );
+        }
+        // BLD-17 P8: every published table is an output of this pipeline too,
+        // so it gets the same node and one edge from every input — labelled
+        // as a published step's table so a reader can tell it from the
+        // pipeline's own output.
+        for published in &pipeline.published_tables {
+            let Some((to, to_label, to_kind)) = zone_node(published) else {
+                continue;
+            };
+            g.node(&to, &to_label, to_kind);
+            for table in &inputs {
+                let Some((from, from_label, from_kind)) = zone_node(table) else {
+                    continue;
+                };
+                g.node(&from, &from_label, from_kind);
+                g.edge(
+                    &from,
+                    &to,
+                    "pipeline",
+                    &format!(
+                        "authored pipeline {} ({}), step published",
+                        pipeline.name, pipeline.id
+                    ),
+                );
+            }
         }
     }
 }
@@ -498,6 +572,71 @@ fn matches_focus(g: &Graph, focus: &str) -> Vec<String> {
         })
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+/// `GOV-23` (`QA LH-GOV-7-04`): remove the tables `access` hides from `g`,
+/// and every node and edge that the hidden tables alone put in the graph,
+/// BEFORE the focus is matched and the graph is walked.
+///
+/// The `GOV-7` D6 shape this replaces deleted the hidden table nodes from
+/// the walk's result after walking it, which left their dataset, publisher,
+/// upload and connector nodes in the answer: focusing on a denied table
+/// printed the dataset title and publisher the table was registered under,
+/// an answer a fictional table does not get. A hidden table must answer like
+/// an unknown id (the catalog's 404), so the graph is narrowed first and the
+/// focus is looked up only in what remains.
+fn hide_unreadable(g: &mut Graph, access: &crate::table_access::TableAccess) {
+    if access.is_all() {
+        return;
+    }
+    let mut hidden: BTreeSet<String> = g
+        .nodes
+        .keys()
+        .filter(|id| node_table_key(id).is_some_and(|key| !access.allows_key(&key)))
+        .cloned()
+        .collect();
+    // A dataset node is the registry's title and publisher record for the
+    // Gold table its catalog edge names (`add_catalog`); when that table is
+    // hidden, the dataset answers the same question with its metadata.
+    for (from, to, kind, _) in &g.edges {
+        if *kind == "catalog" && hidden.contains(to) {
+            hidden.insert(from.clone());
+        }
+    }
+    // A node drawn ONLY through a hidden table — the upload that claimed a
+    // hidden Bronze table, the connector that ingests it, the publisher of a
+    // hidden dataset — goes with it, in rounds, because dropping one can
+    // leave the next with no edge at all. `drawn` keeps a node that never
+    // had an edge (a dataset the registry records without a table) where it
+    // was: this rule follows removed edges, it does not hide what they never
+    // described.
+    let mut drawn: BTreeSet<String> = BTreeSet::new();
+    for (from, to, _, _) in &g.edges {
+        drawn.insert(from.clone());
+        drawn.insert(to.clone());
+    }
+    loop {
+        g.nodes.retain(|id, _| !hidden.contains(id));
+        g.edges
+            .retain(|(from, to, _, _)| !hidden.contains(from) && !hidden.contains(to));
+        let mut attached: BTreeSet<String> = BTreeSet::new();
+        for (from, to, _, _) in &g.edges {
+            attached.insert(from.clone());
+            attached.insert(to.clone());
+        }
+        let orphans: Vec<String> = g
+            .nodes
+            .keys()
+            .filter(|id| {
+                node_table_key(id).is_none() && drawn.contains(*id) && !attached.contains(*id)
+            })
+            .cloned()
+            .collect();
+        if orphans.is_empty() {
+            break;
+        }
+        hidden.extend(orphans);
+    }
 }
 
 /// Everything upstream and downstream of `start`: incoming edges walked
@@ -547,6 +686,9 @@ struct Assembled {
     g: Graph,
     tenant: Option<uuid::Uuid>,
     shared: bool,
+    /// The caller's table reach (`SEC-20`), resolved once: the registry rows
+    /// `add_catalog` draws need it, and `build` filters the graph with it.
+    reach: crate::routes::query::TenantReach,
 }
 
 /// Every record the graph draws, for `principal`.
@@ -560,11 +702,12 @@ async fn assemble(
     headers: &HeaderMap,
 ) -> Result<Assembled, ApiError> {
     let tenant = crate::tenant_scope::resolve(principal, headers)?;
+    let reach = crate::routes::query::resolve_reach(state, principal, headers).await?;
     let mut g = Graph::default();
     let shared =
         match crate::routes::catalog::catalog_tenant_refusal(state, principal, headers).await? {
             None => {
-                add_shared(state, &mut g).await;
+                add_shared(state, reach, &mut g).await?;
                 true
             }
             Some(reason) => {
@@ -581,7 +724,12 @@ async fn assemble(
          that last wrote it, so a table filled some other way has no incoming edge"
             .to_owned(),
     );
-    Ok(Assembled { g, tenant, shared })
+    Ok(Assembled {
+        g,
+        tenant,
+        shared,
+        reach,
+    })
 }
 
 /// `SEC-20`, plan 95: which of `tables` are Bronze tables an upload of
@@ -647,6 +795,7 @@ pub(crate) async fn build(
         mut g,
         tenant,
         shared,
+        reach,
     } = assemble(state, principal, headers).await?;
     // BI-14 (D2, D5): the charts, SQL sources and metrics the caller may see,
     // downstream of the tables they read.
@@ -665,33 +814,24 @@ pub(crate) async fn build(
             "pass ?focus= with a dataset slug or a table name (e.g. serving.<table>)".to_owned(),
         ));
     }
+    // `GOV-7` D6, `GOV-23` (`QA LH-GOV-7-04`): narrow the graph BEFORE the
+    // focus is matched and the walk begins. A hidden table is then not a
+    // focus any more than an id nobody recorded is, and nothing is drawn
+    // merely because a hidden table reached it. Only table-shaped node ids
+    // (`table:`, `iceberg:`, `bronze:`) name a table; a dataset, chart,
+    // metric, source or pipeline node is not a table read.
+    let access = crate::routes::catalog::table_access_for(state, principal).await?;
+    hide_unreadable(&mut g, &access);
     let start = matches_focus(&g, focus);
     if start.is_empty() {
         return Ok(empty(format!("no recorded lineage mentions {focus}")));
     }
     let mut keep = reachable(&g, &start);
-    // `GOV-7` D6: a node for a table the caller's roles hide is not drawn,
-    // and neither are the edges that touch it. Only table-shaped node ids
-    // (`table:`, `iceberg:`, `bronze:`) name a table; a dataset, chart,
-    // metric, source or pipeline node is not a table read.
-    let access = crate::routes::catalog::table_access_for(state, principal).await?;
-    if !access.is_all() {
-        let hidden: Vec<String> = g
-            .nodes
-            .iter()
-            .filter(|(id, _)| node_table_key(id).is_some_and(|key| !access.allows_key(&key)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in hidden {
-            keep.remove(&id);
-        }
-    }
     // SEC-20, plan 95: a Bronze node for an upload table another tenant holds
     // is not drawn either, and neither are the edges that touch it, even for
     // the tenant that owns the shared catalog. A tenant's own records name
     // only its own claims, but an authored pipeline can name any table as an
-    // input.
-    let reach = crate::routes::query::resolve_reach(state, principal, headers).await?;
+    // input. The reach was resolved once, for the registry rows above.
     let in_graph: Vec<String> = keep.iter().filter_map(|id| node_table_key(id)).collect();
     let held = held_by_others(state, reach, &in_graph).await?;
     keep.retain(|id| node_table_key(id).is_none_or(|key| !held.contains(&key)));
@@ -746,7 +886,7 @@ pub(crate) async fn build(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use lakehouse_auth::{PermissionSet, PrincipalId};
     use lakehouse_store::uploads::ClaimedTable;
@@ -811,6 +951,96 @@ mod tests {
         assert_eq!(matches_focus(&g, "nothing"), [] as [std::string::String; 0]);
     }
 
+    /// The QA role: `serving.mart_visits` only.
+    fn only_mart_visits() -> crate::table_access::TableAccess {
+        crate::table_access::TableAccess::Listed(
+            HashSet::from([("serving".to_owned(), "mart_visits".to_owned())]),
+            HashSet::new(),
+        )
+    }
+
+    fn touches(g: &Graph, id: &str) -> bool {
+        g.edges
+            .iter()
+            .any(|(from, to, _, _)| from == id || to == id)
+    }
+
+    /// `GOV-23` (`QA LH-GOV-7-04`): a table the caller's roles hide is not a
+    /// focus any more than an id nobody recorded is. Its dataset and
+    /// publisher must not answer in its place, while the visible side keeps
+    /// the publisher it shares with the hidden dataset.
+    #[test]
+    fn a_hidden_table_is_focused_like_an_unknown_id() {
+        let mut g = graph();
+        hide_unreadable(&mut g, &only_mart_visits());
+
+        // Same answer as an unknown id: no node matches, so the response is
+        // the "no recorded lineage mentions …" note.
+        assert_eq!(
+            matches_focus(&g, "serving.mart_events"),
+            matches_focus(&g, "serving.mart_tidak_ada")
+        );
+        assert_eq!(
+            matches_focus(&g, "serving.mart_events"),
+            [] as [std::string::String; 0]
+        );
+        assert!(!g.nodes.contains_key("table:serving.mart_events"));
+        // The dataset title and publisher are the leak the QA case found:
+        // they describe the denied table, so they go with it.
+        assert!(
+            !g.nodes.contains_key("dataset:events"),
+            "the dataset of a hidden table must not stay: {:?}",
+            g.nodes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !touches(&g, "dataset:events") && !touches(&g, "table:serving.mart_events"),
+            "no edge may touch what the roles hide: {:?}",
+            g.edges
+        );
+
+        // An allowed focus still walks its own lineage, including the
+        // publisher it shares with the hidden dataset.
+        assert!(g.nodes.contains_key("table:serving.mart_visits"));
+        assert!(g.nodes.contains_key("dataset:visits"));
+        assert!(g.nodes.contains_key("source:Pub"));
+        let keep = reachable(&g, &matches_focus(&g, "serving.mart_visits"));
+        assert!(keep.contains("dataset:visits"));
+        assert!(keep.contains("source:Pub"));
+        assert!(!keep.contains("dataset:events"));
+    }
+
+    /// `GOV-23`: a node drawn only through a hidden table — the upload that
+    /// claimed it, the connector that ingests it — is not left behind as an
+    /// orphan after its table is removed.
+    #[test]
+    fn a_node_drawn_only_through_a_hidden_table_is_dropped() {
+        let mut g = graph();
+        g.node("bronze:qa_deny", "bronze.qa_deny", "bronze");
+        g.node("upload:u1", "deny.csv", "upload");
+        g.node("connector:c1", "Connector", "connector");
+        g.edge("upload:u1", "bronze:qa_deny", "upload", "x");
+        g.edge("connector:c1", "bronze:qa_deny", "ingest", "x");
+        let access = crate::table_access::TableAccess::Listed(
+            HashSet::from([
+                ("serving".to_owned(), "mart_visits".to_owned()),
+                ("bronze".to_owned(), "qa_allow".to_owned()),
+            ]),
+            HashSet::new(),
+        );
+
+        hide_unreadable(&mut g, &access);
+
+        for hidden in ["bronze:qa_deny", "upload:u1", "connector:c1"] {
+            assert!(
+                !g.nodes.contains_key(hidden),
+                "{hidden} was drawn only through the hidden table: {:?}",
+                g.nodes.keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(g.nodes.contains_key("table:serving.mart_visits"));
+        assert!(g.nodes.contains_key("dataset:visits"));
+    }
+
     #[test]
     fn lineage_walks_up_and_down_but_never_to_siblings() {
         let g = graph();
@@ -843,6 +1073,14 @@ mod tests {
             zone_node("silver.orders").map(|n| n.0),
             Some("table:silver.orders".to_owned())
         );
+        // BLD-19: an authored pipeline's `serving.m` target resolves to the
+        // same `table:serving.m` id `routes::catalog` returns for a Gold
+        // mart, so the lineage edge joins the Data Explorer node.
+        assert_eq!(
+            zone_node("serving.m").map(|n| n.0),
+            Some("table:serving.m".to_owned())
+        );
+        assert_eq!(zone_node("serving.m").map(|n| n.2), Some("gold"));
         assert_eq!(
             zone_node("gold.m").map(|n| n.0),
             Some("table:serving.m".to_owned())
@@ -1273,6 +1511,65 @@ mod tests {
         Ok(())
     }
 
+    /// BLD-17 P8: a published table is an output of its pipeline in the
+    /// graph too — a node of its own, and one edge from every input,
+    /// labelled as a published step's table.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_lineage_graph_draws_a_published_table_from_every_input(
+        pool: lakehouse_store::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let state = state_for(&pool)?;
+        let tenant = uuid::Uuid::from_u128(1);
+        sqlx::query(
+            "INSERT INTO tenant (id, name, slug, plan, residency) \
+             VALUES ($1, $2, $3, 'Standard', 'US')",
+        )
+        .bind(tenant)
+        .bind("Tenant 1")
+        .bind("tenant-1")
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO pipeline_definition \
+                (id, name, kind, status, source, target, schedule, tenant_id, \
+                 input_tables, published_tables) \
+             VALUES ('pl-published', 'Pipeline published', 'batch', 'draft', \
+                     'bronze.first', 'silver.published_out', '@hourly', $1, \
+                     ARRAY['bronze.first', 'bronze.second'], \
+                     ARRAY['silver.published_paid'])",
+        )
+        .bind(tenant)
+        .execute(&pool)
+        .await?;
+
+        let principal = restricted_principal();
+        let mut g = Graph::default();
+        add_tenant_owned(&state, &principal, Some(tenant), &mut g).await;
+
+        assert!(
+            g.nodes.contains_key("table:silver.published_paid"),
+            "the published table needs its own node: {:?}",
+            g.nodes.keys().collect::<Vec<_>>()
+        );
+        let edges: Vec<(&str, &str, &str, &str)> = g
+            .edges
+            .iter()
+            .map(|(from, to, kind, label)| (from.as_str(), to.as_str(), *kind, label.as_str()))
+            .collect();
+        for input in ["bronze:first", "bronze:second"] {
+            assert!(
+                edges.iter().any(|(from, to, kind, label)| {
+                    *from == input
+                        && *to == "table:silver.published_paid"
+                        && *kind == "pipeline"
+                        && label.contains("step published")
+                }),
+                "the published table needs an edge from {input}: {edges:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// DATA-19 review BLOCKER 1: a caller belonging to a tenant sees only its
     /// own connectors, authored pipelines, and upload claims, never another
     /// tenant's.
@@ -1333,6 +1630,15 @@ mod tests {
             clickhouse, seed_catalog, seed_sync_with_author,
         };
 
+        /// A state whose `ClickHouse` is the test container and which has no
+        /// Postgres: the reach `All` needs no claims, so the registry rows are
+        /// drawn without one.
+        fn state_with(url: &str) -> AppState {
+            let mut env = HashMap::new();
+            env.insert("CH_URL".to_owned(), url.to_owned());
+            AppState::new(Config::from_map(&env).expect("a config with a ClickHouse only"))
+        }
+
         /// The publisher edges that point at `dataset:<slug>`.
         fn publishers_of<'a>(
             g: &'a Graph,
@@ -1389,8 +1695,11 @@ mod tests {
             )
             .await;
 
+            let state = state_with(&url);
             let mut g = Graph::default();
-            add_catalog(&ch, &mut g).await;
+            add_catalog(&state, crate::routes::query::TenantReach::All, &mut g)
+                .await
+                .expect("the registry rows are read");
 
             let publishers = publishers_of(&g, "clash_lineage");
             assert_eq!(
@@ -1441,8 +1750,11 @@ mod tests {
             )
             .await;
 
+            let state = state_with(&url);
             let mut g = Graph::default();
-            add_catalog(&ch, &mut g).await;
+            add_catalog(&state, crate::routes::query::TenantReach::All, &mut g)
+                .await
+                .expect("the registry rows are read");
 
             let publishers = publishers_of(&g, "twice_lineage");
             assert_eq!(

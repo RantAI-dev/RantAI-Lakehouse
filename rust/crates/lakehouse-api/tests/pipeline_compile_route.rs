@@ -79,6 +79,29 @@ const CATALOG_TENANT: &str = "11111111-1111-4111-8111-000000000001";
 /// the seeded identity migration gives `sari`.
 const OTHER_TENANT: &str = "11111111-1111-4111-8111-000000000002";
 
+/// A BLD-21-valid output table derived from a test pipeline name.
+///
+/// BLD-20 made this fixture derive the table from the unique name (two
+/// pipelines may not claim one output table); BLD-21 then made the engine's
+/// identifier rule apply at save time. `compile-probe-<uuid>` has hyphens, so
+/// folding them to `_` is what keeps the seeded pipeline saveable — and keeps
+/// these tests about the compile route rather than a 400 on the fixture.
+fn safe_test_target_table(name: &str) -> String {
+    let mut out = String::from("t_");
+    let mut last_underscore = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            last_underscore = ch == '_';
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    out.truncate(lakehouse_api::pipeline_compile::MAX_NAME_CHARS);
+    out
+}
+
 async fn mount(ch: &MockServer) {
     // The column metadata the mask needs: the obligations source reads a
     // governed table's columns to decide what a mask is substituted OVER,
@@ -215,24 +238,33 @@ async fn seed_pipeline_reading(
         }],
         FixtureStep::Steps(steps) => steps,
     };
+    // A unique name: one test seeds two pipelines, and the name is the
+    // table's natural key. BLD-20 makes the output table a natural key too,
+    // so derive it from the same unique name rather than pinning both
+    // pipelines to `silver.orders_clean`. BLD-21 requires folding the name's
+    // hyphens into a valid identifier (see `safe_test_target_table`).
+    let name = format!("compile-probe-{}", Uuid::new_v4());
     let created = pipelines::create_pipeline(
         pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: vec![pipelines::PipelineInput {
                 name: "source".to_owned(),
                 zone: reads.0.to_owned(),
                 table: reads.1.to_owned(),
             }],
             steps,
-            // A unique name: one test seeds two pipelines, and the name is
-            // the table's natural key.
-            name: format!("compile-probe-{}", Uuid::new_v4()),
+            name: name.clone(),
 
             kind: "batch".to_owned(),
             source_zone: reads.0.to_owned(),
             source_table: reads.1.to_owned(),
             target_zone: "silver".to_owned(),
-            target_table: "orders_clean".to_owned(),
+            target_table: safe_test_target_table(&name),
             schedule: "0 3 * * *".to_owned(),
             description: None,
             incremental_column: None,
@@ -914,6 +946,11 @@ async fn a_join_of_two_governed_inputs_comes_back_with_both_rewritten() {
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: vec![
                 pipelines::PipelineInput {
                     name: "left_t".to_owned(),
@@ -1221,6 +1258,11 @@ async fn a_join_of_two_governed_inputs_through_a_join_step_comes_back_with_both_
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: vec![
                 pipelines::PipelineInput {
                     name: "left_t".to_owned(),
@@ -1312,4 +1354,330 @@ async fn a_form_step_pipeline_is_noted_for_column_lineage() {
         noted, 1,
         "every compiled statement is noted for column lineage (DATA-57 D9)"
     );
+}
+
+// ── BLD-17 S1-T4: the compile answer carries the published statements ───
+
+fn published_step(step: &str, zone: &str, table: &str) -> pipelines::PublishedStep {
+    pipelines::PublishedStep {
+        step: step.to_owned(),
+        zone: zone.to_owned(),
+        table: table.to_owned(),
+    }
+}
+
+/// Two steps over one input, so `paid` is not the last step and can be
+/// published (P1).
+fn published_fixture_steps() -> Vec<pipelines::PipelineStep> {
+    vec![
+        pipelines::PipelineStep::Transform {
+            name: "paid".to_owned(),
+            reads: "source".to_owned(),
+            transforms: vec!["select(email)".to_owned()],
+        },
+        pipelines::PipelineStep::Transform {
+            name: "final".to_owned(),
+            reads: "paid".to_owned(),
+            transforms: vec!["select(email)".to_owned()],
+        },
+    ]
+}
+
+/// A stored pipeline with a published step, seeded through the store (the
+/// save route is `pipeline_definition_save.rs`'s subject; these tests are
+/// about what the compile answer says for a stored definition).
+async fn seed_published_pipeline(
+    pool: &PgPool,
+    run_as: Option<Uuid>,
+    tenant_id: Option<Uuid>,
+    reads: (&str, &str),
+    published: Vec<pipelines::PublishedStep>,
+    on_column_change: &str,
+) -> String {
+    let name = format!("compile-published-{}", Uuid::new_v4());
+    let created = pipelines::create_pipeline(
+        pool,
+        &CreatePipelineInput {
+            published,
+            on_column_change: on_column_change.to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: vec![pipelines::PipelineInput {
+                name: "source".to_owned(),
+                zone: reads.0.to_owned(),
+                table: reads.1.to_owned(),
+            }],
+            steps: published_fixture_steps(),
+            name: name.clone(),
+            kind: "batch".to_owned(),
+            source_zone: reads.0.to_owned(),
+            source_table: reads.1.to_owned(),
+            target_zone: "silver".to_owned(),
+            target_table: safe_test_target_table(&name),
+            schedule: "0 3 * * *".to_owned(),
+            description: None,
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            max_retries: None,
+            owner: None,
+            tenant_id,
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: None,
+            run_as,
+            target_lag: None,
+        },
+        run_as,
+    )
+    .await
+    .unwrap();
+    created.id
+}
+
+/// D4: the answer lists each published step with its own statement, and that
+/// statement is rewritten as the author — the mask that governs the input is
+/// in the published SQL too, so the table cannot hold the clear value.
+#[tokio::test]
+async fn the_compile_answer_lists_each_published_step_rewritten_as_the_author() {
+    let (router, pool, cookie, _engine) = app().await;
+    seed_mask(&pool, "Analyst").await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "rina@meridian.example").await),
+        Some(first_tenant_of(&pool, "rina@meridian.example").await),
+        READS,
+        vec![published_step("paid", "silver", "compile_published_paid")],
+        "add",
+    )
+    .await;
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let published = body["published"].as_array().expect("a published list");
+    assert_eq!(published.len(), 1, "{body}");
+    assert_eq!(published[0]["step"], "paid");
+    assert_eq!(published[0]["zone"], "silver");
+    assert_eq!(published[0]["table"], "compile_published_paid");
+    let sql = published[0]["sql"].as_str().expect("a published sql");
+    assert!(
+        sql.contains("replaceRegexpOne(toString(`email`)"),
+        "the published statement must carry the author's mask: {sql}"
+    );
+    assert!(
+        !sql.contains(SQL),
+        "the unmasked statement survived in the published sql: {sql}"
+    );
+    // P5: the statement stops at its step — the later `final` step is not in
+    // it, so the table holds `paid`'s rows.
+    assert!(
+        !sql.contains("`final`"),
+        "the published statement must stop at its step: {sql}"
+    );
+}
+
+/// D4: a pipeline with no published step answers an empty list and its stored
+/// column choice.
+#[tokio::test]
+async fn a_pipeline_with_no_published_step_answers_an_empty_list_and_its_choice() {
+    let (router, pool, cookie, _engine) = app().await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(first_tenant_of(&pool, "fajar@meridian.example").await),
+        READS,
+        Vec::new(),
+        "fail",
+    )
+    .await;
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["published"], json!([]), "{body}");
+    assert_eq!(body["onColumnChange"], "fail", "{body}");
+}
+
+/// D4: `readsIceberg` is per entry — a published step over a Silver input
+/// says `false` even when the output's own answer is the same.
+#[tokio::test]
+async fn a_published_step_that_reads_no_bronze_input_says_reads_iceberg_false() {
+    let (router, pool, cookie, _engine) = app().await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(first_tenant_of(&pool, "fajar@meridian.example").await),
+        READS,
+        vec![published_step(
+            "paid",
+            "silver",
+            "compile_published_serving",
+        )],
+        "add",
+    )
+    .await;
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["readsIceberg"], false, "{body}");
+    assert_eq!(body["published"][0]["readsIceberg"], false, "{body}");
+}
+
+/// D4: a stored published step that no longer compiles refuses the whole
+/// answer with 422, naming the entry.
+#[tokio::test]
+async fn a_published_step_that_no_longer_compiles_refuses_the_whole_compile_with_422() {
+    let (router, pool, cookie, _engine) = app().await;
+    let id = seed_published_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(first_tenant_of(&pool, "fajar@meridian.example").await),
+        READS,
+        vec![published_step("paid", "silver", "compile_published_stale")],
+        "add",
+    )
+    .await;
+    // A row an older API (or a direct write) left behind: the entry names a
+    // step the definition no longer holds.
+    sqlx::query("UPDATE pipeline_definition SET published = $1::jsonb WHERE id = $2")
+        .bind(
+            json!([{"step": "missing", "zone": "silver", "table": "compile_published_stale"}])
+                .to_string(),
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // The compile refuses at the entry, with the compiler's own sentence for
+    // a name it cannot stop at — never the engine's text.
+    assert_eq!(
+        body["error"], "published[0]: upTo must name an input or a step of this pipeline",
+        "{body}"
+    );
+}
+
+/// BLD-22 / LH-EXTRA-16: `POST /api/pipelines/runnable/{id}/compile` includes
+/// the live `target` (`zone` + `table`) alongside the compiled SQL so an
+/// orchestrator running from a cached catalog never writes into a stale table.
+#[tokio::test]
+async fn compile_pipeline_returns_live_target_zone_and_table() {
+    let (router, pool, cookie, _engine) = app().await;
+    let tenant = first_tenant_of(&pool, "fajar@meridian.example").await;
+    let id = seed_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(tenant),
+    )
+    .await;
+    let def = pipelines::get_definition(&pool, &id)
+        .await
+        .expect("get_definition")
+        .expect("seeded pipeline definition");
+
+    let (status, body) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["target"]["zone"].as_str(),
+        Some(def.target_zone.as_str()),
+        "{body}"
+    );
+    assert_eq!(
+        body["target"]["table"].as_str(),
+        Some(def.target_table.as_str()),
+        "{body}"
+    );
+}
+
+/// BLD-22 review fix (SHOULD-FIX S1): `POST /api/pipelines/runnable/{id}/compile`
+/// returns the live incremental settings (`kind`, `incrementalColumn`,
+/// `incrementalStrategy`, `partitionGranularity`, `lookbackHours`) alongside
+/// `target`, reflecting updates made after code-location load so a cached
+/// catalog never applies stale merge/partition rules to newly compiled SQL.
+#[tokio::test]
+async fn compile_pipeline_returns_live_incremental_settings_after_update() {
+    let (router, pool, cookie, _engine) = app().await;
+    let tenant = first_tenant_of(&pool, "fajar@meridian.example").await;
+    let id = seed_pipeline(
+        &pool,
+        Some(seeded_user_id(&pool, "fajar@meridian.example").await),
+        Some(tenant),
+    )
+    .await;
+
+    // Initial compile reflects the seeded batch defaults.
+    let (status, initial) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["kind"].as_str(), Some("batch"), "{initial}");
+    assert!(initial["incrementalColumn"].is_null(), "{initial}");
+    assert_eq!(
+        initial["incrementalStrategy"].as_str(),
+        Some("append"),
+        "{initial}"
+    );
+    assert_eq!(
+        initial["partitionGranularity"].as_str(),
+        Some("day"),
+        "{initial}"
+    );
+    assert_eq!(initial["lookbackHours"].as_i64(), Some(0), "{initial}");
+
+    // Update the pipeline to incremental with partition_replace + lookback.
+    let def = pipelines::get_definition(&pool, &id)
+        .await
+        .expect("get_definition")
+        .expect("seeded definition");
+    pipelines::update_pipeline(
+        &pool,
+        &id,
+        &pipelines::UpdatePipelineInput {
+            kind: "incremental".to_owned(),
+            source_zone: def.source_zone,
+            source_table: def.source_table,
+            incremental_column: Some("updated_at".to_owned()),
+            incremental_strategy: "partition_replace".to_owned(),
+            partition_granularity: "month".to_owned(),
+            lookback_hours: 48,
+            transforms: def.transforms,
+            inputs: def.inputs,
+            steps: def.steps,
+            published: None,
+            on_column_change: None,
+            fbic_enabled: def.fbic_enabled,
+            target_zone: def.target_zone,
+            target_table: def.target_table,
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            depends_on: None,
+            connector_id: pipelines::ConnectorChange::Keep,
+            run_as: pipelines::RunAsChange::Keep,
+        },
+        None,
+    )
+    .await
+    .expect("update pipeline incremental settings");
+
+    let (status, updated) = compile(&router, &cookie, &id).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["kind"].as_str(), Some("incremental"), "{updated}");
+    assert_eq!(
+        updated["incrementalColumn"].as_str(),
+        Some("updated_at"),
+        "{updated}"
+    );
+    assert_eq!(
+        updated["incrementalStrategy"].as_str(),
+        Some("partition_replace"),
+        "{updated}"
+    );
+    assert_eq!(
+        updated["partitionGranularity"].as_str(),
+        Some("month"),
+        "{updated}"
+    );
+    assert_eq!(updated["lookbackHours"].as_i64(), Some(48), "{updated}");
 }

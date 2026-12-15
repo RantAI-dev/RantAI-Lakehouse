@@ -26,10 +26,25 @@ use lakehouse_store::error::StoreError;
 use lakehouse_store::identity::{CreateTenantInput, create_tenant};
 use lakehouse_store::pipelines::{self, CreatePipelineInput, PipelineFilter, UpdatePipelineInput};
 use sqlx::PgPool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
+/// BLD-20: the store now refuses two live pipelines with the same output
+/// table, so every fixture that creates more than one pipeline in a test has
+/// to give each one a distinct target. A process-wide counter makes every
+/// call to [`input`] a fresh `(silver, orders_clean_<n>)` claim; tests that
+/// assert an exact target derive it from the input they created with instead
+/// of hard-coding `orders_clean`.
+static TARGET_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn input() -> CreatePipelineInput {
+    let seq = TARGET_SEQ.fetch_add(1, Ordering::Relaxed);
     CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         name: "orders_hourly_rollup".to_owned(),
@@ -43,7 +58,7 @@ fn input() -> CreatePipelineInput {
         ],
         fbic_enabled: true,
         target_zone: "silver".to_owned(),
-        target_table: "orders_clean".to_owned(),
+        target_table: format!("orders_clean_{seq}"),
         schedule: "manual".to_owned(),
         owner: None,
         description: None,
@@ -76,7 +91,8 @@ fn input() -> CreatePipelineInput {
 async fn create_pipeline_persists_incremental_column_fbic_enabled_and_transforms(
     pool: PgPool,
 ) -> sqlx::Result<()> {
-    let created = pipelines::create_pipeline(&pool, &input(), None)
+    let fixture = input();
+    let created = pipelines::create_pipeline(&pool, &fixture, None)
         .await
         .expect("create_pipeline should succeed");
 
@@ -87,8 +103,8 @@ async fn create_pipeline_persists_incremental_column_fbic_enabled_and_transforms
 
     assert_eq!(definition.source_zone, "bronze");
     assert_eq!(definition.source_table, "orders");
-    assert_eq!(definition.target_zone, "silver");
-    assert_eq!(definition.target_table, "orders_clean");
+    assert_eq!(definition.target_zone, fixture.target_zone);
+    assert_eq!(definition.target_table, fixture.target_table);
     assert_eq!(definition.incremental_column, Some("updated_at".to_owned()));
     assert_eq!(
         definition.transforms,
@@ -126,6 +142,142 @@ async fn get_definition_reports_absent_optional_fields_honestly(pool: PgPool) ->
     Ok(())
 }
 
+/// BLD-12: the three materialization columns survive create, the detail read,
+/// the list read and the orchestrator's runnable read — including a
+/// non-default strategy, granularity and lookback. A row that loses one of
+/// these between the store and the factory would run with the wrong materialization
+/// semantics, so the round-trip is pinned at every read the factory uses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn incremental_materialization_fields_round_trip_through_every_read(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut configured = input();
+    configured.name = "bld12-roundtrip".to_owned();
+    configured.incremental_strategy = "partition_replace".to_owned();
+    configured.partition_granularity = "month".to_owned();
+    configured.lookback_hours = 24;
+    let created = pipelines::create_pipeline(&pool, &configured, None)
+        .await
+        .expect("create should succeed");
+    assert_eq!(created.incremental_strategy, "partition_replace");
+    assert_eq!(created.partition_granularity, "month");
+    assert_eq!(created.lookback_hours, 24);
+    assert_eq!(created.incremental_column.as_deref(), Some("updated_at"));
+
+    let detail = pipelines::get_pipeline(&pool, &created.id)
+        .await
+        .expect("get_pipeline should succeed")
+        .expect("pipeline should exist");
+    assert_eq!(detail.incremental_strategy, "partition_replace");
+    assert_eq!(detail.partition_granularity, "month");
+    assert_eq!(detail.lookback_hours, 24);
+
+    let definition = pipelines::get_definition(&pool, &created.id)
+        .await
+        .expect("get_definition should succeed")
+        .expect("definition should exist");
+    assert_eq!(definition.incremental_strategy, "partition_replace");
+    assert_eq!(definition.partition_granularity, "month");
+    assert_eq!(definition.lookback_hours, 24);
+
+    let list = pipelines::list_pipelines(
+        &pool,
+        &pipelines::PipelineFilter {
+            all_tenants: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("list_pipelines should succeed");
+    let listed = list.iter().find(|p| p.id == created.id).expect("listed");
+    assert_eq!(listed.incremental_strategy, "partition_replace");
+    assert_eq!(listed.partition_granularity, "month");
+    assert_eq!(listed.lookback_hours, 24);
+
+    pipelines::set_status(&pool, &created.id, "ready")
+        .await
+        .expect("set_status should succeed");
+    let runnable = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .expect("list_runnable should succeed")
+        .pipelines;
+    let one = runnable
+        .iter()
+        .find(|p| p.id == created.id)
+        .expect("runnable");
+    assert_eq!(one.kind, "incremental");
+    assert_eq!(one.incremental_strategy, "partition_replace");
+    assert_eq!(one.partition_granularity, "month");
+    assert_eq!(one.lookback_hours, 24);
+    assert_eq!(one.definition.incremental_strategy, "partition_replace");
+    Ok(())
+}
+
+/// BLD-12: an `update_pipeline` that changes the materialization config
+/// persists it and the version snapshot replays it. A batch save that clears
+/// the cursor column resets the other three fields to their defaults.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_pipeline_persists_materialization_fields_in_the_row_and_snapshot(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let created = pipelines::create_pipeline(&pool, &input(), None)
+        .await
+        .expect("create should succeed");
+    let mut change = input();
+    change.incremental_strategy = "partition_replace".to_owned();
+    change.partition_granularity = "month".to_owned();
+    change.lookback_hours = 48;
+    pipelines::update_pipeline(
+        &pool,
+        &created.id,
+        &pipelines::UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: change.incremental_strategy.clone(),
+            partition_granularity: change.partition_granularity.clone(),
+            lookback_hours: change.lookback_hours,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            run_as: pipelines::RunAsChange::Keep,
+            kind: change.kind.clone(),
+            source_zone: change.source_zone.clone(),
+            source_table: change.source_table.clone(),
+            incremental_column: change.incremental_column.clone(),
+            transforms: change.transforms.clone(),
+            fbic_enabled: change.fbic_enabled,
+            target_zone: change.target_zone.clone(),
+            target_table: change.target_table.clone(),
+            schedule: change.schedule.clone(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            depends_on: None,
+            connector_id: pipelines::ConnectorChange::Keep,
+        },
+        None,
+    )
+    .await
+    .expect("update should succeed")
+    .expect("pipeline should exist");
+
+    let definition = pipelines::get_definition(&pool, &created.id)
+        .await
+        .expect("get_definition should succeed")
+        .expect("definition should exist");
+    assert_eq!(definition.incremental_strategy, "partition_replace");
+    assert_eq!(definition.partition_granularity, "month");
+    assert_eq!(definition.lookback_hours, 48);
+
+    let snapshot = pipelines::get_definition_version(&pool, &created.id, 2)
+        .await
+        .expect("version read should succeed")
+        .expect("updated version should exist");
+    assert_eq!(snapshot.incremental_strategy, "partition_replace");
+    assert_eq!(snapshot.partition_granularity, "month");
+    assert_eq!(snapshot.lookback_hours, 48);
+    Ok(())
+}
+
 // ── R3 plan 2a: depends_on (migration 0052) ───────────────────────────────
 
 /// A pipeline created with a non-empty `depends_on` reads back the same
@@ -152,7 +304,8 @@ async fn depends_on_round_trips_through_create_and_runnable(pool: PgPool) -> sql
         .expect("set_status should succeed");
     let runnable = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable should succeed");
+        .expect("list_runnable should succeed")
+        .pipelines;
     let one = runnable
         .iter()
         .find(|p| p.id == created.id)
@@ -178,12 +331,22 @@ async fn update_replaces_depends_on_wholesale(pool: PgPool) -> sqlx::Result<()> 
         &pool,
         &created.id,
         &pipelines::UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
             depends_on: Some(vec!["pl-new-1".to_owned(), "pl-new-2".to_owned()]),
             connector_id: pipelines::ConnectorChange::Keep,
             ..pipelines::UpdatePipelineInput {
+                published: None,
+                on_column_change: None,
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 run_as: pipelines::RunAsChange::Keep,
@@ -219,6 +382,11 @@ async fn update_replaces_depends_on_wholesale(pool: PgPool) -> sqlx::Result<()> 
 #[sqlx::test(migrations = "../../migrations")]
 async fn depends_on_defaults_to_empty_when_unset(pool: PgPool) -> sqlx::Result<()> {
     let empty_deps = CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         depends_on: vec![],
@@ -304,6 +472,11 @@ fn tenant_input(slug: &str) -> CreateTenantInput {
 /// without a name collision.
 fn named_input(name: &str) -> CreatePipelineInput {
     CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         name: name.to_owned(),
@@ -394,6 +567,11 @@ async fn create_pipeline_with_a_tenant_is_listed_for_it(pool: PgPool) -> sqlx::R
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             tenant_id: Some(tenant_id),
@@ -487,6 +665,11 @@ async fn a_pipeline_created_with_a_tenant_is_on_that_tenants_list(
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             tenant_id: Some(tenant_id),
@@ -521,6 +704,11 @@ async fn update_replaces_the_definition_and_keeps_the_status(pool: PgPool) -> sq
         &pool,
         &created.id,
         &pipelines::UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -561,6 +749,11 @@ async fn update_replaces_the_definition_and_keeps_the_status(pool: PgPool) -> sq
         &pool,
         "pl-missing",
         &pipelines::UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -643,6 +836,11 @@ async fn create_pipeline_persists_max_retries_zero_and_five(pool: PgPool) -> sql
     let zero = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             max_retries: Some(0),
@@ -656,6 +854,11 @@ async fn create_pipeline_persists_max_retries_zero_and_five(pool: PgPool) -> sql
     let five = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             max_retries: Some(5),
@@ -686,6 +889,11 @@ async fn create_pipeline_rejects_max_retries_outside_zero_to_five(
     let result = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             max_retries: Some(6),
@@ -711,6 +919,11 @@ async fn update_pipeline_keeps_max_retries_when_absent_and_overwrites_when_prese
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             max_retries: Some(4),
@@ -724,6 +937,11 @@ async fn update_pipeline_keeps_max_retries_when_absent_and_overwrites_when_prese
 
     // An update that doesn't touch max_retries keeps the stored value.
     let mut update = pipelines::UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         run_as: pipelines::RunAsChange::Keep,
@@ -757,6 +975,11 @@ async fn runnable_pipelines_carry_their_max_retries(pool: PgPool) -> sqlx::Resul
     let ready = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             max_retries: Some(3),
@@ -770,7 +993,10 @@ async fn runnable_pipelines_carry_their_max_retries(pool: PgPool) -> sqlx::Resul
         .await
         .unwrap();
 
-    let runnable = pipelines::list_runnable_pipelines(&pool).await.unwrap();
+    let runnable = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .unwrap()
+        .pipelines;
     let one = runnable.iter().find(|p| p.id == ready.id).unwrap();
     assert_eq!(one.definition.max_retries, 3);
     Ok(())
@@ -786,6 +1012,11 @@ fn update_input_for(p: &pipelines::Pipeline) -> pipelines::UpdatePipelineInput {
     // single-field change).
     let _ = p; // helper shape only
     pipelines::UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         run_as: pipelines::RunAsChange::Keep,
@@ -833,7 +1064,10 @@ async fn runnable_lists_ready_and_paused_pipelines_with_their_definitions(
         .await
         .unwrap();
 
-    let runnable = pipelines::list_runnable_pipelines(&pool).await.unwrap();
+    let runnable = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .unwrap()
+        .pipelines;
     let ids: Vec<&str> = runnable.iter().map(|p| p.id.as_str()).collect();
     assert!(ids.contains(&ready.id.as_str()));
     assert!(ids.contains(&paused.id.as_str()));
@@ -905,6 +1139,11 @@ async fn list_pipelines_for_all_tenants_includes_unassigned_and_tenanted_rows(
     let tenanted = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             tenant_id: Some(tenant_id),
@@ -1034,6 +1273,11 @@ async fn create_pipeline_writes_one_created_version_in_the_same_transaction(
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1066,6 +1310,11 @@ async fn create_pipeline_writes_one_created_version_in_the_same_transaction(
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1085,6 +1334,7 @@ async fn create_pipeline_writes_one_created_version_in_the_same_transaction(
             connector_id: pipelines::ConnectorChange::Keep,
         },
         None,
+        1,
     )
     .await
     .expect("restore via restore_pipeline should succeed");
@@ -1129,6 +1379,119 @@ async fn create_pipeline_writes_one_created_version_in_the_same_transaction(
     Ok(())
 }
 
+/// BLD-30 (QA `LH-BLD-15-04` finding 2): a `restored` version row names the
+/// version it replayed, and no other event does.
+///
+/// Before migration `0170` the history said only "restored", so v3, v4 and
+/// v5 of a QA pipeline could not be told apart without opening each
+/// snapshot. The value is read back through the list API's own shape
+/// (`restoredFromVersion`), both from the typed row and from its JSON, so
+/// the metadata the console lists is the recorded fact.
+#[sqlx::test(migrations = "../../migrations")]
+async fn restore_pipeline_records_the_version_it_restored_from(pool: PgPool) -> sqlx::Result<()> {
+    let created = pipelines::create_pipeline(&pool, &input(), None)
+        .await
+        .expect("create should succeed");
+    pipelines::update_pipeline(
+        &pool,
+        &created.id,
+        &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            run_as: pipelines::RunAsChange::Keep,
+            kind: "batch".to_owned(),
+            source_zone: "silver".to_owned(),
+            source_table: "events".to_owned(),
+            incremental_column: None,
+            transforms: vec!["dedupe(id)".to_owned()],
+            fbic_enabled: false,
+            target_zone: "gold".to_owned(),
+            target_table: "events_clean".to_owned(),
+            schedule: "0 2 * * *".to_owned(),
+            owner: None,
+            description: Some("edited".to_owned()),
+            max_retries: Some(4),
+            depends_on: None,
+            connector_id: pipelines::ConnectorChange::Keep,
+        },
+        None,
+    )
+    .await
+    .expect("update should succeed");
+
+    let snap = pipelines::get_definition_version(&pool, &created.id, 1)
+        .await
+        .unwrap()
+        .expect("v=1 exists");
+    pipelines::restore_pipeline(
+        &pool,
+        &created.id,
+        &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: snap.incremental_strategy.clone(),
+            partition_granularity: snap.partition_granularity.clone(),
+            lookback_hours: snap.lookback_hours,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            run_as: pipelines::RunAsChange::Keep,
+            kind: snap.kind,
+            source_zone: snap.source_zone,
+            source_table: snap.source_table,
+            incremental_column: snap.incremental_column,
+            transforms: snap.transforms,
+            fbic_enabled: snap.fbic_enabled,
+            target_zone: snap.target_zone,
+            target_table: snap.target_table,
+            schedule: snap.schedule,
+            owner: Some(snap.owner),
+            description: snap.description,
+            max_retries: Some(snap.max_retries),
+            depends_on: Some(snap.depends_on),
+            connector_id: pipelines::ConnectorChange::Keep,
+        },
+        None,
+        1,
+    )
+    .await
+    .expect("restore should succeed");
+
+    let versions = pipelines::list_definition_versions(&pool, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(versions[0].event, "restored");
+    assert_eq!(
+        versions[0].restored_from_version,
+        Some(1),
+        "the restored row must name the version it replayed"
+    );
+    assert_eq!(
+        versions[1].restored_from_version, None,
+        "an updated row has no source version"
+    );
+    assert_eq!(
+        versions[2].restored_from_version, None,
+        "a created row has no source version"
+    );
+
+    let json = serde_json::to_value(&versions).unwrap();
+    assert_eq!(
+        json[0]["restoredFromVersion"], 1,
+        "the list API's camelCase shape must carry the source version: {json}"
+    );
+    assert!(
+        json[1]["restoredFromVersion"].is_null(),
+        "a row without a source version is an honest null, not a guess: {json}"
+    );
+    Ok(())
+}
+
 /// `restore_pipeline` writes exactly one new `pipeline_definition_version`
 /// row whose `event` is `"restored"` — the governance trail must
 /// distinguish "replayed a stored snapshot" from a plain "updated" edit
@@ -1144,6 +1507,11 @@ async fn restore_pipeline_writes_exactly_one_restored_version(pool: PgPool) -> s
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1184,6 +1552,11 @@ async fn restore_pipeline_writes_exactly_one_restored_version(pool: PgPool) -> s
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1208,6 +1581,7 @@ async fn restore_pipeline_writes_exactly_one_restored_version(pool: PgPool) -> s
             connector_id: pipelines::ConnectorChange::Keep,
         },
         None,
+        1,
     )
     .await
     .expect("restore should succeed");
@@ -1253,6 +1627,11 @@ async fn update_pipeline_writes_one_updated_version_with_post_write_state(
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1354,6 +1733,11 @@ async fn failed_update_writes_no_version_row(pool: PgPool) -> sqlx::Result<()> {
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1406,6 +1790,11 @@ async fn list_definition_versions_is_newest_first_without_snapshots(
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1432,6 +1821,11 @@ async fn list_definition_versions_is_newest_first_without_snapshots(
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1559,6 +1953,11 @@ async fn snapshot_round_trips_through_create_update_and_restore(pool: PgPool) ->
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1592,6 +1991,11 @@ async fn snapshot_round_trips_through_create_update_and_restore(pool: PgPool) ->
         &pool,
         &created.id,
         &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: pipelines::RunAsChange::Keep,
@@ -1774,6 +2178,11 @@ async fn baseline_backfill_synthesises_version_one_for_a_legacy_row(
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             tenant_id: Some(tenant_id),
@@ -1838,11 +2247,12 @@ async fn baseline_backfill_synthesises_version_one_for_a_legacy_row(
         .await
         .expect("get_definition_version")
         .expect("the backfilled version row exists");
+    let (expected_zone, expected_table) = created.target.split_once('.').unwrap();
     assert_eq!(snapshot.kind, "incremental");
     assert_eq!(snapshot.source_zone, "bronze");
     assert_eq!(snapshot.source_table, "orders");
-    assert_eq!(snapshot.target_zone, "silver");
-    assert_eq!(snapshot.target_table, "orders_clean");
+    assert_eq!(snapshot.target_zone, expected_zone);
+    assert_eq!(snapshot.target_table, expected_table);
     assert_eq!(snapshot.incremental_column.as_deref(), Some("updated_at"));
     assert_eq!(
         snapshot.transforms,
@@ -1963,7 +2373,8 @@ async fn runnable_pipelines_carry_their_target_lag(pool: PgPool) -> sqlx::Result
 
     let list = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable_pipelines should succeed");
+        .expect("list_runnable_pipelines should succeed")
+        .pipelines;
     let row = list
         .iter()
         .find(|p| p.id == created.id)
@@ -1994,7 +2405,8 @@ async fn runnable_pipelines_carry_their_tenant(pool: PgPool) -> sqlx::Result<()>
 
     let list = pipelines::list_runnable_pipelines(&pool)
         .await
-        .expect("list_runnable_pipelines should succeed");
+        .expect("list_runnable_pipelines should succeed")
+        .pipelines;
     let row = list
         .iter()
         .find(|p| p.id == created.id)
@@ -2621,6 +3033,11 @@ async fn create_lag_reader_fixture(
     let (source_zone, source_table) = source.split_once('.').expect("source is zone.table");
     let (target_zone, target_table) = target.split_once('.').expect("target is zone.table");
     let fixture = CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         name: name.to_owned(),
@@ -2762,17 +3179,12 @@ async fn the_batched_lag_reader_check_agrees_with_the_per_row_count(
     )
     .await;
     // A reader through `depends_on`: the pipeline it depends on has the
-    // candidate's target.
-    let depends_upstream = create_lag_reader_fixture(
-        &pool,
-        "lag_depends_upstream",
-        Some(tenant_a),
-        "bronze.raw_depends_upstream",
-        "silver.depends_candidate",
-        None,
-        vec![],
-    )
-    .await;
+    // candidate's target. That is the candidate itself — BLD-20 forbids a
+    // second pipeline from writing the same output table, so the old
+    // `lag_depends_upstream` fixture (which did exactly that) is gone and the
+    // reader depends on `candidate_depends` directly. The predicate excludes
+    // the reader's own id, not the depended-on pipeline's, so this still
+    // exercises the `EXISTS` clause.
     create_lag_reader_fixture(
         &pool,
         "lag_reader_depends",
@@ -2780,7 +3192,7 @@ async fn the_batched_lag_reader_check_agrees_with_the_per_row_count(
         "bronze.raw_depends_reader",
         "gold.depends_reader",
         Some(pipelines::TargetLag::Lag { minutes: 5 }),
-        vec![depends_upstream.id.clone()],
+        vec![candidate_depends.id.clone()],
     )
     .await;
     // A reader in another tenant: it does not count for the candidate.
@@ -3078,6 +3490,11 @@ async fn update_pipeline_refuses_target_lag_cycle(pool: PgPool) -> sqlx::Result<
     // the stored `Pipeline`, which carries the flattened `source`/`target`
     // strings rather than the zone/table parts `UpdatePipelineInput` takes.
     let update_input = pipelines::UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         run_as: pipelines::RunAsChange::Keep,
@@ -3146,6 +3563,11 @@ async fn update_leaves_the_author_alone(pool: PgPool) -> sqlx::Result<()> {
     let created = pipelines::create_pipeline(
         &pool,
         &CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
             inputs: Vec::new(),
             steps: Vec::new(),
             run_as: Some(author),
@@ -3387,6 +3809,78 @@ async fn lock_lag_states_ordered_waits_for_the_first_sorted_id_before_locking_a_
     for conn in [&mut holder, &mut walker, &mut prober] {
         let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
     }
+    Ok(())
+}
+
+/// BLD-22 review fix (SHOULD-FIX S4): `read_lag_states_ordered_conn` works
+/// inside a `READ ONLY` transaction without inserting placeholder rows or
+/// taking `FOR UPDATE` locks, and returns the exact same map shape as
+/// `lock_lag_states_ordered` so Phase 3 can compare them directly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn read_lag_states_ordered_conn_is_read_only_and_matches_lock_snapshot(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    for id in ["pl-z", "pl-a"] {
+        let mut inp = input();
+        inp.id = Some(id.to_owned());
+        inp.name = id.to_owned();
+        pipelines::create_pipeline(&pool, &inp, None)
+            .await
+            .expect("create pipeline");
+    }
+
+    let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10_000);
+    pipelines::upsert_lag_state(
+        &pool,
+        &pipelines::LagStateUpdate {
+            pipeline_id: "pl-a".to_owned(),
+            tenant_id: None,
+            consumed_tokens: Some(serde_json::json!({"bronze.orders": "snap-1"})),
+            consumed_at: Some(now),
+            pending_since: None,
+            requested_run_key: None,
+            requested_tokens: None,
+            requested_at: None,
+            request_attempt: 0,
+            last_check_at: now,
+            last_status: "met".to_owned(),
+            behind_streak: 0,
+        },
+    )
+    .await
+    .expect("seed pl-a lag state");
+
+    let ids = vec!["pl-z".to_owned(), "pl-a".to_owned(), "pl-a".to_owned()];
+
+    let mut read_tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *read_tx)
+        .await?;
+    let snapshot = pipelines::read_lag_states_ordered_conn(&mut read_tx, &ids)
+        .await
+        .expect("read-only snapshot succeeds");
+    read_tx.commit().await?;
+
+    // Plain read must NOT have inserted a placeholder row for `pl-z`.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM pipeline_lag_state WHERE pipeline_id = 'pl-z'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(count, 0, "read-only snapshot must not seed missing rows");
+
+    let keys: Vec<&str> = snapshot.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["pl-a", "pl-z"]);
+    assert!(snapshot["pl-a"].is_some());
+    assert!(snapshot["pl-z"].is_none());
+
+    // Re-locking in Phase 3 via `lock_lag_states_ordered` yields an equal map.
+    let mut write_tx = pool.begin().await?;
+    let locked = pipelines::lock_lag_states_ordered(&mut write_tx, &ids, None)
+        .await
+        .expect("lock snapshot succeeds");
+    assert_eq!(locked, snapshot);
+    write_tx.rollback().await?;
     Ok(())
 }
 
@@ -3668,6 +4162,11 @@ async fn an_update_carrying_inputs_and_steps_rewrites_every_legacy_column(
         .await
         .expect("create should succeed");
     let mut update = pipelines::UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         run_as: pipelines::RunAsChange::Keep,
@@ -3930,7 +4429,7 @@ fn a_definition_with_a_new_kind_writes_no_legacy_transforms() {
     }];
     let join: pipelines::PipelineStep =
         serde_json::from_value(j2_join_json()).expect("J2's join decodes");
-    let columns = pipelines::definition_columns(&inputs, &[join]);
+    let columns = pipelines::definition_columns(&inputs, &[join], &[]);
     assert_eq!(columns.transforms, Vec::<String>::new());
 }
 
@@ -4167,6 +4666,11 @@ async fn update_can_clear_the_author(pool: PgPool) -> sqlx::Result<()> {
     assert_eq!(created.run_as, Some(author));
 
     let mut update = pipelines::UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+        incremental_strategy: "append".to_owned(),
+        partition_granularity: "day".to_owned(),
+        lookback_hours: 0,
         inputs: Vec::new(),
         steps: Vec::new(),
         run_as: pipelines::RunAsChange::Clear,
@@ -4185,6 +4689,1317 @@ async fn update_can_clear_the_author(pool: PgPool) -> sqlx::Result<()> {
             .expect("the row exists")
             .run_as,
         None,
+    );
+    Ok(())
+}
+
+// ── BLD-20: one pipeline per output table ────────────────────────────────
+//
+// The guard lives in `create_pipeline` and `update_pipeline_with_event` (the
+// shared body behind both `update_pipeline` and `restore_pipeline`), so every
+// save path is covered. These tests exercise the store seam directly: the
+// advisory lock + SELECT run against a real Postgres from the testcontainer.
+
+/// A create fixture with an explicit name and output table.
+fn claimed_input(name: &str, zone: &str, table: &str) -> CreatePipelineInput {
+    CreatePipelineInput {
+        published: Vec::new(),
+        on_column_change: "replace".to_owned(),
+
+        name: name.to_owned(),
+        target_zone: zone.to_owned(),
+        target_table: table.to_owned(),
+        ..named_input(name)
+    }
+}
+
+/// An update input that writes the given output table.
+fn update_target(p: &pipelines::Pipeline, zone: &str, table: &str) -> UpdatePipelineInput {
+    UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+
+        target_zone: zone.to_owned(),
+        target_table: table.to_owned(),
+        ..update_input_for(p)
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_pipeline_cannot_claim_the_same_output_table(pool: PgPool) -> sqlx::Result<()> {
+    pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-a", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    let err = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-b", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "the second writer must get a 409 FieldConflict, got {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("another pipeline already writes the output table"),
+        "the refusal must say what happened in plain English, got {err}"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM pipeline_definition")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 1, "the refused create must not leave a second row");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn output_table_conflict_ignores_case_and_padding(pool: PgPool) -> sqlx::Result<()> {
+    pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-a", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    let err = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-b", "Silver", " Orders_Clean "),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "same table with different casing/padding must still conflict, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("silver.orders_clean"),
+        "the 409 must name the normalized output table, got {err}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn legacy_gold_and_serving_targets_claim_the_same_output_table(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    // BLD-19 (04e6ff031) maps `gold` to `serving` at the API write boundary:
+    // a legacy `gold.foo` row and a new `serving.foo` save name one physical
+    // ClickHouse table. The store guard must reject both orderings (PR #703).
+    let gold = pipelines::create_pipeline(&pool, &claimed_input("pl-gold", "gold", "foo"), None)
+        .await
+        .unwrap();
+    let err =
+        pipelines::create_pipeline(&pool, &claimed_input("pl-serving", "serving", "foo"), None)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "a legacy gold row must conflict with a serving save, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("serving.foo"),
+        "the 409 must name the canonical serving table, got {err}"
+    );
+
+    // The other ordering: a serving row blocks a case/padded legacy gold save.
+    pipelines::delete_pipeline(&pool, &gold.id, None)
+        .await
+        .unwrap();
+    pipelines::create_pipeline(&pool, &claimed_input("pl-serving", "serving", "foo"), None)
+        .await
+        .unwrap();
+    let err = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-gold-again", " GOLD ", " Foo "),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "a serving row must conflict with a legacy gold save, got {err:?}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_same_table_in_a_different_zone_is_allowed(pool: PgPool) -> sqlx::Result<()> {
+    pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-a", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    let created =
+        pipelines::create_pipeline(&pool, &claimed_input("pl-b", "gold", "orders_clean"), None)
+            .await
+            .expect("a different zone is a different output table and must be allowed");
+    assert_eq!(created.target, "gold.orders_clean");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn updating_a_pipeline_with_its_own_output_table_succeeds(pool: PgPool) -> sqlx::Result<()> {
+    let a = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-a", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    let updated = pipelines::update_pipeline(
+        &pool,
+        &a.id,
+        &update_target(&a, "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .expect("keeping one's own output table is not a conflict")
+    .expect("the row exists");
+    assert_eq!(updated.target, "silver.orders_clean");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn updating_a_pipeline_to_steal_another_output_table_is_refused(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let a = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-a", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    let b = pipelines::create_pipeline(&pool, &claimed_input("pl-b", "gold", "events_clean"), None)
+        .await
+        .unwrap();
+    let err = pipelines::update_pipeline(
+        &pool,
+        &b.id,
+        &update_target(&b, "SILVER", "Orders_Clean"),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "stealing A's table (even with different casing) must conflict, got {err:?}"
+    );
+    let still_b = pipelines::get_pipeline(&pool, &b.id)
+        .await
+        .expect("get_pipeline")
+        .expect("B still exists");
+    assert_eq!(
+        still_b.target, "gold.events_clean",
+        "the refused write changed nothing"
+    );
+    let _ = a;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn restoring_a_snapshot_that_claims_a_taken_output_table_is_refused(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let a = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-a", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    // Move A off `silver.orders_clean`, freeing it, then let B claim it.
+    pipelines::update_pipeline(&pool, &a.id, &update_target(&a, "gold", "a_only"), None)
+        .await
+        .unwrap();
+    pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-b", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    // A's version 1 snapshot still names `silver.orders_clean`. Restoring it
+    // now must be refused instead of overwriting B's table.
+    let snapshot = pipelines::get_definition_version(&pool, &a.id, 1)
+        .await
+        .expect("get_definition_version")
+        .expect("A's version 1 exists");
+    let restore = UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+
+        target_zone: snapshot.target_zone,
+        target_table: snapshot.target_table,
+        ..update_input_for(&a)
+    };
+    let err = pipelines::restore_pipeline(&pool, &a.id, &restore, None, 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "a restore that would steal B's table must conflict, got {err:?}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn deleting_a_pipeline_frees_its_output_table(pool: PgPool) -> sqlx::Result<()> {
+    let a = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-a", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        pipelines::delete_pipeline(&pool, &a.id, None)
+            .await
+            .unwrap()
+    );
+    let b = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-b", "silver", "orders_clean"),
+        None,
+    )
+    .await
+    .expect("a hard-deleted pipeline's output table is free again");
+    assert_eq!(b.target, "silver.orders_clean");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_claims_of_one_output_table_admit_exactly_one_writer(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let input_a = claimed_input("pl-a", "silver", "orders_clean");
+    let input_b = claimed_input("pl-b", "silver", "orders_clean");
+    let (a, b) = tokio::join!(
+        pipelines::create_pipeline(&pool, &input_a, None),
+        pipelines::create_pipeline(&pool, &input_b, None),
+    );
+    let winners = usize::from(a.is_ok()) + usize::from(b.is_ok());
+    assert_eq!(
+        winners, 1,
+        "exactly one concurrent claim may win, got {a:?} / {b:?}"
+    );
+    let ((Err(err), _) | (_, Err(err))) = (a, b) else {
+        unreachable!("one of the two must have lost")
+    };
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "the loser must get a 409 FieldConflict, got {err:?}"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM pipeline_definition")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 1, "the advisory lock must serialize to one row");
+    Ok(())
+}
+
+// ── BLD-17: a step published as its own table, and the column change ─────
+//
+// The store's half of `BLD-17` S1-T1: `published` (the list as sent),
+// `published_tables` (its `"<zone>.<table>"` locations, derived once by
+// `definition_columns`) and `on_column_change` (P9), plus the `BLD-20` claim
+// generalised to every table a pipeline writes (P3). The compiler's own rules
+// live in `lakehouse-api`; these tests hold the row and the claim.
+
+/// One stored published step, in the shape the route writes (its zone already
+/// canonicalised; the store keeps exactly what it was handed).
+fn published_step(step: &str, zone: &str, table: &str) -> pipelines::PublishedStep {
+    pipelines::PublishedStep {
+        step: step.to_owned(),
+        zone: zone.to_owned(),
+        table: table.to_owned(),
+    }
+}
+
+/// D1/D2/D3: both new columns round-trip through create and both read paths,
+/// and `published_tables` is already there for the readers that match tables.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_published_step_and_the_column_choice_are_stored_and_read_back(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut fixture = input();
+    fixture.published = vec![published_step("paid", "silver", "orders_paid")];
+    fixture.on_column_change = "fail".to_owned();
+    let created = pipelines::create_pipeline(&pool, &fixture, None)
+        .await
+        .expect("create with a published step");
+    assert_eq!(
+        created.published_tables,
+        vec!["silver.orders_paid".to_owned()],
+        "the row must carry the published table's location for the readers"
+    );
+
+    let definition = pipelines::get_definition(&pool, &created.id)
+        .await
+        .expect("read definition")
+        .expect("the pipeline exists");
+    assert_eq!(
+        definition.published,
+        vec![published_step("paid", "silver", "orders_paid")]
+    );
+    assert_eq!(definition.on_column_change, "fail");
+
+    let pipeline = pipelines::get_pipeline(&pool, &created.id)
+        .await
+        .expect("read pipeline")
+        .expect("the pipeline exists");
+    assert_eq!(pipeline.published_tables, vec!["silver.orders_paid"]);
+    Ok(())
+}
+
+/// D1: `published` and `published_tables` are one list in one order — the
+/// column is derived from the JSONB, never written independently.
+#[sqlx::test(migrations = "../../migrations")]
+async fn published_tables_are_derived_from_the_published_list(pool: PgPool) -> sqlx::Result<()> {
+    let mut fixture = input();
+    fixture.published = vec![
+        published_step("paid", "silver", "orders_paid"),
+        published_step("by_country", "serving", "orders_by_country"),
+    ];
+    let created = pipelines::create_pipeline(&pool, &fixture, None)
+        .await
+        .expect("create with two published steps");
+
+    let (stored, locations): (serde_json::Value, Vec<String>) =
+        sqlx::query_as("SELECT published, published_tables FROM pipeline_definition WHERE id = $1")
+            .bind(&created.id)
+            .fetch_one(&pool)
+            .await?;
+    let decoded: Vec<pipelines::PublishedStep> =
+        serde_json::from_value(stored).expect("the stored list decodes");
+    assert_eq!(decoded, fixture.published);
+    assert_eq!(
+        locations,
+        decoded
+            .iter()
+            .map(pipelines::PublishedStep::location)
+            .collect::<Vec<_>>(),
+        "published_tables must be the same entries, in the same order"
+    );
+    Ok(())
+}
+
+/// D3: an update that does not send the fields leaves both columns alone, so
+/// a console that does not know them cannot unpublish a step by saving.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_update_without_published_keeps_the_stored_list(pool: PgPool) -> sqlx::Result<()> {
+    let mut fixture = named_input("keeps its published list");
+    fixture.published = vec![published_step("paid", "silver", "orders_paid")];
+    fixture.on_column_change = "fail".to_owned();
+    let created = pipelines::create_pipeline(&pool, &fixture, None)
+        .await
+        .expect("create with a published step");
+
+    let updated = pipelines::update_pipeline(
+        &pool,
+        &created.id,
+        &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            ..update_input_for(&created)
+        },
+        None,
+    )
+    .await
+    .expect("update without the new fields")
+    .expect("the row exists");
+    assert_eq!(updated.published_tables, vec!["silver.orders_paid"]);
+
+    let definition = pipelines::get_definition(&pool, &created.id)
+        .await
+        .expect("read definition")
+        .expect("the pipeline exists");
+    assert_eq!(
+        definition.published,
+        vec![published_step("paid", "silver", "orders_paid")]
+    );
+    assert_eq!(definition.on_column_change, "fail");
+    Ok(())
+}
+
+/// D3: a snapshot written before migration `0163` has neither key; it reads
+/// as "publishes nothing" and `replace`, and restoring it writes just that.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_snapshot_written_before_0163_restores_no_published_step_and_replace(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut fixture = named_input("snapshot before 0163");
+    fixture.published = vec![published_step("paid", "silver", "orders_paid")];
+    fixture.on_column_change = "fail".to_owned();
+    let created = pipelines::create_pipeline(&pool, &fixture, None)
+        .await
+        .expect("create with a published step");
+
+    // A version row shaped exactly as `0053`'s writer would have written it:
+    // the snapshot object carries none of `0163`'s keys.
+    let snapshot = pipelines::get_definition_version(&pool, &created.id, 1)
+        .await
+        .expect("read version 1")
+        .expect("version 1 exists");
+    let mut legacy = serde_json::to_value(&snapshot).expect("snapshot serializes");
+    let object = legacy.as_object_mut().expect("the snapshot is an object");
+    assert!(object.remove("published").is_some());
+    assert!(object.remove("onColumnChange").is_some());
+    sqlx::query(
+        "INSERT INTO pipeline_definition_version \
+         (pipeline_id, version, snapshot, event, changed_by, changed_at) \
+         VALUES ($1, 2, $2, 'updated', NULL, now())",
+    )
+    .bind(&created.id)
+    .bind(&legacy)
+    .execute(&pool)
+    .await?;
+
+    let old = pipelines::get_definition_version(&pool, &created.id, 2)
+        .await
+        .expect("read the legacy snapshot")
+        .expect("version 2 exists");
+    assert!(
+        old.published.is_empty(),
+        "a snapshot written before 0163 published nothing"
+    );
+    assert_eq!(
+        old.on_column_change, "replace",
+        "a snapshot written before 0163 restores the run-as-before choice (P10)"
+    );
+
+    // Restore it the way the route rebuilds the input from the snapshot.
+    let restored = pipelines::restore_pipeline(
+        &pool,
+        &created.id,
+        &UpdatePipelineInput {
+            published: Some(old.published.clone()),
+            on_column_change: Some(old.on_column_change.clone()),
+            ..update_input_for(&created)
+        },
+        None,
+        2,
+    )
+    .await
+    .expect("restore the legacy snapshot")
+    .expect("the row exists");
+    assert!(
+        restored.published_tables.is_empty(),
+        "the restored row publishes nothing"
+    );
+    let definition = pipelines::get_definition(&pool, &created.id)
+        .await
+        .expect("read the restored definition")
+        .expect("the pipeline exists");
+    assert_eq!(definition.published, Vec::new());
+    assert_eq!(definition.on_column_change, "replace");
+    Ok(())
+}
+
+/// P10: a row written by code that predates `0163` (its INSERT omits the new
+/// columns) reads `replace` with no published step, not an error.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pipeline_made_before_0163_reads_replace_and_no_published_step(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO pipeline_definition (id, name, kind, source, target, schedule) \
+         VALUES ('pl-legacy-0163', 'legacy before 0163', 'batch', \
+                 'bronze.orders', 'silver.legacy_before_0163', 'manual')",
+    )
+    .execute(&pool)
+    .await?;
+
+    let definition = pipelines::get_definition(&pool, "pl-legacy-0163")
+        .await
+        .expect("read the legacy definition")
+        .expect("the row exists");
+    assert!(
+        definition.published.is_empty(),
+        "a row made before 0163 publishes nothing"
+    );
+    assert_eq!(definition.on_column_change, "replace");
+
+    let pipeline = pipelines::get_pipeline(&pool, "pl-legacy-0163")
+        .await
+        .expect("read the legacy pipeline")
+        .expect("the row exists");
+    assert_eq!(pipeline.published_tables, Vec::<String>::new());
+    Ok(())
+}
+
+/// P3/BLD-20: another pipeline's output is not free for this one to publish.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_published_table_another_pipeline_writes_as_output_is_refused(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    pipelines::create_pipeline(&pool, &claimed_input("pl-a", "silver", "orders_paid"), None)
+        .await
+        .expect("the first pipeline claims its own output");
+
+    let mut b = named_input("pl-b");
+    b.published = vec![published_step("paid", "silver", "orders_paid")];
+    let err = pipelines::create_pipeline(&pool, &b, None)
+        .await
+        .expect_err("publishing another pipeline's output must be refused");
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "the refusal is BLD-20's 409, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("silver.orders_paid"),
+        "the 409 must name the claimed table, got {err}"
+    );
+    Ok(())
+}
+
+/// P3/BLD-20: a table another pipeline publishes is not free to be an output.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_output_another_pipeline_publishes_is_refused(pool: PgPool) -> sqlx::Result<()> {
+    let mut a = named_input("pl-a");
+    a.published = vec![published_step("paid", "silver", "orders_shared")];
+    pipelines::create_pipeline(&pool, &a, None)
+        .await
+        .expect("the first pipeline publishes a step");
+
+    let err = pipelines::create_pipeline(
+        &pool,
+        &claimed_input("pl-b", "silver", "orders_shared"),
+        None,
+    )
+    .await
+    .expect_err("an output equal to another pipeline's published table must be refused");
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "the refusal is BLD-20's 409, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("silver.orders_shared"),
+        "the 409 must name the claimed table, got {err}"
+    );
+    Ok(())
+}
+
+/// BLD-19 folding on the published side too: a legacy `gold.<t>` published
+/// entry is the physical `serving.<t>` table, so it collides with a `serving`
+/// output.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_legacy_gold_published_table_collides_with_a_serving_output(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut a = named_input("pl-gold-publisher");
+    a.published = vec![published_step("paid", "gold", "foo")];
+    let a = pipelines::create_pipeline(&pool, &a, None)
+        .await
+        .expect("the legacy spelling is stored as sent");
+    assert_eq!(a.published_tables, vec!["gold.foo".to_owned()]);
+
+    let err =
+        pipelines::create_pipeline(&pool, &claimed_input("pl-serving", "serving", "foo"), None)
+            .await
+            .expect_err("gold.foo and serving.foo are one table");
+    assert!(
+        matches!(err, StoreError::FieldConflict(_)),
+        "the refusal is BLD-20's 409, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("serving.foo"),
+        "the 409 must name the canonical table, got {err}"
+    );
+    Ok(())
+}
+
+/// P3: a pipeline claiming its own published table again is not a conflict.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pipeline_updating_itself_keeps_its_own_published_tables(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut a = named_input("pl-self");
+    a.published = vec![published_step("paid", "silver", "orders_paid")];
+    let a = pipelines::create_pipeline(&pool, &a, None)
+        .await
+        .expect("create with a published step");
+
+    let updated = pipelines::update_pipeline(
+        &pool,
+        &a.id,
+        &UpdatePipelineInput {
+            published: Some(vec![published_step("paid", "silver", "orders_paid")]),
+            on_column_change: Some("add".to_owned()),
+            ..update_input_for(&a)
+        },
+        None,
+    )
+    .await
+    .expect("keeping one's own published table is not a conflict")
+    .expect("the row exists");
+    assert_eq!(updated.published_tables, vec!["silver.orders_paid"]);
+    Ok(())
+}
+
+// ── BLD-17 P8: a published table is an output everywhere ────────────────
+//
+// "Which pipeline writes this table" is the question lineage, the target-lag
+// readers, the cycle check and the re-upload chain ask. A published table is
+// one of its pipeline's answers to it, the way its target is.
+
+/// A pipeline with one published step, for the reader/cycle fixtures below.
+async fn create_published_fixture(
+    pool: &PgPool,
+    name: &str,
+    tenant_id: Option<Uuid>,
+    source: &str,
+    target: &str,
+    published: Vec<pipelines::PublishedStep>,
+    target_lag: Option<pipelines::TargetLag>,
+) -> pipelines::Pipeline {
+    let (source_zone, source_table) = source.split_once('.').expect("source is zone.table");
+    let (target_zone, target_table) = target.split_once('.').expect("target is zone.table");
+    let mut fixture = input();
+    fixture.name = name.to_owned();
+    fixture.source_zone = source_zone.to_owned();
+    fixture.source_table = source_table.to_owned();
+    fixture.target_zone = target_zone.to_owned();
+    fixture.target_table = target_table.to_owned();
+    fixture.inputs = Vec::new();
+    fixture.steps = Vec::new();
+    fixture.published = published;
+    "add".clone_into(&mut fixture.on_column_change);
+    fixture.tenant_id = tenant_id;
+    fixture.depends_on = Vec::new();
+    fixture.target_lag = target_lag;
+    pipelines::create_pipeline(pool, &fixture, None)
+        .await
+        .expect("create the published fixture pipeline")
+}
+
+/// P8: a downstream lag pipeline reading a published table is found as
+/// downstream of the pipeline that publishes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_downstream_lag_pipeline_reading_a_published_table_is_found_as_downstream(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let tenant: Uuid = create_tenant(&pool, &tenant_input("published-downstream"))
+        .await
+        .expect("tenant")
+        .id
+        .parse()
+        .expect("uuid");
+    let publisher = create_published_fixture(
+        &pool,
+        "published_downstream_a",
+        Some(tenant),
+        "bronze.orders",
+        "silver.pub_down_a_out",
+        vec![published_step("paid", "silver", "pub_down_a_paid")],
+        Some(pipelines::TargetLag::Downstream),
+    )
+    .await;
+    let reader = create_lag_reader_fixture(
+        &pool,
+        "published_downstream_b",
+        Some(tenant),
+        "silver.pub_down_a_paid",
+        "silver.pub_down_b_out",
+        Some(pipelines::TargetLag::Lag { minutes: 5 }),
+        Vec::new(),
+    )
+    .await;
+
+    // The reader reads `silver.pub_down_a_paid`; the publisher writes it as
+    // a PUBLISHED step, so it is one of the reader's upstreams.
+    let upstreams = pipelines::upstream_downstream_pipelines(&pool, &reader)
+        .await
+        .expect("upstream pipelines");
+    assert!(
+        upstreams.iter().any(|p| p.id == publisher.id),
+        "the pipeline publishing the read table must be found: {upstreams:?}"
+    );
+    Ok(())
+}
+
+/// P8: a table a lag pipeline PUBLISHES has a reader — the batched
+/// "downstream without readers" check must see it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pipeline_whose_published_table_is_read_has_a_reader(pool: PgPool) -> sqlx::Result<()> {
+    let tenant: Uuid = create_tenant(&pool, &tenant_input("published-reader"))
+        .await
+        .expect("tenant")
+        .id
+        .parse()
+        .expect("uuid");
+    let candidate = create_published_fixture(
+        &pool,
+        "published_reader_candidate",
+        Some(tenant),
+        "bronze.orders",
+        "silver.pub_reader_candidate_out",
+        vec![published_step(
+            "paid",
+            "silver",
+            "pub_reader_candidate_paid",
+        )],
+        None,
+    )
+    .await;
+    // The reader does not read the candidate's TARGET; it reads the table the
+    // candidate PUBLISHES. That is still the candidate having a reader.
+    create_lag_reader_fixture(
+        &pool,
+        "published_reader_reader",
+        Some(tenant),
+        "silver.pub_reader_candidate_paid",
+        "silver.pub_reader_sink",
+        Some(pipelines::TargetLag::Lag { minutes: 5 }),
+        Vec::new(),
+    )
+    .await;
+
+    let readers = pipelines::count_lag_pipelines_reading(
+        &pool,
+        &candidate.id,
+        "silver.pub_reader_candidate_out",
+        Some(tenant),
+    )
+    .await
+    .expect("count the readers");
+    assert_eq!(
+        readers, 1,
+        "the pipeline reading the published table is a reader"
+    );
+    let without = pipelines::lag_pipelines_without_readers(
+        &pool,
+        &[(
+            candidate.id.as_str(),
+            "silver.pub_reader_candidate_out",
+            Some(tenant),
+        )],
+    )
+    .await
+    .expect("batched readers");
+    assert!(
+        without.is_empty(),
+        "the batched answer must agree with the count: {without:?}"
+    );
+    Ok(())
+}
+
+/// P8: a target-lag cycle can run through published tables — A reads B's
+/// published table while B reads A's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cycle_through_a_published_table_is_found(pool: PgPool) -> sqlx::Result<()> {
+    let tenant: Uuid = create_tenant(&pool, &tenant_input("published-cycle"))
+        .await
+        .expect("tenant")
+        .id
+        .parse()
+        .expect("uuid");
+    // A reads B's published table; B reads A's. Both are created without a
+    // lag first: `create_pipeline`'s own target-lag check now refuses that
+    // pair (the same rule this test proves it applies), so the lag is given
+    // by the write below and the detector is asked directly.
+    let b = create_published_fixture(
+        &pool,
+        "published_cycle_b",
+        Some(tenant),
+        "silver.pub_cycle_a_paid",
+        "silver.pub_cycle_b_out",
+        vec![published_step("paid", "silver", "pub_cycle_b_paid")],
+        None,
+    )
+    .await;
+    let a = create_published_fixture(
+        &pool,
+        "published_cycle_a",
+        Some(tenant),
+        "silver.pub_cycle_b_paid",
+        "silver.pub_cycle_a_out",
+        vec![published_step("paid", "silver", "pub_cycle_a_paid")],
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE pipeline_definition SET target_lag_seconds = 300 WHERE id = ANY($1)")
+        .bind(vec![a.id.clone(), b.id.clone()])
+        .execute(&pool)
+        .await?;
+
+    let cycle = pipelines::find_target_lag_cycle(&pool, &a.id)
+        .await
+        .expect("the cycle check");
+    let cycle = cycle.expect("a cycle through the published tables must be found");
+    assert_eq!(cycle.first().map(String::as_str), Some(a.id.as_str()));
+    assert_eq!(cycle.last().map(String::as_str), Some(a.id.as_str()));
+    assert_eq!(
+        cycle.len(),
+        3,
+        "two pipelines and the closing hop: {cycle:?}"
+    );
+    Ok(())
+}
+
+/// `OPS-42`: `runnable_pipeline_health_summary` counts only `ready` and
+/// `paused` authored pipelines and tracks the newest `created_at` /
+/// `pipeline_definition_version.changed_at` among them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn runnable_pipeline_health_summary_counts_ready_and_paused_and_tracks_last_write(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    // Clear any seeded rows so the test starts from a known empty table.
+    sqlx::query("DELETE FROM pipeline_definition_version")
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM pipeline_definition")
+        .execute(&pool)
+        .await?;
+
+    let (count, last_write) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("empty summary query");
+    assert_eq!(count, 0);
+    assert!(last_write.is_none());
+
+    // A draft pipeline is not runnable, so it does not affect count or timestamp.
+    let mut draft_in = input();
+    draft_in.name = "health_summary_draft".to_owned();
+    let draft = pipelines::create_pipeline(&pool, &draft_in, None)
+        .await
+        .expect("create draft");
+    assert_eq!(draft.status, "draft");
+
+    let (count, last_write) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("draft-only summary query");
+    assert_eq!(count, 0);
+    assert!(last_write.is_none());
+
+    // Promote one to ready and another to paused: both are runnable.
+    let mut ready_in = input();
+    ready_in.name = "health_summary_ready".to_owned();
+    let ready = pipelines::create_pipeline(&pool, &ready_in, None)
+        .await
+        .expect("create ready");
+    pipelines::set_status(&pool, &ready.id, "ready")
+        .await
+        .expect("set ready");
+
+    let mut paused_in = input();
+    paused_in.name = "health_summary_paused".to_owned();
+    let paused = pipelines::create_pipeline(&pool, &paused_in, None)
+        .await
+        .expect("create paused");
+    pipelines::set_status(&pool, &paused.id, "paused")
+        .await
+        .expect("set paused");
+
+    let (count, first_write) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("two runnable summary query");
+    assert_eq!(count, 2);
+    let first_write = first_write.expect("runnable pipelines must report a last_write_at");
+
+    // A later versioned edit on a runnable pipeline advances `last_write_at`.
+    let update = UpdatePipelineInput {
+        published: None,
+        on_column_change: None,
+        incremental_strategy: ready_in.incremental_strategy.clone(),
+        partition_granularity: ready_in.partition_granularity.clone(),
+        lookback_hours: ready_in.lookback_hours,
+        inputs: Vec::new(),
+        steps: Vec::new(),
+        run_as: pipelines::RunAsChange::Keep,
+        kind: ready_in.kind.clone(),
+        source_zone: ready_in.source_zone.clone(),
+        source_table: ready_in.source_table.clone(),
+        incremental_column: ready_in.incremental_column.clone(),
+        transforms: ready_in.transforms.clone(),
+        fbic_enabled: ready_in.fbic_enabled,
+        target_zone: ready_in.target_zone.clone(),
+        target_table: ready_in.target_table.clone(),
+        schedule: "0 * * * *".to_owned(),
+        owner: None,
+        description: None,
+        max_retries: None,
+        depends_on: None,
+        connector_id: pipelines::ConnectorChange::Keep,
+    };
+    pipelines::update_pipeline(&pool, &ready.id, &update, None)
+        .await
+        .expect("update ready pipeline");
+
+    let (count, after_update) = pipelines::runnable_pipeline_health_summary(&pool)
+        .await
+        .expect("post-update summary query");
+    assert_eq!(count, 2);
+    let after_update = after_update.expect("last_write_at after update");
+    assert!(
+        after_update >= first_write,
+        "last_write_at must advance or stay monotonic after an update"
+    );
+    Ok(())
+}
+
+/// BLD-22 / LH-EXTRA-16: `list_runnable_pipelines` loads all runnable rows in
+/// ONE SQL query and skips any row with corrupt definition JSON instead of
+/// failing the entire catalog load.
+#[sqlx::test(migrations = "../../migrations")]
+async fn runnable_skips_corrupt_row_out_of_thousand_without_failing(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO pipeline_definition \
+            (id, name, kind, status, owner, source, target, schedule, transforms, inputs, steps, published) \
+         SELECT \
+            'pl-bulk-' || lpad(g::text, 4, '0'), \
+            'bulk-pipeline-' || lpad(g::text, 4, '0'), \
+            'batch', \
+            'ready', \
+            'ops', \
+            'silver.orders', \
+            'serving.orders_' || lpad(g::text, 4, '0'), \
+            '0 * * * *', \
+            '[]'::jsonb, \
+            '[]'::jsonb, \
+            '[]'::jsonb, \
+            '[]'::jsonb \
+         FROM generate_series(1, 1000) AS g",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Corrupt one row's `steps` JSONB column (scalar string instead of array).
+    let updated =
+        sqlx::query("UPDATE pipeline_definition SET steps = '\"corrupt\"'::jsonb WHERE id = $1")
+            .bind("pl-bulk-0500")
+            .execute(&pool)
+            .await?;
+    assert_eq!(updated.rows_affected(), 1);
+
+    let page = pipelines::list_runnable_pipelines(&pool)
+        .await
+        .expect("a single corrupt row must not fail list_runnable_pipelines");
+
+    assert_eq!(page.pipelines.len(), 999);
+    assert_eq!(page.skipped.len(), 1);
+    assert_eq!(page.skipped[0].id, "pl-bulk-0500");
+    assert_eq!(page.skipped[0].reason, "corrupt_definition");
+    assert!(
+        !page.pipelines.iter().any(|p| p.id == "pl-bulk-0500"),
+        "corrupt row must not appear in valid pipelines"
+    );
+    Ok(())
+}
+
+/// BLD-24 D4a: `list_active_lag_pipelines_ordered` returns only `ready`
+/// pipelines with a numeric `target_lag_seconds` (excluding `paused`, `draft`,
+/// `downstream`, and non-lag pipelines), ordered by `last_check_at ASC NULLS
+/// FIRST, id ASC`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn list_active_lag_pipelines_ordered_filters_and_orders_oldest_first(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    use lakehouse_store::pipelines::TargetLag;
+
+    let seed = |name: &str, lag: Option<TargetLag>| {
+        let mut inp = input();
+        inp.name = name.to_owned();
+        inp.target_lag = lag;
+        inp
+    };
+
+    let p_null_b = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-null-b", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create p_null_b");
+    pipelines::set_status(&pool, &p_null_b.id, "ready")
+        .await
+        .expect("ready");
+
+    let p_old = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-old", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create p_old");
+    pipelines::set_status(&pool, &p_old.id, "ready")
+        .await
+        .expect("ready");
+
+    let p_new = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-new", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create p_new");
+    pipelines::set_status(&pool, &p_new.id, "ready")
+        .await
+        .expect("ready");
+
+    // Excluded: paused, draft, downstream, no lag.
+    let p_paused = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-paused", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create paused");
+    pipelines::set_status(&pool, &p_paused.id, "paused")
+        .await
+        .expect("paused");
+
+    let _p_draft = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-draft", Some(TargetLag::Lag { minutes: 5 })),
+        None,
+    )
+    .await
+    .expect("create draft");
+
+    let p_downstream = pipelines::create_pipeline(
+        &pool,
+        &seed("lag-downstream", Some(TargetLag::Downstream)),
+        None,
+    )
+    .await
+    .expect("create downstream");
+    pipelines::set_status(&pool, &p_downstream.id, "ready")
+        .await
+        .expect("ready");
+
+    let p_none = pipelines::create_pipeline(&pool, &seed("lag-none", None), None)
+        .await
+        .expect("create none");
+    pipelines::set_status(&pool, &p_none.id, "ready")
+        .await
+        .expect("ready");
+
+    let t1 = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let t2 = time::OffsetDateTime::from_unix_timestamp(1_800_000_060).unwrap();
+    for (p, ts) in [(&p_old, t1), (&p_new, t2)] {
+        pipelines::upsert_lag_state(
+            &pool,
+            &pipelines::LagStateUpdate {
+                pipeline_id: p.id.clone(),
+                tenant_id: p.tenant_id,
+                consumed_tokens: None,
+                consumed_at: None,
+                pending_since: None,
+                requested_run_key: None,
+                requested_tokens: None,
+                requested_at: None,
+                request_attempt: 0,
+                last_check_at: ts,
+                last_status: "met".to_owned(),
+                behind_streak: 0,
+            },
+        )
+        .await
+        .expect("upsert lag state");
+    }
+
+    let ordered = pipelines::list_active_lag_pipelines_ordered(&pool)
+        .await
+        .expect("list active lag pipelines");
+    let ids: Vec<&str> = ordered.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![p_null_b.id.as_str(), p_old.id.as_str(), p_new.id.as_str()],
+        "NULL last_check_at must come first, then oldest to newest, excluding paused/draft/downstream/non-lag"
+    );
+
+    let t0 = time::OffsetDateTime::from_unix_timestamp(1_800_000_100).unwrap();
+    let cycle =
+        pipelines::record_lag_check_cycle(&pool, t0, t0 + time::Duration::seconds(2), 2, 1, true)
+            .await
+            .expect("record lag check cycle");
+    assert_eq!(cycle.checked_count, 2);
+    assert_eq!(cycle.waiting_count, 1);
+    assert!(cycle.budget_exhausted);
+
+    let summary = pipelines::lag_check_health_summary(&pool)
+        .await
+        .expect("lag check health summary");
+    assert_eq!(summary.active_lag_count, 3);
+    assert!(summary.last_lag_write_at.is_some());
+    assert_eq!(summary.latest_cycle, Some(cycle));
+    Ok(())
+}
+
+/// BLD-24 D4b (`LH-EXTRA-16`): `list_runnable_pipeline_triggers` returns slim
+/// trigger metadata for `status = 'ready'` pipelines only (excluding `paused`
+/// and `draft` live), and `filter_ready_pipeline_ids` re-filters IDs against
+/// `status = 'ready'` (`BLD-24` D4a Opus R1 S2).
+#[sqlx::test(migrations = "../../migrations")]
+async fn runnable_pipeline_triggers_and_ready_filter_exclude_paused_and_draft(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let tenant_id: Uuid = create_tenant(&pool, &tenant_input("trigger-tenant"))
+        .await
+        .expect("create tenant")
+        .id
+        .parse()
+        .expect("tenant id is a uuid");
+
+    let mut ready_in = input();
+    ready_in.name = "trigger-ready".to_owned();
+    ready_in.tenant_id = Some(tenant_id);
+    ready_in.depends_on = vec!["file_ingest_job".to_owned()];
+    ready_in.published = vec![pipelines::PublishedStep {
+        step: "s1".to_owned(),
+        zone: "silver".to_owned(),
+        table: "published_mid".to_owned(),
+    }];
+    let ready = pipelines::create_pipeline(&pool, &ready_in, None)
+        .await
+        .expect("create ready");
+    pipelines::set_status(&pool, &ready.id, "ready")
+        .await
+        .expect("ready");
+
+    let mut paused_in = input();
+    paused_in.name = "trigger-paused".to_owned();
+    paused_in.tenant_id = Some(tenant_id);
+    let paused = pipelines::create_pipeline(&pool, &paused_in, None)
+        .await
+        .expect("create paused");
+    pipelines::set_status(&pool, &paused.id, "paused")
+        .await
+        .expect("paused");
+
+    let mut draft_in = input();
+    draft_in.name = "trigger-draft".to_owned();
+    draft_in.tenant_id = Some(tenant_id);
+    let draft = pipelines::create_pipeline(&pool, &draft_in, None)
+        .await
+        .expect("create draft");
+
+    let triggers = pipelines::list_runnable_pipeline_triggers(&pool)
+        .await
+        .expect("list runnable pipeline triggers");
+    assert_eq!(triggers.len(), 1);
+    let t = &triggers[0];
+    assert_eq!(t.id, ready.id);
+    assert_eq!(t.status, "ready");
+    assert_eq!(t.tenant_id, Some(tenant_id));
+    assert!(
+        !t.created_at.is_empty(),
+        "created_at must be populated on RunnablePipelineTrigger"
+    );
+    time::OffsetDateTime::parse(
+        &t.created_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("created_at must be valid RFC 3339");
+    assert_eq!(t.depends_on, vec!["file_ingest_job".to_owned()]);
+    assert_eq!(t.source_zone, "bronze");
+    assert_eq!(t.source_table, "orders");
+    assert_eq!(t.target_zone, "silver");
+    assert_eq!(t.target_table, ready_in.target_table);
+    assert_eq!(t.inputs.len(), 1);
+    assert_eq!(t.published.len(), 1);
+    assert_eq!(t.published[0].table, "published_mid");
+
+    let ready_ids = pipelines::filter_ready_pipeline_ids(
+        &pool,
+        &[ready.id.clone(), paused.id.clone(), draft.id.clone()],
+    )
+    .await
+    .expect("filter ready ids");
+    assert_eq!(ready_ids.len(), 1);
+    assert!(ready_ids.contains(&ready.id));
+    Ok(())
+}
+
+/// BLD-24 D4b (`LH-EXTRA-16`): `record_pipeline_trigger_checks` inserts a
+/// batch, ignores unknown/deleted pipeline IDs cleanly, orders newest first in
+/// `list_pipeline_trigger_checks`, and prunes per `(pipeline_id, sensor_kind)`
+/// to `TRIGGER_CHECK_RETENTION_PER_PIPELINE` (50) rows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn pipeline_trigger_checks_insert_query_and_bounded_retention(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut p_in = input();
+    p_in.name = "trigger-check-retention".to_owned();
+    let pl = pipelines::create_pipeline(&pool, &p_in, None)
+        .await
+        .expect("create pipeline");
+
+    let base = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let total = usize::try_from(pipelines::TRIGGER_CHECK_RETENTION_PER_PIPELINE).unwrap() + 15;
+    let mut batch = Vec::with_capacity(total + 2);
+    for i in 0..total {
+        batch.push(pipelines::NewPipelineTriggerCheck {
+            pipeline_id: pl.id.clone(),
+            sensor_kind: "dependency".to_owned(),
+            status: if i % 5 == 0 { "SUCCESS" } else { "SKIPPED" }.to_owned(),
+            checked_at: base + time::Duration::seconds(i64::try_from(i).unwrap() * 30),
+            run_id: (i % 5 == 0).then(|| format!("run-{i}")),
+            skip_reason: (i % 5 != 0).then(|| format!("waiting-{i}")),
+        });
+    }
+    // Separate sensor_kind keeps its own independent retention budget.
+    batch.push(pipelines::NewPipelineTriggerCheck {
+        pipeline_id: pl.id.clone(),
+        sensor_kind: "chain".to_owned(),
+        status: "SKIPPED".to_owned(),
+        checked_at: base,
+        run_id: None,
+        skip_reason: Some("no re-upload".to_owned()),
+    });
+    // Non-existent / concurrently deleted pipeline ID is silently skipped without failing the batch.
+    batch.push(pipelines::NewPipelineTriggerCheck {
+        pipeline_id: "pl-deleted-concurrently".to_owned(),
+        sensor_kind: "dependency".to_owned(),
+        status: "SKIPPED".to_owned(),
+        checked_at: base,
+        run_id: None,
+        skip_reason: Some("ignored".to_owned()),
+    });
+
+    let recorded = pipelines::record_pipeline_trigger_checks(&pool, &batch)
+        .await
+        .expect("record trigger checks");
+    assert_eq!(recorded, total + 1);
+
+    let dep_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_trigger_check WHERE pipeline_id = $1 AND sensor_kind = 'dependency'",
+    )
+    .bind(&pl.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        dep_count,
+        pipelines::TRIGGER_CHECK_RETENTION_PER_PIPELINE,
+        "retention must cap dependency rows at 50"
+    );
+
+    let chain_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_trigger_check WHERE pipeline_id = $1 AND sensor_kind = 'chain'",
+    )
+    .bind(&pl.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(chain_count, 1, "chain rows have independent retention");
+
+    let newest = pipelines::list_pipeline_trigger_checks(&pool, &pl.id, 10)
+        .await
+        .expect("list trigger checks");
+    assert_eq!(newest.len(), 10);
+    assert_eq!(
+        newest[0].checked_at,
+        base + time::Duration::seconds(i64::try_from(total - 1).unwrap() * 30),
+        "newest check must appear first"
     );
     Ok(())
 }

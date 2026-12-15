@@ -2,11 +2,14 @@
 
 import * as React from "react"
 import Link from "next/link"
-import { ChevronDownIcon, FileCode2Icon, InfoIcon } from "lucide-react"
+import { ChevronDownIcon, CopyIcon, FileCode2Icon, InfoIcon } from "lucide-react"
 import { CodeView } from "@/components/patterns/code-view"
 import { EmptyState, ErrorState, LoadingSkeleton } from "@/components/patterns/page-states"
+import { Button } from "@/components/ui/button"
 import { useService } from "@/hooks/use-service"
-import { knownStep } from "@/lib/pipeline-editor"
+import { copyTextWithToast } from "@/lib/copy-text"
+import { columnChangeLabel, initialColumnChange, knownStep } from "@/lib/pipeline-editor"
+import { pipelineText, storedPipelineValues } from "@/lib/pipeline-text"
 import { describeTransform } from "@/lib/transform-draft"
 import { cn } from "@/lib/utils"
 import { pipelineService } from "@/services"
@@ -248,6 +251,9 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
   const def = pipeline.definition
   const [selected, setSelected] = React.useState<string>("input:0")
   const flow = React.useMemo(() => (def ? authoredFlow(def, describeTransform) : null), [def])
+  // Plan X6: the stored definition as the pipeline text, the same text the
+  // editor's Text tab writes, in place of the API's JSON.
+  const text = React.useMemo(() => (def ? pipelineText(storedPipelineValues(pipeline, def)) : ""), [pipeline, def])
   if (!def || !flow) {
     return <EmptyState title="No definition stored" description="This authored pipeline has no stored definition to show." />
   }
@@ -255,6 +261,10 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
   const index = node.ref !== undefined ? Number(node.ref) : null
   const input = node.kind === "source" && index !== null ? def.inputs[index] : undefined
   const stored = node.kind === "step" && index !== null ? def.steps[index] : undefined
+  const publishedNode = node.id.startsWith("published:") && index !== null ? def.published?.[index] : undefined
+  // BLD-17 X8, P10: the choice the API reports, and `replace` (how a
+  // pipeline stored before migration `0163` runs) when it reports none.
+  const columnChange = initialColumnChange(def.onColumnChange, false)
   const step = stored ? knownStep(stored) : null
   // The catalog links the pipeline's first input and its target (`source`
   // and `target` of the row); other inputs have no asset id on this read.
@@ -427,6 +437,15 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
                 </Link>
               ) : null}
             </>
+          ) : publishedNode ? (
+            <>
+              <PanelTitle>Published table</PanelTitle>
+              <p className="font-mono">{node.label}</p>
+              <p className="text-muted-foreground">
+                Step <span className="font-mono text-foreground">{publishedNode.step}</span> as its own table, rebuilt
+                in full on every run so other pipelines can read it.
+              </p>
+            </>
           ) : (
             <>
               <PanelTitle>Output table</PanelTitle>
@@ -436,6 +455,26 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
                   Open in the catalog
                 </Link>
               ) : null}
+              {/* BLD-17: what else a run publishes, and what it does when
+                  the columns change, for every table it writes. */}
+              <div className="flex flex-col gap-1">
+                <p className="text-xs font-medium text-muted-foreground">Published steps</p>
+                {(def.published ?? []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">None: only the output table is written.</p>
+                ) : (
+                  <ul aria-label="Published steps" className="flex flex-col gap-1">
+                    {(def.published ?? []).map((entry) => (
+                      <li key={`${entry.zone}.${entry.table}`} className="font-mono text-xs">
+                        {entry.step} → {entry.zone}.{entry.table}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <p className="text-xs">
+                <span className="text-muted-foreground">When the columns change: </span>
+                {columnChangeLabel(columnChange)}
+              </p>
             </>
           )}
           <dl className="mt-1 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-border pt-3 text-xs">
@@ -457,16 +496,23 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
           </dl>
         </section>
         <section className="flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card p-4">
-          <div className="flex items-center gap-2">
-            <FileCode2Icon className="size-4 text-primary" aria-hidden />
-            <PanelTitle>Stored definition</PanelTitle>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FileCode2Icon className="size-4 text-primary" aria-hidden />
+              <PanelTitle>Stored definition</PanelTitle>
+            </div>
+            <Button type="button" variant="outline" size="sm" onClick={() => void copyTextWithToast(text, "Pipeline text copied")}>
+              <CopyIcon aria-hidden />
+              Copy
+            </Button>
           </div>
           <p className="text-xs text-muted-foreground">
-            The record a run is made from. An authored pipeline has no code of its own: before each run the
-            orchestrator asks the API to compile this record into one statement, checked as the person the
-            pipeline reads as, and runs that statement.
+            The record a run is made from, as the pipeline text: paste it into a new pipeline&apos;s Text tab to make
+            one like it. An authored pipeline has no code of its own: before each run the orchestrator asks the API to
+            compile this record into one statement, checked as the person the pipeline reads as, and runs that
+            statement.
           </p>
-          <CodeView text={JSON.stringify(def, null, 2)} language="plain" />
+          <CodeView text={text} language="plain" />
         </section>
       </div>
     </div>

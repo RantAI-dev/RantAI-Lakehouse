@@ -209,6 +209,34 @@ describe("dagsterPipelineService refusals on a write", () => {
   })
 })
 
+describe("dagsterPipelineService re-upload chain read", () => {
+  it("reads the newest chain step from the pipeline's own route", async () => {
+    const step = {
+      rootRunId: "root-1",
+      sourceTable: "bronze.orders",
+      outcome: "started",
+      reason: null,
+      runId: "run-42",
+      causePipelineId: null,
+      causePipelineName: null,
+      recordedAt: "2026-11-20T10:02:11Z",
+    }
+    const calls = stubFetch(() => json({ last: step }))
+
+    const signal = new AbortController().signal
+    const body = await dagsterPipelineService.getReuploadChain("pl gold", signal)
+
+    expect(body).toEqual({ last: step })
+    expect(calls[0].url).toContain("/api/pipelines/pl%20gold/reupload-chain")
+    expect(calls[0].init?.signal).toBe(signal)
+  })
+
+  it("reads a null last step before any re-upload", async () => {
+    stubFetch(() => json({ last: null }))
+    expect(await dagsterPipelineService.getReuploadChain("pl-1")).toEqual({ last: null })
+  })
+})
+
 // BLD-16 / J6: the SQL of one form step of an unsaved definition. The body
 // and the answer are the plan's contract; a 400 keeps the API's sentence so
 // the editor can select the step and the row it names (D7).
@@ -264,5 +292,164 @@ describe("dagsterPipelineService.stepSql", () => {
     expect(err.message).toBe(
       "steps[0].on[0]: a column must be a plain name (letters, digits and underscores, not starting with a digit)"
     )
+  })
+})
+
+describe("dagsterPipelineService.triggerPipeline (BLD-12)", () => {
+  it("sends { fullRefresh: true } in the trigger body, and an empty body for a normal run", async () => {
+    const calls = stubFetch(() => json({ id: "run-1", status: "started" }))
+    await dagsterPipelineService.triggerPipeline("pl-1", { fullRefresh: true })
+    expect(calls[0]?.url).toBe("/api/pipelines/pl-1/trigger")
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ fullRefresh: true })
+
+    await dagsterPipelineService.triggerPipeline("pl-1")
+    expect(calls[1]?.init.body).toBeUndefined()
+  })
+})
+
+// BLD-17 S2-T1 (D2, D3): the published steps and the column choice travel on
+// the definition and in both save bodies, and a body without them stays
+// without them (an update without either keeps what is stored).
+describe("dagsterPipelineService published steps and column choice (BLD-17)", () => {
+  const published = [{ step: "paid", zone: "silver", table: "orders_paid" }]
+
+  it("reads published, onColumnChange and publishedTables from the detail", async () => {
+    stubFetch(() =>
+      json({
+        id: "pl-1",
+        name: "orders",
+        publishedTables: ["silver.orders_paid"],
+        definition: { inputs: [], steps: [], published, onColumnChange: "add" },
+      })
+    )
+    const detail = await dagsterPipelineService.getPipeline("pl-1")
+    expect(detail.publishedTables).toEqual(["silver.orders_paid"])
+    expect(detail.definition?.published).toEqual(published)
+    expect(detail.definition?.onColumnChange).toBe("add")
+  })
+
+  it("sends published and onColumnChange in the create body", async () => {
+    const calls = stubFetch(() => json({ id: "pl-1" }))
+    await dagsterPipelineService.createPipeline({
+      name: "orders",
+      kind: "batch",
+      inputs: [{ name: "orders", zone: "bronze", table: "orders" }],
+      steps: [],
+      targetZone: "silver",
+      targetTable: "orders",
+      schedule: "",
+      published,
+      onColumnChange: "fail",
+    })
+    const body = JSON.parse(String(calls[0]?.init.body))
+    expect(body.published).toEqual(published)
+    expect(body.onColumnChange).toBe("fail")
+  })
+
+  it("sends both in the update body when given and neither when absent", async () => {
+    const calls = stubFetch(() => json({ id: "pl-1" }))
+    const base = {
+      kind: "batch",
+      inputs: [{ name: "orders", zone: "bronze", table: "orders" }],
+      steps: [],
+      targetZone: "silver",
+      targetTable: "orders",
+      schedule: "",
+    }
+    await dagsterPipelineService.updatePipeline("pl-1", { ...base, published, onColumnChange: "replace" })
+    await dagsterPipelineService.updatePipeline("pl-1", base)
+    const first = JSON.parse(String(calls[0]?.init.body))
+    expect(first.published).toEqual(published)
+    expect(first.onColumnChange).toBe("replace")
+    const second = JSON.parse(String(calls[1]?.init.body))
+    expect("published" in second).toBe(false)
+    expect("onColumnChange" in second).toBe(false)
+  })
+})
+
+// BLD-30 (QA LH-BLD-15-04 finding 1): the version routes existed on the API
+// but had no console client, so the page could not list history or restore.
+describe("dagsterPipelineService version history (BLD-30)", () => {
+  it("reads GET /api/pipelines/{id}/versions as the metadata list", async () => {
+    const calls = stubFetch(() =>
+      json([
+        {
+          version: 3,
+          event: "restored",
+          changedBy: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          changedAt: "2026-12-04T04:30:00.000Z",
+          restoredFromVersion: 1,
+          tenantId: "11111111-1111-4111-8111-000000000001",
+        },
+        {
+          version: 2,
+          event: "updated",
+          changedBy: null,
+          changedAt: "2026-12-04T04:25:00.000Z",
+          restoredFromVersion: null,
+        },
+      ])
+    )
+
+    const versions = await dagsterPipelineService.listPipelineVersions("pl-1")
+
+    expect(calls[0]?.url).toBe("/api/pipelines/pl-1/versions")
+    expect(versions.map((v) => v.version)).toEqual([3, 2])
+    expect(versions[0]?.restoredFromVersion).toBe(1)
+    expect(versions[1]?.restoredFromVersion).toBeNull()
+  })
+
+  it("reads one version's snapshot from GET /api/pipelines/{id}/versions/{n}", async () => {
+    const calls = stubFetch(() =>
+      json({
+        kind: "incremental",
+        name: "orders",
+        status: "ready",
+        inputs: [{ name: "orders", zone: "bronze", table: "orders" }],
+        steps: [],
+        published: [],
+        onColumnChange: "replace",
+        sourceZone: "bronze",
+        sourceTable: "orders",
+        incrementalColumn: "updated_at",
+        incrementalStrategy: "append",
+        partitionGranularity: "day",
+        lookbackHours: 0,
+        transforms: [],
+        fbicEnabled: false,
+        targetZone: "silver",
+        targetTable: "orders",
+        schedule: "",
+        owner: "ops",
+        description: null,
+        maxRetries: 2,
+        dependsOn: [],
+      })
+    )
+
+    const snapshot = await dagsterPipelineService.getPipelineVersion("pl-1", 2)
+
+    expect(calls[0]?.url).toBe("/api/pipelines/pl-1/versions/2")
+    expect(snapshot.incrementalColumn).toBe("updated_at")
+    expect(snapshot.name).toBe("orders")
+  })
+
+  it("restores a version through POST /api/pipelines/{id}/versions/{n}/restore", async () => {
+    const calls = stubFetch(() => json({ id: "pl-1", name: "orders" }))
+
+    const restored = await dagsterPipelineService.restorePipelineVersion("pl-1", 1)
+
+    expect(calls[0]?.url).toBe("/api/pipelines/pl-1/versions/1/restore")
+    expect(calls[0]?.init.method).toBe("POST")
+    expect(restored.id).toBe("pl-1")
+  })
+
+  it("keeps the API's own sentence for a restore the save-time checks refuse", async () => {
+    stubFetch(() => json({ error: "incrementalColumn updated_at does not exist in the source table bronze.orders" }, 400))
+
+    const err = await rejection(dagsterPipelineService.restorePipelineVersion("pl-1", 1))
+
+    expect(err.code).toBe("invalid_request")
+    expect(err.message).toContain("does not exist in the source table")
   })
 })

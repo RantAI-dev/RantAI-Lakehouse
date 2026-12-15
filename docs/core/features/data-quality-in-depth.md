@@ -8,7 +8,7 @@
 | Backlog | `DATA-14` |
 | Spec | `docs/core/specs/data-14.md` |
 | Kind | Feature |
-| Status | Released (accepted 2026-10-23; Phase 2 PR #106) |
+| Status | Released (accepted 2026-10-23; Phase 2 PR #106; QA cases 12/12 Pass, 2026-12-13) |
 | Priority | P2 |
 | Owner | The module's owner, in the base. Not named here (the repo is public). |
 | Acceptor | Who runs the acceptance checklist; not the Owner. Held in the base. |
@@ -110,7 +110,7 @@ Exceptions, each with an owner and a date: none.
 
 ## After acceptance
 
-- [ ] `PRODUCT.md` section 2 and 3 updated
+- [x] `PRODUCT.md` section 2 and 3 updated
 - [x] `BACKLOG.md` status set to **Released**, with the PR in the PR column; follow-ups added
 - [x] `BACKLOG.md` Dates has the Shipped date
 - [ ] The base row updated to match the repo (status, PR, dates, QA-case results); the Acceptor is recorded in the base
@@ -119,7 +119,8 @@ Exceptions, each with an owner and a date: none.
 ## Asking the assistant
 
 Not part of the dashboards assistant. AI work for the Data module is handed
-to the AI team in [`AI-16`](ai-16.md); AI-suggested checks are out of scope.
+to the AI team in [`AI-16`](ai-16.md); the assistant now reads quality
+incidents and suggests checks only as drafts for review.
 
 ## Before anyone builds it
 

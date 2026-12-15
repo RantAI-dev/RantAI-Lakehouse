@@ -15,9 +15,12 @@ mock.module("next/navigation", () => ({
   }),
 }))
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test"
+import * as React from "react"
 import { AuthProvider } from "@/features/auth/auth-provider"
+import { CopilotProvider, useCopilot } from "@/features/copilot/use-copilot"
+import type { PageContext } from "@/features/copilot/page-context"
 import type { AssetDetail } from "@/services/contracts/assets"
 import { AssetDetailPage } from "./asset-detail-page"
 
@@ -59,6 +62,12 @@ const ASSET: AssetDetail = {
   upstream: [],
   downstream: [],
 } as unknown as AssetDetail
+
+/** UX-8: Certification moved from a header button into the header's ⋯. */
+async function openCertification() {
+  fireEvent.pointerDown(await screen.findByRole("button", { name: "More actions for this asset" }))
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Certification…" }))
+}
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } })
@@ -211,13 +220,16 @@ describe("AssetDetailPage certification control", () => {
     renderPage()
     expect(await screen.findByText("Orders Silver")).toBeTruthy()
     // The permission list arrives after the asset; wait for it to settle.
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Certification" })).toBeNull())
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "More actions for this asset" }))
+    const menu = await screen.findByRole("menu")
+    expect(within(menu).getByRole("menuitem", { name: "Copy asset ID" })).toBeTruthy()
+    await waitFor(() => expect(within(menu).queryByRole("menuitem", { name: "Certification…" })).toBeNull())
   })
 
   it("sends the note and the replacement when the mark is deprecated, then reloads the asset", async () => {
     const fetchSpy = stubApi({}, GOVERNOR)
     renderPage()
-    fireEvent.click(await screen.findByRole("button", { name: "Certification" }))
+    await openCertification()
     fireEvent.click(screen.getByLabelText("Deprecated"))
     fireEvent.change(screen.getByLabelText("Note"), { target: { value: " Superseded " } })
     fireEvent.change(screen.getByLabelText("Replacement table id (optional)"), {
@@ -240,7 +252,7 @@ describe("AssetDetailPage certification control", () => {
   it("sends status null when the choice is no mark", async () => {
     const fetchSpy = stubApi({ certification: "certified" }, GOVERNOR)
     renderPage()
-    fireEvent.click(await screen.findByRole("button", { name: "Certification" }))
+    await openCertification()
     // The dialog opens on the saved mark.
     expect((screen.getByLabelText("Certified") as HTMLInputElement).checked).toBe(true)
     fireEvent.click(screen.getByLabelText("No mark"))
@@ -252,7 +264,7 @@ describe("AssetDetailPage certification control", () => {
   it("shows the API's sentence and keeps the dialog open on a refusal", async () => {
     stubApi({}, GOVERNOR, () => json({ error: "the replacement is itself deprecated" }, 400))
     renderPage()
-    fireEvent.click(await screen.findByRole("button", { name: "Certification" }))
+    await openCertification()
     fireEvent.click(screen.getByLabelText("Deprecated"))
     fireEvent.change(screen.getByLabelText("Replacement table id (optional)"), { target: { value: "serving.old" } })
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
@@ -307,5 +319,84 @@ describe("AssetDetailPage row count (QA LH-DATA-15-07)", () => {
     await waitFor(() => expect(screen.getByText("720")).toBeTruthy())
     const rows = screen.getByText("Rows").parentElement as HTMLElement
     expect(rows.textContent).not.toContain("—")
+  })
+})
+
+describe("AssetDetailPage Copilot page context (AI-26)", () => {
+  const observed: { current: PageContext | null } = { current: null }
+  const currentContext = (): PageContext | null => observed.current
+
+  function ContextSpy() {
+    const ctx = useCopilot().pageContext
+    React.useEffect(() => {
+      observed.current = ctx
+    }, [ctx])
+    return null
+  }
+
+  function Harness({ showPage }: { showPage: boolean }) {
+    return (
+      <CopilotProvider>
+        <AuthProvider>
+          {showPage ? <AssetDetailPage /> : null}
+          <ContextSpy />
+        </AuthProvider>
+      </CopilotProvider>
+    )
+  }
+
+  it("sets this table as the chat's page context and clears the override on unmount", async () => {
+    observed.current = null
+    stubApi({ tableKey: "silver.orders" })
+    const view = render(<Harness showPage />)
+    await waitFor(() => expect(currentContext()?.key).toBe("asset-detail"))
+    expect(currentContext()?.system).toContain("Orders Silver")
+    expect(currentContext()?.system).toContain("silver.orders")
+
+    // Keep the observer mounted: `setPageContext(null)` drops the override,
+    // so the chat falls back to the route's own context, not to this table.
+    view.rerender(<Harness showPage={false} />)
+    await waitFor(() => expect(currentContext()?.key).toBe("data"))
+    expect(currentContext()?.system).not.toContain("Orders Silver")
+  })
+})
+
+describe("AssetDetailPage connect dialog (reczz28d1eZjrBAZ)", () => {
+  it("opens a compact Connect dialog with the governed REST tab", async () => {
+    stubApi({})
+    renderPage()
+    expect(await screen.findByText("Orders Silver")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }))
+    expect(await screen.findByRole("dialog")).toBeTruthy()
+    expect(screen.getByText("Connect to Orders Silver")).toBeTruthy()
+    expect(screen.getByRole("tab", { name: "Governed REST API" })).toBeTruthy()
+    // Silver is not published in Iceberg, so there is no second tab.
+    expect(screen.queryByRole("tab", { name: "Iceberg REST Catalog" })).toBeNull()
+    expect(screen.getByText(/POST \/api\/query\/run/)).toBeTruthy()
+  })
+})
+
+describe("AssetDetailPage unregistered Bronze table (DATA-67)", () => {
+  it("renders rows: null as an em-dash instead of fabricating 0", async () => {
+    stubApi({
+      id: "raw-invoices",
+      name: "Raw Invoices",
+      namespace: "primer",
+      type: "iceberg-table",
+      layer: "raw",
+      tier: "warm",
+      format: "Apache Iceberg (Parquet)",
+      rows: null,
+      sizeBytes: null,
+      freshnessLagSeconds: null,
+      lastUpdated: null,
+      tableName: "raw_invoices",
+      tableKey: "bronze.raw_invoices",
+    })
+    renderPage()
+    expect(await screen.findByText("Raw Invoices")).toBeTruthy()
+    const rowsTerm = screen.getByText("Rows")
+    const rowsDef = rowsTerm.nextElementSibling
+    expect(rowsDef?.textContent).toBe("—")
   })
 })

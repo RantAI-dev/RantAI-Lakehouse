@@ -134,6 +134,208 @@ async fn draft_policy_always_creates_a_draft_status_row() {
     assert_eq!(status, "draft");
 }
 
+/// Calls `draft_policy` the way [`run_write_low_tool`] does, for a call the
+/// tool must refuse: asserts the tool route reports it as `failed` (a result
+/// with an `error` key) and returns that error sentence (AI-27).
+async fn run_refused_draft_policy(
+    router: &axum::Router,
+    pool: &sqlx::PgPool,
+    mut args: Value,
+) -> String {
+    let cookie = session_cookie_for_seeded_user(pool, "fajar@meridian.example").await;
+    args["confirmed"] = json!(true);
+    let resp = post(
+        router,
+        "/api/ai/tool",
+        &cookie,
+        json!({ "tool": "draft_policy", "args": args, "mode": "build" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["outcome"], "failed", "{body}");
+    body["result"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a refusal carries an error sentence: {body}"))
+        .to_owned()
+}
+
+/// The fixed sentence a refused draft answers with (AI-27): it names what an
+/// enforceable condition needs, so the model can act on it.
+const CONDITIONS_REFUSAL: &str =
+    "The conditions need roles, a table, and a mask or a row filter, so the draft was not saved.";
+
+/// The args of a policy draft, with `conditions` left for the test to set.
+fn policy_args(name: &str) -> Value {
+    json!({
+        "name": name,
+        "kind": "Row filter",
+        "subjects": "Analysts",
+        "resources": "serving.mart_customer_segment",
+        "effect": "Permit with obligation",
+    })
+}
+
+async fn policy_rows(pool: &sqlx::PgPool, name: &str) -> i64 {
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM policy WHERE name = $1")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .expect("count policies");
+    n
+}
+
+/// AI-27 (a): structured conditions with a mask are saved as a draft that the
+/// engine can enforce, and the result says so.
+#[tokio::test]
+async fn draft_policy_with_structured_conditions_is_an_enforceable_draft() {
+    let (router, pool, _ch) = app().await;
+    let mut args = policy_args("copilot_drafted_masked_policy");
+    args["conditions"] = json!({
+        "roles": ["analyst"],
+        "table": "serving.mart_customer_segment",
+        "mask": ["email"],
+    });
+    let result = run_write_low_tool(&router, &pool, "draft_policy", args).await;
+    assert_eq!(result["status"], "draft", "{result}");
+    assert_eq!(result["enforceable"], true, "{result}");
+
+    let (status, conditions): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, conditions FROM policy WHERE name = 'copilot_drafted_masked_policy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("row must exist");
+    assert_eq!(status, "draft");
+    let stored = conditions.expect("conditions are stored");
+    assert!(
+        lakehouse_api::policy_engine::PolicyCondition::parse(&stored).is_some(),
+        "the stored conditions must be enforceable: {stored}"
+    );
+}
+
+/// AI-27 (b): roles and a table with neither a mask nor a row filter enforce
+/// nothing, so the tool refuses and saves no row.
+#[tokio::test]
+async fn draft_policy_conditions_without_an_obligation_are_refused() {
+    let (router, pool, _ch) = app().await;
+    let mut args = policy_args("copilot_drafted_no_obligation");
+    args["conditions"] = json!({
+        "roles": ["analyst"],
+        "table": "serving.mart_customer_segment",
+    });
+    let error = run_refused_draft_policy(&router, &pool, args).await;
+    assert_eq!(error, CONDITIONS_REFUSAL);
+    assert_eq!(policy_rows(&pool, "copilot_drafted_no_obligation").await, 0);
+}
+
+/// AI-27 (c): `conditions` as prose is what a model following the old schema
+/// sends. The tool refuses it with the same sentence and saves no row.
+#[tokio::test]
+async fn draft_policy_prose_conditions_are_refused() {
+    let (router, pool, _ch) = app().await;
+    let mut args = policy_args("copilot_drafted_prose_conditions");
+    args["conditions"] = json!("Analysts may not see the email column");
+    let error = run_refused_draft_policy(&router, &pool, args).await;
+    assert_eq!(error, CONDITIONS_REFUSAL);
+    assert_eq!(
+        policy_rows(&pool, "copilot_drafted_prose_conditions").await,
+        0
+    );
+}
+
+/// AI-27 (d): a draft with no `conditions` is still saved, and the result says
+/// it enforces nothing, next to `enforceable: false`.
+#[tokio::test]
+async fn draft_policy_without_conditions_says_it_enforces_nothing() {
+    let (router, pool, _ch) = app().await;
+    let result = run_write_low_tool(
+        &router,
+        &pool,
+        "draft_policy",
+        policy_args("copilot_drafted_without_conditions"),
+    )
+    .await;
+    assert_eq!(result["status"], "draft", "{result}");
+    assert_eq!(result["enforceable"], false, "{result}");
+    assert_eq!(
+        result["note"],
+        "This draft enforces nothing until a person adds conditions in the console (Governance, then Policies).",
+        "{result}"
+    );
+    assert_eq!(
+        policy_rows(&pool, "copilot_drafted_without_conditions").await,
+        1
+    );
+}
+
+/// AI-27 (e): `activate: true` still saves a draft when the conditions are
+/// structured, so the new check does not open a way around the draft-only rule.
+#[tokio::test]
+async fn draft_policy_with_structured_conditions_ignores_activate() {
+    let (router, pool, _ch) = app().await;
+    let mut args = policy_args("copilot_drafted_activate_true");
+    args["activate"] = json!(true);
+    args["conditions"] = json!({
+        "roles": ["analyst"],
+        "table": "serving.mart_customer_segment",
+        "rowFilter": "region = 'ID'",
+    });
+    let result = run_write_low_tool(&router, &pool, "draft_policy", args).await;
+    assert_eq!(result["status"], "draft", "{result}");
+    let (status,): (String,) =
+        sqlx::query_as("SELECT status FROM policy WHERE name = 'copilot_drafted_activate_true'")
+            .fetch_one(&pool)
+            .await
+            .expect("row must exist");
+    assert_eq!(status, "draft");
+}
+
+/// `SEC-83` (`SEC-80`'s rule for policies): the tool writes the policy as
+/// the person behind the chat, through the console's own handler, so a table
+/// outside that person's reach is refused exactly as the form refuses it,
+/// and nothing is stored. The `serving.` table is present as far as the
+/// stand-in can tell (one column for every name), so only the reach refuses.
+#[tokio::test]
+async fn a_drafted_policy_for_a_table_outside_the_callers_reach_is_refused_and_stores_nothing() {
+    let (router, pool, _ch) = app().await;
+    // The person holds exactly what the tool needs (the route's
+    // `assistant:use`, the gate's and the route's `policy:write`) and
+    // belongs to no tenant of a multi-tenant deployment: a reach that
+    // covers nothing, so the shared `serving.` table is outside it.
+    let caller = common::create_assistant_principal(&pool, "policy:write").await;
+    let cookie = common::session_cookie_for_user(&pool, caller).await;
+    let mut args = policy_args("copilot_drafted_out_of_reach");
+    args["conditions"] = json!({
+        "roles": ["analyst"],
+        "table": "serving.mart_customer_segment",
+        "mask": ["email"],
+    });
+    args["confirmed"] = json!(true);
+    let resp = post(
+        &router,
+        "/api/ai/tool",
+        &cookie,
+        json!({ "tool": "draft_policy", "args": args, "mode": "build" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["outcome"], "failed", "{body}");
+    assert_eq!(
+        body["result"]["error"],
+        json!(
+            "\"serving.mart_customer_segment\" is not a table you can read. Pick the table as silver.<table>, serving.<table>, bronze.<table> or gold.<table>."
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        policy_rows(&pool, "copilot_drafted_out_of_reach").await,
+        0,
+        "a refused draft stores nothing"
+    );
+}
+
 /// `draft_classification_rule` always lands `review_status = "needs-review"`
 /// — the only value `create_classification_rule` ever inserts.
 #[tokio::test]
@@ -192,6 +394,67 @@ async fn draft_quality_rule_is_never_passed_or_failed() {
     .expect("row must exist");
     assert_ne!(last_status, "passed");
     assert_ne!(last_status, "failed");
+}
+
+/// BLD-17 P15: `draft_quality_rule` forwards `blocksPublish` to the console's
+/// create route, so the switch and its D6 refusals are the form's, not a
+/// second implementation.
+#[tokio::test]
+async fn draft_quality_rule_forwards_blocks_publish() {
+    let (router, pool, _ch) = app().await;
+    let result = run_write_low_tool(
+        &router,
+        &pool,
+        "draft_quality_rule",
+        json!({
+            "name": "copilot_publishing_blocker",
+            "asset": "serving.mart_wisman",
+            "dimension": "completeness",
+            "threshold": "rows >= 1",
+            "severity": "high",
+            "blocksPublish": true,
+        }),
+    )
+    .await;
+    assert_eq!(result["blocksPublish"], true, "{result}");
+    let (blocks,): (bool,) =
+        sqlx::query_as("SELECT blocks_publish FROM quality_rule WHERE name = $1")
+            .bind("copilot_publishing_blocker")
+            .fetch_one(&pool)
+            .await
+            .expect("row must exist");
+    assert!(blocks);
+
+    // The rule the evaluator cannot read is refused by the same route, so the
+    // tool's answer is the form's sentence.
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let resp = post(
+        &router,
+        "/api/ai/tool",
+        &cookie,
+        json!({
+            "tool": "draft_quality_rule",
+            "args": {
+                "name": "copilot_unreadable_blocker",
+                "asset": "serving.mart_wisman",
+                "dimension": "completeness",
+                "threshold": ">= 95%",
+                "severity": "high",
+                "blocksPublish": true,
+                "confirmed": true,
+            },
+            "mode": "build",
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["outcome"], "failed", "{body}");
+    assert_eq!(
+        body["result"]["error"],
+        "only a check with a threshold the evaluator can read can stop a pipeline from publishing",
+        "{body}"
+    );
 }
 
 /// Review round 1 R2 (`DATA-54`): the drafted rule's table must exist, so a

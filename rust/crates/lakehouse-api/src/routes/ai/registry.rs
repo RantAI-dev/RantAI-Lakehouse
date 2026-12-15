@@ -353,7 +353,7 @@ fn with_shape_properties(mut schema: Value) -> Value {
 
 fn run_sql_schema() -> Value {
     json!({ "type": "function", "function": { "name": "run_sql",
-        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold marts (serving.mart_*) for totals and trends, Silver (silver.<table>) for detail rows. Compute totals, percentages, growth and rankings in the SQL itself. Tables and columns are in the DATA MAP.",
+        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact table and column names are in the DATA MAP.",
         "parameters": { "type": "object",
             "properties": { "sql": { "type": "string", "description": "A ClickHouse SELECT statement" },
                 "parameters": { "type": "object", "description": "Number or text for each {{name}} in sql; {start,end} dates for {{name.start}} and {{name.end}}." } },
@@ -392,30 +392,32 @@ fn propose_sql_schema() -> Value {
 
 fn list_datasets_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_datasets",
-        "description": "List the datasets registered in the lakehouse catalog: slug, title, whether it comes from a primary or secondary source, and the Gold table it is served from. Optional keyword or source filter.",
+        "description": "List lakehouse datasets (registered and Bronze Iceberg tables): slug, title, layer, source kind, Gold table, and queryable Bronze SQL table. Optional keyword or source filter. With query, best matches first, each with the field that matched (a text match, not a semantic search).",
         "parameters": { "type": "object", "properties": {
             "search": { "type": "string", "description": "keyword to match in the title or slug" },
+            "query": { "type": "string", "description": "words to find in a title, a confirmed meaning or synonym of a table or column, or one of the person's own terms; case and accents are ignored" },
             "source": { "type": "string", "enum": ["primary", "secondary"], "description": "only datasets from primary or secondary sources" } } } } })
 }
 
 fn lakehouse_overview_schema() -> Value {
     json!({ "type": "function", "function": { "name": "lakehouse_overview",
-        "description": "Everything in the lakehouse by layer: the registered Bronze datasets, and every Silver and Gold table with its row count. Use it for \"what data do we have?\" and other overview questions.",
+        "description": "Everything in the lakehouse by layer: all visible Bronze tables/datasets (including uploads), plus Silver and Gold tables with row counts. Use for \"what data do we have?\" overview questions.",
         "parameters": { "type": "object", "properties": {} } } })
 }
 
 fn describe_dataset_schema() -> Value {
     json!({ "type": "function", "function": { "name": "describe_dataset",
-        "description": "Describe one dataset by slug: title, description, source kind, which layers (Bronze/Silver/Gold) it is present in with row counts, and its documented columns.",
+        "description": "Describe one dataset by slug or bronze.<table>: title, description, source kind, Bronze/Silver/Gold presence, queryable Bronze SQL name, and columns.",
         "parameters": { "type": "object", "properties": { "slug": { "type": "string" } },
             "required": ["slug"] } } })
 }
 
 fn get_lineage_schema() -> Value {
     json!({ "type": "function", "function": { "name": "get_lineage",
-        "description": "Recorded lineage of a dataset or table: what feeds it and what it feeds (publisher, connector ingest, catalog registry, authored pipelines, views, Gold export). Every edge comes from a platform record; nothing is inferred from names.",
-        "parameters": { "type": "object", "properties": { "slug": { "type": "string", "description": "a dataset slug, or a table name such as serving.<table> or bronze.<table>" } },
-            "required": ["slug"] } } })
+        "description": "The recorded lineage of a dataset, a table or a chart: what feeds it and what it feeds, from platform records only.",
+        "parameters": { "type": "object", "properties": {
+            "slug": { "type": "string", "description": "a dataset slug or a table name" },
+            "chart": { "type": "string", "description": "a chart id" } } } } })
 }
 
 fn get_quality_schema() -> Value {
@@ -438,7 +440,7 @@ fn get_build_status_schema() -> Value {
 
 fn describe_mart_schema() -> Value {
     json!({ "type": "function", "function": { "name": "describe_mart",
-        "description": "Gold marts (serving.*) that can be charted. With no argument: every mart with its row count. With `mart`: its columns split into dimensions (categories, time) and measures (numbers). Each column also has a kind (number, date, datetime, text); a date or datetime dimension can take a grain. Call this before create_chart.",
+        "description": "Gold marts (serving.*) that can be charted. With no argument: every mart with its row count. With `mart`: its columns split into dimensions (categories, time) and measures (numbers). Each column also has a kind (number, date, datetime, text); a date or datetime dimension can take a grain.",
         "parameters": { "type": "object", "properties": {
             "mart": { "type": "string", "description": "mart name, e.g. mart_sales" } } } } })
 }
@@ -448,14 +450,14 @@ fn describe_mart_schema() -> Value {
 fn reference_lines_schema() -> Value {
     json!({ "type": "array", "maxItems": 5, "items": { "type": "object", "properties": {
         "kind": { "type": "string", "enum": ["value", "average", "median", "min", "max", "trend", "band", "forecast"],
-            "description": "value (default): a line at `value`; average, median, min, max: computed from the rows the chart shows; trend: a linear trend over them; band: a shaded band from `value` to `to`; forecast: the series continued `horizon` periods ahead with a 95 % band (bar, line, area, stacked, combo with the date dimension grouped by minute to year, no breakdown, at most one per chart)" },
+            "description": "value (default): a line at `value`; average, median, min, max and trend are computed from the rows shown; band runs from `value` to `to`; forecast continues `horizon` periods with a 95 % band (a date dimension, no breakdown, one per chart)" },
         "horizon": { "type": "integer", "minimum": 1, "maximum": 60, "description": "forecast only, required: how many periods ahead" },
         "value": { "oneOf": [ { "type": "number" }, param_ref_schema() ], "description": "where on the value axis: a number, or {param: <a number parameter>}. Required for kind value and band; leave out for a computed line" },
         "to": { "oneOf": [ { "type": "number" }, param_ref_schema() ], "description": "band only: the other edge" },
         "label": { "type": "string", "description": "at most 60 characters" },
         "color": { "type": "string", "description": "#rrggbb" },
         "measure": { "type": "string", "description": "a computed line: which value of the chart it describes (a result name); default the first" } } },
-        "description": "up to 5 marks on the value axis (bar, hbar, line, area, stacked, combo), for example a target at 1,000, the average, a trend or a band. Use a parameter for a line the viewer can move. A computed line describes the rows on screen" })
+        "description": "up to 5 marks on the value axis (bar, hbar, line, area, stacked, combo), for example a target at 1,000, the average, a trend or a band. A parameter moves a line the viewer can change." })
 }
 
 /// The `BI-17` part A formatting fields of `create_chart`, `update_chart` and
@@ -492,7 +494,7 @@ fn style_properties() -> Value {
     let mut later_value_format = value_format.clone();
     strip_descriptions(&mut later_value_format);
     json!({
-        "format": { "oneOf": [value_format, { "type": "null" }], "description": "how every number of the chart is written (the number format). null removes it. Changing it with format_chart keeps everything else of the chart" },
+        "format": { "oneOf": [value_format, { "type": "null" }], "description": "how every number is written; null removes it." },
         "valueFormats": { "type": ["object", "null"], "additionalProperties": later_value_format, "description": "a number format per value, keyed by the value's result name; replaces `format` for that value" },
         "dateFormat": { "type": ["object", "null"], "properties": {
             "style": { "type": "string", "enum": ["auto", "short", "medium", "long", "iso", "monthYear"] },
@@ -563,12 +565,12 @@ fn format_chart_schema() -> Value {
     if let Value::Object(schema) = &mut add_lines
         && let Some(Value::String(description)) = schema.get_mut("description")
     {
-        "lines to add to the chart's own, which stay (at most 5 in all). Use this to add a line; referenceLines replaces every line the chart has."
+        "lines added to the chart's own, which stay (at most 5 in all); referenceLines replaces every line the chart has."
             .clone_into(description);
     }
     properties.insert(super::tools::ADD_REFERENCE_LINES.to_owned(), add_lines);
     json!({ "type": "function", "function": { "name": "format_chart",
-        "description": "Change only how a saved chart looks: number and date formats (rupiah, percent, compact, decimals), colours (a palette, a colour per series, colour by value), axes, data labels, reference lines (a target at 1,000, an average, a trend, a band), notes, tooltip fields and, for a table or KPI, conditional colours. Send ONLY the fields that change: a field you give replaces that field, null removes it, and everything you leave out stays as it is (the data, the title, the filters and the other formatting). list_charts gives the ids. To change what the chart shows, use update_chart.",
+        "description": "Change only how a saved chart looks: formats (rupiah, percent, compact, decimals), colours, axes, data labels, reference lines, notes, tooltip fields and, for a table or KPI, conditional colours. Send ONLY the fields that change: a field you give replaces that field, null removes it, and everything you leave out stays. list_charts gives the ids. To change what the chart shows, use update_chart.",
         "parameters": { "type": "object", "properties": properties, "required": ["chart"] } } })
 }
 
@@ -584,7 +586,7 @@ fn set_dashboard_theme_schema() -> Value {
 
 fn set_cache_rule_schema() -> Value {
     json!({ "type": "function", "function": { "name": "set_cache_rule",
-        "description": "Set how long a dashboard's or a chart's results may be remembered instead of computed again (\"Make this chart always fresh\"). For \"this chart\", \"the chart\" or \"it\" about one chart, give its chart id; give a board (list_boards) only when the person means the whole dashboard, and never set the dashboard's rule for a request about one chart. When the page lists more than one chart and the person did not name one, call ask_user with the charts' titles as the options first; with exactly one chart on the page, use it. Give a board or a chart, one of the two. rule: default follows the level above (a chart follows its dashboard, a dashboard follows the install's setting in Admin > Settings), fresh computes every time, minutes remembers for `minutes` (1 to 1440). The narrowest rule set wins. Not for the built-in dashboard; set it on one of its charts or duplicate it first. The install's own rule is set by an administrator in Admin > Settings, not here. A result is also recomputed whenever the data under it changes, whatever the rule.",
+        "description": "Set how long a dashboard's or a chart's results may be remembered instead of computed again (\"Make this chart always fresh\"). For \"this chart\", \"the chart\" or \"it\" about one chart, give its chart id; give a board (list_boards) only when the person means the whole dashboard, and never set the dashboard's rule for a request about one chart. When the page lists more than one chart and the person did not name one, call ask_user with the charts' titles as the options first; with exactly one chart on the page, use it. Give a board or a chart, one of the two. rule: default follows the level above, fresh computes every time, minutes remembers for `minutes` (1 to 1440). The narrowest rule wins. Not for the built-in dashboard; duplicate it first. The install's own rule is set in Admin > Settings.",
         "parameters": { "type": "object", "properties": {
             "board": { "type": "string", "description": "the dashboard id (list_boards)" },
             "chart": { "type": "string", "description": "the chart id (list_charts)" },
@@ -743,7 +745,7 @@ fn create_chart_schema() -> Value {
             // 2026-11-08).
             "subtitle": { "type": ["string", "null"] },
             "mart": { "type": "string" }, "kind": { "type": "string", "enum": chart_kind_enum() },
-            "sqlSource": { "type": "string", "description": "SQL source id (s_…) from list_sql_sources, instead of mart for a chart that combines several marts; set mart OR sqlSource, not both" },
+            "sqlSource": { "type": "string", "description": "SQL source id (s_…), instead of mart for a chart that combines several marts; set mart OR sqlSource, not both" },
             "text": { "type": "string" }, "caption": { "type": "string" },
             "target": { "type": "number" }, "dimension": { "type": "string" },
             "measures": measures_schema(),
@@ -851,7 +853,7 @@ fn suggest_dashboard_schema() -> Value {
 
 fn list_maps_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_maps",
-        "description": "List the maps a geomap, pointmap or geoheat chart can be drawn on: the ones that ship with the console and the ones an administrator uploaded, with the id to put in `map` and a label. Call it before setting `map`.",
+        "description": "List the maps a geomap, pointmap or geoheat chart can be drawn on: the ones that ship with the console and the ones an administrator uploaded, with the id to put in `map` and a label.",
         "parameters": { "type": "object", "properties": {} } } })
 }
 
@@ -863,7 +865,7 @@ fn list_charts_schema() -> Value {
 
 fn suggest_join_schema() -> Value {
     json!({ "type": "function", "function": { "name": "suggest_join",
-        "description": "Candidate column pairs for joining two Gold marts in a chart (`joins` of create_chart), best first. `suggested` marks the pairs to use; `coversRightKey` false means a row of the first mart may match several rows of the second, so sums of the second mart's columns multiply. Reads column metadata only.",
+        "description": "Candidate column pairs for joining two Gold marts in a chart (`joins` of create_chart), best first. `suggested` marks the pairs to use; `coversRightKey` false means a row of the first mart may match several rows of the second, so sums of the second mart's columns multiply.",
         "parameters": { "type": "object", "properties": {
             "left": { "type": "string", "description": "the chart's mart, e.g. mart_visits" },
             "right": { "type": "string", "description": "the mart to join to it" } },
@@ -872,7 +874,7 @@ fn suggest_join_schema() -> Value {
 
 fn list_sql_sources_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_sql_sources",
-        "description": "List the dashboard SQL sources (saved SQL, usually combining several Gold marts) with their dimensions and measures. Use the id as sqlSource in create_chart. Users create SQL sources in Query Studio, not in chat.",
+        "description": "List the dashboard SQL sources (saved SQL, usually combining several Gold marts) with their dimensions and measures. Users create SQL sources in Query Studio, not in chat.",
         "parameters": { "type": "object", "properties": {} } } })
 }
 
@@ -900,7 +902,7 @@ fn delete_chart_schema() -> Value {
 
 fn create_tab_schema() -> Value {
     json!({ "type": "function", "function": { "name": "create_tab",
-        "description": "Add a tab to a dashboard (board). On a dashboard with no tabs the first tab holds every chart already on it, so to separate some charts create a second tab as well and then move_charts_to_tab. The built-in dashboard has no tabs.",
+        "description": "Add a tab to a dashboard (board). The built-in dashboard has no tabs.",
         "parameters": { "type": "object", "properties": {
             "board": { "type": "string", "description": "dashboard id from list_boards" },
             "title": { "type": "string", "description": "1 to 60 characters" } },
@@ -954,19 +956,19 @@ fn delete_tab_schema() -> Value {
 fn calc_source_properties() -> Value {
     json!({
         "mart": { "type": "string", "description": "Gold mart name (from describe_mart)" },
-        "sqlSource": { "type": "string", "description": "SQL source id (s_…) from list_sql_sources, instead of mart" }
+        "sqlSource": { "type": "string", "description": "SQL source id (s_…), instead of mart" }
     })
 }
 
 fn list_formula_functions_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_formula_functions",
-        "description": "The formula language of calculated fields and every function it has (its signature and one line of help, by category). Call it before writing a formula. You write formulas, never SQL.",
+        "description": "The formula language of calculated fields and every function it has (its signature and one line of help, by category). You write formulas, never SQL.",
         "parameters": { "type": "object", "properties": {} } } })
 }
 
 fn list_metrics_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_metrics",
-        "description": "The saved metrics (name, label, description, the table or SQL source they are computed from, their date column). A metric is one agreed definition of a number such as revenue. Call it BEFORE writing a query or a chart for a number the user names: if one matches, use it and name it in your answer; if none matches, say so before you write SQL.",
+        "description": "The saved metrics (name, label, description, the table or SQL source they are computed from, their date column). A metric is one agreed definition of a number such as revenue.",
         "parameters": { "type": "object", "properties": calc_source_properties() } } })
 }
 
@@ -980,7 +982,7 @@ fn describe_metric_schema() -> Value {
 
 fn query_metric_schema() -> Value {
     json!({ "type": "function", "function": { "name": "query_metric",
-        "description": "The value of a metric, read as the person you are helping (their access, masks and row filters apply). With no other argument it is one number. groupBy splits it by one column; grain (day, week, month, quarter, year) splits it by that period of the metric's date column; filters narrow it further. Say which metric you used.",
+        "description": "The value of a metric, read as the person you are helping (their access, masks and row filters apply). With no other argument it is one number. groupBy splits it by one column; grain (day, week, month, quarter, year) splits it by that period of the metric's date column; filters narrow it further.",
         "parameters": { "type": "object", "properties": {
             "name": { "type": "string", "description": "the metric's name from list_metrics" },
             "groupBy": { "type": "string", "description": "a column of the metric's table; with grain, a date column" },
@@ -1030,16 +1032,16 @@ fn delete_metric_schema() -> Value {
 
 fn list_calculated_fields_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_calculated_fields",
-        "description": "The calculated fields of one mart or SQL source (name, formula, whether it is one value per row or an aggregate, and its type). A chart uses one by naming it in dimension, breakdown or measures like a column.",
+        "description": "The calculated fields of one mart or SQL source (name, formula, whether it is one value per row or an aggregate, and its type).",
         "parameters": { "type": "object", "properties": calc_source_properties() } } })
 }
 
 fn validate_formula_schema() -> Value {
     let mut properties = calc_source_properties();
-    properties["formula"] = json!({ "type": "string", "description": "the formula to check, in the formula language (see list_formula_functions)" });
+    properties["formula"] = json!({ "type": "string", "description": "the formula to check" });
     properties["name"] = json!({ "type": "string", "description": "the field's name, if it already has one (so a field that uses itself is caught)" });
     json!({ "type": "function", "function": { "name": "validate_formula",
-        "description": "Check a formula against a mart or SQL source without saving anything: returns ok with its level and type, or the message and the character position of the first mistake. Use it to fix a formula before create_calculated_field.",
+        "description": "Check a formula against a mart or SQL source without saving anything: returns ok with its level and type, or the message and the character position of the first mistake.",
         "parameters": { "type": "object", "properties": properties, "required": ["formula"] } } })
 }
 
@@ -1130,6 +1132,13 @@ fn rename_board_schema() -> Value {
             "required": ["id", "name"] } } })
 }
 
+fn undo_last_change_schema() -> Value {
+    json!({ "type": "function", "function": { "name": "undo_last_change",
+        "description": "Take a dashboard back to how it was before the assistant's last change to it, through its version history. Each call undoes one more assistant change, going further back; an undo never redoes an earlier one. It covers the dashboard's content only: charts, layout, filters, tabs and theme. Metrics, calculated fields, parameters, alerts and cache rules are not in the history and cannot be undone here. It refuses when someone else changed the dashboard after the assistant, and for changes made before the assistant could undo. Charts added since then go to the trash.",
+        "parameters": { "type": "object", "properties": { "board": { "type": "string" } },
+            "required": ["board"] } } })
+}
+
 fn delete_board_schema() -> Value {
     json!({ "type": "function", "function": { "name": "delete_board",
         "description": "Delete a board (by id) and every chart on it. The built-in Main board refuses. Needs human approval before it runs; the approval message names the board and says its charts are deleted with it.",
@@ -1139,7 +1148,7 @@ fn delete_board_schema() -> Value {
 
 fn arrange_board_schema() -> Value {
     json!({ "type": "function", "function": { "name": "arrange_board",
-        "description": "Place chart tiles on a board's 12-column grid. Send only the tiles that change; the rest keep their boxes. Refuses a chart that is not on the board, a box that does not fit the 12-column grid, and a width or height below 1. The board's saved layout is replaced whole; last write wins.",
+        "description": "Place chart tiles on a board's 12-column grid. Send only the tiles that change. It refuses a chart that is not on the board, a box that does not fit the 12-column grid, and a width or height below 1. The board's saved layout is replaced whole; last write wins.",
         "parameters": { "type": "object", "properties": {
             "board": { "type": "string" },
             "tiles": {
@@ -1168,13 +1177,45 @@ fn move_chart_schema() -> Value {
             "required": ["id", "board"] } } })
 }
 
+// ── AI-11: sharing a dashboard ───────────────────────────────────────────
+//
+// The manage gate lives in the tool (the console's public-link routes are
+// signed-in with `manage` in the handler), so the gate permission is empty
+// like the embed tools'. `create_public_link` carries no `password` argument
+// on purpose: the assistant never sets or lifts a link's password.
+
+fn create_public_link_schema() -> Value {
+    json!({ "type": "function", "function": { "name": "create_public_link",
+        "description": "Make a dashboard's public link or move its expiry. Anyone with the URL can view it until expiry or deletion, reading data as the live intersection of the publisher (approver) and Dashboard Viewer. Requires human approval. Updating a live link keeps its URL and rebinds the publisher. days (1-30, default 30). Extra protections live in Share > Link.",
+        "parameters": { "type": "object", "properties": {
+            "board": { "type": "string" },
+            "days": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Days until the link expires. Default 30." } },
+            "required": ["board"] } } })
+}
+
+fn revoke_public_link_schema() -> Value {
+    json!({ "type": "function", "function": { "name": "revoke_public_link",
+        "description": "End a dashboard's public link at once, so its address stops working. Needs the person's confirm. Making a link again makes a new address.",
+        "parameters": { "type": "object", "properties": {
+            "board": { "type": "string" } },
+            "required": ["board"] } } })
+}
+
+fn list_dashboard_access_schema() -> Value {
+    json!({ "type": "function", "function": { "name": "list_dashboard_access",
+        "description": "Say who can see a dashboard: the rules naming people and roles (its own and the ones inherited from folders above), your own level, whether a public link is live and until when, and whether embedding is on. Needs manage on the dashboard. It never changes access: to give or remove a person's access, point to Share > People.",
+        "parameters": { "type": "object", "properties": {
+            "board": { "type": "string" } },
+            "required": ["board"] } } })
+}
+
 /// `AI-2` AC1: the view filter tool. Its year sentence names the year
 /// column, because a year column holds the year itself and a date column
 /// does not: a model told only about the date column's between filter saves
 /// a year column's value as a date range the column cannot match.
 fn set_board_view_filters_schema() -> Value {
     json!({ "type": "function", "function": { "name": "set_board_view_filters",
-        "description": "Change the filters visible to the person on this page, this time only. Use it for a request to see only some data on this page (\"show only 2026\", \"only Bali\", \"tampilkan hanya …\"), instead of a new chart; a year is an `in` filter with the year on a year column (such as `tahun`), or a between filter on a date column's first and last day of that year when the source has no year column. Nothing is saved; the board's default and every other viewer's view are unchanged. Empty filters clear the view. Available in every chat mode, including Ask.",
+        "description": "Change the filters visible to the person on this page, this time only. Use it for a request to see only some data on this page (\"show only 2026\", \"only Bali\", \"tampilkan hanya …\"), instead of a new chart; a year is an `in` filter with the year on a year column (such as `tahun`), or a between filter on a date column's first and last day of that year when the source has no year column. Empty filters clear the view. Available in every chat mode, including Ask.",
         "parameters": { "type": "object", "properties": {
             "board": { "type": "string" },
             "filters": filters_array_property() },
@@ -1183,7 +1224,7 @@ fn set_board_view_filters_schema() -> Value {
 
 fn save_board_filters_schema() -> Value {
     json!({ "type": "function", "function": { "name": "save_board_filters",
-        "description": "Save a board's default filters, so the next person to open the board sees them. Use only when the person asks to save for everyone. The built-in Main board refuses.",
+        "description": "Save a board's default filters, so the next person to open the board sees them. The built-in Main board refuses.",
         "parameters": { "type": "object", "properties": {
             "board": { "type": "string" },
             "filters": filters_array_property() },
@@ -1220,7 +1261,7 @@ fn create_hierarchy_schema() -> Value {
         json!({ "type": "string", "description": "for example Geography (1 to 64 characters)" });
     properties["levels"] = json!({ "type": "array", "minItems": 2, "maxItems": 6, "items": { "type": "string" }, "description": "2 to 6 columns of the source, outermost first (province, city, place)" });
     json!({ "type": "function", "function": { "name": "create_hierarchy",
-        "description": "Save a hierarchy on a mart or SQL source. A viewer can then drill down a chart whose dimension is one of its levels. Charts do not store it, so it never breaks a chart.",
+        "description": "Save a hierarchy on a mart or SQL source. A viewer can then drill down a chart whose dimension is one of its levels.",
         "parameters": { "type": "object", "properties": properties, "required": ["name", "levels"] } } })
 }
 
@@ -1235,7 +1276,7 @@ fn delete_hierarchy_schema() -> Value {
 
 fn list_parameters_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_parameters",
-        "description": "The parameters of the deployment: named values (a number, text, a date, or a choice from a list) that a viewer changes on a dashboard and that a formula ({name}), a chart's limit, a reference line or a column switch can read. Use before create_chart to reuse one.",
+        "description": "The parameters of the deployment: named values (a number, text, a date, or a choice from a list) that a viewer changes on a dashboard and that a formula ({name}), a chart's limit, a reference line or a column switch can read.",
         "parameters": { "type": "object", "properties": {} } } })
 }
 
@@ -1295,6 +1336,27 @@ fn alert_agg_enum() -> Value {
     json!(["sum", "avg", "max", "min", "count"])
 }
 
+/// `BI-65`: when a digest is sent, shared by [`create_alert_rule_schema`] and
+/// [`update_alert_rule_schema`] so the two cannot drift. It is the shape a
+/// report subscription's schedule has (`routes::reports::ScheduleInput`), and
+/// the alerts route refuses anything else with a 400 that says so.
+fn digest_schedule_schema() -> Value {
+    json!({ "type": "object",
+        "description": "for type=digest, required when creating one: kind hourly, daily, weekly or monthly; hour 0 to 23 (not hourly); minute 0 to 59; weekday 1 (Monday) to 7 (Sunday), for weekly; monthDay 1 to 28 or \"last\", for monthly.",
+        "properties": {
+            "kind": { "type": "string", "enum": ["hourly", "daily", "weekly", "monthly"] },
+            "hour": { "type": "integer" },
+            "minute": { "type": "integer" },
+            "weekday": { "type": "integer" },
+            "monthDay": { "type": ["integer", "string"] } },
+        "required": ["kind"] })
+}
+
+fn digest_time_zone_schema() -> Value {
+    json!({ "type": "string",
+        "description": "for type=digest: an IANA time zone, for example Asia/Jakarta; the report's when left out" })
+}
+
 fn list_alert_rules_schema() -> Value {
     json!({ "type": "function", "function": { "name": "list_alert_rules",
         "description": "List every alert rule (threshold alerts) and digest (scheduled summaries), with whether each is enabled.",
@@ -1303,7 +1365,7 @@ fn list_alert_rules_schema() -> Value {
 
 fn create_alert_rule_schema() -> Value {
     json!({ "type": "function", "function": { "name": "create_alert_rule",
-        "description": "Create an alert or digest rule. Alert (type=alert): mart, measure, agg, op and threshold; it watches that aggregate. Or give metric (a name from list_metrics) with op and threshold, and the alert watches that metric instead (it is read as the person who saves it: their masking and row filters apply, and if they lose access or the alert permission the rule stops and says why). Chart alert (BI-37, also type=alert): give chart (a chart id from list_charts or the page context), the condition above, below or any_rows, and the threshold; with `series` when the chart shows more than one number. With no target a chart alert is sent to your own email address. Without the alert permission only a chart alert to your own email address is allowed. Digest (type=digest): board, the dashboard to summarise. Delivered by webhook (target=URL) or email (target=address).",
+        "description": "Create an alert or digest rule. Alert (type=alert): mart, measure, agg, op and threshold, or metric (a name from list_metrics) with op and threshold; it is read as the person who saves it (their masking and row filters apply; if they lose access or the alert permission, the rule stops and says why). Chart alert (BI-37, type=alert): chart (a chart id from list_charts or the page context), condition above, below or any_rows, and threshold; `series` when the chart shows more than one number. With no target it is sent to your own email. Without the alert permission only a chart alert to your own email is allowed. Digest (type=digest): board, schedule (and timeZone). Delivered by webhook (target=URL) or email (target=address).",
         "parameters": { "type": "object", "properties": {
             "name": { "type": "string" },
             "type": { "type": "string", "enum": ["alert", "digest"] },
@@ -1313,11 +1375,13 @@ fn create_alert_rule_schema() -> Value {
             "agg": { "type": "string", "enum": alert_agg_enum() },
             "op": { "type": "string", "enum": alert_op_enum() },
             "threshold": { "type": "number" },
-            "chart": { "type": "string", "description": "the chart id (list_charts, or the page context), for a chart alert" },
+            "chart": { "type": "string", "description": "the chart id, for a chart alert" },
             "series": { "type": "string", "description": "the result name to watch when the chart shows more than one number" },
             "condition": { "type": "string", "enum": ["above", "below", "any_rows"], "description": "for a chart alert: over the threshold, under it, or 'returns any rows'" },
-            "filters": { "type": "array", "items": { "type": "object" }, "description": "for a chart alert: the filters in force on the page, copied from the page context's raw JSON, so the number is the one on screen; leave out when there are none" },
+            "filters": { "type": "array", "items": { "type": "object" }, "description": "for a chart alert: the page's active filters, copied from the page context's raw JSON; leave out when there are none" },
             "board": { "type": "string", "description": "dashboard board id, for type=digest" },
+            "schedule": digest_schedule_schema(),
+            "timeZone": digest_time_zone_schema(),
             "channel": { "type": "string", "enum": ["webhook", "email"] },
             "target": { "type": "string", "description": "webhook URL or email address to deliver to; leave out for a chart alert to your own email" },
             "enabled": { "type": "boolean" } },
@@ -1342,6 +1406,8 @@ fn update_alert_rule_schema() -> Value {
             "condition": { "type": "string", "enum": ["above", "below", "any_rows"] },
             "filters": { "type": "array", "items": { "type": "object" } },
             "board": { "type": "string" },
+            "schedule": digest_schedule_schema(),
+            "timeZone": digest_time_zone_schema(),
             "channel": { "type": "string", "enum": ["webhook", "email"] },
             "target": { "type": "string" },
             "enabled": { "type": "boolean" } },
@@ -1535,6 +1601,18 @@ fn list_quality_rules_schema() -> Value {
         "parameters": { "type": "object", "properties": {} } } })
 }
 
+/// `AI-16` (quality part): the incidents list, narrowed to one table or one
+/// status when asked. It returns the same rows as
+/// `GET /api/governance/quality/incidents`, so the description names the
+/// fields the model answers from.
+fn list_quality_incidents_schema() -> Value {
+    json!({ "type": "function", "function": { "name": "list_quality_incidents",
+        "description": "Quality incidents: what is failing now, by table — the rule, the measured value against its threshold, and when it opened. Incidents on tables this person may not read are not listed. Read-only.",
+        "parameters": { "type": "object", "properties": {
+            "asset": { "type": "string", "description": "Narrow to one table, e.g. bronze.orders" },
+            "status": { "type": "string", "enum": ["open", "resolved", "all"], "description": "Which incidents to list (default open)" } } } } })
+}
+
 fn get_cdc_health_schema() -> Value {
     json!({ "type": "function", "function": { "name": "get_cdc_health",
         "description": "Health of CDC replication slots per connector: status, lag and WAL retained, to catch a stuck slot before it fills the source database's disk.",
@@ -1583,17 +1661,19 @@ fn kill_query_schema() -> Value {
 
 fn export_gold_mart_schema() -> Value {
     json!({ "type": "function", "function": { "name": "export_gold_mart",
-        "description": "Export one Gold mart (serving.<mart>) to its Iceberg Gold table through Lakekeeper. Append-only: running it again adds the rows again with a new _exported_at; it does not replace them.",
+        "description": "Export one Silver (silver.<mart>) or Gold (serving.<mart>) mart to its Iceberg table through Lakekeeper. Append-only: running it again adds the rows again with a new _exported_at; it does not replace them.",
         "parameters": { "type": "object", "properties": {
-            "mart": { "type": "string", "description": "Gold mart name, e.g. mart_sales" } },
+            "mart": { "type": "string", "description": "Mart name, e.g. mart_sales" },
+            "zone": { "type": "string", "enum": ["silver", "gold"], "description": "Publication zone (default gold): silver reads silver.<mart> and writes silver.<mart>." } },
             "required": ["mart"] } } })
 }
 
 fn get_gold_export_schema() -> Value {
     json!({ "type": "function", "function": { "name": "get_gold_export",
-        "description": "Read a Gold Iceberg table back (by mart) through Lakekeeper: its row count and format version, independent of ClickHouse.",
+        "description": "Read a Silver or Gold Iceberg table back (by mart and zone) through Lakekeeper: its row count and format version, independent of ClickHouse.",
         "parameters": { "type": "object", "properties": {
-            "mart": { "type": "string", "description": "Gold mart name, e.g. mart_sales" } },
+            "mart": { "type": "string", "description": "Mart name, e.g. mart_sales" },
+            "zone": { "type": "string", "enum": ["silver", "gold"], "description": "Publication zone (default gold)." } },
             "required": ["mart"] } } })
 }
 
@@ -1628,7 +1708,13 @@ fn draft_policy_schema() -> Value {
             "subjects": { "type": "string", "description": "who or what the policy applies to" },
             "resources": { "type": "string", "description": "which data the policy covers" },
             "effect": { "type": "string", "description": "e.g. \"Permit with obligation\", \"Require approval\"" },
-            "conditions": { "type": "string" },
+            "conditions": { "type": "object", "description": "what it enforces: needs a mask or a rowFilter; without conditions the draft enforces nothing",
+                "properties": {
+                    "roles": { "type": "array", "items": { "type": "string" }, "description": "role names it applies to" },
+                    "table": { "type": "string", "description": "table it governs, e.g. \"serving.mart_x\"" },
+                    "mask": { "type": "array", "items": { "type": "string" }, "description": "columns to mask" },
+                    "rowFilter": { "type": "string", "description": "SQL condition rows must meet" } },
+                "required": ["roles", "table"] },
             "owner": { "type": "string" } },
             "required": ["name", "kind", "subjects", "resources", "effect"] } } })
 }
@@ -1652,7 +1738,8 @@ fn draft_quality_rule_schema() -> Value {
             "asset": { "type": "string" },
             "dimension": { "type": "string", "description": "e.g. completeness, uniqueness, accuracy" },
             "threshold": { "type": "string", "description": "e.g. \">= 95%\"" },
-            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] } },
+            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+            "blocksPublish": { "type": "boolean", "description": "stop pipelines from publishing this table when the check fails" } },
             "required": ["name", "asset", "dimension", "threshold", "severity"] } } })
 }
 
@@ -1666,7 +1753,7 @@ fn get_ingest_spec_schema() -> Value {
 
 fn set_ingest_spec_schema() -> Value {
     json!({ "type": "function", "function": { "name": "set_ingest_spec",
-        "description": "Set what a connector ingests into Bronze. Call get_ingest_spec and discover_source first. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Example for a Postgres table: adapter \"sql\", ingestMode \"batch\", dial {\"driver\":\"postgres\",\"host\":\"db\",\"port\":5432,\"database\":\"shop\",\"user\":\"reader\"}, sourceObjects [{\"name\":\"public.orders\",\"target\":\"orders\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where a connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again.",
+        "description": "Set what a connector ingests into Bronze. To build a connector: create_connector, then this tool with sourceObjects, then discover_source to check the tables, then get_ingest_spec, then run_ingest. This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one. adapter and dial must match the connector's type; each source object names a source table (or endpoint, file) and the Bronze table it lands in. When you send a connector's source objects again (for example to add a table), keep each object's loadMode, primaryKey and excludedColumns exactly as get_ingest_spec returned them: an object sent without a loadMode goes back to replace, and one sent without excludedColumns loads every column again. Omit the host from a sql or cdc dial: the server fills in the connector's own host, and it refuses a different one. Never send a host the connector does not hold, and never copy an example value. A connector with no saved spec holds no database, port or user, so ask the person for the database and the user, and for the table when they have not named one; never guess them. 5432 is the Postgres default port: use it when the person names no other port. Example for a Postgres table (the angle-bracket values are placeholders to replace, not values to copy): adapter \"sql\", ingestMode \"batch\", dial {\"driver\":\"postgres\",\"port\":5432,\"user\":\"<user the person names>\",\"database\":\"<database the person names>\"}, sourceObjects [{\"name\":\"<schema.table>\",\"target\":\"<bronze table>\"}], scheduleCron \"0 * * * *\". The server validates the dial and refuses internal addresses. This tool never carries a credential, so it cannot change where an already-configured connector points (adapter, host, port, database, endpoint, bucket, base URL or brokers): such a change is refused with a conflict and is made in the console, where the credentials are entered again. A first save of a sql, cdc, sftp or rest connector must name the host the connector was created with, or it is refused the same way.",
         "parameters": { "type": "object", "properties": {
             "id": { "type": "string", "description": "connector id" },
             "adapter": { "type": "string", "enum": ["sql", "cdc", "files", "rest", "sheets", "mongodb", "kafka", "sftp", "saas"] },
@@ -1681,7 +1768,7 @@ fn set_ingest_spec_schema() -> Value {
                 "primaryKey": { "type": "array", "items": { "type": "string" },
                     "description": "columns that identify one row; needed by replace_dedup, incremental_dedup and history" },
                 "excludedColumns": { "type": "array", "items": { "type": "string" },
-                    "description": "columns of this table left out of the load, by name; only for PostgreSQL, MySQL, MariaDB and SQL Server sources; never a primaryKey or incrementalKey column; keep the list exactly as get_ingest_spec returned it when you send the object again" },
+                    "description": "columns of this table left out of the load, by name; PostgreSQL, MySQL, MariaDB and SQL Server only; never a primaryKey or incrementalKey column; keep it as get_ingest_spec returned it when you send the object again" },
                 "target": { "type": "string", "description": "Bronze table name it lands in" } },
                 "required": ["name", "target"] } },
             "scheduleCron": { "type": "string", "description": "cron schedule for batch ingest, optional" } },
@@ -1731,7 +1818,7 @@ fn create_pipeline_schema() -> Value {
     // to beats a raised `recursion_limit` the whole crate would carry.
     let steps = create_pipeline_steps_parameter();
     json!({ "type": "function", "function": { "name": "create_pipeline",
-        "description": "Author a new pipeline that reads tables and writes a target table. It is saved as a draft; mark_pipeline_ready makes it runnable. Source zones: bronze, silver, gold. Target zones: silver, gold -- a pipeline never writes bronze, which is written by ingestion. A pipeline is 1-5 named inputs and 0-20 named steps. Give the shape one of two ways: (a) inputs and steps, which is the fuller one -- a step is one of: { name, kind: 'sql', sql } with ONE read-only SELECT over the inputs and earlier steps by their names (joins, aggregations, CASE, subqueries and window functions are allowed; a table that is not an input is refused, so list every table you read under inputs), { name, kind: 'transform', reads, transforms } with the five operations below, or a form step: { name, kind: 'join', left, right, joinType, on, columns }, { name, kind: 'aggregate', reads, groupBy, measures, havingMatch, having }, { name, kind: 'filter', reads, match, conditions }; or (b) today's sourceZone, sourceTable and transforms, which is one input and one transform step. Send one form, never both. Prefer a form step (join, aggregate, filter, transform) when it can say what the person asked, because they can then change it in the form; use a SQL step for anything else (a CASE, a calculated column, a window function, a join that is not on equal columns, all and any mixed). A join matches on equal columns only, 1-10 pairs; look its sides' columns up first with describe_mart, describe_dataset or run_sql and list every output column. A measure's name cannot be a column the step reads; a having names a group-by column or a measure; values are text, except a count, sum or average is compared with a number. Transforms use a fixed vocabulary, one per entry: dedupe(col), filter(col = 'value') with = != < > <= >=, rename(old,new), cast(col,Int64) with String Int32 Int64 Float64 Boolean Date DateTime UUID, select(col1,col2).",
+        "description": "Author a new pipeline that reads tables and writes a target table, saved as a draft; mark_pipeline_ready makes it runnable. Source zones: bronze, silver, serving. Target zones: silver, serving. Gold marts live in the ClickHouse serving database -- that is the zone for Gold inputs and outputs, matching the catalog and describe_mart. A pipeline never writes bronze, which ingestion writes. A pipeline is 1-5 named inputs and 0-20 named steps, in one of two shapes: (a) inputs and steps, where a step is { name, kind: 'sql', sql } (one read-only SELECT over the inputs and earlier steps by name; every table you read must be listed under inputs), { name, kind: 'transform', reads, transforms }, or a form step: { name, kind: 'join', left, right, joinType, on, columns }, { name, kind: 'aggregate', reads, groupBy, measures, havingMatch, having }, { name, kind: 'filter', reads, match, conditions }; or (b) sourceZone, sourceTable and transforms, one input and one transform step. Send one shape, never both. Prefer a form step when it says what the person asked, because they can then change it in the form; use a SQL step for a CASE, a calculated column, a window function, a join that is not on equal columns, or mixed all and any. A join matches on equal columns only, 1-10 pairs; look its sides' columns up first with describe_mart, describe_dataset or run_sql and list every output column. A measure's name cannot be a column the step reads; a having names a group-by column or a measure; values are text, except a count, sum or average compared with a number. Transforms: dedupe(col), filter(col = 'value') with = != < > <= >=, rename(old,new), cast(col,Int64) with String Int32 Int64 Float64 Boolean Date DateTime UUID, select(col1,col2). To let other pipelines read an intermediate step, list it under published with its own table; onColumnChange says what a run does when the columns change (default add: new columns are fine, a removed or retyped column stops the run).",
         "parameters": { "type": "object", "properties": {
             "name": { "type": "string" },
             "description": { "type": "string" },
@@ -1739,16 +1826,29 @@ fn create_pipeline_schema() -> Value {
                 "description": "the tables the pipeline reads, each with the short name its steps use",
                 "items": { "type": "object", "properties": {
                     "name": { "type": "string", "description": "name steps read it by, letters digits and _ only" },
-                    "zone": { "type": "string", "enum": ["bronze", "silver", "gold"] },
+                    "zone": { "type": "string", "enum": ["bronze", "silver", "serving"] },
                     "table": { "type": "string" } },
                     "required": ["name", "zone", "table"] } },
             "steps": steps,
-            "sourceZone": { "type": "string", "enum": ["bronze", "silver", "gold"] },
+            "published": { "type": "array", "maxItems": 5,
+                "description": "intermediate steps other pipelines can read as their own tables; at most 5, none of them the last step",
+                "items": { "type": "object", "properties": {
+                    "step": { "type": "string", "description": "the step's name, exactly" },
+                    "zone": { "type": "string", "enum": ["silver", "serving"] },
+                    "table": { "type": "string" } },
+                    "required": ["step", "zone", "table"] } },
+            "onColumnChange": { "type": "string", "enum": ["fail", "add", "replace"],
+                "description": "what a run does when a table's columns change: fail stops on any change, add allows new columns (default), replace takes whatever the steps return" },
+            "sourceZone": { "type": "string", "enum": ["bronze", "silver", "serving"] },
             "sourceTable": { "type": "string" },
-            "targetZone": { "type": "string", "enum": ["silver", "gold"] },
+            "targetZone": { "type": "string", "enum": ["silver", "serving"] },
             "targetTable": { "type": "string" },
             "transforms": { "type": "array", "items": { "type": "string" } },
-            "incrementalColumn": { "type": "string", "description": "optional column for incremental loads" },
+            "kind": { "type": "string", "enum": ["batch", "incremental"], "description": "batch (default) rebuilds the whole target each run; incremental materializes only new or changed rows" },
+            "incrementalColumn": { "type": "string", "description": "required when kind is incremental: the cursor column; letters digits and underscores, not starting with a digit, at most 128 characters" },
+            "incrementalStrategy": { "type": "string", "enum": ["append", "partition_replace"], "description": "incremental only, default append: append adds rows newer than the watermark; partition_replace rewrites entire day or month partitions and tolerates late-arriving data" },
+            "partitionGranularity": { "type": "string", "enum": ["day", "month"], "description": "partition_replace only, default day" },
+            "lookbackHours": { "type": "integer", "minimum": 0, "maximum": 720, "description": "partition_replace only, default 0: hours before the watermark included in the replaced window" },
             "schedule": { "type": "string", "description": "\"manual\" or a cron expression" } },
             "required": ["name", "targetZone", "targetTable"] } } })
 }
@@ -1933,7 +2033,7 @@ fn report_schedule_property() -> Value {
 
 fn create_report_subscription_schema() -> Value {
     json!({ "type": "function", "function": { "name": "create_report_subscription",
-        "description": "Send a dashboard by email on a schedule, as a PDF and/or chosen charts' data as Excel or CSV. By default it is sent to the person asking alone, who confirms with the Confirm button. Naming any other recipient (`recipients`) needs a human's approval first, and an outside address works only on a domain an administrator allowed in Admin > Settings. The report is made with the asking person's own permissions, masking and row filters, and every recipient sees the same data.",
+        "description": "Send a dashboard by email on a schedule, as a PDF and/or chosen charts' data as Excel or CSV. It goes to the person asking alone, who confirms with the Confirm button, unless `recipients` names others; naming any other recipient needs a human's approval first, and an outside address works only on a domain an administrator allowed in Admin > Settings. The report uses the asking person's own permissions, masking and row filters, and every recipient sees the same data.",
         "parameters": { "type": "object", "properties": {
             "board": { "type": "string", "description": "the dashboard's id, from list_boards" },
             "schedule": report_schedule_property(),
@@ -2058,19 +2158,25 @@ fn get_embed_snippet_schema() -> Value {
 }
 
 /// The blocks of a report (`BI-18` part D, `lakehouse_bi::reports::Block`),
-/// shared by [`create_report_schema`] and [`update_report_schema`].
+/// shared by [`create_report_schema`] and [`update_report_schema`]. `BI-62`
+/// (decision D9, assistant parity): the quote and divider blocks, a chart's
+/// width and the inline marks of `lakehouse_bi::reports` (bold, italic and a
+/// link inside a sentence), so the assistant writes what the editor shows.
+/// The `link` kind stays so an old report the assistant rewrites keeps its
+/// link blocks.
 fn report_blocks_schema(description: &str) -> Value {
     json!({
         "type": "array",
         "description": description,
         "items": { "type": "object", "properties": {
-            "type": { "type": "string", "enum": ["heading", "paragraph", "list", "link", "chart"] },
-            "text": { "type": "string", "description": "heading, paragraph or link words; plain text, never HTML or Markdown" },
+            "type": { "type": "string", "enum": ["heading", "paragraph", "list", "quote", "divider", "link", "chart"] },
+            "text": { "type": "string", "description": "words; except in a link, **bold**, *italic* and [words](address). Never HTML" },
             "level": { "type": "integer", "enum": [1, 2, 3], "description": "heading size, 1 the largest; 2 when left out" },
             "items": { "type": "array", "items": { "type": "string" }, "description": "a list's items" },
             "ordered": { "type": "boolean", "description": "a numbered list when true" },
             "url": { "type": "string", "description": "a link's address: https://, http://, mailto: or a console path such as /dashboards/<id>" },
-            "chart": { "type": "string", "description": "a chart block's chart id, from list_charts" } },
+            "chart": { "type": "string", "description": "a chart block's chart id, from list_charts" },
+            "width": { "type": "string", "enum": ["text", "wide"], "description": "text (default) or wide" } },
             "required": ["type"] }
     })
 }
@@ -2394,6 +2500,13 @@ pub static TOOLS: &[ToolSpec] = &[
         risk: Risk::WriteHigh,
         permission: "dashboard:write",
     },
+    // AI-21: take the board back to the version before the assistant's last change.
+    ToolSpec {
+        name: "undo_last_change",
+        schema: undo_last_change_schema,
+        risk: Risk::WriteLow,
+        permission: "dashboard:write",
+    },
     ToolSpec {
         name: "arrange_board",
         schema: arrange_board_schema,
@@ -2684,6 +2797,15 @@ pub static TOOLS: &[ToolSpec] = &[
         risk: Risk::Read,
         permission: "governance:read",
     },
+    // `AI-16` (quality part, decision 1): `GET /api/governance/quality/incidents`
+    // needs a login, but the tool needs an explicit permission decision, so it
+    // carries `governance:read` like its sibling `list_quality_rules`.
+    ToolSpec {
+        name: "list_quality_incidents",
+        schema: list_quality_incidents_schema,
+        risk: Risk::Read,
+        permission: "governance:read",
+    },
     ToolSpec {
         name: "get_cdc_health",
         schema: get_cdc_health_schema,
@@ -2962,6 +3084,31 @@ pub static TOOLS: &[ToolSpec] = &[
         risk: Risk::Read,
         permission: "",
     },
+    // AI-11: sharing a dashboard. The gate permission is empty
+    // for the same reason as the embed tools' above: the console's public-link
+    // and access routes are signed-in with `manage` in the handler, and the
+    // tools run that one guard themselves. The link write waits for a human's
+    // approval; ending a link only narrows access, so it is a confirm; saying
+    // who can see a dashboard is a read. No tool changes the rules — Share >
+    // People does (a guard test pins it).
+    ToolSpec {
+        name: "create_public_link",
+        schema: create_public_link_schema,
+        risk: Risk::WriteHigh,
+        permission: "",
+    },
+    ToolSpec {
+        name: "revoke_public_link",
+        schema: revoke_public_link_schema,
+        risk: Risk::WriteLow,
+        permission: "",
+    },
+    ToolSpec {
+        name: "list_dashboard_access",
+        schema: list_dashboard_access_schema,
+        risk: Risk::Read,
+        permission: "",
+    },
     // BI-18 part D (T4, decisions R5 and T5): reports and templates, behind the
     // permission of their routes. Writing is a confirm in the chat; deleting a
     // report or a template is an approval, as deleting a dashboard is. Listing
@@ -3083,6 +3230,7 @@ pub static DASHBOARD_SCOPED: &[(&str, Reach)] = &[
     ("delete_tab", Reach::Board("board")),
     ("rename_board", Reach::Board("id")),
     ("delete_board", Reach::Board("id")),
+    ("undo_last_change", Reach::Board("board")),
     ("arrange_board", Reach::Board("board")),
     ("move_chart", Reach::Chart("id")),
     ("save_board_filters", Reach::Board("board")),
@@ -3184,7 +3332,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schemas_has_one_hundred_entries() {
+    fn tool_schemas_lists_every_registered_tool() {
         // 15 pre-T1 tools + 19 Tier 1 operations tools (5 alerts + 4
         // connectors + 7 pipelines + 3 saved queries) + 13 Tier 2 tools
         // (5 governance reads + 1 maintenance + 2 workloads + 2 gold
@@ -3211,8 +3359,12 @@ mod tests {
         // (`BI-37` D8) + the four signed-embed tools (`BI-26` slice 2)
         // + the six report and template tools (`BI-18` part D, T4)
         // + `list_reports` (`BI-18` D review round 1, SHOULD-FIX 2)
-        // + `find_report_recipients` (`AI-30`).
-        assert_eq!(tool_schemas().len(), 123);
+        // + `find_report_recipients` (`AI-30`)
+        // + the three dashboard-sharing tools (`AI-11`: `create_public_link`,
+        // `revoke_public_link`, `list_dashboard_access`) + `undo_last_change`
+        // (`AI-21`, which takes the board back to before the assistant's last change)
+        // + `list_quality_incidents` (`AI-16`, quality part).
+        assert_eq!(tool_schemas().len(), 128);
     }
 
     /// `RPT-1` (with `AI-10`): the report tools have the console's permission,
@@ -3544,6 +3696,59 @@ mod tests {
         }
     }
 
+    /// `AI-16` decision 2: the old description told the model to call
+    /// `get_ingest_spec` and `discover_source` before `set_ingest_spec`, the
+    /// reverse of the order the tool actually needs, and it hid that this tool
+    /// replaces `sourceObjects` wholesale instead of adding to them.
+    #[test]
+    fn set_ingest_spec_description_names_the_call_order_and_replacement() {
+        let schema = (find("set_ingest_spec").expect("registered tool").schema)();
+        let description = schema["function"]["description"]
+            .as_str()
+            .expect("set_ingest_spec has a description");
+        assert!(
+            !description.contains("Call get_ingest_spec and discover_source first"),
+            "set_ingest_spec must not reverse the call order: {description}"
+        );
+        for clause in [
+            "create_connector, then this tool with sourceObjects, then discover_source",
+            "then get_ingest_spec, then run_ingest",
+            "This tool replaces sourceObjects, so to add a table call get_ingest_spec and resend the existing objects plus the new one",
+        ] {
+            assert!(
+                description.contains(clause),
+                "set_ingest_spec must say: {clause}"
+            );
+        }
+    }
+
+    /// `AI-16` (ai-157 PR 3): the model sent `set_ingest_spec` a dial with no
+    /// `driver` (`dial: {host: ...}`, then `dial: {}`), because the Postgres
+    /// example gave no dial at all. The example dial must parse with the
+    /// server's own parser, so the model copies a shape the server accepts.
+    #[test]
+    fn set_ingest_spec_example_dial_parses_with_the_server_parser() {
+        let schema = (find("set_ingest_spec").expect("registered tool").schema)();
+        let description = schema["function"]["description"]
+            .as_str()
+            .expect("set_ingest_spec has a description");
+        let start = description
+            .find("dial {")
+            .expect("set_ingest_spec's Postgres example names a dial object");
+        let object = &description[start + "dial ".len()..];
+        // The example dial has no nested object, so its first `}` closes it.
+        let end = object.find('}').expect("the example dial object closes") + 1;
+        let mut dial: Value =
+            serde_json::from_str(&object[..end]).expect("the example dial is JSON");
+        // The example omits the host, and the server fills it in from the
+        // connector before it parses the dial (`routes/ai/tools/ingest.rs`).
+        // This stand-in host stands in for that fill, so the rest of the
+        // example is checked against the parser.
+        dial["host"] = json!("warehouse.test");
+        lakehouse_store::ingest_spec::Dial::parse("sql", &dial)
+            .expect("the example dial must parse for the sql adapter");
+    }
+
     /// One-off fixture writer, run by hand only after an intentional schema
     /// change: `cargo test -p lakehouse-api --lib write_tool_schema_fixture
     /// -- --ignored`.
@@ -3570,6 +3775,37 @@ mod tests {
              (rust/crates/lakehouse-api/tests/fixtures/tool_schemas.json) — \
              regenerate the fixture ONLY for an intentional, reviewed \
              schema change, never to make this test pass during a refactor"
+        );
+    }
+
+    /// BLD-19: the assistant must not be told to write a `gold` database
+    /// that the catalog does not list. Gold lives in `serving`, both as an
+    /// input zone and as a target zone; the description says so explicitly
+    /// so the model can map a request for "Gold" onto the right enum value.
+    #[test]
+    fn create_pipeline_schema_names_serving_as_the_gold_zone() {
+        let schema = (find("create_pipeline").expect("registered tool").schema)();
+        let properties = &schema["function"]["parameters"]["properties"];
+        assert_eq!(
+            properties["targetZone"]["enum"],
+            json!(["silver", "serving"])
+        );
+        assert_eq!(
+            properties["sourceZone"]["enum"],
+            json!(["bronze", "silver", "serving"])
+        );
+        assert_eq!(
+            properties["inputs"]["items"]["properties"]["zone"]["enum"],
+            json!(["bronze", "silver", "serving"])
+        );
+        let description = schema["function"]["description"]
+            .as_str()
+            .expect("a description");
+        assert!(description.contains("Target zones: silver, serving"));
+        assert!(description.contains("Gold marts live in the ClickHouse serving database"));
+        assert!(
+            !description.contains("silver, gold"),
+            "the old zone spelling must not be advertised to the model"
         );
     }
 
@@ -4053,6 +4289,37 @@ mod tests {
         assert!(description.contains("excludedColumns exactly as get_ingest_spec returned"));
     }
 
+    /// `AI-16` (ai-157 PR 4): the server fills `dial.host` from the connector
+    /// and refuses a different host, so the description must tell the model to
+    /// omit the host. The Postgres example holds placeholders in angle
+    /// brackets, never the values the old example taught the model to copy.
+    #[test]
+    fn set_ingest_spec_omits_the_host_and_never_copies_an_example_value() {
+        let schema = (find("set_ingest_spec").expect("registered tool").schema)();
+        let description = schema["function"]["description"]
+            .as_str()
+            .expect("set_ingest_spec has a description");
+        for phrase in [
+            "Omit the host from a sql or cdc dial: the server fills in the connector's own host",
+            "Never send a host the connector does not hold, and never copy an example value",
+            "dial {\"driver\":\"postgres\",\"port\":5432,\"user\":\"<user the person names>\",\"database\":\"<database the person names>\"}",
+            "5432 is the Postgres default port",
+            "sourceObjects [{\"name\":\"<schema.table>\",\"target\":\"<bronze table>\"}]",
+            "such a change is refused with a conflict and is made in the console, where the credentials are entered again",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "set_ingest_spec must say: {phrase}: {description}"
+            );
+        }
+        for old in ["\"db\"", "\"db.internal\"", "\"shop\"", "\"reader\""] {
+            assert!(
+                !description.contains(old),
+                "set_ingest_spec must not carry the old example value {old}: {description}"
+            );
+        }
+    }
+
     #[test]
     fn tools_len_matches_schema_len() {
         assert_eq!(TOOLS.len(), tool_schemas().len());
@@ -4257,7 +4524,10 @@ mod tests {
         // tools, and `ask_user`, which stores and reads nothing. The three
         // draft tools are NOT in this list: `draft_policy` needs
         // `policy:write`, and since SEC-23 the two rule drafts need
-        // `governance:write`.
+        // `governance:write`. The three sharing tools (`AI-11`) are: their
+        // gate permission is empty because the console's public-link and
+        // access routes are signed-in with `manage` in the handler, and the
+        // tools run that one guard themselves.
         assert_eq!(
             offered_names,
             vec![
@@ -4280,6 +4550,11 @@ mod tests {
                 "set_embed_filter_modes".to_owned(),
                 "withdraw_embed_tokens".to_owned(),
                 "get_embed_snippet".to_owned(),
+                // AI-11: the sharing tools, judged by the route's own
+                // `manage` guard, so no gate permission of their own.
+                "create_public_link".to_owned(),
+                "revoke_public_link".to_owned(),
+                "list_dashboard_access".to_owned(),
             ]
         );
     }
@@ -4336,6 +4611,7 @@ mod tests {
             ("get_audit_history", Risk::Read, "audit:read"),
             ("list_classification_rules", Risk::Read, "governance:read"),
             ("list_quality_rules", Risk::Read, "governance:read"),
+            ("list_quality_incidents", Risk::Read, "governance:read"),
             ("get_cdc_health", Risk::Read, "ops:read"),
             ("get_maintenance_metrics", Risk::Read, "ops:read"),
             ("run_bronze_maintenance", Risk::WriteHigh, ""),
@@ -4374,6 +4650,7 @@ mod tests {
             // `GOV-1` (feature page Decision 9): the audit trail is `audit:read`.
             ("get_audit_history", "audit:read"),
             ("list_quality_rules", "governance:read"),
+            ("list_quality_incidents", "governance:read"),
             ("list_classification_rules", "governance:read"),
             ("get_quality", "governance:read"),
             ("get_cdc_health", "ops:read"),

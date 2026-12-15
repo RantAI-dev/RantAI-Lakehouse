@@ -66,7 +66,7 @@ use super::dashboards::refused;
 use crate::routes::dashboard::{self, IdQuery};
 use crate::routes::dashboard_organise::{
     drop_tile, place_new_chart, require_board, require_chart_board, require_editable_chart,
-    snapshot,
+    snapshot_as,
 };
 use crate::state::AppState;
 
@@ -80,6 +80,39 @@ fn arg_str(args: &Map<String, Value>, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()
+}
+
+/// `AI-11` decision 6: the server-side fact the gate needs before it decides
+/// a `move_chart` call — `Some(true)` when moving the chart to the named
+/// board widens who can see it, `Some(false)` for the same or narrower
+/// audience, `None` when the comparison cannot be answered (the gate then
+/// fails closed to an approval). Looked up at every dispatch site
+/// (`gate_facts`), never put in the arguments, and `None` for any other tool.
+///
+/// The chart is read through the caller's own write scope, as `move_chart`
+/// itself reads it: a chart the caller cannot see or that is not there
+/// cannot be compared, so the answer is `None` and nobody learns whether a
+/// chart they cannot see exists. The boards' comparison itself is
+/// `dashboard_access::move_chart_widens`, the same access model
+/// `GET /api/dashboard/access-preview` uses.
+pub(in crate::routes) async fn move_widens(
+    state: &AppState,
+    principal: Option<&Principal>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Option<bool> {
+    if name != "move_chart" {
+        return None;
+    }
+    let principal = principal?;
+    let scope = super::scope_for_write(state, Some(principal)).await.ok()?;
+    let stored = store::list_stored_charts(&state.clickhouse, &scope.viewer)
+        .await
+        .ok()?;
+    let id = arg_str(args, "id");
+    let chart = stored.iter().find(|c| c.spec.id == id)?;
+    crate::routes::dashboard_access::move_chart_widens(state, &chart.board, &arg_str(args, "board"))
+        .await
 }
 
 fn arg_obj<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
@@ -127,10 +160,12 @@ pub(super) async fn rename_board(
         return json!({ "error": "name is required" });
     }
     api_result_to_value(
-        dashboard::boards_update(
-            State(state.clone()),
-            Extension(principal.clone()),
+        // PR #748 review BLOCKER 1: the assistant's save is labelled as its change.
+        dashboard::boards_update_saved_by(
+            state.clone(),
+            principal.clone(),
             encode_body(&json!({ "id": id, "name": name })),
+            dashboard::SavedBy::Assistant,
         )
         .await,
     )
@@ -293,10 +328,12 @@ pub(super) async fn arrange_board(
     let layout = settle_layout(&tabs, &layout, &moved);
 
     api_result_to_value(
-        dashboard::boards_update(
-            State(state.clone()),
-            Extension(principal.clone()),
+        // PR #748 review BLOCKER 1: the assistant's save is labelled as its change.
+        dashboard::boards_update_saved_by(
+            state.clone(),
+            principal.clone(),
             encode_body(&json!({ "id": board, "layout": Value::Object(layout_to_json(&layout)) })),
+            dashboard::SavedBy::Assistant,
         )
         .await,
     )
@@ -553,10 +590,21 @@ pub(super) async fn move_chart(
             );
         }
     };
+    // SEC-90 Opus R1 review fix (BLOCKER 1): moving a chart onto an already
+    // embed-enabled board must pass embed publisher coverage before any write.
+    let no_hdrs = axum::http::HeaderMap::new();
+    if let Err(reply) = super::api_error_reply(
+        crate::dashboard_visibility::check_embed_chart_write(state, principal, &no_hdrs, &spec)
+            .await,
+    ) {
+        return reply;
+    }
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the move stores the chart through
     // the checked save. Its engine failure keeps this tool's own
     // `upstream_error_json`; a limit or a refusal is the shared reply.
-    if let Err(failure) = crate::routes::support::insert_chart_checked(ch, &spec).await {
+    // SEC-96: the moved tile records the caller's tenant.
+    let tenant = crate::routes::dashboard_access::first_tenant(principal);
+    if let Err(failure) = crate::routes::support::insert_chart_checked(ch, &spec, &tenant).await {
         return match failure {
             crate::routes::support::SpecRunFailure::Clickhouse(err) => {
                 json!(upstream_error_json(&err))
@@ -572,8 +620,8 @@ pub(super) async fn move_chart(
     // the recoverable shape.
     drop_tile(ch, &old_board, &id).await;
     place_new_chart(ch, &new_board, &id).await;
-    snapshot(ch, &old_board, principal).await;
-    snapshot(ch, &new_board, principal).await;
+    snapshot_as(ch, &old_board, Some(principal)).await;
+    snapshot_as(ch, &new_board, Some(principal)).await;
     json!({
         "ok": true,
         "id": id,
@@ -679,10 +727,12 @@ pub(super) async fn save_board_filters(
         return json!({ "error": msg });
     }
     api_result_to_value(
-        dashboard::boards_update(
-            State(state.clone()),
-            Extension(principal.clone()),
+        // PR #748 review BLOCKER 1: the assistant's save is labelled as its change.
+        dashboard::boards_update_saved_by(
+            state.clone(),
+            principal.clone(),
             encode_body(&json!({ "id": id, "filters": parsed })),
+            dashboard::SavedBy::Assistant,
         )
         .await,
     )
@@ -1067,19 +1117,19 @@ mod tests {
         };
         mount(
             server,
-            "SELECT is_deleted, owner_id FROM console.bi_board FINAL WHERE id = 'b1'",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board FINAL WHERE id = 'b1'",
             vec![json!({ "is_deleted": 0, "owner_id": owner })],
         )
         .await;
         mount(
             server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "" })],
         )
         .await;
         mount(
             server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "b1" })],
         )
         .await;
@@ -1405,6 +1455,112 @@ mod tests {
         .await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(version_inserts(&sent(&server).await, "b1"), 1);
+    }
+
+    /// The version an assistant board change records, counted in the statements
+    /// sent to `ClickHouse`: one labelled `Assistant: ` (`PR #748 review BLOCKER 1`).
+    fn labelled_by_assistant(sent: &[String], board: &str) -> usize {
+        sent.iter()
+            .filter(|s| {
+                s.contains("INSERT INTO console.bi_board_version")
+                    && s.contains(&format!("VALUES ('{board}'"))
+                    && s.contains("'Assistant: ")
+            })
+            .count()
+    }
+
+    /// `PR #748 review BLOCKER 1`: a layout the assistant arranges is recorded as
+    /// the assistant's change, so `undo_last_change` can take it back.
+    #[tokio::test]
+    async fn the_assistant_layout_change_is_recorded_as_its_change() {
+        let server = MockServer::start().await;
+        let state = state_on(&server, false).await;
+        let reply = run(
+            &state,
+            Some(&person()),
+            "arrange_board",
+            &args_of(&json!({ "board": "b1", "tiles": { "c3": tile(0, 0, 12, 2) } })),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let sent = sent(&server).await;
+        assert_eq!(version_inserts(&sent, "b1"), 1, "{sent:#?}");
+        assert_eq!(labelled_by_assistant(&sent, "b1"), 1, "{sent:#?}");
+    }
+
+    /// `PR #748 review BLOCKER 1`: a rename the assistant makes is recorded as the
+    /// assistant's change.
+    #[tokio::test]
+    async fn the_assistant_rename_is_recorded_as_its_change() {
+        let server = MockServer::start().await;
+        let state = state_on(&server, false).await;
+        let reply = run(
+            &state,
+            Some(&person()),
+            "rename_board",
+            &args_of(&json!({ "id": "b1", "name": "Renamed" })),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let sent = sent(&server).await;
+        assert_eq!(labelled_by_assistant(&sent, "b1"), 1, "{sent:#?}");
+    }
+
+    /// `PR #748 review BLOCKER 1`: a tab the assistant adds is recorded as the
+    /// assistant's change, so `undo_last_change` can take it back.
+    #[tokio::test]
+    async fn the_assistant_tab_change_is_recorded_as_its_change() {
+        let server = MockServer::start().await;
+        let state = state_on(&server, false).await;
+        let reply = super::super::tabs::run(
+            &state,
+            Some(&person()),
+            "create_tab",
+            &args_of(&json!({ "board": "b1", "title": "Maps" })),
+        )
+        .await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        let sent = sent(&server).await;
+        assert_eq!(version_inserts(&sent, "b1"), 1, "{sent:#?}");
+        assert_eq!(labelled_by_assistant(&sent, "b1"), 1, "{sent:#?}");
+    }
+
+    /// `PR #748 review BLOCKER 1`: a theme the assistant sets is recorded as the
+    /// assistant's change, so `undo_last_change` can take it back.
+    #[tokio::test]
+    async fn the_assistant_theme_change_is_recorded_as_its_change() {
+        let server = MockServer::start().await;
+        let state = state_on(&server, false).await;
+        let reply = super::super::look::run(
+            &state,
+            Some(&person()),
+            "set_dashboard_theme",
+            &args_of(&json!({ "board": "b1", "theme": "dark" })),
+        )
+        .await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        let sent = sent(&server).await;
+        assert_eq!(version_inserts(&sent, "b1"), 1, "{sent:#?}");
+        assert_eq!(labelled_by_assistant(&sent, "b1"), 1, "{sent:#?}");
+    }
+
+    /// `PR #748 review BLOCKER 1`: a save a person makes on the console route is
+    /// still recorded as that person's change, not labelled as the assistant's.
+    #[tokio::test]
+    async fn a_person_saving_on_the_console_route_is_not_recorded_as_the_assistants() {
+        let server = MockServer::start().await;
+        let state = state_on(&server, false).await;
+        let result = dashboard::boards_update(
+            State(state.clone()),
+            Extension(person()),
+            axum::http::HeaderMap::new(),
+            encode_body(&json!({ "id": "b1", "name": "By hand" })),
+        )
+        .await;
+        assert!(result.is_ok(), "the console save should succeed");
+        let sent = sent(&server).await;
+        assert_eq!(version_inserts(&sent, "b1"), 1, "{sent:#?}");
+        assert_eq!(labelled_by_assistant(&sent, "b1"), 0, "{sent:#?}");
     }
 
     /// `move_chart` puts the chart on the target board, takes its tile off the

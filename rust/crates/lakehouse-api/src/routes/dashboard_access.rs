@@ -111,8 +111,124 @@ fn refused() -> ApiError {
     ApiError::PermissionDenied(ENTRY_PERMISSION.to_owned())
 }
 
+/// The tenant reach of a dashboard request (`SEC-96`, QA `LH-ADM-18-04`).
+///
+/// The same three states the saved-query scope uses (`SEC-20`), resolved once
+/// per request and then applied to every viewer and every report read:
+///
+/// - `all` for a principal holding `*:*`, and for a deployment that holds a
+///   single tenant (there is no other tenant's dashboard to hide);
+/// - the caller's own tenants otherwise. The rows that record no tenant —
+///   written before the column existed, or by a caller in no tenant — cannot
+///   be attributed to anybody, so they keep the reach they had before the
+///   column existed (every dashboard reader) rather than vanishing from the
+///   tenant that made them; every row a request writes from now on records its
+///   tenant;
+/// - a caller in no tenant reads only the rows that record none: never an
+///   attributed row of anybody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tenants {
+    /// Every tenant (see the struct docs).
+    all: bool,
+    /// The caller's own tenants.
+    ids: Vec<Uuid>,
+}
+
+impl Tenants {
+    /// The reach as the [`Viewer`]'s tenant scope.
+    #[must_use]
+    pub(crate) fn viewer_scope(&self) -> lakehouse_bi::access::TenantScope {
+        if self.all {
+            return lakehouse_bi::access::TenantScope::All;
+        }
+        if self.ids.is_empty() {
+            return lakehouse_bi::access::TenantScope::None;
+        }
+        lakehouse_bi::access::TenantScope::Tenants {
+            ids: self.ids.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// The reach as the report store's scope.
+    #[must_use]
+    pub(crate) fn report_scope(&self) -> lakehouse_store::dashboard_reports::ReportScope {
+        use lakehouse_store::dashboard_reports::ReportScope;
+        if self.all {
+            return ReportScope::All;
+        }
+        if self.ids.is_empty() {
+            return ReportScope::None;
+        }
+        ReportScope::Tenant {
+            tenant_ids: self.ids.clone(),
+        }
+    }
+}
+
+/// Resolve [`Tenants`] for a request. See its docs for the rule; the catalog
+/// gate and the tenant count are the same ones the query paths use
+/// (`SEC-20`), never a second definition of "which tenant is this".
+///
+/// # Errors
+///
+/// 503 when the deployment's tenant count cannot be read: an answer that
+/// cannot be confirmed is narrowed, never widened.
+pub(crate) async fn tenants_of(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Tenants, ApiError> {
+    let ids = principal.tenant_ids.clone();
+    if crate::routes::catalog::is_unrestricted(principal) {
+        return Ok(Tenants { all: true, ids });
+    }
+    if ids.is_empty() {
+        return Ok(Tenants { all: false, ids });
+    }
+    let count = crate::routes::query::deployment_tenant_count(state).await?;
+    Ok(Tenants {
+        all: count.is_some_and(|count| count <= 1),
+        ids,
+    })
+}
+
 fn too_many(_: TooManyIds) -> ApiError {
     ApiError::Unavailable(TooManyIds::MESSAGE.to_owned())
+}
+
+/// `SEC-96`: the tenant a new object is written in, as the string the BI store
+/// records (`""` for a caller in no tenant — a row read as the catalog's own).
+///
+/// The caller's first tenant, the same answer `tenant_scope::resolve` gives
+/// with no `X-Tenant` header. Synchronous because a write must record it
+/// whatever the deployment's tenant count is.
+#[must_use]
+pub(crate) fn first_tenant(principal: &Principal) -> String {
+    principal
+        .tenant_ids
+        .first()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+/// `SEC-96`: the report store's scope for a viewer already narrowed by
+/// [`tenants_of`]. The store does not depend on `lakehouse-bi`, so the viewer's
+/// tenant reach is translated here, once, rather than re-derived by each route.
+#[must_use]
+pub(crate) fn report_scope_for(viewer: &Viewer) -> lakehouse_store::dashboard_reports::ReportScope {
+    use lakehouse_bi::access::TenantScope;
+    use lakehouse_store::dashboard_reports::ReportScope;
+    match viewer.tenants() {
+        TenantScope::All => ReportScope::All,
+        TenantScope::None => ReportScope::None,
+        TenantScope::Tenants { ids } => {
+            let tenant_ids: Vec<Uuid> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+            if tenant_ids.is_empty() {
+                ReportScope::None
+            } else {
+                ReportScope::Tenant { tenant_ids }
+            }
+        }
+    }
 }
 
 /// Refuse a caller who holds neither `dashboard:read` nor any rule naming them
@@ -290,6 +406,11 @@ pub(crate) async fn scope_for_write(
     // revert and the public-link/embed setup are reads in effect).
     let visibility = crate::dashboard_visibility::resolve_visibility(state, principal).await?;
     let viewer = crate::dashboard_visibility::narrow(viewer, &visibility)?;
+    // SEC-96 (QA LH-ADM-18-04): a write is scoped to the caller's tenants too,
+    // so `require_on_board`/`require_board` refuse another tenant's dashboard
+    // with the same 404 an unknown one gets.
+    let tenants = tenants_of(state, principal).await?;
+    let viewer = viewer.with_tenants(tenants.viewer_scope());
     Ok(Scope { viewer, map })
 }
 
@@ -368,7 +489,9 @@ impl Scope {
         // predicate that agrees with the SQL clauses. This only REMOVES boards
         // the map already allows; it grants no new ACL capability, and a
         // genuine *:* / role-union-All viewer is never narrowed.
-        if !self.viewer.sees_board(&board.id, &owner) {
+        // SEC-96 (QA LH-ADM-18-04): the tenant is part of "may see", so a
+        // dashboard of another tenant is the same 404 an unknown one gets.
+        if !self.viewer.sees_board(&board.id, &owner, &board.tenant_id) {
             return Err(ApiError::NotFound(BOARD_NOT_FOUND.to_owned()));
         }
         Self::check(
@@ -526,6 +649,11 @@ async fn resolve(
     principal: &Principal,
     baseline: Option<Level>,
 ) -> Result<Viewer, ApiError> {
+    // SEC-96 (QA LH-ADM-18-04): the caller's tenant reach is resolved once and
+    // applied to every viewer this function returns, whichever branch builds
+    // it. A dashboard of another tenant is then invisible to every read and
+    // write the viewer is handed to, through the same clauses the ACL uses.
+    let tenants = tenants_of(state, principal).await?;
     let (grants, marks) = read_rules(state, principal).await?;
     if baseline.is_none() && grants.is_empty() {
         return Err(refused());
@@ -535,7 +663,7 @@ async fn resolve(
     // by the ACL. GOV-17 narrows BOTH cases by table dependencies below, so
     // neither shortcut is a bypass of a narrowed role's grants.
     if principal.has("identity:write") || (baseline.is_some() && marks.is_empty()) {
-        let viewer = viewer_of(principal);
+        let viewer = viewer_of(principal).with_tenants(tenants.viewer_scope());
         let visibility = crate::dashboard_visibility::resolve_visibility(state, principal).await?;
         return crate::dashboard_visibility::narrow(viewer, &visibility);
     }
@@ -560,6 +688,7 @@ async fn resolve(
     // request viewer is narrowed by the caller's current table dependencies,
     // including `identity:write`; only `Viewer::system()` stays unfiltered.
     let visibility = crate::dashboard_visibility::resolve_visibility(state, principal).await?;
+    let viewer = viewer.with_tenants(tenants.viewer_scope());
     crate::dashboard_visibility::narrow(viewer, &visibility)
 }
 
@@ -1235,6 +1364,91 @@ async fn chain_rules(
     Ok((found, restricted))
 }
 
+/// What moving a chart from one dashboard to another does to who can see it:
+/// `Some(true)` when the destination's access is wider (it lists somebody the
+/// source does not, or the starting point comes back because the source is
+/// restricted and the destination is not), `Some(false)` for the same or
+/// narrower, `None` when the comparison cannot be answered (the gate then
+/// fails closed to an approval).
+///
+/// The reuse is the point (`AI-11` decision 6): the per-board
+/// access pair is the same model [`access_preview`] compares for a board move
+/// between folders — a board's own rules, plus the rules of its folder chain
+/// up to the nearest mark, unless the board is itself marked (a mark gives a
+/// fresh list: its own rules only, and the starting point cut). A chart on a
+/// board is visible to exactly those who can see the board, so comparing the
+/// two boards' pairs answers "does anybody new see this chart".
+///
+/// `move_chart`'s own body still requires `edit` on both boards at execution;
+/// this comparison only picks the gate's risk tier. The built-in dashboard has
+/// no row of its own; it reads as the root pair (no folder, no rules). A
+/// personal board is `None`: the move to it is refused anyway, and a
+/// comparison that pretends to answer would be invented.
+///
+/// Pure over the store reads, and no permission check runs here: the
+/// comparison answers only the gate. Its result never reaches a caller:
+/// the permission refusal precedes the risk-tier branch, so an
+/// unpermissioned caller never observes it, and the chart reads are
+/// caller-scoped through `scope_for_write`.
+pub(crate) async fn move_chart_widens(
+    state: &AppState,
+    from_board: &str,
+    to_board: &str,
+) -> Option<bool> {
+    let from = from_board.trim();
+    let to = to_board.trim();
+    if to.is_empty() {
+        return None;
+    }
+    if to == from {
+        return Some(false);
+    }
+    let pool = state.pg.as_deref()?;
+    let ch = &state.clickhouse;
+    let tree = folders::list_folders(ch, &Viewer::system()).await.ok()?;
+    let from_pair = board_pair(pool, ch, &tree, from).await?;
+    let to_pair = board_pair(pool, ch, &tree, to).await?;
+    let (gains, _loses, _start_loses, start_gains) =
+        move_difference((&from_pair.0, from_pair.1), (&to_pair.0, to_pair.1));
+    Some(!gains.is_empty() || start_gains)
+}
+
+/// One board's access pair for [`move_chart_widens`]: the rules that let
+/// somebody see it, and whether the starting point is cut. `None` for the
+/// built-in dashboard's absent row when it is not the root-pair case, for a
+/// board that cannot be read, and for a personal board.
+async fn board_pair(
+    pool: &lakehouse_store::PgPool,
+    ch: &lakehouse_clickhouse::ChClient,
+    tree: &[Folder],
+    id: &str,
+) -> Option<(Vec<rules::AccessRule>, bool)> {
+    // The built-in dashboard takes no rules and sits at the root.
+    if id == store::DEFAULT_BOARD_ID {
+        return Some((Vec::new(), false));
+    }
+    let board = store::get_board(ch, id, &Viewer::system()).await.ok()??;
+    if board.owner_id.is_some() {
+        return None;
+    }
+    let own = rules::rules_for_item(pool, "board", &board.id).await.ok()?;
+    if rules::restriction_for_item(pool, "board", &board.id)
+        .await
+        .ok()?
+        .is_some()
+    {
+        // A mark on the board itself: a fresh list, the chain counts nothing.
+        return Some((own, true));
+    }
+    let folder_id = board.folder_id.clone().unwrap_or_default();
+    let (inherited, restricted) = chain_rules(pool, &ancestors_of(tree, &folder_id))
+        .await
+        .ok()?;
+    let mut all = own;
+    all.extend(inherited);
+    Some((all, restricted))
+}
+
 /// Query of `GET /api/dashboard/access-preview`.
 #[derive(Debug, Deserialize)]
 pub struct PreviewQuery {
@@ -1370,6 +1584,7 @@ mod tests {
             created_by: String::new(),
             updated_at: None,
             owner_id: String::new(),
+            tenant_id: String::new(),
         }];
         let map = AccessMap::new("u1", false, baseline, &tree, grants, marks);
         Scope {
@@ -1443,6 +1658,7 @@ mod tests {
             created_by: String::new(),
             updated_at: None,
             owner_id: String::new(),
+            tenant_id: String::new(),
         }
     }
 
@@ -1602,6 +1818,7 @@ mod tests {
             created_by: String::new(),
             updated_at: None,
             owner_id: String::new(),
+            tenant_id: String::new(),
         };
         let tree = [f("a", ""), f("b", "a"), f("c", "b")];
         let ids = |v: Vec<Folder>| v.into_iter().map(|f| f.id).collect::<Vec<_>>();

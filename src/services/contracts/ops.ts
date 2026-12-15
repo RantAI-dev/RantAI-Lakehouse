@@ -5,12 +5,10 @@ export type PlatformService = {
   id: string
   name: string
   health: Health
-  // `true` only for ClickHouse and Dagster, the two services actually
-  // probed this request; Iceberg/Lakekeeper and RustFS are never probed
-  // (WS5 is expected to add real probes for them).
+  /** `true` when this service was configured and actually probed on this request. */
   checked: boolean
-  // Nothing measures version, replica count, error rate, or latency for
-  // any service today; null replaces the "-"/1/0/0 literals.
+  /** Fixed, classified reason when `health` is `"degraded"` or `"unhealthy"` (`OPS-42`). */
+  reason?: string
   version: string | null
   site: string
   replicas: Measured

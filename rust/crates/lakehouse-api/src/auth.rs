@@ -42,7 +42,7 @@
 //! authenticator to try and falls straight through to 401 — the same
 //! outcome as today, before this module knew what a JWT looked like.
 
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use lakehouse_auth::{Authenticator, Credential, Principal, Secret};
@@ -113,6 +113,31 @@ impl FromRequestParts<AppState> for AuthenticatedPrincipal {
         }
 
         Err(unauthenticated())
+    }
+}
+
+/// `Option<AuthenticatedPrincipal>`: "the caller, if this request carries a
+/// live credential".
+///
+/// `POST /api/auth/logout` is `Policy::Public` (`QA LH-EXTRA-09`, ADM-22): a
+/// browser whose cookie is already dead must still be answered with the
+/// cookie that clears it, so the route cannot REQUIRE a principal. It still
+/// wants to know who is signing out, for the audit row, when the credential
+/// is live — and every extraction failure (dead cookie, no credential, no
+/// pool) means exactly "there is nobody to name", never an error the route
+/// should return instead of the clearing answer.
+impl OptionalFromRequestParts<AppState> for AuthenticatedPrincipal {
+    type Rejection = ApiRejection;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        Ok(
+            <Self as FromRequestParts<AppState>>::from_request_parts(parts, state)
+                .await
+                .ok(),
+        )
     }
 }
 

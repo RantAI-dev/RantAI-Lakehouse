@@ -61,6 +61,8 @@ const MYSQL_CURRENT_USER: &str = "SELECT CURRENT_USER()";
 const MSSQL_CDC_ENABLED: &str = "SELECT is_cdc_enabled FROM sys.databases WHERE name = DB_NAME()";
 const MSSQL_TABLES: &str = "SELECT s.name, t.name, t.is_tracked_by_cdc FROM sys.tables t \
     JOIN sys.schemas s ON s.schema_id = t.schema_id";
+/// `SRC-56`: 1 or 0, and `NULL` while the database has no `cdc` schema.
+const MSSQL_CDC_SCHEMA_SELECT: &str = "SELECT HAS_PERMS_BY_NAME(N'cdc', N'SCHEMA', N'SELECT')";
 const MSSQL_AGENT: &str =
     "SELECT status_desc FROM sys.dm_server_services WHERE servicename LIKE 'SQL Server Agent%'";
 
@@ -97,7 +99,7 @@ pub async fn setup_checks(
         }
         SqlDriver::Mssql => {
             let facts = mssql_facts(&dial, info, resolver, internal_hosts, ca).await;
-            mssql_checks(&facts, tables)
+            mssql_checks(&facts, &dial.user, tables)
         }
         SqlDriver::Oracle => Vec::new(),
     }
@@ -276,9 +278,14 @@ async fn read_mssql(client: &mut MssqlClient) -> MssqlFacts {
             }
         }
     };
+    let cdc_schema_select = mssql_rows(client, MSSQL_CDC_SCHEMA_SELECT)
+        .await
+        .and_then(|rows| rows.first()?.try_get::<i32, _>(0).ok().flatten())
+        .map(|granted| granted == 1);
     MssqlFacts {
         cdc_enabled,
         tables,
         agent,
+        cdc_schema_select,
     }
 }

@@ -80,6 +80,7 @@ Limits worth saying out loud:
 ## Limits to tell a customer
 
 - A re-upload runs the downstream pipeline once per upload.
+- **Amendment (`BLD-26`, #815; `LH-BLD-15-07`):** Downstream pipelines (e.g. Silver -> Gold) that carry a `targetLag` still participate in re-upload chains; Bronze starters keep `targetLag is None`. Since `BLD-24` (#819), all re-upload chains run through one consolidated `authored_chain_sensor` with per-pipeline cutover floors.
 
 ## Acceptance checklist
 

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { describeTransform } from "@/lib/transform-draft"
 import type { PipelineRun } from "@/services/contracts/pipelines"
 import { describeCron, localizeScheduleTime, parseSchedule } from "./pipeline-schedule"
-import { runDurationMs, summarizeRuns } from "./pipeline-run-stats"
+import { isLiveRun, runDurationMs, summarizeRuns } from "./pipeline-run-stats"
+import { lineageFocusKey } from "./pipeline-zones"
 import { classifiedFailureReason, failureLines, filterLogLines, formatLogOffset, type LogLine } from "./run-logs"
 
 function run(status: PipelineRun["status"], seconds: number | null, id: string = status): PipelineRun {
@@ -204,6 +205,50 @@ describe("localizeScheduleTime", () => {
     expect(localizeScheduleTime("Weekly on Monday at 22:00", "2026-09-28T22:00:00.000Z")).toBe(
       "Weekly on Monday at 22:00"
     )
+  })
+})
+
+describe("BLD-27 run status normalization and lineageFocusKey", () => {
+  test("treats non-terminal orchestrator states as live and terminal states as finished (LH-BLD-1-01/07)", () => {
+    for (const s of ["running", "scheduled", "validating", "QUEUED", "STARTING", "STARTED", "RUNNING", "CANCELING"]) {
+      expect(isLiveRun({ status: s as PipelineRun["status"] })).toBe(true)
+    }
+    for (const s of ["completed", "failed", "cancelled", "SUCCESS", "FAILURE", "FAILED", "CANCELED"]) {
+      expect(isLiveRun({ status: s as PipelineRun["status"] })).toBe(false)
+    }
+  })
+
+  test("computes success rate for legacy Dagster SUCCESS/FAILURE statuses (LH-BLD-1-09)", () => {
+    const s = summarizeRuns([
+      run("SUCCESS" as PipelineRun["status"], 10),
+      run("FAILURE" as PipelineRun["status"], 20),
+      run("CANCELED" as PipelineRun["status"], 5),
+    ])
+    expect(s.succeeded).toBe(1)
+    expect(s.failed).toBe(1)
+    expect(s.finished).toBe(2)
+    expect(s.successRate).toBe(0.5)
+  })
+
+  test("resolves lineage focus to output dataset key instead of pipeline id (LH-BLD-15-08)", () => {
+    expect(
+      lineageFocusKey({
+        id: "pl-orders-1",
+        target: "silver.orders",
+        definition: { targetZone: "silver", targetTable: "orders_clean" },
+      })
+    ).toBe("silver.orders_clean")
+
+    expect(
+      lineageFocusKey({
+        id: "pl-mart-1",
+        target: null,
+        definition: { targetZone: "gold", targetTable: "revenue_mart" },
+      })
+    ).toBe("serving.revenue_mart")
+
+    expect(lineageFocusKey({ id: "pl-2", target: "serving.kpi_daily", definition: null })).toBe("serving.kpi_daily")
+    expect(lineageFocusKey({ id: "dagster_job_1", target: null, definition: null })).toBe("dagster_job_1")
   })
 })
 

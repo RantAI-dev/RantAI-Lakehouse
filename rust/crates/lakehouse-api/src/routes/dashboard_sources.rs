@@ -40,14 +40,15 @@ use lakehouse_core::ApiError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::config::{InstallMode, QueryEngine};
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::policy_engine::PolicyEngineObligations;
 use crate::routes::support::{
-    SpecRunFailure, failure_as_api_error, render_stored_spec, run_statement_limited,
-    try_run_spec_sql,
+    SpecRunFailure, describe_trino_preview_columns, failure_as_api_error, render_stored_spec,
+    run_statement_limited, run_trino_preview, try_run_spec_sql,
 };
-use crate::sql_guard::check_sql_source;
+use crate::sql_guard::{check_sql_source, check_sql_source_for_mode};
 use crate::state::AppState;
 use crate::upstream_error;
 
@@ -106,6 +107,20 @@ const SQL_SOURCE: upstream_error::Context = upstream_error::Context::new(
 /// that `ClickHouse` is unreachable (503). The detail is only logged.
 fn classify_ch_error(err: &ChError) -> ApiError {
     upstream_error::ch_error(&SQL_SOURCE, err)
+}
+
+/// A `bi-only` install on `Trino` has no `ClickHouse` metadata store: the
+/// `lakehouse_bi::store` tables that hold saved sources, charts and boards
+/// live in the engine that was deliberately not deployed. Refuse BEFORE a
+/// dial so no request silently attempts to start the missing engine
+/// (`AGENTS.md` principles 2 and 3). Preview over unsaved SQL still works —
+/// it is the one dashboard surface slice 3 moves to `Trino`.
+fn bi_only_trino_persistence_refusal(state: &AppState) -> Option<ApiError> {
+    (state.config.is_bi_only() && state.config.query_engine == QueryEngine::Trino).then(|| {
+        ApiError::Unavailable(
+            "Saving or listing dashboard SQL sources needs the ClickHouse metadata store, which a bi-only Trino installation does not deploy. Preview unsaved SQL instead; saved sources are not available in this installation.".to_owned(),
+        )
+    })
 }
 
 /// Steps 1 and 2 of the module posture: the lexical gate, then the policy
@@ -237,6 +252,9 @@ pub async fn list(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<ApiJson<Value>> {
+    if let Some(refusal) = bi_only_trino_persistence_refusal(&state) {
+        return Err(refusal.into());
+    }
     // BI-19 B2 (plan D8): the chart builder lists sources for somebody who can
     // edit a dashboard through a rule alone; the router asks only "signed in".
     // `viewer_for` refuses somebody with neither `dashboard:read` nor a rule.
@@ -255,8 +273,10 @@ pub async fn list(
 async fn save(
     state: &AppState,
     principal: &Principal,
+    headers: &HeaderMap,
     body: SourceBody,
     id: String,
+    is_update: bool,
     gate: &crate::routes::query::StatementGate<'_>,
 ) -> Result<SqlSource, ApiError> {
     let title = clean_title(&body.title)?;
@@ -267,6 +287,21 @@ async fn save(
     let viewer = crate::routes::dashboard_access::viewer_for_write(state, principal).await?;
     if !folder_id.is_empty() && !viewer.sees_folder(&folder_id, "") {
         return Err(ApiError::BadRequest("folder not found.".to_owned()));
+    }
+    // SEC-90 Opus R1 review fix (BLOCKER 1): rewriting a SQL source used by an
+    // embed-enabled board must pass embed publisher coverage against the new
+    // SQL before checking or committing the write.
+    if is_update {
+        let normalized = check_sql_source(&body.sql)
+            .map_err(|r| ApiError::Unprocessable(r.message().to_owned()))?;
+        crate::dashboard_visibility::check_embed_source_write(
+            state,
+            principal,
+            headers,
+            &id,
+            &normalized,
+        )
+        .await?;
     }
     let (normalized, rewritten) = checked_and_rewritten(state, principal, &body.sql, gate).await?;
     let columns = probe_columns(&state.clickhouse, &rewritten).await?;
@@ -301,12 +336,17 @@ pub async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    if let Some(refusal) = bi_only_trino_persistence_refusal(&state) {
+        return Err(refusal.into());
+    }
     let body: SourceBody = parse(&body)?;
     let source = save(
         &state,
         &principal,
+        &headers,
         body,
         sources::new_source_id(),
+        false,
         // `SEC-50` slice 2 M4: the source is saved as the caller, so it is
         // gated as the caller — with the request's headers.
         &crate::routes::query::StatementGate::clickhouse(
@@ -327,13 +367,18 @@ pub async fn create(
 ///
 /// # Errors
 ///
-/// As [`create`], plus 400 without an id and 404 for an unknown one.
+/// As [`create`], plus 400 without an id, 403 when updating a source used by
+/// an embed-enabled board fails embed publisher coverage, and 404 for an
+/// unknown id.
 pub async fn update(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    if let Some(refusal) = bi_only_trino_persistence_refusal(&state) {
+        return Err(refusal.into());
+    }
     let body: SourceBody = parse(&body)?;
     let id = body
         .id
@@ -349,8 +394,10 @@ pub async fn update(
     let source = save(
         &state,
         &principal,
+        &headers,
         body,
         id,
+        true,
         // `SEC-50` slice 2 M4: the source is saved as the caller, so it is
         // gated as the caller — with the request's headers.
         &crate::routes::query::StatementGate::clickhouse(
@@ -365,17 +412,41 @@ pub async fn update(
     Ok(ApiJson(json!({ "ok": true, "source": source })))
 }
 
-/// `DELETE /api/dashboard/sources?id=` — tombstone a source nobody uses.
+/// The 409 sentence for a source that is still used (`BI-67`). `charts` are
+/// the ids of the charts the caller may see; `hidden_charts` says charts use
+/// the source but none of them is the caller's to see (named only as "a
+/// dashboard you cannot see"); `metrics` are metric names.
+fn in_use_message(charts: &[&str], hidden_charts: bool, metrics: &[&str]) -> String {
+    let mut users = Vec::new();
+    if !charts.is_empty() {
+        users.push(format!("{} chart(s): {}", charts.len(), charts.join(", ")));
+    } else if hidden_charts {
+        users.push("a dashboard you cannot see".to_owned());
+    }
+    if !metrics.is_empty() {
+        users.push(format!(
+            "{} metric(s): {}",
+            metrics.len(),
+            metrics.join(", ")
+        ));
+    }
+    format!("SQL source is still used by {}.", users.join(" and "))
+}
+
+/// `DELETE /api/dashboard/sources?id=` — tombstone a source no chart or metric uses.
 ///
 /// # Errors
 ///
-/// 400 without an id, 404 for an unknown one, 409 (naming the charts) while
-/// any chart still reads it, 422/503 on a `ClickHouse` failure.
+/// 400 without an id, 404 for an unknown one, 409 (naming the charts and
+/// metrics) while any chart or metric still reads it, 422/503 on a `ClickHouse` failure.
 pub async fn delete(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Query(q): Query<IdQuery>,
 ) -> ApiResult<ApiJson<Value>> {
+    if let Some(refusal) = bi_only_trino_persistence_refusal(&state) {
+        return Err(refusal.into());
+    }
     let id =
         q.id.as_deref()
             .map(str::trim)
@@ -392,21 +463,28 @@ pub async fn delete(
     let all = store::list_stored_charts(ch, &lakehouse_bi::access::Viewer::system())
         .await
         .map_err(|err| classify_ch_error(&err))?;
-    if !sources::charts_using_source(&all, &id).is_empty() {
-        // BI-19 B1 review R3: the resolved viewer, not the baseline.
-        let viewer = crate::routes::dashboard_access::usage_viewer_of(&state, &principal).await?;
-        let mine = store::list_stored_charts(ch, &viewer)
-            .await
-            .map_err(|err| classify_ch_error(&err))?;
-        let users = sources::charts_using_source(&mine, &id);
-        let message = if users.is_empty() {
-            "SQL source is still used by a dashboard you cannot see.".to_owned()
+    // `BI-67`: a metric over the source blocks the delete too. A metric over a
+    // deleted source cannot be evaluated (its alerts would fail), and metrics
+    // are the deployment's, not a person's, so they are named whoever asks. A
+    // metric list that cannot be read refuses the delete: nothing can be shown
+    // to be unused.
+    let all_metrics = lakehouse_bi::metrics::list_metrics(ch)
+        .await
+        .map_err(|err| classify_ch_error(&err))?;
+    let metric_users = sources::metrics_using_source(&all_metrics, &id);
+    let chart_blocked = !sources::charts_using_source(&all, &id).is_empty();
+    if chart_blocked || !metric_users.is_empty() {
+        let message = if chart_blocked {
+            // BI-19 B1 review R3: the resolved viewer, not the baseline.
+            let viewer =
+                crate::routes::dashboard_access::usage_viewer_of(&state, &principal).await?;
+            let mine = store::list_stored_charts(ch, &viewer)
+                .await
+                .map_err(|err| classify_ch_error(&err))?;
+            let users = sources::charts_using_source(&mine, &id);
+            in_use_message(&users, users.is_empty(), &metric_users)
         } else {
-            format!(
-                "SQL source is still used by {} chart(s): {}",
-                users.len(),
-                users.join(", ")
-            )
+            in_use_message(&[], false, &metric_users)
         };
         return Err(ApiError::Conflict(message).into());
     }
@@ -446,6 +524,12 @@ pub async fn preview(
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     let body: PreviewBody = parse(&body)?;
+    // `BI-44` slice 3: the one-engine install has no `ClickHouse` to probe
+    // or execute on. Branch before building anything that holds
+    // `state.clickhouse`; the full path below is unchanged.
+    if state.config.is_bi_only() && state.config.query_engine == QueryEngine::Trino {
+        return preview_bi_only_trino(&state, &principal, &headers, body).await;
+    }
     let obligations = PolicyEngineObligations::new(state.pg.as_deref(), &state.clickhouse);
     let time = crate::routes::settings::time_context(&state).await?;
     let out = preview_for_roles(
@@ -467,6 +551,62 @@ pub async fn preview(
     )
     .await?;
     Ok(ApiJson(out))
+}
+
+/// The `bi-only+trino` half of [`preview`]: guard, gate, governance rewrite,
+/// column probe and row read all on the installed engine. The same steps as
+/// [`preview_for_roles`], with `Trino`'s dialect and client instead of
+/// `ClickHouse`'s — no call here can reach `ClickHouse`, which was not
+/// deployed.
+///
+/// An inline `chart` is refused honestly: the chart builder still produces
+/// `ClickHouse` `SETTINGS` text, so there is no `Trino` statement to run for
+/// it yet. That limit is written down on the feature page and in the plan's
+/// slice-3 handoff; it is not papered over with a query that would fail.
+///
+/// # Errors
+///
+/// 400 for a chart, 422 when the guard, rewrite, probe or run refuses, 503
+/// when `Trino` cannot be reached. Every engine failure is classified.
+async fn preview_bi_only_trino(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: PreviewBody,
+) -> ApiResult<ApiJson<Value>> {
+    if body.chart.is_some() {
+        return Err(ApiError::Unprocessable(
+            "Inline chart previews are not available in a bi-only Trino installation: the chart builder still needs the ClickHouse metadata store. Preview the SQL source without a chart.".to_owned(),
+        )
+        .into());
+    }
+    let normalized = check_sql_source_for_mode(&body.sql, InstallMode::BiOnly, QueryEngine::Trino)
+        .map_err(|r| ApiError::Unprocessable(r.message().to_owned()))?;
+    let trino_dialect = crate::sql_rewrite::TrinoDialect::default();
+    let gate = crate::routes::query::StatementGate::new(
+        state,
+        crate::routes::query::GateActor::Caller { principal, headers },
+        &trino_dialect,
+    );
+    gate.check(&normalized).await?;
+    let obligations = PolicyEngineObligations::from_state(state);
+    let rewritten = crate::policy_engine::rewrite_sql_for_roles(
+        &normalized,
+        &trino_dialect,
+        crate::sql_rewrite::Engine::Trino,
+        &principal.role_names,
+        &crate::routes::support::placeholders_for(principal),
+        &obligations,
+    )
+    .await
+    .map_err(|err| crate::routes::support::enforcement_refusal(&normalized, &err))?;
+    let columns = describe_trino_preview_columns(state, principal, &rewritten).await?;
+    let sql = format!("SELECT * FROM (\n{rewritten}\n) AS src LIMIT {PREVIEW_ROWS}");
+    let result = run_trino_preview(state, principal, &sql).await?;
+    Ok(ApiJson(json!({
+        "columns": columns,
+        "rows": result.get("rows").cloned().unwrap_or(Value::Null),
+    })))
 }
 
 /// The body of [`preview`], in the order the module posture fixes: guard and
@@ -523,10 +663,9 @@ async fn preview_for_roles(
     if let Some(chart) = chart {
         // The chart's own query embeds the normalized SQL and is rewritten
         // for the same roles again, exactly as a stored source's chart is.
+        let read_as = crate::policy_engine::ReadAs::for_roles(roles, placeholders.clone());
         let mut rows =
-            match try_run_spec_sql(ch, gate, &chart.spec.sql, roles, placeholders, obligations)
-                .await
-            {
+            match try_run_spec_sql(ch, gate, &chart.spec.sql, &read_as, obligations).await {
                 Ok(rows) => rows,
                 Err(SpecRunFailure::Refused(message)) => json!({ "error": message }),
                 Err(SpecRunFailure::Tile(answer)) => answer,
@@ -537,14 +676,9 @@ async fn preview_for_roles(
             };
         crate::routes::support::annotate_saved_grain(&mut rows, &chart);
         crate::routes::support::annotate_saved_table(&mut rows, &chart);
-        let shown = crate::routes::support::preview_rows(
-            ch,
-            gate,
-            &chart,
-            &rows,
-            (roles, placeholders, obligations),
-        )
-        .await;
+        let shown =
+            crate::routes::support::preview_rows(ch, gate, &chart, &rows, (&read_as, obligations))
+                .await;
         out["chart"] = json!({
             "spec": render_stored_spec(&chart.spec, ChartSource::Ui),
             "result": rows,

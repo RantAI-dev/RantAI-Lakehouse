@@ -44,8 +44,11 @@ const STAT_OPTIONS = [
  * Quality page (`DATA-14`, F7), so both offer every check the API runs.
  *
  * `columns` is the table's column names where the table is known; `null`
- * where it is not (the Data Quality page names the table by hand), and the
- * column is typed instead.
+ * where it is not, and the column is typed instead. QA LH-WEB-13-01 (WEB-20)
+ * finding 3: `columnsLoading` is the read of a table already picked, which is
+ * not the same as knowing nothing — the field stays a picker (waiting) rather
+ * than looking like a free text box for a moment. `columnsNote` is the reason
+ * a table the person picked has no list, so the typed fallback says why.
  *
  * UX-1-R10: the fields already carry required stars; their controls now carry
  * matching `aria-required` (UX-1-R10). The bounds fieldset is deliberately a
@@ -55,12 +58,18 @@ export function CheckFields({
   form,
   onChange,
   columns,
+  columnsLoading = false,
+  columnsNote = null,
   idPrefix = "rule",
   note,
 }: {
   form: RuleForm
   onChange: (patch: Partial<RuleForm>) => void
   columns: string[] | null
+  /** The picked table's columns are being read: the field waits as a picker, not as free text. */
+  columnsLoading?: boolean
+  /** Why a picked table has no column list, shown with the typed fallback. */
+  columnsNote?: string | null
   idPrefix?: string
   /** Shown under the fields of the check being built, e.g. a Bronze caveat. */
   note?: (kind: Kind) => React.ReactNode
@@ -136,15 +145,37 @@ export function CheckFields({
               ]}
               onValueChange={(next) => onChange({ column: next })}
             />
-          ) : (
-            <Input
+          ) : columnsLoading ? (
+            /* QA LH-WEB-13-01 (WEB-20) finding 3: the picked table's columns
+               are on their way. A picker that says so, never a free text box
+               that would read as "this table has no columns". */
+            <SelectField
               id={id("column")}
+              className="w-full"
+              placeholder="Reading this table's columns…"
               aria-required
-              className="font-mono"
-              value={form.column}
-              onChange={(e) => onChange({ column: e.target.value })}
-              placeholder="email"
+              disabled
+              value=""
+              options={[]}
+              onValueChange={() => undefined}
             />
+          ) : (
+            <>
+              <Input
+                id={id("column")}
+                aria-required
+                className="font-mono"
+                value={form.column}
+                onChange={(e) => onChange({ column: e.target.value })}
+                placeholder="email"
+                aria-describedby={columnsNote ? id("column-note") : undefined}
+              />
+              {columnsNote ? (
+                <p id={id("column-note")} className="text-xs text-muted-foreground">
+                  {columnsNote}
+                </p>
+              ) : null}
+            </>
           )}
         </div>
       ) : null}

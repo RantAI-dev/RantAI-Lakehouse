@@ -155,6 +155,48 @@ describe("ChartBuilder keeps a saved chart as it was (BI-58, spec T5)", () => {
   }
 })
 
+// QA LH-GOV-7-02 (WEB-20) finding 2: the real title is an inline input that
+// did not look editable (no field chrome), and "Title is required." was said
+// only in the page-level alert, naming no field.
+describe("the chart title field (GOV-7)", () => {
+  const UNTITLED: ChartDef = { title: "", kind: "text", text: "hello", span: 1, board: "default" } as ChartDef
+
+  it("looks like a field, not part of the page", async () => {
+    renderBuilder(UNTITLED)
+    const field = (await screen.findByLabelText("Title")) as HTMLInputElement
+    // The input's own border and surface, as every other field has, so the
+    // title reads as something to type in.
+    expect(field.className).toContain("border-input")
+    expect(field.className).toContain("bg-card")
+  })
+
+  it("says its own required-title error on the field, marked and focused", async () => {
+    const save = spyOn(dashboardService, "saveChart").mockResolvedValue({ id: "c_1" })
+    try {
+      renderBuilder(UNTITLED)
+      const field = (await screen.findByLabelText("Title")) as HTMLInputElement
+
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }))
+
+      // The refusal belongs to the field: it is named by it, marked invalid,
+      // and takes the focus — and nothing was written.
+      const note = await screen.findByRole("alert")
+      expect(note.textContent).toBe("Title is required.")
+      expect(field.getAttribute("aria-invalid")).toBe("true")
+      expect(field.getAttribute("aria-describedby")).toBe(note.id)
+      expect(document.activeElement).toBe(field)
+      expect(save).not.toHaveBeenCalled()
+
+      // Typing the title clears the mark: the field is no longer what stops it.
+      fireEvent.change(field, { target: { value: "Visitors" } })
+      expect(field.getAttribute("aria-invalid")).toBeNull()
+      expect(screen.queryByRole("alert")).toBeNull()
+    } finally {
+      save.mockRestore()
+    }
+  })
+})
+
 /** A bar-like preview answer over the stub's rows: the X column and the first value, as the preview route returns them. */
 function drawRows(body: Record<string, unknown>) {
   const x = String(body.dimension)
@@ -304,6 +346,25 @@ describe("the folded data panel (BI-58 T5)", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Data" }) === null).toBe(true))
     expect(screen.getByRole("button", { name: "Data: mart_visits" })).toBeTruthy()
     await waitFor(() => expect(within(screen.getByRole("region", { name: "Preview" })).getByTestId("chart")).toBeTruthy())
+  })
+})
+
+describe("the data panel before a source is picked", () => {
+  it("says what fills it, and its column is sized by the panel, not by the select's value", async () => {
+    renderBuilder()
+    const panel = (await screen.findByRole("complementary", { name: "Data", hidden: true })) as HTMLElement
+    const empty = panel.querySelector("[data-slot=data-panel-empty]")
+    expect(empty?.textContent).toContain("Columns appear here")
+    // The panel's grid has one `minmax(0, 1fr)` track: with the default `auto` track the select's
+    // unbreakable placeholder widened the 16 rem panel and gave it a sideways scrollbar.
+    expect(panel.firstElementChild?.className).toContain("grid-cols-[minmax(0,1fr)]")
+    expect(panel.className).toContain("overflow-x-hidden")
+    // The source field fits its label: the placeholder is short enough for the 16 rem panel.
+    expect(within(panel).getByText("Pick a mart or SQL source")).toBeTruthy()
+    // The empty note goes once a source is picked.
+    fireEvent.click(within(panel).getByRole("combobox"))
+    fireEvent.click(await screen.findByRole("option", { name: /mart_visits/ }))
+    await waitFor(() => expect(panel.querySelector("[data-slot=data-panel-empty]")).toBeNull())
   })
 })
 

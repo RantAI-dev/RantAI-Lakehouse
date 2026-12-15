@@ -143,8 +143,11 @@ fixes (CHANGELOG) · `ADR NNNN` · `P5 review fix (BLOCKER|SHOULD-FIX)` /
   with a checkable reason; secrets in `SecretValue` (no `Serialize`, no
   `Debug` leak, `.expose_secret()`); dialers use the allowlisted resolver and
   `resolve_checked`; handlers return `ApiResult<ApiJson<T>>`; every route in
-  `POLICY_TABLE` and asserted both ways in `tests/route_auth.rs`; SQL values
-  bound, `format!` only for constant identifiers; migrations `NNNN_*.sql`
+  `POLICY_TABLE` and asserted both ways in a per-feature file under
+  `tests/route_auth/`; new features add entries in `src/policy/<feature>.rs`
+  and `src/routes/<feature>_routes.rs`; `tests/fixtures/route_policy_snapshot.txt`
+  pins the route/policy surface byte-for-byte; SQL values bound, `format!`
+  only for constant identifiers; migrations `NNNN_*.sql`
   with a why-header, never edited once applied, targeted `UPDATE … AND col =
   '<old>'`; booleans parsed with `== "true"`.
 - **TypeScript:** contracts → clients → `services/index.ts` → features →
@@ -212,10 +215,11 @@ for it on every step.
   just before the handoff, and once more by the reviewer before merge. CI
   runs it again on the PR. That is three full runs per PR, not one per
   commit.
-- **CI's `test` job is `cargo nextest run --workspace`, in three partitions**
-  (`REL-20`): the single `cargo test --workspace` became three parallel
-  nextest partitions plus `cargo test --doc`. Local developers may keep
-  `cargo test`; only the CI command changed.
+- **CI's `test` job is `cargo nextest run --workspace`, in six partitions**
+  (`REL-20`; six since `OPS-CI-FAST`, measured on PR #724: three partitions
+  took 1,704s / 1,382s / 1,674s each): the single `cargo test --workspace`
+  became six parallel nextest partitions plus `cargo test --doc`. Local
+  developers may keep `cargo test`; only the CI command changed.
 - **Integration tests are one binary per crate** (`OPS-32`): `lakehouse-api`,
   `lakehouse-store` and `lakehouse-auth` build `tests/it.rs`, which declares
   every test file as a module. Run one file with

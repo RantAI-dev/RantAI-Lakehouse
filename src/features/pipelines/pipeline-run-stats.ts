@@ -10,15 +10,35 @@ import { parseTimestamp } from "@/lib/format"
 import type { EntityStatus } from "@/lib/status"
 import type { PipelineRun } from "@/services/contracts/pipelines"
 
-/** Statuses a run can still leave. Polling continues while any run is in one. */
-const LIVE: ReadonlySet<EntityStatus> = new Set<EntityStatus>([
+/**
+ * Non-terminal run statuses a run can still leave.
+ *
+ * BLD-27 (LH-BLD-1-01, LH-BLD-1-07): includes both the console's normalized
+ * `EntityStatus` values and raw orchestrator states (`QUEUED`, `STARTING`,
+ * `STARTED`, `RUNNING`, `CANCELING`) compared case-insensitively so polling
+ * stays active until every run reaches a terminal state.
+ */
+const LIVE: ReadonlySet<string> = new Set([
   "running",
   "scheduled",
   "validating",
+  "queued",
+  "starting",
+  "started",
+  "canceling",
+  "cancelling",
+  "pending",
 ])
 
+const SUCCEEDED: ReadonlySet<string> = new Set(["completed", "success"])
+const FAILED: ReadonlySet<string> = new Set(["failed", "failure"])
+
+function normalizedStatus(status: string): string {
+  return status.trim().toLowerCase()
+}
+
 export function isLiveRun(run: Pick<PipelineRun, "status">): boolean {
-  return LIVE.has(run.status)
+  return LIVE.has(normalizedStatus(run.status))
 }
 
 function ms(iso: string | undefined | null): number | null {
@@ -69,8 +89,11 @@ export type RunSummary = {
 
 /** `runs` newest first, as the API returns them. */
 export function summarizeRuns(runs: readonly PipelineRun[]): RunSummary {
-  const succeededRuns = runs.filter((r) => r.status === "completed")
-  const failedRuns = runs.filter((r) => r.status === "failed")
+  // BLD-27 (LH-BLD-1-09): accept both normalized `EntityStatus` values and
+  // raw Dagster terminal states (`SUCCESS`, `FAILURE`) so legacy jobs compute
+  // success rate and duration accurately.
+  const succeededRuns = runs.filter((r) => SUCCEEDED.has(normalizedStatus(r.status)))
+  const failedRuns = runs.filter((r) => FAILED.has(normalizedStatus(r.status)))
   const finished = succeededRuns.length + failedRuns.length
   const durations = succeededRuns
     .map((r) => runDurationMs(r))

@@ -213,11 +213,12 @@ pub async fn replace(
 }
 
 /// Change the expiry and the password of a link that has not expired, keeping
-/// its token (and its tenant: `SEC-50` slice 2 D4 — the link keeps acting as
-/// the tenant it was made in). `None` when the dashboard has no live link (nothing is written:
-/// an expired link is not revived, the caller makes a new one with
-/// [`replace`]). A new or removed password bumps `password_version`, which
-/// ends every ticket issued before.
+/// its token and rebinding `created_by` and `tenant_id` to the person making
+/// the update (`SEC-88`, `LH-GOV-6-02` — the person extending or changing a
+/// live link takes responsibility for what it reads). `None` when the dashboard
+/// has no live link (nothing is written: an expired link is not revived, the
+/// caller makes a new one with [`replace`]). A new or removed password bumps
+/// `password_version`, which ends every ticket issued before.
 ///
 /// # Errors
 ///
@@ -227,6 +228,8 @@ pub async fn update(
     board_id: &str,
     expires_at: OffsetDateTime,
     password: &PasswordChange,
+    created_by: Option<Uuid>,
+    tenant_id: Option<Uuid>,
 ) -> Result<Option<PublicLink>, StoreError> {
     let (change, hash) = match password {
         PasswordChange::Keep => (false, None),
@@ -238,6 +241,8 @@ pub async fn update(
         "UPDATE dashboard_public_link SET expires_at = $2, \
              password_hash = CASE WHEN $3 THEN $4 ELSE password_hash END, \
              password_version = password_version + CASE WHEN $3 THEN 1 ELSE 0 END, \
+             created_by = $5, \
+             tenant_id = $6, \
              updated_at = now() \
          WHERE board_id = $1 AND expires_at > now() RETURNING {COLUMNS}"
     )))
@@ -245,6 +250,8 @@ pub async fn update(
     .bind(expires_at)
     .bind(change)
     .bind(hash)
+    .bind(created_by)
+    .bind(tenant_id)
     .fetch_optional(pool)
     .await?)
 }

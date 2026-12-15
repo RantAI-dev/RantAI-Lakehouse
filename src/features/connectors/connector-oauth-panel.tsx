@@ -77,10 +77,13 @@ function useSignInRefused(connectorId: string, reloadKey: number): boolean {
 export function ConnectorOAuthPanel({
   connectorId,
   onChanged,
+  onSignedIn,
 }: {
   connectorId: string
   /** Called after the connector signed in or out, so the page can refresh what it shows. */
   onChanged?: () => void
+  /** Told whether the connector is signed in (`null` while unknown), so the page need not ask a second time (`SRC-50`). */
+  onSignedIn?: (signedIn: boolean | null) => void
 }) {
   const [reloadKey, setReloadKey] = React.useState(0)
   const status = useService((s) => connectorService.getOAuthStatus(connectorId, s), [connectorId, reloadKey], {
@@ -96,6 +99,9 @@ export function ConnectorOAuthPanel({
 
   const signedIn = status.status === "success" ? status.data.signedIn : null
   const refresh = React.useCallback(() => setReloadKey((k) => k + 1), [])
+  React.useEffect(() => {
+    onSignedIn?.(signedIn)
+  }, [signedIn, onSignedIn])
 
   // While the person is at the provider: ask every few seconds; stop when the
   // connector is signed in that did not have a token before, or after the

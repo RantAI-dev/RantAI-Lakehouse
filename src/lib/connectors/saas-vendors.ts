@@ -15,6 +15,7 @@
 export type SaasAccountRule =
   | { kind: "label" | "digits" | "account_id" | "dataverse_host" | "label_tenant" | "dataverse_host_tenant" }
   | { kind: "host_tenant"; suffixes: readonly string[] }
+  | { kind: "label_or_edition"; editions: readonly string[] }
 
 export type SaasVendor = {
   id: string
@@ -50,7 +51,15 @@ export const SAAS_VENDORS: readonly SaasVendor[] = [
     "label": "Salesforce",
     "connectorType": "Salesforce",
     "account": {
-      "kind": "label"
+      "kind": "label_or_edition",
+      "editions": [
+        "develop",
+        "sandbox",
+        "scratch",
+        "demo",
+        "patch",
+        "trailblaze"
+      ]
     },
     "accountLabel": "My Domain name (the part before .my.salesforce.com)",
     "apiBase": "https://{account}.my.salesforce.com",
@@ -449,6 +458,13 @@ function accountFits(rule: SaasAccountRule, account: string): boolean {
   switch (rule.kind) {
     case "label":
       return isLabel(account)
+    case "label_or_edition": {
+      // A label, or a label and one whole edition word (Salesforce: `acme-dev-ed.develop`),
+      // judged as the server does: ASCII case only (SRC-3 kit row SF-F1).
+      const dot = account.indexOf(".")
+      if (dot === -1) return isLabel(account)
+      return isLabel(account.slice(0, dot)) && rule.editions.includes(asciiLower(account.slice(dot + 1)))
+    }
     case "digits":
       return /^[0-9]{1,20}$/.test(account)
     case "account_id":

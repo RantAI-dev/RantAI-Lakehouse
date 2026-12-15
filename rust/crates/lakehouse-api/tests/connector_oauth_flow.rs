@@ -704,6 +704,59 @@ async fn a_refused_refresh_fails_the_test_with_a_fixed_text() {
     );
 }
 
+/// `SRC-50` decision 1: a run of a signed-out OAuth connector is refused with
+/// a fixed 409 before any run row exists; a signed-in one passes this check; a
+/// connector that is not an OAuth one is not asked.
+#[tokio::test]
+async fn a_signed_out_connector_cannot_be_run_and_leaves_no_run_behind() {
+    let fx = fixture().await;
+    let run_rows = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM connector_run WHERE connector_id = $1")
+            .bind(ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    let (status, body) = send(&fx, "POST", &url_of("ingest/run"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"].as_str().unwrap_or_default(),
+        "This connector is not signed in. Sign in on the connector page, then run it.",
+        "{body}"
+    );
+    assert_eq!(run_rows(fx.app.pool.clone()).await, 0);
+
+    // Signed in: this check lets the request through (what follows is the
+    // orchestrator's business and not this test's).
+    save_client_secret(&fx).await;
+    sign_in(&fx).await;
+    let (_, body) = send(&fx, "POST", &url_of("ingest/run"), None).await;
+    assert!(
+        !body.to_string().contains("is not signed in"),
+        "a signed-in connector must pass the sign-in check: {body}"
+    );
+
+    // Signed out again: refused again.
+    let (status, _) = send(&fx, "POST", &url_of("oauth/sign-out"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&fx, "POST", &url_of("ingest/run"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(run_rows(fx.app.pool.clone()).await, 0);
+
+    // Not an OAuth connector: the check does not apply.
+    sqlx::query("UPDATE connector SET dial = jsonb_set(dial, '{auth}', '{\"type\":\"bearer\"}') WHERE id = $1")
+        .bind(ID)
+        .execute(&fx.app.pool)
+        .await
+        .unwrap();
+    let (_, body) = send(&fx, "POST", &url_of("ingest/run"), None).await;
+    assert!(
+        !body.to_string().contains("is not signed in"),
+        "a bearer connector is not asked to sign in: {body}"
+    );
+}
+
 async fn ingest_service_bearer(pool: &sqlx::PgPool) -> String {
     const TOKEN: &str = "ingest-service-fixture-token";
     let identity = lakehouse_store::identity::create_service_identity(

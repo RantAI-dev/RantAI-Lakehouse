@@ -21,8 +21,8 @@ use axum::extract::{Extension, Query, State};
 use axum::http::HeaderMap;
 use iceberg::{NamespaceIdent, TableIdent};
 use lakehouse_alerts::{
-    AlertKind, AlertRule, AlertRuleInput, AlertState, FreshnessSource, GateRefusal, LateSource,
-    SilenceSource, SqlGate, StateSource,
+    AlertKind, AlertRule, AlertRuleInput, AlertState, DigestClaim, DigestTurn, FreshnessSource,
+    GateRefusal, LateSource, SilenceSource, SqlGate, StateSource,
 };
 use lakehouse_auth::{Principal, PrincipalId};
 use lakehouse_core::ApiError;
@@ -30,6 +30,7 @@ use lakehouse_iceberg::IcebergClient;
 use lakehouse_notify::EmailSender;
 use lakehouse_store::PgPool;
 use lakehouse_store::overview::{self, FiredRule};
+use lakehouse_store::report_schedule::{Schedule, zone_is_known};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -65,6 +66,7 @@ use crate::upstream_error;
 /// `SRC-7` kinds, whatever [`visible_rules`] returns.
 pub async fn list(
     State(state): State<AppState>,
+    headers: HeaderMap,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
     let rules = lakehouse_alerts::list_rules(&state.clickhouse)
@@ -76,7 +78,13 @@ pub async fn list(
                 upstream_error::FailedAs::Internal,
             )
         })?;
-    let rules = listed_rules(&state, principal.as_ref().map(|Extension(p)| p), rules).await?;
+    let rules = listed_rules(
+        &state,
+        principal.as_ref().map(|Extension(p)| p),
+        &headers,
+        rules,
+    )
+    .await?;
     Ok(ApiJson(json!({ "rules": rules })))
 }
 
@@ -95,8 +103,10 @@ pub struct MineQuery {
 /// alert on it. This is the door that closes the gap: it answers only rules
 /// the caller owns (`owner_id` is theirs), of the alert kind, on that chart, so
 /// it needs nothing beyond a session. The caller owns each rule listed, so
-/// [`rule_json_for`] keeps the target in (the same [`chart_alerts::may_manage`]
-/// test as the write routes). Removing one is the existing
+/// [`rule_json_for`] keeps the target in via
+/// [`crate::routes::chart_alerts::may_see_target`] (`SEC-91 review fix`,
+/// SHOULD-FIX S1: target visibility is owner-or-admin only, distinct from write
+/// access). Removing one is the existing
 /// `DELETE /api/alerts?id=`, which already lets a person remove their own chart
 /// alert.
 ///
@@ -152,26 +162,25 @@ struct ChartTitle {
     board_title: String,
 }
 
-/// A rule as the list's JSON, with its `target` only for a caller who may
-/// manage it (`DEC-16`, QA `LH-SRC-7-04`, `SRC-42`).
+/// A rule as JSON, with its `target` included ONLY for the rule's owner or a
+/// Platform Admin (`*:*`) (`SEC-91` / `LH-EXTRA-12`, amending `DEC-16`).
 ///
-/// A webhook address can carry a token and an e-mail address is personal, so a
-/// caller with `alert:read` and nothing more sees `channel` (Webhook or
-/// E-mail) but not where the rule sends: the key is left out and
-/// `"targetHidden": true` says so. This is the one place — `GET /api/alerts`
-/// and the assistant's `list_alert_rules` both go through [`listed_rules`]
-/// (D15) — and the test of who may manage a rule is
-/// [`chart_alerts::may_manage`], the same one the write routes use.
+/// A webhook address can carry a token and an e-mail address is personal, so
+/// any caller who is neither the rule's owner nor `*:*` — including a
+/// non-owner holding `alert:write` — sees `channel` (Webhook or E-mail) but
+/// not where the rule sends: the `target` key is omitted and
+/// `"targetHidden": true` says so. This is the single serializer used by
+/// `GET /api/alerts`, `PUT /api/alerts`, and the assistant's alert tools.
 ///
 /// # Errors
 ///
 /// The serializer's error, which the caller turns into a fixed 500.
-fn rule_json_for(
+pub(crate) fn rule_json_for(
     principal: Option<&Principal>,
     rule: &AlertRule,
 ) -> Result<Value, serde_json::Error> {
     let mut value = serde_json::to_value(rule)?;
-    if !crate::routes::chart_alerts::may_manage(principal, Some(rule))
+    if !crate::routes::chart_alerts::may_see_target(principal, Some(rule))
         && let Some(map) = value.as_object_mut()
     {
         map.remove("target");
@@ -190,8 +199,8 @@ fn rule_json_for(
 /// "Dashboard chart". The caller's charts and boards are read once for the whole
 /// list, never once per rule.
 ///
-/// `DEC-16` (`SRC-42`): a rule's target is included only for a caller who may
-/// manage that rule ([`rule_json_for`]).
+/// `SEC-91` (amending `DEC-16`): a rule's target is included only for its owner
+/// or `*:*` ([`rule_json_for`]).
 ///
 /// `SRC-40` D6: a rule that has a latest delivery row (`alert_rule_delivery`)
 /// also carries `lastDelivery` — when it last sent, or that it did not and
@@ -207,9 +216,10 @@ fn rule_json_for(
 pub(crate) async fn listed_rules(
     state: &AppState,
     principal: Option<&Principal>,
+    headers: &HeaderMap,
     rules: Vec<AlertRule>,
 ) -> Result<Vec<Value>, ApiError> {
-    let rules = visible_rules(state, principal, rules).await?;
+    let rules = visible_rules(state, principal, headers, rules).await?;
     let titles = if rules.iter().any(|rule| rule.chart.is_some()) {
         chart_titles(state, principal).await
     } else {
@@ -353,74 +363,40 @@ pub async fn status(State(state): State<AppState>) -> ApiResult<ApiJson<AlertsSt
     }))
 }
 
-/// The rules of `rules` that `principal` may see (`SRC-7` review BLOCKER 1).
+/// The rules of `rules` that `principal` may see (`SEC-91` / `LH-EXTRA-12`,
+/// superseding the kind-by-kind filters from `SRC-7`, `BI-19`, and `DATA-14`).
 ///
-/// Rules of the pre-`SRC-7` kinds pass untouched. For the six new kinds an
-/// unrestricted caller ([`crate::routes::catalog::is_unrestricted`]) sees
-/// all; anyone else sees only the rules scoped to a connector of their
-/// tenants. A `*` rule, an `upload_failure` rule and a rule whose connector
-/// no longer exists (or has no tenant) are hidden from them, as the save
-/// check refuses the same scopes. Membership is decided for all connectors
-/// in one query, not one per rule.
+/// Builds one [`crate::routes::alert_scope::AlertScope`] for the request and
+/// keeps only the rules where [`AlertScope::can_see_rule`] holds: every data
+/// dependency (mart, metric, freshness table, digest dashboard, chart,
+/// connector, asset, pipeline) must be both readable (`GOV-7` / `GOV-17`) and
+/// tenant-reachable (`SEC-20`), failing closed when a dependency cannot be
+/// resolved.
 ///
 /// # Errors
 ///
-/// 401 with no principal when a rule of the new kinds exists; 503 if no
-/// pool is configured; 500 on a database failure.
+/// 401 with no principal when connector/asset rules exist; 404 for an invalid
+/// `X-Tenant` header; 503 if a required store is unavailable; 500 on a database
+/// failure.
 pub(crate) async fn visible_rules(
     state: &AppState,
     principal: Option<&Principal>,
+    headers: &HeaderMap,
     rules: Vec<AlertRule>,
 ) -> Result<Vec<AlertRule>, ApiError> {
-    // BI-19 part C: anybody signed in may now save a chart alert for
-    // themselves, so the list shows each person their own (the alert permission
-    // sees all); the rule names a target address and the chart's filters.
-    let rules = crate::routes::chart_alerts::visible_to(state, rules, principal).await;
-    if !rules
-        .iter()
-        .any(|rule| rule.kind.is_connector_scoped() || rule.kind.is_asset_scoped())
+    if principal.is_none()
+        && rules
+            .iter()
+            .any(|rule| rule.kind.is_connector_scoped() || rule.kind.is_asset_scoped())
     {
-        return Ok(rules);
-    }
-    let Some(principal) = principal else {
         return Err(ApiError::unauthorized());
-    };
-    if crate::routes::catalog::is_unrestricted(principal) {
-        return Ok(rules);
     }
-    let mut ids: Vec<String> = rules
-        .iter()
-        .filter(|rule| rule.kind.is_connector_scoped())
-        .filter_map(|rule| rule.connector.clone())
-        .filter(|connector| connector != "*")
-        .collect();
-    ids.sort();
-    ids.dedup();
-    let own: std::collections::HashSet<String> = if ids.is_empty() {
-        std::collections::HashSet::new()
-    } else {
-        let pool = state
-            .pg
-            .as_deref()
-            .ok_or_else(|| ApiError::Unavailable("connector store unavailable".to_owned()))?;
-        lakehouse_store::connectors::connector_ids_in_tenants(pool, &ids, &principal.tenant_ids)
-            .await?
-            .into_iter()
-            .collect()
-    };
+    let scope =
+        crate::routes::alert_scope::AlertScope::for_request(state, principal, headers, &rules, &[])
+            .await?;
     Ok(rules
         .into_iter()
-        .filter(|rule| {
-            // `DATA-14`: a quality incident rule is installation-wide, like a
-            // `*` connector rule, so only an unrestricted caller (returned
-            // above) sees it.
-            !rule.kind.is_asset_scoped()
-                && (!rule.kind.is_connector_scoped()
-                    || rule
-                        .connector
-                        .as_deref()
-                        .is_some_and(|connector| own.contains(connector)))
-        })
+        .filter(|rule| scope.can_see_rule(rule))
         .collect())
 }
 
@@ -438,9 +414,79 @@ pub(crate) async fn visible_rules(
 /// and normalizes the `error` field for them in the parity harness. This
 /// produces a sensible equivalent — a 400 naming the parse failure — rather
 /// than contorting the parser to chase Bun's exact wording.
-fn parse_body(body: &Bytes) -> Result<AlertRuleInput, ApiError> {
-    serde_json::from_slice(body)
-        .map_err(|err| ApiError::BadRequest(format!("JSON is invalid: {err}")))
+///
+/// `may_write` is the caller's `alert:write`: without it the answer names no
+/// field, because serde's message for this struct lists the whole write
+/// schema (`QA LH-ADM-13-03`, ADM-22; see
+/// [`refuse_unless_may_write_alerts`]).
+fn parse_body(body: &Bytes, may_write: bool) -> Result<AlertRuleInput, ApiError> {
+    serde_json::from_slice(body).map_err(|err| {
+        if may_write {
+            ApiError::BadRequest(format!("JSON is invalid: {err}"))
+        } else {
+            // `QA LH-ADM-13-03` (ADM-22): serde's message for a `deny_unknown_fields`
+            // struct lists every field of the write schema, and "name is
+            // required" reads the same way. A caller without `alert:write`
+            // may still fix their own chart alert (the only body this path
+            // can carry, see `refuse_unless_may_write_alerts`), so the
+            // answer says the body could not be read and names no field.
+            ApiError::BadRequest("The alert rule could not be read.".to_owned())
+        }
+    })
+}
+
+/// `QA LH-ADM-13-03` (ADM-22): the permission is settled on the RAW body,
+/// before [`AlertRuleInput`]'s `deny_unknown_fields` parse.
+///
+/// `POST`/`PUT /api/alerts` are `Policy::RequiresAuth` because any viewer may
+/// alert themselves on a chart (`BI-19` C3) and the handler decides the rest.
+/// Deserialising first made that decision arrive too late: a caller without
+/// `alert:write` got serde's answer instead — an empty object read "name is
+/// required", and an unknown field read a 400 listing every field of the
+/// write schema. That is a map of the API handed to somebody who may not use
+/// it.
+///
+/// So the one write such a caller may make is recognised without the schema:
+/// a body that names a chart goes on to the checks that decide ownership and
+/// target ([`crate::routes::chart_alerts::authorise_save`]); anything else —
+/// empty, malformed, a field of some other rule — is the permission refusal,
+/// with no body text at all. A caller holding `alert:write` skips this and
+/// keeps the schema's own messages, which are useful to somebody who may
+/// write rules.
+///
+/// A request with **no** principal is not a permission question: it is an
+/// authentication failure, and the handler's existing checks answer 401 for
+/// it. `PR #834 review 2 BLOCKER`: gating on "no principal" turned that 401
+/// into this gate's 403, so the gate runs only for a signed-in caller and a
+/// `None` caller reaches the existing path unchanged.
+///
+/// # Errors
+///
+/// 403 [`ApiError::PermissionDenied`] for a signed-in caller without
+/// `alert:write` whose body does not name a chart.
+fn refuse_unless_may_write_alerts(
+    caller: Option<&Principal>,
+    body: &Bytes,
+) -> Result<(), ApiError> {
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    if caller.has("alert:write") {
+        return Ok(());
+    }
+    let names_a_chart = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| {
+            body.get("chart")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+        .is_some_and(|chart| !chart.is_empty());
+    if names_a_chart {
+        return Ok(());
+    }
+    Err(ApiError::PermissionDenied("alert:write".to_owned()))
 }
 
 /// The refusal for a rule scoped to every connector or to uploads, by
@@ -534,22 +580,71 @@ pub(crate) async fn authorise_rule_scope(
     crate::routes::connectors::ensure_connector_in_tenants(state, Some(principal), scope).await
 }
 
+/// `SEC-91` (`LH-EXTRA-12`): when a non-owner holding `alert:write` edits a
+/// visible rule whose `target` was hidden from them and leaves `target` blank
+/// (without changing `channel`), restore `stored.target` so saving the edit
+/// preserves the existing destination instead of wiping it or failing
+/// validation. Returns `true` when the hidden target was restored.
+fn restore_hidden_target(
+    principal: Option<&Principal>,
+    stored: Option<&AlertRule>,
+    input: &mut AlertRuleInput,
+) -> bool {
+    let Some(old) = stored else {
+        return false;
+    };
+    if !principal.is_some_and(|p| p.has("alert:write")) {
+        return false;
+    }
+    if crate::routes::chart_alerts::may_see_target(principal, Some(old)) {
+        return false;
+    }
+    let blank_target = input
+        .target
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    if !blank_target {
+        return false;
+    }
+    let same_channel = input
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .is_none_or(|c| c.eq_ignore_ascii_case(old.channel.as_str()));
+    if !same_channel {
+        return false;
+    }
+    input.target = Some(old.target.clone());
+    if input
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        input.channel = Some(old.channel.as_str().to_owned());
+    }
+    true
+}
+
 /// [`authorise_rule_scope`] for `input`, and for the rule `id` it replaces:
 /// an update must not let a caller take over, or move, a rule they could not
-/// have created (`SRC-7` D7). An unrestricted caller may do both, so the
-/// stored rule is not even read for them.
+/// have created (`SRC-7` D7) or cannot see (`SEC-91`). Restores a hidden stored
+/// target when a non-owner `alert:write` caller omits it before validating the
+/// rule's statement.
 ///
 /// # Errors
 ///
-/// As [`authorise_rule_scope`]; 503 with a fixed message when the stored
-/// rule cannot be read.
-pub(crate) async fn authorise_rule_update(
+/// As [`authorise_rule_scope`] and [`authorise_existing_rule`]; 503 with a
+/// fixed message when the stored rule cannot be read.
+async fn authorise_rule_update(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
     id: &str,
-    input: &AlertRuleInput,
-) -> Result<(), ApiError> {
+    input: &mut AlertRuleInput,
+) -> Result<(Option<AlertRule>, bool), ApiError> {
     authorise_rule_scope(
         state,
         principal,
@@ -557,12 +652,21 @@ pub(crate) async fn authorise_rule_update(
         input.connector.as_deref(),
     )
     .await?;
-    authorise_existing_rule(state, principal, id).await?;
+    // `SEC-91 review fix` (SHOULD-FIX S2): read the stored rule once and pass
+    // it to `authorise_existing_rule_loaded` and `authorise_digest_board`
+    // instead of re-reading it from `ClickHouse`.
+    let stored = crate::routes::chart_alerts::stored_rule(state, id).await?;
+    if principal.is_some() && !crate::routes::chart_alerts::may_manage(principal, stored.as_ref()) {
+        return Err(ApiError::PermissionDenied("alert:write".to_owned()));
+    }
+    authorise_existing_rule_loaded(state, principal, headers, stored.as_ref()).await?;
+    let preserved_hidden_target = restore_hidden_target(principal, stored.as_ref(), input);
     // BI-19 B1 review R6 (assistant path): the one place both the route and the
     // assistant's `update_alert_rule` pass through.
-    authorise_digest_board(state, principal, Some(id), input).await?;
+    authorise_digest_board(state, principal, stored.as_ref(), input).await?;
     // `SEC-50` slice 2 D7a (M7): the same place, for the tenant gate.
-    gate_rule_statement(state, principal, headers, input).await
+    gate_rule_statement(state, principal, headers, input).await?;
+    Ok((stored, preserved_hidden_target))
 }
 
 /// [`authorise_rule_scope`] plus the digest check for a rule being created:
@@ -637,46 +741,103 @@ async fn gate_rule_statement(
         crate::routes::gold::gold_export_gate_actor(principal, headers),
     )
     .check(&sql)
-    .await
+    .await?;
+    // QA LH-GOV-7-03 finding 1 (GOV-24): the tenant gate answers "may this
+    // person reach that table at all"; it does not ask the other question
+    // Query Studio asks, "do this person's roles read it". Without this, a
+    // rule over a mart the role does not include — or one that does not
+    // exist — was saved and only failed when it was evaluated. Ask the
+    // guard Query Studio asks, on the statement the run would send, so the
+    // save is refused with the same 404 for a hidden table and an unknown
+    // one, before any row is written.
+    if let Some(principal) = principal {
+        let access = crate::routes::catalog::table_access_for(state, principal).await?;
+        let hidden = crate::policy_engine::hidden_read(
+            &sql,
+            &crate::routes::query::CLICKHOUSE_DIALECT,
+            &access,
+        );
+        if let Some(hidden) = hidden {
+            let refusal = match hidden {
+                crate::policy_engine::HiddenRead::Table(table) => {
+                    crate::policy_engine::EnforcementError::TableNotReadable(table)
+                }
+                crate::policy_engine::HiddenRead::Listing => {
+                    crate::policy_engine::EnforcementError::Unresolvable
+                }
+            };
+            return Err(crate::routes::support::enforcement_refusal(&sql, &refusal));
+        }
+    }
+    Ok(())
 }
 
 /// The check on a stored rule that an update or a delete acts on (`SRC-7`
-/// D7; review BLOCKER 2 for delete): a rule of the six kinds must be one the
-/// caller could have created, [`authorise_rule_scope`] on what is stored. An
-/// unrestricted caller may touch any, so the rule is not even read for them;
-/// an unknown id passes (the write is then a no-op or a validation error, as
-/// before).
+/// D7; review BLOCKER 2 for delete; `SEC-91` visibility):
+///
+/// - connector/asset scope (`authorise_rule_scope`) must pass;
+/// - the stored rule must be visible to the caller under
+///   [`crate::routes::alert_scope::AlertScope`] (else 404 [`RULE_NOT_FOUND`],
+///   so a caller cannot modify or delete a rule on a forbidden mart or another
+///   tenant).
+///
+/// An unrestricted caller (`*:*`) may touch any rule, so the stored rule is
+/// not even read for them; an unknown id passes here and is handled by the
+/// write/permission check.
 ///
 /// # Errors
 ///
-/// As [`authorise_rule_scope`]; 503 with a fixed message when the stored
-/// rule cannot be read.
+/// As [`authorise_rule_scope`]; 404 [`RULE_NOT_FOUND`] when the stored rule is
+/// not visible to the caller; 503 with a fixed message when the stored rule
+/// cannot be read.
 pub(crate) async fn authorise_existing_rule(
     state: &AppState,
     principal: Option<&Principal>,
+    headers: &HeaderMap,
     id: &str,
 ) -> Result<(), ApiError> {
     if principal.is_some_and(crate::routes::catalog::is_unrestricted) {
         return Ok(());
     }
-    let existing = lakehouse_alerts::get_rule(&state.clickhouse, id)
-        .await
-        .map_err(|err| {
-            tracing::warn!(%err, "an alert rule could not be read before a change");
-            ApiError::Unavailable("the alert rules could not be read".to_owned())
-        })?;
-    match existing {
-        Some(rule) => {
-            authorise_rule_scope(
-                state,
-                principal,
-                Some(rule.kind.as_str()),
-                rule.connector.as_deref(),
-            )
-            .await
-        }
-        None => Ok(()),
+    let existing = crate::routes::chart_alerts::stored_rule(state, id).await?;
+    authorise_existing_rule_loaded(state, principal, headers, existing.as_ref()).await
+}
+
+/// Same check as [`authorise_existing_rule`], taking an already-loaded stored
+/// rule so callers that already ran [`crate::routes::chart_alerts::stored_rule`]
+/// (`authorise_rule_update`, `delete`) do not re-read `ClickHouse`
+/// (`SEC-91 review fix`, SHOULD-FIX S2).
+async fn authorise_existing_rule_loaded(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    existing: Option<&AlertRule>,
+) -> Result<(), ApiError> {
+    if principal.is_some_and(crate::routes::catalog::is_unrestricted) {
+        return Ok(());
     }
+    let Some(rule) = existing else {
+        return Ok(());
+    };
+    authorise_rule_scope(
+        state,
+        principal,
+        Some(rule.kind.as_str()),
+        rule.connector.as_deref(),
+    )
+    .await?;
+    let scope = crate::routes::alert_scope::AlertScope::for_request(
+        state,
+        principal,
+        headers,
+        std::slice::from_ref(rule),
+        &[],
+    )
+    .await?;
+    if !scope.can_see_rule(rule) {
+        return Err(ApiError::NotFound(RULE_NOT_FOUND.to_owned()));
+    }
+    Ok(())
 }
 
 /// The refusal for a digest of a restricted dashboard (owner decision Q-R12).
@@ -689,49 +850,58 @@ const RESTRICTED_DIGEST: &str =
 /// and not restricted ("only the people listed", itself or through a folder
 /// above it): the digest would go to people the rules do not name. Fails
 /// closed: a store that cannot answer refuses the save.
+///
+/// `SEC-91 review fix` (SHOULD-FIX S2): accepts the already-loaded `stored`
+/// rule (`None` on create) instead of re-reading it from `ClickHouse`.
 async fn authorise_digest_board(
     state: &AppState,
     principal: Option<&Principal>,
-    id: Option<&str>,
+    stored: Option<&AlertRule>,
     input: &AlertRuleInput,
 ) -> Result<(), ApiError> {
-    let stored = match id {
-        Some(id) => lakehouse_alerts::get_rule(&state.clickhouse, id)
-            .await
-            .map_err(|err| {
-                tracing::warn!(%err, "an alert rule could not be read before a change");
-                ApiError::Unavailable("the alert rules could not be read".to_owned())
-            })?,
-        None => None,
-    };
     let is_digest = match input.kind.as_deref() {
         Some(kind) => kind == "digest",
-        None => stored.as_ref().is_some_and(|r| r.kind == AlertKind::Digest),
+        None => stored.is_some_and(|r| r.kind == AlertKind::Digest),
     };
     if !is_digest {
         return Ok(());
+    }
+    let Some(principal) = principal else {
+        return Err(ApiError::unauthorized());
+    };
+    // SEC-89: digests read as their live human owner intersected with
+    // `Dashboard Viewer`, so service identities cannot create or update one.
+    if !matches!(principal.id, PrincipalId::User(_)) {
+        return Err(ApiError::BadRequest(
+            crate::routes::chart_alerts::DIGESTS_FOR_PEOPLE.to_owned(),
+        ));
     }
     let board = input
         .board
         .as_deref()
         .map(str::trim)
         .filter(|b| !b.is_empty())
-        .or_else(|| stored.as_ref().and_then(|r| r.board.as_deref()))
+        .or_else(|| stored.and_then(|r| r.board.as_deref()))
         .unwrap_or_default();
-    if board.is_empty() || board == lakehouse_bi::store::DEFAULT_BOARD_ID {
+    if board.is_empty() {
         return Ok(());
     }
-    let Some(principal) = principal else {
-        return Err(ApiError::unauthorized());
-    };
     let viewer = crate::routes::dashboard_access::viewer_for(state, principal).await?;
-    let seen = lakehouse_bi::store::get_board(&state.clickhouse, board, &viewer)
-        .await
-        .map_err(|err| crate::routes::dashboard_folders::classify_ch_error(&err))?;
-    if seen.is_none() {
-        return Err(ApiError::NotFound(
-            crate::routes::dashboard_organise::BOARD_NOT_FOUND.to_owned(),
-        ));
+    if board == lakehouse_bi::store::DEFAULT_BOARD_ID {
+        if !viewer.sees_builtin_board() {
+            return Err(ApiError::NotFound(
+                crate::routes::dashboard_organise::BOARD_NOT_FOUND.to_owned(),
+            ));
+        }
+    } else {
+        let seen = lakehouse_bi::store::get_board(&state.clickhouse, board, &viewer)
+            .await
+            .map_err(|err| crate::routes::dashboard_folders::classify_ch_error(&err))?;
+        if seen.is_none() {
+            return Err(ApiError::NotFound(
+                crate::routes::dashboard_organise::BOARD_NOT_FOUND.to_owned(),
+            ));
+        }
     }
     let restricted = crate::routes::dashboard_access::board_is_restricted(
         state.pg.as_deref(),
@@ -776,17 +946,24 @@ pub(crate) async fn save_rule_with_checks(
     id: Option<&str>,
     input: &mut AlertRuleInput,
 ) -> Result<AlertRule, ApiError> {
-    let stored = if let Some(id) = id {
-        authorise_rule_update(state, principal, headers, id, input).await?;
-        crate::routes::chart_alerts::stored_rule(state, id).await?
+    let (stored, preserved_hidden_target) = if let Some(id) = id {
+        authorise_rule_update(state, principal, headers, id, input).await?
     } else {
         authorise_rule_create(state, principal, headers, input).await?;
-        None
+        (None, false)
     };
     // BI-19 part C (C3): the router's floor is "signed in"; the permission, the
     // chart and the owner are settled here.
-    crate::routes::chart_alerts::authorise_save(state, principal, id, stored.as_ref(), input)
-        .await?;
+    crate::routes::chart_alerts::authorise_save(
+        state,
+        principal,
+        id,
+        stored.as_ref(),
+        preserved_hidden_target,
+        input,
+    )
+    .await?;
+    check_digest_schedule(state, input).await?;
     let rule = lakehouse_alerts::save_rule(&state.clickhouse, &state.webhook_sender(), input, id)
         .await
         .map_err(|err| {
@@ -804,48 +981,138 @@ pub(crate) async fn save_rule_with_checks(
     {
         forget_state(state, id).await;
     }
+    // BI-65: a digest whose schedule or zone changed counts from the next tick,
+    // so a new schedule does not send at once for a time that has already
+    // passed under the old one.
+    if let Some(id) = id
+        && stored
+            .as_ref()
+            .is_some_and(|old| old.schedule != rule.schedule || old.time_zone != rule.time_zone)
+        && let Some(pg) = state.pg.as_deref()
+        && let Err(err) = lakehouse_store::alert_state::clear_digest_clock(pg, id).await
+    {
+        tracing::warn!(%err, rule_id = %id, "a digest's clock could not be started over");
+    }
     Ok(rule)
 }
 
+/// `BI-65`: check a digest's schedule and zone before it is saved, and replace
+/// them with their canonical form, so what is stored is what
+/// [`digest_schedule`] reads and a stale or mistyped client gets a 400, never a
+/// digest that quietly runs on another schedule. A digest with no schedule gets
+/// none here (the store refuses a new one, and an old one keeps its daily
+/// default); a zone without a schedule is refused; the zone defaults to the
+/// report time zone, so the stored rule always says which zone it is read in.
+///
+/// Any other kind is left to `save_rule`, which refuses a schedule on it.
+///
+/// # Errors
+///
+/// 400 for a schedule or zone that is not valid, or a zone with no schedule.
+async fn check_digest_schedule(
+    state: &AppState,
+    input: &mut AlertRuleInput,
+) -> Result<(), ApiError> {
+    if input.kind.as_deref() != Some("digest") {
+        return Ok(());
+    }
+    let zone = input
+        .time_zone
+        .as_deref()
+        .map(str::trim)
+        .filter(|z| !z.is_empty());
+    let Some(raw) = input.schedule.clone() else {
+        return if zone.is_some() {
+            Err(ApiError::BadRequest(
+                "A time zone needs a schedule.".to_owned(),
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    let bad = || ApiError::BadRequest("That schedule is not valid.".to_owned());
+    let parsed =
+        serde_json::from_value::<crate::routes::reports::ScheduleInput>(raw).map_err(|_| bad())?;
+    let schedule = crate::routes::reports::schedule_of(&parsed)?;
+    let zone = match zone {
+        Some(zone) if zone_is_known(zone) => zone.to_owned(),
+        Some(_) => return Err(ApiError::BadRequest("Unknown time zone.".to_owned())),
+        None => crate::routes::settings::time_context(state)
+            .await?
+            .zone()
+            .to_owned(),
+    };
+    input.schedule = Some(crate::routes::reports::schedule_json(schedule));
+    input.time_zone = Some(zone);
+    Ok(())
+}
+
 /// `POST /api/alerts` — create a rule.
+///
+/// `QA LH-ADM-13-03` (ADM-22): a caller without `alert:write` is refused
+/// before the body is parsed ([`refuse_unless_may_write_alerts`]), so an
+/// empty, malformed or unknown-field body never answers with the schema's
+/// own text. The one exception is their own chart alert (`BI-19` C3), which
+/// still reaches the checks below.
 ///
 /// # Errors
 ///
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body or a
 /// validation failure (see `lakehouse_alerts::save_rule`) — matching the
 /// `TypeScript`'s single `catch` around both. For the `SRC-7` rule kinds, a
-/// 401, 403 or 404 from [`authorise_rule_scope`].
+/// 401, 403 or 404 from [`authorise_rule_scope`]; 403 for a signed-in caller
+/// without `alert:write` whose body is not their own chart alert (a request
+/// with no principal keeps its 401, `PR #834 review 2`).
 pub async fn create(
     State(state): State<AppState>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut input = parse_body(&body)?;
     let caller = principal.as_ref().map(|Extension(p)| p);
+    let may_write = caller.is_some_and(|p| p.has("alert:write"));
+    // `PR #834 review 2 BLOCKER`: only a signed-in caller is asked for the
+    // permission; a request with no principal reaches the handler's own 401.
+    refuse_unless_may_write_alerts(caller, &body)?;
+    let mut input = parse_body(&body, may_write)?;
     let rule = save_rule_with_checks(&state, caller, &headers, None, &mut input).await?;
     Ok(ApiJson(json!({ "ok": true, "rule": rule })))
 }
 
 /// `PUT /api/alerts` — update a rule (body must include `id`).
 ///
+/// `SEC-91`: serializes the saved rule through [`rule_json_for`] so a
+/// non-owner `alert:write` editor who preserved a hidden target still sees
+/// `"targetHidden": true` rather than the previous owner's secret target.
+///
 /// # Errors
 ///
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body, a missing
 /// `id`, or a validation failure — matching the `TypeScript`. For the
-/// `SRC-7` rule kinds, a 401, 403 or 404 from [`authorise_rule_update`].
+/// `SRC-7` rule kinds, a 401, 403 or 404 from [`authorise_rule_update`];
+/// 403 for a signed-in caller without `alert:write` whose body is not their
+/// own chart alert, decided before the body is parsed
+/// ([`refuse_unless_may_write_alerts`], `QA LH-ADM-13-03`, ADM-22). A request
+/// with no principal keeps its 401 (`PR #834 review 2`).
 pub async fn update(
     State(state): State<AppState>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut input = parse_body(&body)?;
+    let caller = principal.as_ref().map(|Extension(p)| p);
+    let may_write = caller.is_some_and(|p| p.has("alert:write"));
+    // `PR #834 review 2 BLOCKER`: the same signed-in-only gate as `create`.
+    refuse_unless_may_write_alerts(caller, &body)?;
+    let mut input = parse_body(&body, may_write)?;
     let Some(id) = input.id.clone() else {
         return Err(ApiError::BadRequest("id is required".to_owned()).into());
     };
-    let caller = principal.as_ref().map(|Extension(p)| p);
     let rule = save_rule_with_checks(&state, caller, &headers, Some(&id), &mut input).await?;
+    let rule = rule_json_for(caller, &rule).map_err(|err| {
+        tracing::warn!(%err, rule_id = %rule.id, "an alert rule could not be serialized");
+        ApiError::Internal("the alert rule could not be saved".to_owned())
+    })?;
     Ok(ApiJson(json!({ "ok": true, "rule": rule })))
 }
 
@@ -858,18 +1125,19 @@ pub struct DeleteQuery {
 /// `DELETE /api/alerts?id=` — soft-delete a rule.
 ///
 /// A rule of the `SRC-7` kinds is deleted only by a caller who could have
-/// saved it ([`authorise_existing_rule`]); otherwise any `alert:write`
-/// holder could silence another tenant's failure alerts (`SRC-7` review
-/// BLOCKER 2). Other kinds, and an unknown id, behave as before.
+/// saved it ([`authorise_existing_rule`]), and under `SEC-91` any rule outside
+/// the caller's visibility scope returns 404.
 ///
 /// # Errors
 ///
 /// Returns a 400 [`ApiError::BadRequest`] when `id` is missing, or a 500
 /// [`ApiError::Internal`] on a `ClickHouse` failure — matching the
 /// `TypeScript`'s pre-`try` `id` check (400) vs. its `catch` (500). For the
-/// `SRC-7` kinds, a 401, 403 or 404 from [`authorise_existing_rule`].
+/// `SRC-7` kinds or invisible rules, a 401, 403 or 404 from
+/// [`authorise_existing_rule`].
 pub async fn delete(
     State(state): State<AppState>,
+    headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     Query(query): Query<DeleteQuery>,
 ) -> ApiResult<ApiJson<Value>> {
@@ -877,17 +1145,17 @@ pub async fn delete(
         return Err(ApiError::BadRequest("id is required".to_owned()).into());
     };
     let caller = principal.as_ref().map(|Extension(p)| p);
-    authorise_existing_rule(&state, caller, &id).await?;
     // BI-19 part C (C3): the router's floor is "signed in"; without the alert
-    // permission a person removes only their own chart alert.
-    if !crate::routes::chart_alerts::may_manage(
-        caller,
-        crate::routes::chart_alerts::stored_rule(&state, &id)
-            .await?
-            .as_ref(),
-    ) {
+    // permission a person removes only their own chart alert. Checked before
+    // visibility so a caller without `alert:write` receives 403 (not a 404
+    // existence oracle) for rules they do not own.
+    // `SEC-91 review fix` (SHOULD-FIX S2): reuse the stored rule across both
+    // checks instead of reading `ClickHouse` twice.
+    let stored = crate::routes::chart_alerts::stored_rule(&state, &id).await?;
+    if !crate::routes::chart_alerts::may_manage(caller, stored.as_ref()) {
         return Err(ApiError::PermissionDenied("alert:write".to_owned()).into());
     }
+    authorise_existing_rule_loaded(&state, caller, &headers, stored.as_ref()).await?;
     lakehouse_alerts::delete_rule(&state.clickhouse, &id)
         .await
         .map_err(|err| {
@@ -1035,8 +1303,53 @@ impl SilenceSource for ApiSilenceSource<'_> {
 /// migration `0113`). A read that fails is the fixed sentence (principle 4), and
 /// the rule is then skipped rather than judged; a write that fails is logged
 /// here, because the caller has already sent or not sent.
+///
+/// `BI-65`: it also keeps a digest's clock (`digest_clock_at`, migration `0152`)
+/// and reads the digest's schedule, which is why it holds the whole state: a
+/// digest with no zone of its own is read in the report time zone.
 pub(crate) struct ApiStateSource<'a> {
     pub(crate) pg: &'a PgPool,
+    pub(crate) state: &'a AppState,
+}
+
+/// The schedule of a digest saved before schedules existed: every day at 08:00
+/// in the report time zone (`BI-65` decision 3), not on every tick.
+const LEGACY_DIGEST_SCHEDULE: Schedule = Schedule::Daily { hour: 8, minute: 0 };
+
+/// What a run records when a digest's schedule cannot be checked. One fixed
+/// sentence: the cause goes to the log (principle 4).
+const DIGEST_SCHEDULE_UNUSABLE: &str =
+    "the digest's schedule could not be checked, so it was not sent.";
+
+/// The schedule `rule` is sent on, as the report subscription type.
+///
+/// # Errors
+///
+/// [`DIGEST_SCHEDULE_UNUSABLE`] for a stored schedule that does not parse (only
+/// a hand edit of the row gets there: the save path stores a canonical one).
+fn digest_schedule(rule: &AlertRule) -> Result<Schedule, String> {
+    let Some(stored) = &rule.schedule else {
+        return Ok(LEGACY_DIGEST_SCHEDULE);
+    };
+    serde_json::from_value::<crate::routes::reports::ScheduleInput>(stored.clone())
+        .ok()
+        .and_then(|input| crate::routes::reports::schedule_of(&input).ok())
+        .ok_or_else(|| {
+            tracing::warn!(rule_id = %rule.id, "a digest's stored schedule is not valid");
+            DIGEST_SCHEDULE_UNUSABLE.to_owned()
+        })
+}
+
+/// `at` in whole milliseconds since the Unix epoch: the unit a
+/// [`DigestClaim`] carries, and the precision the clock is written with, so a
+/// claim can be matched exactly when it is given back.
+fn millis_of(at: OffsetDateTime) -> i64 {
+    i64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+}
+
+/// The instant `ms` milliseconds after the Unix epoch.
+fn at_millis(ms: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
 }
 
 #[async_trait::async_trait]
@@ -1120,31 +1433,74 @@ impl StateSource for ApiStateSource<'_> {
             tracing::warn!(%err, rule_id, "an alert's failed check could not be saved");
         }
     }
+
+    async fn digest_turn(&self, rule: &AlertRule) -> Result<DigestTurn, String> {
+        let schedule = digest_schedule(rule)?;
+        let zone = match rule.time_zone.as_deref() {
+            Some(zone) => zone.to_owned(),
+            None => crate::routes::settings::time_context(self.state)
+                .await
+                .map(|ctx| ctx.zone().to_owned())
+                .map_err(|err| {
+                    tracing::warn!(%err, rule_id = %rule.id, "the report time zone could not be read for a digest");
+                    DIGEST_SCHEDULE_UNUSABLE.to_owned()
+                })?,
+        };
+        let now_ms = millis_of(OffsetDateTime::now_utc());
+        let unusable = || DIGEST_SCHEDULE_UNUSABLE.to_owned();
+        let now = at_millis(now_ms).ok_or_else(unusable)?;
+        match lakehouse_store::alert_state::digest_turn(self.pg, &rule.id, schedule, &zone, now)
+            .await
+        {
+            Ok(lakehouse_store::alert_state::DigestTurn::Claimed { previous }) => {
+                Ok(DigestTurn::Send(DigestClaim {
+                    claimed_ms: now_ms,
+                    previous_ms: millis_of(previous),
+                }))
+            }
+            // Not due, just started, or claimed by another runner: nothing to send.
+            Ok(
+                lakehouse_store::alert_state::DigestTurn::StartedClock
+                | lakehouse_store::alert_state::DigestTurn::NotYet
+                | lakehouse_store::alert_state::DigestTurn::ClaimedElsewhere,
+            ) => Ok(DigestTurn::Wait),
+            Err(err) => {
+                tracing::warn!(%err, rule_id = %rule.id, "a digest's turn could not be worked out");
+                Err(unusable())
+            }
+        }
+    }
+
+    async fn digest_give_back(&self, rule_id: &str, claim: DigestClaim) {
+        let (Some(claimed), Some(previous)) =
+            (at_millis(claim.claimed_ms), at_millis(claim.previous_ms))
+        else {
+            return;
+        };
+        if let Err(err) =
+            lakehouse_store::alert_state::give_back_digest(self.pg, rule_id, claimed, previous)
+                .await
+        {
+            tracing::warn!(%err, rule_id, "a claimed digest send could not be given back");
+        }
+    }
 }
 
 /// [`SqlGate`] over the shared policy engine
-/// (`policy_engine::rewrite_sql_for_roles`, the path tiles, embeds and
-/// Query Studio use).
+/// (`policy_engine::rewrite_sql_for_read_as`, the path public links, tiles,
+/// embeds and Query Studio use).
 ///
-/// `BI-39` D1: a rule saved now reads as the person who saved it — their roles,
-/// masking and row filters, and the principal/tenant placeholders — the same
-/// rewrite a dashboard read as that person gets. A rule saved before owners
-/// existed carries none, and keeps the least-privileged "Dashboard Viewer" role
-/// it always had, the mapping `embed.rs` documents for public dashboards (`BI-39`
-/// D4); a digest passes no owner for the same reason (`BI-39` D1, out of scope).
-/// A refusal is the engine's fixed, non-leaking message.
+/// `SEC-89` (`LH-GOV-6-02`): every SQL-backed alert rule (`mart`, `metric`)
+/// and scheduled `digest` reads as the live intersection of its owner's roles
+/// and `Dashboard Viewer` (`ReadAs::intersection`) with the owner's
+/// `__principal_id__` / tenant placeholders and tenant reach. An ownerless
+/// rule (`owner_id = None`) stops with [`lakehouse_alerts::NO_OWNER`] rather
+/// than falling back to `Dashboard Viewer`.
 ///
-/// `SEC-50` slice 2 T7 (M1): the TENANT gate runs first, through the same
-/// [`crate::routes::query::StatementGate`] every other slice-2 site asks —
-/// an alert is one more way to read the shared catalog, and it must not
-/// read it from a tenant that may not (`SEC-20`). The actor is the one
-/// `SEC-50` names for the path that built this gate: the deployment's
-/// catalog tenant for `/api/alerts/run` (D3), the calling person for the
-/// assistant's `run_alert_rule` (M6, R4).
-///
-/// The state, not a `pg`/`ch` pair: the gate needs the pool
-/// (`CATALOG_TENANT_ID`, the tenant count) as well as the engine, and
-/// `SEC-50` slice 2 M1 is exactly that the sites carry the whole state.
+/// `SEC-50` slice 2 T7 (M1): the TENANT gate runs for both the calling actor
+/// (`self.actor`: the deployment's catalog tenant for `/api/alerts/run`, or
+/// the signed-in caller for `POST /api/alerts/test` / `run_alert_rule`) AND
+/// the rule's live owner.
 pub(in crate::routes) struct ApiSqlGate<'a> {
     pub(in crate::routes) state: &'a AppState,
     pub(in crate::routes) actor: crate::routes::query::GateActor<'a>,
@@ -1154,6 +1510,23 @@ pub(in crate::routes) struct ApiSqlGate<'a> {
 /// a check that could not run, so the rule's state is left alone (C2) and the
 /// sentence is recorded.
 const OWNER_UNREADABLE: &str = "The person who set this alert could not be read.";
+
+/// Fixed sentence recorded when a digest's board visibility or tenant reach
+/// cannot be checked due to a transient store error (`SEC-89`).
+const DIGEST_CHECK_UNAVAILABLE: &str = "The digest's dashboard could not be checked right now.";
+
+/// Build the `SEC-89` effective `ReadAs` context for `principal`: the live
+/// intersection of the owner's roles and `Dashboard Viewer`, with the owner's
+/// row-filter placeholders (`__principal_id__`, `__principal_tenant_ids__`).
+fn read_as_for_owner(principal: &Principal) -> crate::policy_engine::ReadAs {
+    crate::policy_engine::ReadAs::intersection(
+        vec![
+            principal.role_names.clone(),
+            vec![crate::routes::embed::EMBED_VIEWER_ROLE.to_owned()],
+        ],
+        crate::routes::support::placeholders_for(principal),
+    )
+}
 
 /// Plan 1f: [`LateSource`] backed by Postgres (for the SLA row) and a
 /// pre-fetched map of last-success epoch seconds per pipeline id
@@ -1210,91 +1583,192 @@ impl LateSource for ApiLateSource<'_> {
 #[async_trait::async_trait]
 impl SqlGate for ApiSqlGate<'_> {
     async fn gate(&self, owner: Option<&str>, sql: &str) -> Result<String, GateRefusal> {
-        // `SEC-50` slice 2 T7 (M1/M2): the tenant gate first, before the
-        // rewrite and before the engine. A refusal keeps the gate's own
-        // fixed sentence (never upstream text, `AGENTS.md` principle 4) as
-        // the `Err`, which the alerts crate records as the rule's failed
-        // check (`lakehouse-alerts` `lib.rs`, `run_one` → `settle`) and
-        // then goes on with the next rule — one tenant's refusal must not
-        // stop the deployment's other rules.
+        // SEC-89: load the live owner first; an ownerless SQL rule stops
+        // immediately with `NO_OWNER` and NEVER falls back to `Dashboard Viewer`.
+        let principal = self.load_live_owner(owner).await?;
+        // `SEC-50` slice 2 T7 (M1/M2): check the calling actor's tenant reach
+        // AND the live owner's tenant reach before rewriting or querying.
         crate::routes::query::StatementGate::clickhouse(self.state, self.actor)
             .check(sql)
             .await
             .map_err(|err| GateRefusal::Refused(err.to_string()))?;
-        let Some(owner) = owner else {
-            // `BI-39` D4: a rule saved before owners existed reads as the role
-            // every alert used to, and a digest keeps it (`BI-39` D1).
-            return self
-                .rewrite(
-                    sql,
-                    &[crate::routes::embed::EMBED_VIEWER_ROLE.to_owned()],
-                    &crate::sql_rewrite::PlaceholderValues::none(),
-                )
-                .await;
+        let empty_headers = HeaderMap::new();
+        crate::routes::query::StatementGate::clickhouse(
+            self.state,
+            crate::routes::query::GateActor::Caller {
+                principal: &principal,
+                headers: &empty_headers,
+            },
+        )
+        .check(sql)
+        .await
+        .map_err(|err| GateRefusal::Refused(err.to_string()))?;
+        let read_as = read_as_for_owner(&principal);
+        self.rewrite(sql, &read_as).await
+    }
+
+    async fn check_digest(&self, owner: Option<&str>, board_id: &str) -> Result<(), GateRefusal> {
+        let principal = self.load_live_owner(owner).await?;
+        // SEC-89: the owner must still hold `dashboard:read` and be able to
+        // see the board through dashboard ACLs right now.
+        if !principal.has("dashboard:read") {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        }
+        let canonical_board = lakehouse_bi::store::canonical_board_id(board_id);
+        let viewer = crate::routes::dashboard_access::viewer_for(self.state, &principal)
+            .await
+            .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        if canonical_board == lakehouse_bi::store::DEFAULT_BOARD_ID {
+            if !viewer.sees_builtin_board() {
+                return Err(GateRefusal::Stop(
+                    lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+                ));
+            }
+        } else {
+            let found =
+                lakehouse_bi::store::get_board(&self.state.clickhouse, canonical_board, &viewer)
+                    .await
+                    .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+            let Some(board) = found else {
+                return Err(GateRefusal::Stop(
+                    lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+                ));
+            };
+            // A personal-space dashboard is never sent outside the console.
+            if board.owner_id.as_deref().is_some_and(|o| !o.is_empty()) {
+                return Err(GateRefusal::Stop(
+                    lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+                ));
+            }
+        }
+        // BI-19 B1 review R6: fail closed, a store that cannot answer counts as
+        // restricted (the digest stops, never sent).
+        let restricted = crate::routes::dashboard_access::board_is_restricted(
+            self.state.pg.as_deref(),
+            &self.state.clickhouse,
+            canonical_board,
+        )
+        .await
+        .unwrap_or(true);
+        if restricted {
+            return Err(GateRefusal::Stop(lakehouse_alerts::DIGEST_BOARD_RESTRICTED));
+        }
+        // SEC-89 / GOV-17: verify BOTH the owner's role set AND `Dashboard Viewer`
+        // can read every table dependency of this board before emitting its name.
+        let read_as = read_as_for_owner(&principal);
+        let visibility = crate::dashboard_visibility::resolve_visibility_for_role_sets(
+            self.state,
+            read_as.role_sets(),
+        )
+        .await
+        .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        if visibility.hides_board(canonical_board) {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        }
+        // SEC-89 / SEC-20: verify both the live owner and the calling actor can
+        // reach every table dependency of this board before emitting its name.
+        self.check_digest_tenant_reach(&principal, canonical_board)
+            .await
+    }
+}
+
+impl ApiSqlGate<'_> {
+    /// Load the rule's live owner fresh on every evaluation (`BI-39` D1/D5,
+    /// `SEC-89`): missing `owner_id` stops with [`lakehouse_alerts::NO_OWNER`],
+    /// missing/disabled user stops with [`lakehouse_alerts::OWNER_GONE`], and
+    /// missing `alert:write` stops with [`lakehouse_alerts::OWNER_NO_PERMISSION`].
+    async fn load_live_owner(&self, owner: Option<&str>) -> Result<Principal, GateRefusal> {
+        let Some(owner) = owner.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Err(GateRefusal::Stop(lakehouse_alerts::NO_OWNER));
         };
-        // `BI-39` D1/D5: the rule reads as its owner, and a person who cannot
-        // be read stops it rather than falling back to a wider or narrower
-        // view. `principal_of` is the reader the PDF, the reports and chart
-        // alerts already use — one copy (rule 4).
         let principal = match crate::routes::render::principal_of(self.state, owner).await {
             Ok(Some(principal)) => principal,
             Ok(None) => return Err(GateRefusal::Stop(lakehouse_alerts::OWNER_GONE)),
             Err(_) => return Err(GateRefusal::Refused(OWNER_UNREADABLE.to_owned())),
         };
-        // `BI-39` D5: the permission is what allowed a rule to send to somebody
-        // other than its owner (feature C3), so a rule does not outlive it. A
-        // rule sent only to the owner's own address does not need it, and such
-        // a rule is the chart kind — read by `routes::chart_alerts`, never
-        // through this gate — because a mart or metric rule is only ever saved
-        // by somebody holding `alert:write` (`chart_alerts::authorise_save`).
         if !principal.has("alert:write") {
             return Err(GateRefusal::Stop(lakehouse_alerts::OWNER_NO_PERMISSION));
         }
-        let placeholders = crate::sql_rewrite::PlaceholderValues {
-            principal_id: Some(principal.id.uuid().to_string()),
-            principal_tenant_ids: principal
-                .tenant_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-        };
-        self.rewrite(sql, &principal.role_names, &placeholders)
+        Ok(principal)
+    }
+
+    /// Verify tenant reach for both the digest's live owner and the calling
+    /// actor (`self.actor`) against every table dependency of `canonical_board`.
+    async fn check_digest_tenant_reach(
+        &self,
+        owner: &Principal,
+        canonical_board: &str,
+    ) -> Result<(), GateRefusal> {
+        use crate::routes::query::TenantReach;
+
+        let empty_headers = HeaderMap::new();
+        let owner_reach = crate::routes::query::resolve_reach(self.state, owner, &empty_headers)
             .await
+            .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        if owner_reach == TenantReach::NoTenant {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        }
+        let actor_reach = crate::routes::query::reach_for_actor(self.state, self.actor)
+            .await
+            .map_err(|err| GateRefusal::Refused(err.to_string()))?;
+        if actor_reach == TenantReach::NoTenant {
+            return Err(GateRefusal::Refused(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE.to_owned(),
+            ));
+        }
+        if matches!(owner_reach, TenantReach::All) && matches!(actor_reach, TenantReach::All) {
+            return Ok(());
+        }
+        let deps =
+            crate::dashboard_visibility::board_table_dependencies(self.state, canonical_board)
+                .await
+                .map_err(|_| GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()))?;
+        let Some(tables) = deps else {
+            return Err(GateRefusal::Stop(
+                lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE,
+            ));
+        };
+        if tables.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) =
+            crate::routes::query::check_tables_against_reach(self.state, owner_reach, &tables).await
+        {
+            return Err(match err {
+                ApiError::NotFound(_) | ApiError::Unprocessable(_) => {
+                    GateRefusal::Stop(lakehouse_alerts::DIGEST_BOARD_UNAVAILABLE)
+                }
+                _ => GateRefusal::Refused(DIGEST_CHECK_UNAVAILABLE.to_owned()),
+            });
+        }
+        crate::routes::query::check_tables_against_reach(self.state, actor_reach, &tables)
+            .await
+            .map_err(|err| GateRefusal::Refused(err.to_string()))?;
+        Ok(())
     }
 
-    async fn board_restricted(&self, board_id: &str) -> bool {
-        // BI-19 B1 review R6: fail closed, a store that cannot answer counts as
-        // restricted (the digest is skipped, not sent).
-        crate::routes::dashboard_access::board_is_restricted(
-            self.state.pg.as_deref(),
-            &self.state.clickhouse,
-            board_id,
-        )
-        .await
-        .unwrap_or(true)
-    }
-}
-
-impl ApiSqlGate<'_> {
-    /// `sql` rewritten for exactly `roles` and `placeholders` — the one call to
-    /// the shared policy engine, so the owner's path and the legacy path cannot
-    /// drift apart (rule 4).
+    /// `sql` rewritten for `read_as` (`owner ∩ Dashboard Viewer`) — the one
+    /// call to the shared policy engine (`SEC-89`).
     async fn rewrite(
         &self,
         sql: &str,
-        roles: &[String],
-        placeholders: &crate::sql_rewrite::PlaceholderValues,
+        read_as: &crate::policy_engine::ReadAs,
     ) -> Result<String, GateRefusal> {
         let obligations = crate::policy_engine::PolicyEngineObligations::new(
             self.state.pg.as_deref(),
             &self.state.clickhouse,
         );
-        crate::policy_engine::rewrite_sql_for_roles(
+        crate::policy_engine::rewrite_sql_for_read_as(
             sql,
             &sqlparser::dialect::ClickHouseDialect {},
             crate::sql_rewrite::Engine::ClickHouse,
-            roles,
-            placeholders,
+            read_as,
             &obligations,
         )
         .await
@@ -1552,22 +2026,29 @@ pub(crate) async fn run_one(
         _ => None,
     };
     let silence_source = state.pg.as_deref().map(|pg| ApiSilenceSource { pg });
-    let state_source = state.pg.as_deref().map(|pg| ApiStateSource { pg });
+    let state_source = state.pg.as_deref().map(|pg| ApiStateSource { pg, state });
     // `SEC-50` slice 2 T7 (M1): the gate is the caller's, carried whole — the
     // state holds the pool the tenant count reads, the actor says whose reach
     // the rule's statement is measured against.
     let gate = ApiSqlGate { state, actor };
 
-    let mut results = lakehouse_alerts::run_rules(
+    // Boxed so the handler's own future stays under clippy's `large_futures`
+    // limit (BI-73, PR #654 CI): the locale read and the rule run are the two
+    // large awaits it holds.
+    let locale = Box::pin(crate::routes::chart_alerts::number_locale(state)).await;
+    let mut results = Box::pin(lakehouse_alerts::run_rules(
         &state.clickhouse,
         &http,
         &email,
         only,
         freshness_source.as_ref().map(|s| s as &dyn FreshnessSource),
-        silence_source.as_ref().map(|s| s as &dyn SilenceSource),
-        state_source.as_ref().map(|s| s as &dyn StateSource),
+        (
+            silence_source.as_ref().map(|s| s as &dyn SilenceSource),
+            state_source.as_ref().map(|s| s as &dyn StateSource),
+        ),
         &gate,
-    )
+        &locale,
+    ))
     .await
     .map_err(|err| {
         upstream_error::ch_error_as(
@@ -1580,13 +2061,13 @@ pub(crate) async fn run_one(
     // BI-19 part C (D12): chart rules are read as their owners here; their
     // `run_rules` entries (skipped, with the reason) are replaced by the result.
     let state_ref = state_source.as_ref().map(|s| s as &dyn StateSource);
-    let chart_results = crate::routes::chart_alerts::evaluate(
+    let chart_results = Box::pin(crate::routes::chart_alerts::evaluate(
         state,
         (&http, &email),
         silence_source.as_ref().map(|s| s as &dyn SilenceSource),
         state_ref,
         only,
-    )
+    ))
     .await;
     results.retain(|r| !chart_results.iter().any(|c| c.id == r.id));
     results.extend(chart_results);
@@ -1763,26 +2244,36 @@ const PIPELINE_LATE_TEST: &str =
 /// the route is not an oracle (`BI-40` D2.1).
 const RULE_NOT_FOUND: &str = "alert rule not found.";
 
+/// The refusal when a signed-in non-owner tries to test-run another user's
+/// alert rule (`SEC-91` / `LH-EXTRA-12`, amending `DEC-16`).
+const TEST_RUN_OWNER_ONLY: &str =
+    "Only the rule owner or a platform administrator can test-run this alert rule.";
+
 /// The guard of `POST /api/alerts/test` and the assistant's `run_alert_rule`
-/// (`BI-40` D2, D7): who may run this one rule now.
+/// (`BI-40` D2, D7; `SEC-91` / `LH-EXTRA-12`): who may run this one rule now.
 ///
 /// All three must hold, in this order:
 ///
-/// 1. the rule is in what the caller's list shows ([`visible_rules`] over the
-///    one rule), else 404 — the same body an unknown id gets, so neither route
-///    is an oracle;
-/// 2. [`authorise_existing_rule`] passes (`SRC-7` D7: connector, upload and
-///    quality rules);
-/// 3. [`crate::routes::chart_alerts::may_manage`]: `alert:write`, or their own
-///    chart rule (C3 lets a person without the permission own one).
+/// 1. the rule is visible to the caller under
+///    [`crate::routes::alert_scope::AlertScope`] (table access, tenant reach,
+///    dashboard/chart/connector/asset visibility), else 404 — the same body an
+///    unknown id gets, so neither route is an oracle;
+/// 2. [`crate::routes::chart_alerts::may_manage`]: `alert:write`, or their own
+///    chart rule (C3 lets a person without the permission own one);
+/// 3. [`crate::routes::alert_scope::AlertScope::can_see_target`]: only the
+///    rule's owner or a Platform Admin (`*:*`) may test-run the rule (so a
+///    non-owner with `alert:write` cannot execute another user's rule and read
+///    its observed value or trigger their hidden webhook/email).
 ///
 /// # Errors
 ///
 /// 401 with no caller; 404 for an unknown rule or one they cannot see; 503 when
-/// the rules cannot be read; 403 `alert:write` when it is not theirs to manage.
+/// the rules cannot be read; 403 when the caller may not manage the rule or is
+/// neither its owner nor a platform administrator.
 pub(crate) async fn authorise_rule_test(
     state: &AppState,
     principal: Option<&Principal>,
+    headers: &HeaderMap,
     id: &str,
 ) -> Result<(), ApiError> {
     let Some(caller) = principal else {
@@ -1791,37 +2282,49 @@ pub(crate) async fn authorise_rule_test(
     let Some(rule) = crate::routes::chart_alerts::stored_rule(state, id).await? else {
         return Err(ApiError::NotFound(RULE_NOT_FOUND.to_owned()));
     };
-    // D2.1: the list the caller sees decides, so an id of another tenant's
-    // connector rule answers exactly as an unknown one.
-    if visible_rules(state, Some(caller), vec![rule.clone()])
-        .await?
-        .is_empty()
-    {
+    // D2.1 + SEC-91: the caller's unified AlertScope decides visibility first,
+    // so an id of a forbidden mart or another tenant's rule answers exactly as
+    // an unknown one (404).
+    let scope = crate::routes::alert_scope::AlertScope::for_request(
+        state,
+        Some(caller),
+        headers,
+        std::slice::from_ref(&rule),
+        &[],
+    )
+    .await?;
+    if !scope.can_see_rule(&rule) {
         return Err(ApiError::NotFound(RULE_NOT_FOUND.to_owned()));
     }
     // D2.2: the same scope check as an update or a delete (`SRC-7` D7).
-    authorise_existing_rule(state, Some(caller), id).await?;
+    authorise_rule_scope(
+        state,
+        Some(caller),
+        Some(rule.kind.as_str()),
+        rule.connector.as_deref(),
+    )
+    .await?;
     // D2.3: `alert:write`, or their own chart rule.
     if !crate::routes::chart_alerts::may_manage(Some(caller), Some(&rule)) {
         return Err(ApiError::PermissionDenied("alert:write".to_owned()));
+    }
+    // SEC-91 (amending DEC-16): `alert:write` is not an alert administrator;
+    // only the rule's owner or `*:*` may execute a test run.
+    if !scope.can_see_target(&rule) {
+        return Err(ApiError::PermissionDenied(TEST_RUN_OWNER_ONLY.to_owned()));
     }
     Ok(())
 }
 
 /// `POST /api/alerts/test?id=` — run one rule now, for a signed-in person
-/// (`BI-40` D1).
+/// (`BI-40` D1, tightened by `SEC-91` / `LH-EXTRA-12`).
 ///
 /// This is a person's door, not the scheduler's: `POST /api/alerts/run` and its
 /// [`check_run_token`] guard (D4) are unchanged, and this route never calls
-/// them. The handler decides, as `POST /api/alerts` does (`BI-40` D2), in this
-/// order:
-///
-/// 1. the rule must be in what the caller's list shows ([`visible_rules`] over
-///    the one rule), else 404 — the same body an unknown id gets;
-/// 2. [`authorise_existing_rule`] must pass (`SRC-7` D7: connector, upload and
-///    quality rules);
-/// 3. [`crate::routes::chart_alerts::may_manage`]: `alert:write`, or their own
-///    chart rule (C3 lets a person without the permission own one).
+/// them. The handler calls [`authorise_rule_test`]: the rule must be visible
+/// under [`crate::routes::alert_scope::AlertScope`] (else 404), manageable by
+/// the caller (else 403 `alert:write`), and owned by the caller or run by a
+/// Platform Admin (`*:*`) (else 403).
 ///
 /// The run is [`run_one`] with this id (`BI-40` D4): a real run, not a dry one
 /// (`BI-40` D3) — if the condition holds the email or webhook is really sent,
@@ -1839,11 +2342,12 @@ pub(crate) async fn authorise_rule_test(
 /// as themselves, exactly as the assistant's `run_alert_rule` does. It is
 /// never the scheduler's catalog tenant: that door is `POST /api/alerts/run`.
 ///
-/// # Refusals (`BI-40` D6)
+/// # Refusals (`BI-40` D6, `SEC-91`)
 ///
-/// 401 only with no session; 403 `alert:write` when the caller may not manage
-/// the rule; 404 when the caller cannot see it. Never a 401 for a signed-in
-/// person, so the console does not read a refusal as a lost session.
+/// 401 only with no session; 403 when the caller lacks `alert:write` or is
+/// neither the rule's owner nor `*:*`; 404 when the caller cannot see it.
+/// Never a 401 for a signed-in person, so the console does not read a refusal
+/// as a lost session.
 ///
 /// # Errors
 ///
@@ -1859,7 +2363,7 @@ pub async fn test_one(
         return Err(ApiError::BadRequest("id is required".to_owned()).into());
     };
     let caller = principal.as_ref().map(|Extension(p)| p);
-    authorise_rule_test(&state, caller, &id).await?;
+    authorise_rule_test(&state, caller, &headers, &id).await?;
     let actor = crate::routes::gold::gold_export_gate_actor(caller, &headers);
     let mut results = run_one(&state, Some(&id), actor).await?;
     for result in &mut results {
@@ -2263,6 +2767,8 @@ mod tests {
                 "enabled": "1",
                 "created_at": "",
                 "severity": "high",
+                // SEC-89: owned by seeded Bayu Pratama (`alert:write`, `meridian-group`).
+                "owner_id": "33333333-3333-4333-8333-000000000002",
             })
         }
 
@@ -2353,7 +2859,9 @@ mod tests {
             .await
             .unwrap();
 
-            let response = run(
+            // SEC-75's extra AppState field pushes this run() future past
+            // clippy's 16 KiB large_futures limit; box it as clippy suggests.
+            let response = Box::pin(run(
                 State(state),
                 HeaderMap::new(),
                 Query(RunQuery {
@@ -2361,7 +2869,7 @@ mod tests {
                     token: None,
                 }),
                 Some(Extension(service_principal())),
-            )
+            ))
             .await
             .expect("a service-identity principal must pass the run-token guard");
 
@@ -2523,7 +3031,9 @@ mod tests {
         }
 
         async fn call_run(state: &AppState, id: Option<&str>) -> Value {
-            run(
+            // SEC-75's extra AppState field pushes this run() future past
+            // clippy's 16 KiB large_futures limit; box it as clippy suggests.
+            Box::pin(run(
                 State(state.clone()),
                 HeaderMap::new(),
                 Query(RunQuery {
@@ -2531,7 +3041,7 @@ mod tests {
                     token: None,
                 }),
                 Some(Extension(service_principal())),
-            )
+            ))
             .await
             .expect("a service-identity principal must pass the run-token guard")
             .0
@@ -2557,7 +3067,11 @@ mod tests {
                 .await;
             let state = state_for(&server.uri());
 
-            let body = call_run(&state, Some("al-no-such-rule")).await;
+            // `call_run` clones `AppState` into its future; OPS-36's per-state
+            // DATA MAP cache adds an `Arc` to that clone, which pushed this
+            // test's future past clippy's 16 KiB threshold. Box it rather than
+            // allowing the lint away.
+            let body = Box::pin(call_run(&state, Some("al-no-such-rule"))).await;
 
             assert_eq!(body["schemaPassStarted"], json!(false));
             assert_eq!(body["qualityPassStarted"], json!(false));
@@ -2580,7 +3094,9 @@ mod tests {
             // so ask again until a pass of ours starts.
             let mut started = false;
             for _ in 0..100 {
-                if call_run(&state, None).await["schemaPassStarted"] == json!(true) {
+                // See the note in `a_single_rule_run_does_not_start_a_schema_pass`:
+                // box the state-cloning future to stay under the size lint.
+                if Box::pin(call_run(&state, None)).await["schemaPassStarted"] == json!(true) {
                     started = true;
                     break;
                 }
@@ -2606,6 +3122,7 @@ mod tests {
     /// run id must not re-deliver, via `pipeline_run_event`).
     mod late_pass {
         use lakehouse_clickhouse::ChClient;
+        use lakehouse_core::secret::SecretValue;
         use lakehouse_notify::{EmailSender, SmtpConfig};
         use wiremock::MockServer;
         use wiremock::matchers::method;
@@ -2620,7 +3137,7 @@ mod tests {
                 port: 587,
                 secure: false,
                 user: None,
-                pass: String::new(),
+                pass: SecretValue::new(String::new()),
                 from: String::new(),
                 ca_bundle: None,
             })
@@ -2922,6 +3439,11 @@ mod sql_gate_enforcement {
             .mount(&server)
             .await;
         let state = state_for(&pool, &server.uri());
+        // SEC-89: every owned rule intersects with `Dashboard Viewer`, so even
+        // an owner whose own role has no mask still receives `Dashboard Viewer`'s
+        // mask.
+        let role = format!("SEC-89 Plain {}", Uuid::new_v4());
+        let owner = user_with_role(&pool, &role, "dashboard:read, alert:write", "active").await;
         let gate = ApiSqlGate {
             // `SEC-50` slice 2 T7: the run route acts as the catalog tenant.
             state: &state,
@@ -2930,7 +3452,7 @@ mod sql_gate_enforcement {
 
         let governed = gate
             .gate(
-                None,
+                Some(&owner.to_string()),
                 "SELECT email, sum(amount) AS v FROM serving.mart_x GROUP BY email",
             )
             .await
@@ -2949,13 +3471,18 @@ mod sql_gate_enforcement {
     ) -> sqlx::Result<()> {
         let server = MockServer::start().await;
         let state = state_for(&pool, &server.uri());
+        let role = format!("SEC-89 Refused {}", Uuid::new_v4());
+        let owner = user_with_role(&pool, &role, "dashboard:read, alert:write", "active").await;
         let gate = ApiSqlGate {
             state: &state,
             actor: crate::routes::query::GateActor::CatalogTenant,
         };
 
         let err = gate
-            .gate(None, "SELECT * FROM url('http://example.com/x.csv', 'CSV')")
+            .gate(
+                Some(&owner.to_string()),
+                "SELECT * FROM url('http://example.com/x.csv', 'CSV')",
+            )
             .await
             .expect_err("a table function is refused");
 
@@ -2967,7 +3494,8 @@ mod sql_gate_enforcement {
         Ok(())
     }
 
-    // ── `BI-39` T2: an owned rule reads as its owner (D1), and D5 ────────
+    // ── `BI-39` T2 / `SEC-89`: owned rules intersect owner ∩ Dashboard Viewer;
+    //    ownerless rules stop closed ────────────────────────────────────────
 
     /// Seed a mask policy for `role` over `serving.mart_x`, masking `column`.
     async fn mask_for(pool: &PgPool, role: &str, column: &str) {
@@ -2991,7 +3519,8 @@ mod sql_gate_enforcement {
         .expect("seeding the governing policy must succeed");
     }
 
-    /// A person whose role is named `role` and carries `permissions`.
+    /// A person whose role is named `role`, carries `permissions`, and belongs
+    /// to [`CATALOG_TENANT`].
     async fn user_with_role(pool: &PgPool, role: &str, permissions: &str, status: &str) -> Uuid {
         let role_id = Uuid::new_v4();
         sqlx::query(
@@ -3021,6 +3550,13 @@ mod sql_gate_enforcement {
             .execute(pool)
             .await
             .expect("attach the role");
+        let catalog_tenant: Uuid = CATALOG_TENANT.parse().expect("valid catalog tenant uuid");
+        sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
+            .bind(user)
+            .bind(catalog_tenant)
+            .execute(pool)
+            .await
+            .expect("attach the catalog tenant");
         user
     }
 
@@ -3048,12 +3584,12 @@ mod sql_gate_enforcement {
         server
     }
 
-    /// `BI-39` D1: the statement of a rule saved by somebody is rewritten with
-    /// that person's roles — their mask, not the Dashboard Viewer role's; and a
-    /// rule saved before owners existed (`None`) keeps the viewer role's mask
-    /// (D4).
+    /// `SEC-89` (`LH-GOV-6-02`): an owned rule's statement is rewritten for the
+    /// live intersection of its owner's roles and `Dashboard Viewer` (union of
+    /// masks from both role sets), while an ownerless legacy rule (`None`)
+    /// stops closed with `NO_OWNER` instead of falling back to `Dashboard Viewer`.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn an_owned_rules_statement_is_rewritten_for_its_owner_and_a_legacy_one_for_the_viewer(
+    async fn an_owned_rules_statement_intersects_owner_and_viewer_and_ownerless_stops(
         pool: PgPool,
     ) -> sqlx::Result<()> {
         // A role of its own: the seeded ones are fixed, and a policy names a
@@ -3079,22 +3615,15 @@ mod sql_gate_enforcement {
             "the owner's own mask must apply: {owned}"
         );
         assert!(
-            !owned.contains("replaceRegexpOne(toString(`email`)"),
-            "the Dashboard Viewer role's mask must not apply to the owner: {owned}"
+            owned.contains("replaceRegexpOne(toString(`email`)"),
+            "Dashboard Viewer's mask must ALSO apply under SEC-89 intersection: {owned}"
         );
 
         let legacy = gate
             .gate(None, sql)
             .await
-            .expect("a rule saved before owners existed is rewritten");
-        assert!(
-            legacy.contains("replaceRegexpOne(toString(`email`)"),
-            "the fixed viewer role's mask still applies to a legacy rule: {legacy}"
-        );
-        assert!(
-            !legacy.contains("replaceRegexpOne(toString(`phone`)"),
-            "a legacy rule does not read as the owner: {legacy}"
-        );
+            .expect_err("SEC-89: an ownerless rule must stop closed, never fall back to viewer");
+        assert_eq!(legacy, GateRefusal::Stop(lakehouse_alerts::NO_OWNER));
         Ok(())
     }
 
@@ -3200,6 +3729,10 @@ mod alert_run_tenant_scope {
     }
 
     /// One enabled mart rule, in the shape `row_to_rule` reads.
+    ///
+    /// Owned by seeded Bayu Pratama (`Data Engineer`, `alert:write`, member of
+    /// `meridian-group` = `CATALOG_TENANT`) so `SEC-89`'s live-owner check
+    /// passes and these tests exercise `SEC-50`'s tenant gate.
     fn rule_row(id: &str, mart: &str) -> Value {
         json!({
             "id": id,
@@ -3219,6 +3752,7 @@ mod alert_run_tenant_scope {
             "enabled": "1",
             "created_at": "",
             "severity": "high",
+            "owner_id": "33333333-3333-4333-8333-000000000002",
         })
     }
 
@@ -3275,7 +3809,9 @@ mod alert_run_tenant_scope {
         // four tenants: no tenant's reach covers the shared catalog.
         let state = state_for_with(&pool, &server.uri(), None);
 
-        let response = run(
+        // SEC-75's extra AppState field pushes this run() future past
+        // clippy's 16 KiB large_futures limit; box it as clippy suggests.
+        let response = Box::pin(run(
             State(state),
             HeaderMap::new(),
             Query(RunQuery {
@@ -3283,7 +3819,7 @@ mod alert_run_tenant_scope {
                 token: None,
             }),
             Some(Extension(cron())),
-        )
+        ))
         .await
         .expect("a service identity passes the run-token guard");
 
@@ -3291,7 +3827,7 @@ mod alert_run_tenant_scope {
         assert_eq!(results.len(), 2, "both rules were evaluated: {results:?}");
         for result in &results {
             assert_eq!(
-                result["skipped"], JOB_NEEDS_CATALOG_TENANT,
+                result["failed"], JOB_NEEDS_CATALOG_TENANT,
                 "the refusal is D6's own sentence: {result}"
             );
             assert_eq!(result["fired"], false, "{result}");
@@ -3310,7 +3846,9 @@ mod alert_run_tenant_scope {
         let server = engine_for("999").await;
         let state = state_for(&pool, &server.uri());
 
-        let response = run(
+        // SEC-75's extra AppState field pushes this run() future past
+        // clippy's 16 KiB large_futures limit; box it as clippy suggests.
+        let response = Box::pin(run(
             State(state),
             HeaderMap::new(),
             Query(RunQuery {
@@ -3318,7 +3856,7 @@ mod alert_run_tenant_scope {
                 token: None,
             }),
             Some(Extension(cron())),
-        )
+        ))
         .await
         .expect("a service identity passes the run-token guard");
 
@@ -3595,6 +4133,148 @@ mod save_tenant_scope {
         );
         Ok(())
     }
+
+    /// A person in the catalog's tenant holding `alert:read, alert:write`
+    /// whose role reads ONLY `grants` (`GOV-7` D2's "Only these").
+    async fn narrowed_writer(pool: &PgPool, grants: &[(&str, &str)]) -> Principal {
+        let role_name = format!("GOV-24 narrow {}", Uuid::new_v4());
+        let role_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO role (name, permissions, read_scope, description) \
+             VALUES ($1, 'alert:read,alert:write', 'listed', 'test: GOV-24') RETURNING id",
+        )
+        .bind(&role_name)
+        .fetch_one(pool)
+        .await
+        .expect("insert the narrowed role");
+        for (schema, table) in grants {
+            sqlx::query(
+                "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, $2, $3)",
+            )
+            .bind(role_id)
+            .bind(*schema)
+            .bind(*table)
+            .execute(pool)
+            .await
+            .expect("insert the role's read grant");
+        }
+        Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: vec![CATALOG_TENANT.parse().expect("a seeded tenant id")],
+            display_name: "Narrowed writer".to_owned(),
+            permissions: lakehouse_auth::PermissionSet::parse("alert:read, alert:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: vec![role_name],
+        }
+    }
+
+    fn mart_rule_body_for(mart: &str) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "name": "Mart spike",
+                "type": "alert",
+                "mart": mart,
+                "measure": "visitors",
+                "agg": "sum",
+                "op": ">",
+                "threshold": 10,
+                "channel": "email",
+                "target": "ops@example.com",
+            }))
+            .expect("serialisable"),
+        )
+    }
+
+    /// QA `LH-GOV-7-03` finding 1 (GOV-24): a rule over a mart the person's
+    /// role does not read is refused AT SAVE with Query Studio's own 404,
+    /// and nothing is written; the refusal only arrived when the rule was
+    /// evaluated before this.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_mart_rule_the_role_does_not_read_is_a_404(pool: PgPool) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_kuliner"),
+        )
+        .await;
+
+        let rejection = result.expect_err("the role does not read mart_kuliner");
+        assert_eq!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            rejection.0.to_string(),
+            "Table not found or not available to your organisation: serving.mart_kuliner"
+        );
+        assert_eq!(
+            alert_rule_inserts(&server).await,
+            0,
+            "a refused rule must not be written"
+        );
+        Ok(())
+    }
+
+    /// QA `LH-GOV-7-03` finding 1 (GOV-24): a mart the deployment does not
+    /// have reads byte for byte like the one the role hides, so the save
+    /// cannot be used to learn which marts exist.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_rule_on_an_unknown_mart_reads_like_the_hidden_one(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_nope_gov7"),
+        )
+        .await;
+
+        let rejection = result.expect_err("the role does not read an unknown mart either");
+        assert_eq!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            rejection.0.to_string(),
+            "Table not found or not available to your organisation: serving.mart_nope_gov7"
+        );
+        assert_eq!(alert_rule_inserts(&server).await, 0, "nothing is written");
+        Ok(())
+    }
+
+    /// The other side of the same rule (GOV-24): a mart the role DOES read is
+    /// saved, so the new refusal is the check answering, not one that refuses
+    /// every narrowed writer.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_mart_rule_the_role_reads_reaches_the_write(pool: PgPool) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_wisman"),
+        )
+        .await;
+
+        // As for the catalog tenant above: the read-back from a fake engine
+        // that answers no rows is `save_rule`'s own error, never the gate's.
+        if let Err(rejection) = &result {
+            assert_ne!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            alert_rule_inserts(&server).await,
+            1,
+            "the role's own mart is saved: {result:?}"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3662,7 +4342,8 @@ mod rule_scope_authorisation {
                     "id": "al_x", "name": "Rule", "type": existing.0,
                     "mart": "", "measure": "", "agg": "sum", "op": ">", "threshold": "0",
                     "board": "", "channel": "webhook", "target": "https://hooks.example.com/x",
-                    "enabled": "1", "created_at": "", "severity": "", "pipeline": "",
+                    "enabled": "1", "created_at": "", "severity": "",
+                    "pipeline": if existing.0.starts_with("pipeline_") { "pl-x" } else { "" },
                     "connector": existing.1,
                 }]
             })))
@@ -3685,6 +4366,7 @@ mod rule_scope_authorisation {
             ),
         );
         env.insert("CH_URL".to_owned(), ch.uri());
+        env.insert("CATALOG_TENANT_ID".to_owned(), OWN_TENANT.to_owned());
         (
             AppState::new(Config::from_map(&env).expect("a valid test Config")),
             ch,
@@ -3847,6 +4529,37 @@ mod rule_scope_authorisation {
             .unwrap();
     }
 
+    /// `PR #834 review 2 BLOCKER`: a request with no principal is an
+    /// authentication failure (401), never a missing permission — and the
+    /// pre-parse `alert:write` gate must not turn the one into the other.
+    ///
+    /// The two answers are asserted together so they cannot drift: no caller
+    /// keeps the handler's 401 for an `SRC-7` kind, while a signed-in caller
+    /// without `alert:write` whose body names no chart is still the gate's
+    /// permission refusal (403), decided before the body is parsed.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn no_principal_is_a_401_and_a_signed_in_reader_without_the_permission_is_a_403(
+        pool: sqlx::PgPool,
+    ) {
+        let (state, _ch) = setup(&pool, ("connector_failure", OWN_CONNECTOR)).await;
+        let err = create_as(&state, None, "connector_failure", Some(OWN_CONNECTOR))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 401, "no principal is not a permission answer");
+        let reader = Principal {
+            permissions: PermissionSet::parse("alert:read"),
+            ..engineer()
+        };
+        let err = create_as(&state, Some(reader), "pipeline_failure", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            403,
+            "a signed-in reader without alert:write names no chart"
+        );
+    }
+
     /// An update may not take over or move a rule the caller could not have
     /// created: not to `*`, not off a `*` rule, not onto another tenant's
     /// connector.
@@ -3902,15 +4615,20 @@ mod rule_scope_authorisation {
     }
 
     async fn listed_as(state: &AppState, principal: Option<Principal>) -> Result<Value, ApiError> {
-        list(State(state.clone()), principal.map(Extension))
-            .await
-            .map(|json| json.0)
-            .map_err(|rejection| rejection.0)
+        list(
+            State(state.clone()),
+            HeaderMap::new(),
+            principal.map(Extension),
+        )
+        .await
+        .map(|json| json.0)
+        .map_err(|rejection| rejection.0)
     }
 
     async fn deleted_as(state: &AppState, principal: Option<Principal>) -> Result<(), ApiError> {
         delete(
             State(state.clone()),
+            HeaderMap::new(),
             principal.map(Extension),
             Query(DeleteQuery {
                 id: Some("al_x".to_owned()),
@@ -3950,17 +4668,18 @@ mod rule_scope_authorisation {
         }
     }
 
-    /// Other kinds are returned as before, to anyone and with no principal;
-    /// the new kinds with no principal are a 401.
+    /// Signed-in callers in the catalog tenant see shared pipeline rules;
+    /// unauthenticated callers fail closed (`SEC-91`), and connector kinds
+    /// without a principal return 401.
     #[sqlx::test(migrations = "../../migrations")]
     async fn list_returns_other_kinds_untouched_and_refuses_new_kinds_without_a_principal(
         pool: sqlx::PgPool,
     ) {
         let (state, _ch) = setup(&pool, ("pipeline_failure", "")).await;
-        for principal in [None, Some(engineer())] {
-            let body = listed_as(&state, principal).await.unwrap();
-            assert_eq!(body["rules"].as_array().unwrap().len(), 1);
-        }
+        let body = listed_as(&state, Some(engineer())).await.unwrap();
+        assert_eq!(body["rules"].as_array().unwrap().len(), 1);
+        let anon = listed_as(&state, None).await.unwrap();
+        assert_eq!(anon["rules"], serde_json::json!([]));
         let (state, _ch) = setup(&pool, ("connector_failure", OWN_CONNECTOR)).await;
         assert_eq!(listed_as(&state, None).await.unwrap_err().status(), 401);
     }
@@ -4075,6 +4794,7 @@ mod rule_scope_authorisation {
         assert_eq!(err.status(), 403);
         let err = delete(
             State(state.clone()),
+            HeaderMap::new(),
             Some(Extension(engineer())),
             Query(DeleteQuery {
                 id: Some("al_x".to_owned()),
@@ -4098,8 +4818,8 @@ mod rule_scope_authorisation {
             id: id.to_owned(),
             name: id.to_owned(),
             kind,
-            mart: None,
-            measure: None,
+            mart: (kind == AlertKind::Alert).then(|| "mart_orders".to_owned()),
+            measure: (kind == AlertKind::Alert).then(|| "orders".to_owned()),
             agg: "sum".to_owned(),
             op: lakehouse_alerts::AlertOp::Gt,
             threshold: 0.0,
@@ -4118,25 +4838,34 @@ mod rule_scope_authorisation {
             filters: Vec::new(),
             condition: None,
             owner_id: None,
+            schedule: None,
+            time_zone: None,
         };
         let rules = vec![
             rule("quality", AlertKind::QualityIncident),
             rule("plain", AlertKind::Alert),
         ];
         let ids = |list: Vec<AlertRule>| list.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let headers = HeaderMap::new();
         assert_eq!(
-            ids(visible_rules(&state, Some(&engineer()), rules.clone())
-                .await
-                .unwrap()),
+            ids(
+                visible_rules(&state, Some(&engineer()), &headers, rules.clone())
+                    .await
+                    .unwrap()
+            ),
             vec!["plain"]
         );
         assert_eq!(
-            ids(visible_rules(&state, Some(&admin()), rules.clone())
-                .await
-                .unwrap()),
+            ids(
+                visible_rules(&state, Some(&admin()), &headers, rules.clone())
+                    .await
+                    .unwrap()
+            ),
             vec!["quality", "plain"]
         );
-        let err = visible_rules(&state, None, rules).await.unwrap_err();
+        let err = visible_rules(&state, None, &headers, rules)
+            .await
+            .unwrap_err();
         assert_eq!(err.status(), 401);
     }
 }
@@ -4179,8 +4908,9 @@ mod run_events_configured {
     }
 }
 
-/// `DEC-16` (QA `LH-SRC-7-04`, `SRC-42`): a rule's target is returned only to
-/// a caller who may manage the rule. Plain `#[test]`: no database.
+/// `SEC-91` / `LH-EXTRA-12` (amending `DEC-16`): a rule's target is returned
+/// ONLY to the rule's owner or a Platform Admin (`*:*`) — never to `alert:read`
+/// and never to a non-owner holding `alert:write`. Plain `#[test]`: no database.
 #[cfg(test)]
 mod hidden_targets {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -4231,6 +4961,8 @@ mod hidden_targets {
             filters: Vec::new(),
             condition: None,
             owner_id: owner.map(str::to_owned),
+            schedule: None,
+            time_zone: None,
         }
     }
 
@@ -4244,32 +4976,42 @@ mod hidden_targets {
     }
 
     #[test]
-    fn a_caller_with_alert_write_gets_the_target() {
-        let value = rule_json_for(
-            Some(&principal("alert:read, alert:write", 1)),
-            &rule(None, None),
-        )
-        .unwrap();
-        assert_eq!(value["target"], json!(ADDRESS));
-        assert!(value.get("targetHidden").is_none(), "{value}");
+    fn a_non_owner_with_alert_write_gets_the_rule_without_its_target() {
+        let someone_else = Uuid::from_u128(9).to_string();
+        for owner in [None, Some(someone_else.as_str())] {
+            let value = rule_json_for(
+                Some(&principal("alert:read, alert:write", 1)),
+                &rule(None, owner),
+            )
+            .unwrap();
+            assert!(value.get("target").is_none(), "{value}");
+            assert_eq!(value["targetHidden"], json!(true));
+            assert!(!value.to_string().contains(ADDRESS), "{value}");
+        }
     }
 
     #[test]
-    fn the_owner_of_a_chart_alert_gets_their_own_target_without_alert_write() {
+    fn the_owner_and_platform_admin_get_the_target() {
         let owner = principal("alert:read", 7);
         let owner_id = owner.id.uuid().to_string();
-        let value = rule_json_for(Some(&owner), &rule(Some("chart-1"), Some(&owner_id))).unwrap();
-        assert_eq!(value["target"], json!(ADDRESS));
-        assert!(value.get("targetHidden").is_none(), "{value}");
+        let chart = rule_json_for(Some(&owner), &rule(Some("chart-1"), Some(&owner_id))).unwrap();
+        assert_eq!(chart["target"], json!(ADDRESS));
+        assert!(chart.get("targetHidden").is_none(), "{chart}");
 
-        // Another person's chart rule, and a mart rule of their own, stay
-        // hidden: only a chart alert they own carries their own address.
+        let mart = rule_json_for(Some(&owner), &rule(None, Some(&owner_id))).unwrap();
+        assert_eq!(mart["target"], json!(ADDRESS));
+        assert!(mart.get("targetHidden").is_none(), "{mart}");
+
         let someone_else = Uuid::from_u128(9).to_string();
         let other =
             rule_json_for(Some(&owner), &rule(Some("chart-1"), Some(&someone_else))).unwrap();
         assert!(other.get("target").is_none(), "{other}");
-        let mart = rule_json_for(Some(&owner), &rule(None, Some(&owner_id))).unwrap();
-        assert!(mart.get("target").is_none(), "{mart}");
+        assert_eq!(other["targetHidden"], json!(true));
+
+        let admin = principal("*:*", 99);
+        let admin_view = rule_json_for(Some(&admin), &rule(None, Some(&someone_else))).unwrap();
+        assert_eq!(admin_view["target"], json!(ADDRESS));
+        assert!(admin_view.get("targetHidden").is_none(), "{admin_view}");
     }
 
     #[test]

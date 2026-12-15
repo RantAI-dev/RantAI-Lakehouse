@@ -26,8 +26,10 @@
 -- pariwisata sungguhan dan tidak boleh dipakai untuk keputusan apa pun.
 --
 -- IDEMPOTEN
--- Aman dijalankan berulang: semua objek memakai `IF NOT EXISTS`, dan setiap
--- tabel di-`TRUNCATE` sebelum diisi ulang.
+-- Aman dijalankan berulang: semua objek memakai `IF NOT EXISTS`. Tabel demo
+-- `serving.*` dan `silver.*` di-`TRUNCATE` sebelum diisi ulang, sedangkan
+-- tabel registri `lake.bronze_meta*` dipertahankan (tidak pernah di-`TRUNCATE`)
+-- dan baris contoh hanya dimasukkan jika `slug` belum ada (OPS-41).
 --
 -- Pakai lewat `scripts/seed-clickhouse.sh`.
 
@@ -239,7 +241,9 @@ ORDER BY (slug, key_asli);
 
 -- ===========================================================================
 -- ISI DATA
--- Setiap tabel dikosongkan lebih dulu supaya file ini aman dijalankan ulang.
+-- Tabel demo (`serving.*`, `silver.*`) dikosongkan sebelum diisi ulang;
+-- tabel registri (`lake.bronze_meta*`) dipertahankan dan hanya diisi untuk
+-- `slug` demo yang belum ada (OPS-41 / LH-GOV-6-04 / LH-EXTRA-14).
 -- ===========================================================================
 
 TRUNCATE TABLE serving.mart_wisman;
@@ -416,51 +420,155 @@ INSERT INTO silver.event_tahunan (tahun, nama_event, lokasi) VALUES
 -- tabel fisik sehingga catalog.rs bisa mencocokkannya dengan `system.tables`.
 -- ---------------------------------------------------------------------------
 
-TRUNCATE TABLE lake.`bronze_meta.dataset_catalog`;
-INSERT INTO lake.`bronze_meta.dataset_catalog` (slug, title, description, tier, updated_at, table_name) VALUES
-    ('wisman-bulanan',   'Kunjungan Wisatawan Mancanegara', 'Jumlah kunjungan wisman per bulan menurut negara asal, kawasan, dan pintu masuk.', 'primer', '2026-09-01T08:00:00Z', 'mart_wisman'),
-    ('kunjungan-dtw',    'Kunjungan Daya Tarik Wisata',     'Kunjungan wisatawan nusantara dan mancanegara per destinasi.',                     'primer', '2026-09-01T08:00:00Z', 'mart_kunjungan_dtw'),
-    ('event-pariwisata', 'Event Pariwisata Tahunan',        'Jumlah event pariwisata yang terselenggara per tahun.',                            'primer', '2026-08-28T10:30:00Z', 'mart_event'),
-    ('gci-readiness',    'Kesiapan Data Indikator GCI',     'Status ketersediaan data untuk indikator Global Competitiveness Index.',           'primer', '2026-08-25T14:15:00Z', 'mart_gci_readiness');
+-- OPS-41 (LH-GOV-6-04 / LH-EXTRA-14): never TRUNCATE `bronze_meta.*` or
+-- `bronze_meta_sec.*` registry tables — they store user-uploaded Bronze
+-- dataset rows alongside the demo rows. Insert each demo row only when its
+-- key is absent so re-running the seed on deploy is idempotent and preserves
+-- uploaded catalog state.
 
-TRUNCATE TABLE lake.`bronze_meta.dataset_sync`;
-INSERT INTO lake.`bronze_meta.dataset_sync` (slug, title, description, table_name, total, author, frekuensi, satuan, klasifikasi) VALUES
-    ('wisman-bulanan',   'Kunjungan Wisatawan Mancanegara', 'Kunjungan wisman per bulan.',             'mart_wisman',        720, 'Badan Pusat Statistik',     'Bulanan',  'kunjungan', 'Terbuka'),
-    ('kunjungan-dtw',    'Kunjungan Daya Tarik Wisata',     'Kunjungan per destinasi.',                'mart_kunjungan_dtw',  15, 'Dinas Pariwisata Provinsi', 'Tahunan',  'kunjungan', 'Terbuka'),
-    ('event-pariwisata', 'Event Pariwisata Tahunan',        'Jumlah event per tahun.',                 'mart_event',           6, 'Kementerian Pariwisata',    'Tahunan',  'event',     'Terbuka'),
-    ('gci-readiness',    'Kesiapan Data Indikator GCI',     'Status ketersediaan data indikator GCI.', 'mart_gci_readiness',  12, 'Tim Data Pariwisata',       'Triwulan', 'indikator', 'Internal');
+INSERT INTO lake.`bronze_meta.dataset_catalog` (slug, title, description, tier, updated_at, table_name)
+SELECT slug, title, description, tier, updated_at, table_name
+FROM
+(
+    SELECT
+        tupleElement(r, 1) AS slug,
+        tupleElement(r, 2) AS title,
+        tupleElement(r, 3) AS description,
+        tupleElement(r, 4) AS tier,
+        tupleElement(r, 5) AS updated_at,
+        tupleElement(r, 6) AS table_name
+    FROM
+    (
+        SELECT arrayJoin([
+            ('wisman-bulanan',   'Kunjungan Wisatawan Mancanegara', 'Jumlah kunjungan wisman per bulan menurut negara asal, kawasan, dan pintu masuk.', 'primer', '2026-09-01T08:00:00Z', 'mart_wisman'),
+            ('kunjungan-dtw',    'Kunjungan Daya Tarik Wisata',     'Kunjungan wisatawan nusantara dan mancanegara per destinasi.',                     'primer', '2026-09-01T08:00:00Z', 'mart_kunjungan_dtw'),
+            ('event-pariwisata', 'Event Pariwisata Tahunan',        'Jumlah event pariwisata yang terselenggara per tahun.',                            'primer', '2026-08-28T10:30:00Z', 'mart_event'),
+            ('gci-readiness',    'Kesiapan Data Indikator GCI',     'Status ketersediaan data untuk indikator Global Competitiveness Index.',           'primer', '2026-08-25T14:15:00Z', 'mart_gci_readiness')
+        ]) AS r
+    )
+) AS seed
+WHERE seed.slug NOT IN (SELECT slug FROM lake.`bronze_meta.dataset_catalog`);
 
-TRUNCATE TABLE lake.`bronze_meta.dataset_column`;
-INSERT INTO lake.`bronze_meta.dataset_column` (slug, key_asli, tipe, deskripsi) VALUES
-    ('wisman-bulanan',   'tahun',         'UInt16', 'Tahun kunjungan'),
-    ('wisman-bulanan',   'bulan_no',      'UInt8',  'Nomor bulan (1-12)'),
-    ('wisman-bulanan',   'negara',        'String', 'Negara asal wisatawan'),
-    ('wisman-bulanan',   'kawasan',       'String', 'Kawasan/benua asal'),
-    ('wisman-bulanan',   'pintu_masuk',   'String', 'Pintu masuk kedatangan'),
-    ('wisman-bulanan',   'jumlah',        'UInt32', 'Jumlah kunjungan'),
-    ('kunjungan-dtw',    'destinasi',     'String', 'Nama daya tarik wisata'),
-    ('kunjungan-dtw',    'wisnus',        'UInt32', 'Kunjungan wisatawan nusantara'),
-    ('kunjungan-dtw',    'wisman',        'UInt32', 'Kunjungan wisatawan mancanegara'),
-    ('kunjungan-dtw',    'total',         'UInt32', 'Total kunjungan'),
-    ('event-pariwisata', 'tahun',         'UInt16', 'Tahun penyelenggaraan'),
-    ('event-pariwisata', 'jumlah_event',  'UInt32', 'Jumlah event'),
-    ('gci-readiness',    'indikator',     'String', 'Nama indikator GCI'),
-    ('gci-readiness',    'readiness',     'String', 'Status kesiapan data'),
-    ('gci-readiness',    'data_tersedia', 'UInt8',  'Penanda ketersediaan data (0/1)');
+INSERT INTO lake.`bronze_meta.dataset_sync` (slug, title, description, table_name, total, author, frekuensi, satuan, klasifikasi)
+SELECT slug, title, description, table_name, total, author, frekuensi, satuan, klasifikasi
+FROM
+(
+    SELECT
+        tupleElement(r, 1)           AS slug,
+        tupleElement(r, 2)           AS title,
+        tupleElement(r, 3)           AS description,
+        tupleElement(r, 4)           AS table_name,
+        toUInt64(tupleElement(r, 5)) AS total,
+        tupleElement(r, 6)           AS author,
+        tupleElement(r, 7)           AS frekuensi,
+        tupleElement(r, 8)           AS satuan,
+        tupleElement(r, 9)           AS klasifikasi
+    FROM
+    (
+        SELECT arrayJoin([
+            ('wisman-bulanan',   'Kunjungan Wisatawan Mancanegara', 'Kunjungan wisman per bulan.',             'mart_wisman',        720, 'Badan Pusat Statistik',     'Bulanan',  'kunjungan', 'Terbuka'),
+            ('kunjungan-dtw',    'Kunjungan Daya Tarik Wisata',     'Kunjungan per destinasi.',                'mart_kunjungan_dtw',  15, 'Dinas Pariwisata Provinsi', 'Tahunan',  'kunjungan', 'Terbuka'),
+            ('event-pariwisata', 'Event Pariwisata Tahunan',        'Jumlah event per tahun.',                 'mart_event',           6, 'Kementerian Pariwisata',    'Tahunan',  'event',     'Terbuka'),
+            ('gci-readiness',    'Kesiapan Data Indikator GCI',     'Status ketersediaan data indikator GCI.', 'mart_gci_readiness',  12, 'Tim Data Pariwisata',       'Triwulan', 'indikator', 'Internal')
+        ]) AS r
+    )
+) AS seed
+WHERE seed.slug NOT IN (SELECT slug FROM lake.`bronze_meta.dataset_sync`);
 
-TRUNCATE TABLE lake.`bronze_meta_sec.dataset_catalog`;
-INSERT INTO lake.`bronze_meta_sec.dataset_catalog` (slug, title, description, tier, updated_at, table_name) VALUES
-    ('usaha-kuliner', 'Usaha Kuliner Terdaftar', 'Jumlah usaha kuliner terdaftar per wilayah.',            'sekunder', '2026-08-20T09:00:00Z', 'mart_kuliner'),
-    ('atlas-poi',     'Atlas Titik Wisata',      'Jumlah titik daya tarik wisata (POI) menurut kategori.', 'sekunder', '2026-08-18T16:45:00Z', 'mart_atlas');
+INSERT INTO lake.`bronze_meta.dataset_column` (slug, key_asli, tipe, deskripsi)
+SELECT slug, key_asli, tipe, deskripsi
+FROM
+(
+    SELECT
+        tupleElement(r, 1) AS slug,
+        tupleElement(r, 2) AS key_asli,
+        tupleElement(r, 3) AS tipe,
+        tupleElement(r, 4) AS deskripsi
+    FROM
+    (
+        SELECT arrayJoin([
+            ('wisman-bulanan',   'tahun',         'UInt16', 'Tahun kunjungan'),
+            ('wisman-bulanan',   'bulan_no',      'UInt8',  'Nomor bulan (1-12)'),
+            ('wisman-bulanan',   'negara',        'String', 'Negara asal wisatawan'),
+            ('wisman-bulanan',   'kawasan',       'String', 'Kawasan/benua asal'),
+            ('wisman-bulanan',   'pintu_masuk',   'String', 'Pintu masuk kedatangan'),
+            ('wisman-bulanan',   'jumlah',        'UInt32', 'Jumlah kunjungan'),
+            ('kunjungan-dtw',    'destinasi',     'String', 'Nama daya tarik wisata'),
+            ('kunjungan-dtw',    'wisnus',        'UInt32', 'Kunjungan wisatawan nusantara'),
+            ('kunjungan-dtw',    'wisman',        'UInt32', 'Kunjungan wisatawan mancanegara'),
+            ('kunjungan-dtw',    'total',         'UInt32', 'Total kunjungan'),
+            ('event-pariwisata', 'tahun',         'UInt16', 'Tahun penyelenggaraan'),
+            ('event-pariwisata', 'jumlah_event',  'UInt32', 'Jumlah event'),
+            ('gci-readiness',    'indikator',     'String', 'Nama indikator GCI'),
+            ('gci-readiness',    'readiness',     'String', 'Status kesiapan data'),
+            ('gci-readiness',    'data_tersedia', 'UInt8',  'Penanda ketersediaan data (0/1)')
+        ]) AS r
+    )
+) AS seed
+WHERE (seed.slug, seed.key_asli) NOT IN (SELECT slug, key_asli FROM lake.`bronze_meta.dataset_column`);
 
-TRUNCATE TABLE lake.`bronze_meta_sec.dataset_sync`;
-INSERT INTO lake.`bronze_meta_sec.dataset_sync` (slug, title, description, table_name, total, author, frekuensi, satuan, klasifikasi) VALUES
-    ('usaha-kuliner', 'Usaha Kuliner Terdaftar', 'Usaha kuliner per wilayah.', 'mart_kuliner', 10, 'Dinas Koperasi dan UKM',     'Tahunan', 'usaha', 'Terbuka'),
-    ('atlas-poi',     'Atlas Titik Wisata',      'POI menurut kategori.',      'mart_atlas',    8, 'Badan Informasi Geospasial', 'Tahunan', 'titik', 'Terbuka');
+INSERT INTO lake.`bronze_meta_sec.dataset_catalog` (slug, title, description, tier, updated_at, table_name)
+SELECT slug, title, description, tier, updated_at, table_name
+FROM
+(
+    SELECT
+        tupleElement(r, 1) AS slug,
+        tupleElement(r, 2) AS title,
+        tupleElement(r, 3) AS description,
+        tupleElement(r, 4) AS tier,
+        tupleElement(r, 5) AS updated_at,
+        tupleElement(r, 6) AS table_name
+    FROM
+    (
+        SELECT arrayJoin([
+            ('usaha-kuliner', 'Usaha Kuliner Terdaftar', 'Jumlah usaha kuliner terdaftar per wilayah.',            'sekunder', '2026-08-20T09:00:00Z', 'mart_kuliner'),
+            ('atlas-poi',     'Atlas Titik Wisata',      'Jumlah titik daya tarik wisata (POI) menurut kategori.', 'sekunder', '2026-08-18T16:45:00Z', 'mart_atlas')
+        ]) AS r
+    )
+) AS seed
+WHERE seed.slug NOT IN (SELECT slug FROM lake.`bronze_meta_sec.dataset_catalog`);
 
-TRUNCATE TABLE lake.`bronze_meta_sec.dataset_column`;
-INSERT INTO lake.`bronze_meta_sec.dataset_column` (slug, key_asli, tipe, deskripsi) VALUES
-    ('usaha-kuliner', 'wilayah',      'String', 'Nama provinsi'),
-    ('usaha-kuliner', 'jumlah_usaha', 'UInt32', 'Jumlah usaha kuliner terdaftar'),
-    ('atlas-poi',     'kategori',     'String', 'Kategori daya tarik wisata'),
-    ('atlas-poi',     'jumlah_poi',   'UInt32', 'Jumlah titik POI');
+INSERT INTO lake.`bronze_meta_sec.dataset_sync` (slug, title, description, table_name, total, author, frekuensi, satuan, klasifikasi)
+SELECT slug, title, description, table_name, total, author, frekuensi, satuan, klasifikasi
+FROM
+(
+    SELECT
+        tupleElement(r, 1)           AS slug,
+        tupleElement(r, 2)           AS title,
+        tupleElement(r, 3)           AS description,
+        tupleElement(r, 4)           AS table_name,
+        toUInt64(tupleElement(r, 5)) AS total,
+        tupleElement(r, 6)           AS author,
+        tupleElement(r, 7)           AS frekuensi,
+        tupleElement(r, 8)           AS satuan,
+        tupleElement(r, 9)           AS klasifikasi
+    FROM
+    (
+        SELECT arrayJoin([
+            ('usaha-kuliner', 'Usaha Kuliner Terdaftar', 'Usaha kuliner per wilayah.', 'mart_kuliner', 10, 'Dinas Koperasi dan UKM',     'Tahunan', 'usaha', 'Terbuka'),
+            ('atlas-poi',     'Atlas Titik Wisata',      'POI menurut kategori.',      'mart_atlas',    8, 'Badan Informasi Geospasial', 'Tahunan', 'titik', 'Terbuka')
+        ]) AS r
+    )
+) AS seed
+WHERE seed.slug NOT IN (SELECT slug FROM lake.`bronze_meta_sec.dataset_sync`);
+
+INSERT INTO lake.`bronze_meta_sec.dataset_column` (slug, key_asli, tipe, deskripsi)
+SELECT slug, key_asli, tipe, deskripsi
+FROM
+(
+    SELECT
+        tupleElement(r, 1) AS slug,
+        tupleElement(r, 2) AS key_asli,
+        tupleElement(r, 3) AS tipe,
+        tupleElement(r, 4) AS deskripsi
+    FROM
+    (
+        SELECT arrayJoin([
+            ('usaha-kuliner', 'wilayah',      'String', 'Nama provinsi'),
+            ('usaha-kuliner', 'jumlah_usaha', 'UInt32', 'Jumlah usaha kuliner terdaftar'),
+            ('atlas-poi',     'kategori',     'String', 'Kategori daya tarik wisata'),
+            ('atlas-poi',     'jumlah_poi',   'UInt32', 'Jumlah titik POI')
+        ]) AS r
+    )
+) AS seed
+WHERE (seed.slug, seed.key_asli) NOT IN (SELECT slug, key_asli FROM lake.`bronze_meta_sec.dataset_column`);

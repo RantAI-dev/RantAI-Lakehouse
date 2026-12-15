@@ -13,6 +13,7 @@ import { ServiceError } from "@/services/errors"
 import type { LakehouseTableDetail } from "@/services/contracts/lakehouse"
 import { SchemaBrowser } from "./schema-browser"
 import { SqlPanel } from "./sql-panel"
+import { RunButton } from "./studio-toolbar"
 import { queryDraftKey } from "@/lib/query-draft"
 import { useQueryStudio } from "./use-query-studio"
 
@@ -35,6 +36,13 @@ function visitTrinoTab() {
 }
 
 const BRONZE_NEEDS_TRINO = "Bronze tables are read with Trino: switch this tab to Trino to insert it."
+
+/** What a Bronze row says while its Trino name is queued or being checked. */
+const CHECKING_TRINO_NAME = "Checking its Trino name…"
+
+/** What a Bronze row says once its detail is read and names no table to prove. */
+const NO_SQL_NAME =
+  "Its SQL name is not known here: the Trino name is on the asset's detail page."
 
 /**
  * What the browser says about a Bronze table whose Iceberg table read
@@ -80,30 +88,29 @@ const ICEBERG_TABLE = {
     snapshotCount: 0,
     metadataLogCount: 0,
   },
+  compactionAvailable: false,
 } as unknown as LakehouseTableDetail
 
-/** The page's two halves that matter here: the editor with its toolbar, and the browser. */
+/** The page's two halves that matter here: the editor with its Run button, and the browser. */
 function Harness() {
   const studio = useQueryStudio(queryDraftKey("u1", null))
   return (
     <>
-      <SqlPanel studio={studio} onSave={() => {}} />
-      <SchemaBrowser studio={studio} onClose={() => {}} />
+      <RunButton studio={studio} />
+      <SqlPanel studio={studio} />
+      <SchemaBrowser studio={studio} />
     </>
   )
 }
 
 function stubServices(options: { assets?: "ok" | "forbidden" } = {}) {
-  spyOn(queryService, "listSaved").mockResolvedValue([])
-  spyOn(queryService, "listHistory").mockResolvedValue([])
   spyOn(queryService, "estimate").mockRejectedValue(new ServiceError("unavailable", "no estimate"))
-  if (options.assets === "forbidden") {
-    spyOn(assetService, "listAssets").mockRejectedValue(
-      new ServiceError("permission_denied", "catalog:read", 403)
-    )
-  } else {
-    spyOn(assetService, "listAssets").mockResolvedValue(ASSETS)
-  }
+  const listAssets =
+    options.assets === "forbidden"
+      ? spyOn(assetService, "listAssets").mockRejectedValue(
+          new ServiceError("permission_denied", "catalog:read", 403)
+        )
+      : spyOn(assetService, "listAssets").mockResolvedValue(ASSETS)
   const getAsset = spyOn(assetService, "getAsset").mockImplementation((async (id: string) => {
     if (id === "silver.orders") {
       return {
@@ -118,7 +125,7 @@ function stubServices(options: { assets?: "ok" | "forbidden" } = {}) {
   // The Iceberg table the studio reads to learn whether a Bronze table is
   // there at all (QS-4 D3): the same read the catalog page makes.
   const getTableDetail = spyOn(lakehouseService, "getTableDetail").mockResolvedValue(ICEBERG_TABLE)
-  return { getAsset, getTableDetail }
+  return { getAsset, getTableDetail, listAssets }
 }
 
 /** The editor's view, found the way the editor's own DOM exposes it. */
@@ -200,7 +207,12 @@ describe("SchemaBrowser", () => {
     const view = editorView(container)
     setBuffer(view, "SELECT * FROM ", "SELECT * FROM ".length)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Insert serving.mart_wisman" }))
+    const row = await screen.findByRole("button", { name: "Insert serving.mart_wisman" })
+    // UX-9 browser review: the row shows the name alone; the full name and
+    // the address it inserts are its tooltip, in every layer alike.
+    expect(row.textContent).not.toContain("serving.mart_wisman")
+    expect(row.getAttribute("title") ?? "").toContain("serving.mart_wisman")
+    fireEvent.click(row)
 
     expect(view.state.doc.toString()).toBe("SELECT * FROM serving.mart_wisman")
     // The statement now names the table, so its columns are fetched; let
@@ -219,7 +231,7 @@ describe("SchemaBrowser", () => {
     fireEvent.click(row)
 
     expect(view.state.doc.toString()).toBe("SELECT * FROM ")
-    expect(row.getAttribute("title")).toBe(BRONZE_NEEDS_TRINO)
+    expect(row.getAttribute("title") ?? "").toContain(BRONZE_NEEDS_TRINO)
   })
 
   it("keeps saying so on a ClickHouse tab once the detail has loaded, and offers no ClickHouse name", async () => {
@@ -235,7 +247,7 @@ describe("SchemaBrowser", () => {
     expect(await screen.findByText("oid")).toBeTruthy()
     const row = screen.getByRole("button", { name: "Demo Orders" })
     fireEvent.click(row)
-    expect(row.getAttribute("title")).toBe(BRONZE_NEEDS_TRINO)
+    expect(row.getAttribute("title") ?? "").toContain(BRONZE_NEEDS_TRINO)
     expect(screen.queryByRole("button", { name: /^Insert (iceberg|icecat_api)/ })).toBeNull()
     expect(view.state.doc.toString()).toBe("SELECT * FROM ")
   })
@@ -291,7 +303,7 @@ describe("SchemaBrowser", () => {
 
     await waitFor(() => {
       const row = screen.getByRole("button", { name: "Demo Orders" })
-      expect(row.getAttribute("title")).toBe(NO_READABLE_TABLE)
+      expect(row.getAttribute("title") ?? "").toContain(NO_READABLE_TABLE)
     })
     expect(screen.queryByRole("button", { name: /^Insert iceberg/ }) === null).toBe(true)
     expect(view.state.doc.toString()).toBe("SELECT * FROM ")
@@ -315,7 +327,7 @@ describe("SchemaBrowser", () => {
     expect(await screen.findByText(TABLE_PROOF_FAILED)).toBeTruthy()
     expect(screen.queryByText(NO_READABLE_TABLE)).toBeNull()
     const row = screen.getByRole("button", { name: "Demo Orders" })
-    expect(row.getAttribute("title")).toBe(TABLE_PROOF_FAILED)
+    expect(row.getAttribute("title") ?? "").toContain(TABLE_PROOF_FAILED)
     const retry = screen.getByRole("button", {
       name: "Retry reading the table of Demo Orders",
     })
@@ -347,24 +359,21 @@ describe("SchemaBrowser", () => {
     await act(async () => {})
   })
 
-  it("keeps the table's name unknown on a Trino tab until its detail loads", async () => {
+  it("inserts nothing on a Trino tab while a Bronze row's name is still being checked", async () => {
     visitTrinoTab()
     const { getAsset } = stubServices()
-    // The test is about the row BEFORE its detail has answered, so hold that
-    // read open instead of racing the stub: `stubServices` answers at once,
-    // and the studio reads the detail for the row's SQL name (also for a
-    // table it must prove). When the fetch landed first, the studio recorded
-    // a target from the stub's name-less detail, the row stopped being
-    // "Trino only" and the same click inserted the placeholder
-    // `undefined.undefined` — a flake seen on a loaded full-suite run
-    // (REL-26, also on this slice's base commit) and again on 2026-11-20
-    // (UX-6). The held read is released at the end so nothing stays pending
-    // behind the test.
-    let releaseDetail: (detail: { schema: never[] }) => void = () => {}
+    // REL-26: the state under test is the row BEFORE its detail has answered.
+    // `stubServices` answers at once and the studio reads the detail on its
+    // own (a Bronze row is proven when the list loads), so a resolved stub
+    // used to win the race with the click: the studio recorded a target from
+    // the name-less detail, the row stopped being "Trino only", and the same
+    // click inserted `undefined.undefined`. Hold every read open — the state
+    // the assertion means — instead of racing a clock or a fast stub.
+    const releaseDetails: Array<(detail: never) => void> = []
     getAsset.mockImplementation(
       (() =>
         new Promise((resolve) => {
-          releaseDetail = resolve
+          releaseDetails.push(resolve as (detail: never) => void)
         })) as never
     )
     const { container } = render(<Harness />)
@@ -372,15 +381,124 @@ describe("SchemaBrowser", () => {
     setBuffer(view, "SELECT * FROM ", "SELECT * FROM ".length)
 
     const row = await screen.findByRole("button", { name: "Demo Orders" })
+    // Wait for the state the click is about, not for a tick: the row is still
+    // unnamed while its detail is held. Only then is the click meaningful.
+    await waitFor(() => expect(row.getAttribute("title") ?? "").toContain(CHECKING_TRINO_NAME))
     fireEvent.click(row)
 
     expect(view.state.doc.toString()).toBe("SELECT * FROM ")
-    expect(row.getAttribute("title") ?? "").toContain("SQL name")
+    expect(row.getAttribute("title") ?? "").toContain(CHECKING_TRINO_NAME)
 
-    // Let the held read answer, so nothing is left pending behind the test.
+    // Answer every held read with a valid detail so none stays pending behind
+    // the test and no name-less target is left in the studio's state.
     await act(async () => {
-      releaseDetail({ schema: [] })
+      for (const release of releaseDetails) release(bronzeDetail() as never)
     })
+  })
+
+  it("says a Bronze row is checking its Trino name before its detail answers", async () => {
+    visitTrinoTab()
+    const { getAsset } = stubServices()
+    // Hold the detail so the row stays in the state this test means: no
+    // answer yet, so no Iceberg name and no proof have been read.
+    getAsset.mockImplementation((() => new Promise<never>(() => {})) as never)
+    render(<Harness />)
+
+    const row = await screen.findByRole("button", { name: "Demo Orders" })
+    await waitFor(() => expect(row.getAttribute("title") ?? "").toContain(CHECKING_TRINO_NAME))
+    expect(row.getAttribute("aria-disabled")).toBe("true")
+    expect(getAsset).toHaveBeenCalledWith("demo_orders")
+  })
+
+  it("keeps saying it is checking when the detail names an Iceberg table but its proof is pending", async () => {
+    visitTrinoTab()
+    const { getAsset, getTableDetail } = stubServices()
+    getAsset.mockImplementation((async (id: string) =>
+      id === "demo_orders" ? bronzeDetail() : { schema: [] }) as never)
+    // The proof never answers, so the row stays disabled while saying what
+    // is happening rather than that the name cannot be known.
+    getTableDetail.mockReturnValue(new Promise<never>(() => {}))
+    render(<Harness />)
+
+    const row = await screen.findByRole("button", { name: "Demo Orders" })
+    await waitFor(() => expect(getTableDetail).toHaveBeenCalledTimes(1))
+    expect(row.getAttribute("title") ?? "").toContain(CHECKING_TRINO_NAME)
+    expect(row.getAttribute("aria-disabled")).toBe("true")
+  })
+
+  it("turns insertable and inserts the Trino name when the proof answers that the table is there", async () => {
+    visitTrinoTab()
+    const { getAsset } = stubServices()
+    const releaseDetails: Array<(detail: never) => void> = []
+    getAsset.mockImplementation(
+      (() =>
+        new Promise((resolve) => {
+          releaseDetails.push(resolve as (detail: never) => void)
+        })) as never
+    )
+    const { container } = render(<Harness />)
+    const view = editorView(container)
+    setBuffer(view, "SELECT * FROM ", "SELECT * FROM ".length)
+
+    const row = await screen.findByRole("button", { name: "Demo Orders" })
+    await waitFor(() => expect(row.getAttribute("title") ?? "").toContain(CHECKING_TRINO_NAME))
+    await act(async () => {
+      for (const release of releaseDetails) release(bronzeDetail() as never)
+    })
+
+    const insert = await screen.findByRole("button", { name: "Insert iceberg.bronze.orders" })
+    expect(insert.getAttribute("aria-disabled")).toBe("false")
+    fireEvent.click(insert)
+    expect(view.state.doc.toString()).toBe("SELECT * FROM iceberg.bronze.orders")
+    await act(async () => {})
+  })
+
+  it("says the SQL name is not known once the detail is read and names no Iceberg table", async () => {
+    visitTrinoTab()
+    const { getAsset } = stubServices()
+    // The detail answers with no Iceberg name and names no SQL table either,
+    // so no proof will ever run: the checking sentence is no longer true.
+    getAsset.mockResolvedValue({
+      schema: [{ name: "oid", dataType: "String" }],
+      layer: "raw",
+      type: "table",
+      tableName: null,
+      namespace: "bronze",
+      name: "Demo Orders",
+      queryTarget: { engine: "trino", table: "" },
+    } as never)
+    render(<Harness />)
+
+    const row = await screen.findByRole("button", { name: "Demo Orders" })
+    await waitFor(() => expect(row.getAttribute("title") ?? "").toContain(NO_SQL_NAME))
+    expect(row.getAttribute("aria-disabled")).toBe("true")
+    expect(getAsset).toHaveBeenCalledWith("demo_orders")
+  })
+
+  it("reads a clicked row outside the queue and reads it only once on a second click", async () => {
+    visitTrinoTab()
+    const { getAsset, listAssets } = stubServices()
+    const rows = Array.from({ length: 5 }, (_, index) => ({
+      id: `demo_t${index + 1}`,
+      name: `Bronze ${index + 1}`,
+      namespace: "bronze",
+      layer: "raw",
+    }))
+    listAssets.mockResolvedValue(rows as never)
+    // The four queue slots stay held, so the fifth row cannot get one.
+    getAsset.mockImplementation((() => new Promise<never>(() => {})) as never)
+    render(<Harness />)
+
+    await waitFor(() => expect(getAsset).toHaveBeenCalledTimes(4))
+    const fifth = await screen.findByRole("button", { name: "Bronze 5" })
+    expect(fifth.getAttribute("title") ?? "").toContain(CHECKING_TRINO_NAME)
+
+    fireEvent.click(fifth)
+
+    expect(getAsset).toHaveBeenCalledTimes(5)
+    expect(getAsset).toHaveBeenCalledWith("demo_t5")
+    fireEvent.click(fifth)
+    expect(getAsset).toHaveBeenCalledTimes(5)
   })
 
   // LH-QS-4-08: a Bronze row is proven when the list
@@ -493,7 +611,7 @@ describe("SchemaBrowser", () => {
     setBuffer(view, "SELECT 1", "SELECT 1".length)
     expect(view.state.doc.toString()).toBe("SELECT 1")
     await waitFor(() => {
-      const run = screen.getByRole("button", { name: "Run query" }) as HTMLButtonElement
+      const run = screen.getByRole("button", { name: "Run" }) as HTMLButtonElement
       expect(run.disabled).toBe(false)
     })
   })
@@ -507,7 +625,7 @@ describe("SchemaBrowser search", () => {
     render(<Harness />)
     await screen.findByText("Silver")
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Search tables" }), {
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search tables" }), {
       target: { value: "ord" },
     })
 
@@ -520,7 +638,7 @@ describe("SchemaBrowser search", () => {
     render(<Harness />)
     await screen.findByText("Silver")
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Search tables" }), {
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search tables" }), {
       target: { value: "zzzz" },
     })
 
@@ -532,7 +650,7 @@ describe("SchemaBrowser search", () => {
     stubServices()
     render(<Harness />)
     await screen.findByText("Silver")
-    const search = screen.getByRole("textbox", { name: "Search tables" })
+    const search = screen.getByRole("searchbox", { name: "Search tables" })
 
     fireEvent.change(search, { target: { value: "ord" } })
     fireEvent.change(search, { target: { value: "" } })

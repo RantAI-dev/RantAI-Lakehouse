@@ -140,7 +140,14 @@ pub fn resource_for(
         | "arrange_board"
         | "save_board_filters"
         | "set_board_view_filters"
-        | "set_dashboard_theme" => (Some("board"), str_field("board")),
+        | "set_dashboard_theme"
+        // AI-11: the sharing tools act on a dashboard, recorded under the
+        // board the call named (the link's own token is never a resource).
+        | "create_public_link"
+        | "revoke_public_link"
+        | "list_dashboard_access"
+        // AI-21: the undo takes back a board's content, recorded under the board it named.
+        | "undo_last_change" => (Some("board"), str_field("board")),
         // The look tools (`BI-17` part A) read `chart` and `board`, not `id`
         // (merge of main into phase 3: the table was main's, written before
         // they existed).
@@ -160,7 +167,12 @@ pub fn resource_for(
         "kill_query" => (Some("workload"), str_field("id")),
         "export_gold_mart" | "get_gold_export" => (Some("gold_mart"), str_field("mart")),
         "draft_policy" => (Some("policy"), str_field("id")),
-        "set_ingest_spec" | "run_ingest" | "discover_source" | "rotate_connector_credential" => (
+        // AI-16: a deleted connector is named by its id in the approval's resource.
+        "set_ingest_spec"
+        | "run_ingest"
+        | "discover_source"
+        | "rotate_connector_credential"
+        | "delete_connector" => (
             Some("connector"),
             args.get("id").and_then(Value::as_str).map(str::to_owned),
         ),

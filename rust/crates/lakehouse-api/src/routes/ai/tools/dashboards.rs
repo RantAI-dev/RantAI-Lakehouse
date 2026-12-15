@@ -74,6 +74,21 @@ fn parse_chart_input(args: &Map<String, Value>) -> Result<ChartInput, String> {
 /// The longest digest, in characters.
 const DIGEST_MAX: usize = 300;
 
+/// The builder's default row cap for a chart that sets no `limit`. The number
+/// is `lakehouse-bi/src/builder.rs`'s `limit_value().unwrap_or(20)`, used at
+/// its three query-build sites; `the_reported_default_cap_matches_every_builder_default`
+/// reads that source at compile time and fails if the two drift apart.
+pub(super) const DEFAULT_CHART_LIMIT: u32 = 20;
+
+/// The cap a chart relies on, when one is reported at all (`AI-36` F5). A bin
+/// cuts its dimension to the builder's default rows; a `limit` shows more and
+/// a BI-46 breakdown cap cuts a different set, so neither one is reported as
+/// the default. Keeping the test here, with the number, is what lets the
+/// digest, the saved result and the draft result carry the same marker.
+pub(super) fn default_cap(def: &ChartInput, caps_built: bool) -> Option<u32> {
+    (def.shape.bin.is_some() && def.limit.is_none() && !caps_built).then_some(DEFAULT_CHART_LIMIT)
+}
+
 /// The `limit: …` part of [`definition_digest`] (`BI-46`, plan D15), or `None`
 /// when the chart has no limit and nothing to say about one.
 ///
@@ -160,8 +175,27 @@ fn limit_digest(def: &ChartInput, breakdown: Option<&str>, caps_built: bool) -> 
             part.push_str("; the breakdown is not limited");
         }
         return Some(part);
-    } else if def.shape.sort.is_some() || breakdown.is_some() {
-        return Some("limit: none (default applies)".to_owned());
+    }
+    // F5: the builder caps rows at `DEFAULT_CHART_LIMIT` when the call sets
+    // no `limit`. [`default_cap`] also feeds the result fields the reply
+    // reads, so the digest never claims a cap the result does not carry.
+    let cap = default_cap(def, caps_built);
+    let mut part = String::new();
+    if def.shape.sort.is_some() || breakdown.is_some() {
+        part.push_str("limit: none (default applies)");
+    }
+    if let Some(cap) = cap {
+        use std::fmt::Write;
+        if !part.is_empty() {
+            part.push_str("; ");
+        }
+        let _ = write!(
+            part,
+            "shows at most {cap} values by default; set a `limit` to show more"
+        );
+    }
+    if !part.is_empty() {
+        return Some(part);
     }
     None
 }
@@ -689,7 +723,28 @@ fn tab_of_chart<'a>(board: &'a store::Board, chart_id: &str) -> Option<&'a str> 
 }
 
 pub(super) async fn create_chart(
+    state: &AppState,
+    viewer: &Viewer,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+    id: Option<String>,
+    time: &lakehouse_bi::grain::TimeContext,
+) -> Value {
+    create_chart_inner(
+        &state.clickhouse,
+        Some(state),
+        viewer,
+        principal,
+        args,
+        id,
+        time,
+    )
+    .await
+}
+
+async fn create_chart_inner(
     ch: &ChClient,
+    state: Option<&AppState>,
     viewer: &Viewer,
     principal: Option<&Principal>,
     args: &Map<String, Value>,
@@ -704,24 +759,51 @@ pub(super) async fn create_chart(
         // QA `LH-BI-5-01` (`BI-45`, plan D5): the save runs its statement
         // under the caller's limit; a limit that ends it is the tile's answer
         // with its `limit`, so the model can say it.
-        Ok(spec) => match insert_chart_checked(ch, &spec).await {
-            Ok(()) => {
-                place_new_chart(ch, &spec.board, &spec.spec.id).await;
-                snapshot_as(ch, &spec.board, principal).await;
-                json!({
-                "created": true,
-                "id": spec.spec.id,
-                "title": spec.spec.title,
-                "kind": spec.spec.kind,
-                "mart": spec.spec.mart,
-                "board": spec.board,
-                "definition": definition_digest(&input, caps_in_statement(&input, &spec.spec.sql)),
-                "url": "/dashboards",
-                "note": "Chart tersimpan & langsung tampil di halaman Dashboards.",
-                })
+        Ok(spec) => {
+            // SEC-90 Opus R1 review fix (BLOCKER 1): adding a chart onto an
+            // already embed-enabled board must pass embed publisher coverage.
+            if let (Some(state), Some(principal)) = (state, principal)
+                && let Err(reply) = super::api_error_reply(
+                    crate::dashboard_visibility::check_embed_chart_write(
+                        state,
+                        principal,
+                        &axum::http::HeaderMap::new(),
+                        &spec,
+                    )
+                    .await,
+                )
+            {
+                return reply;
             }
-            Err(failure) => failure_as_tool_reply(failure),
-        },
+            // SEC-96: the tile records the acting person's tenant.
+            let tenant =
+                principal.map_or_else(String::new, crate::routes::dashboard_access::first_tenant);
+            match insert_chart_checked(ch, &spec, &tenant).await {
+                Ok(()) => {
+                    place_new_chart(ch, &spec.board, &spec.spec.id).await;
+                    snapshot_as(ch, &spec.board, principal).await;
+                    let caps = caps_in_statement(&input, &spec.spec.sql);
+                    let mut reply = json!({
+                    "created": true,
+                    "id": spec.spec.id,
+                    "title": spec.spec.title,
+                    "kind": spec.spec.kind,
+                    "mart": spec.spec.mart,
+                    "board": spec.board,
+                    "definition": definition_digest(&input, caps),
+                    "url": "/dashboards",
+                    "note": "Chart tersimpan & langsung tampil di halaman Dashboards.",
+                    });
+                    // F5: the reply is told the cap as a number, so the turn can
+                    // say it without parsing the digest's sentence.
+                    if let Some(cap) = default_cap(&input, caps) {
+                        reply["defaultCap"] = json!(cap);
+                    }
+                    reply
+                }
+                Err(failure) => failure_as_tool_reply(failure),
+            }
+        }
         Err(err) => upstream_error::bi(&upstream_error::DATABASE, &err).to_json(),
     }
 }
@@ -874,30 +956,96 @@ async fn prepare_chart(
 ///
 /// A draft that builds returns the digest of the definition the save would
 /// store, for a create the call's own and for an update the stored chart
-/// merged with the call.
+/// merged with the call, and the default cap when the chart relies on one
+/// (`AI-36` F5).
 ///
 /// # Errors
 ///
 /// The error the tool would return when the draft cannot be built.
 pub(super) async fn check_chart_draft(
-    ch: &ChClient,
+    state: &AppState,
     viewer: &Viewer,
+    principal: Option<&Principal>,
     args: &Map<String, Value>,
     id: Option<String>,
     time: &lakehouse_bi::grain::TimeContext,
-) -> Result<String, Value> {
+) -> Result<ChartDraft, Value> {
+    check_chart_draft_inner(
+        &state.clickhouse,
+        Some(state),
+        viewer,
+        principal,
+        args,
+        id,
+        time,
+    )
+    .await
+}
+
+async fn check_chart_draft_inner(
+    ch: &ChClient,
+    state: Option<&AppState>,
+    viewer: &Viewer,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+    id: Option<String>,
+    time: &lakehouse_bi::grain::TimeContext,
+) -> Result<ChartDraft, Value> {
     let PreparedChart { input, .. } = prepare_chart(ch, viewer, id.as_deref(), args, time).await?;
     match store::spec_from_input(ch, &input, ChartSource::Ai, "ai", id, time).await {
-        Ok(spec) => Ok(definition_digest(
-            &input,
-            caps_in_statement(&input, &spec.spec.sql),
-        )),
+        Ok(spec) => {
+            // SEC-90 Opus R1 review fix (BLOCKER 1): refuse the draft before
+            // offering a Confirm card when the save would fail embed coverage.
+            if let (Some(state), Some(principal)) = (state, principal) {
+                super::api_error_reply(
+                    crate::dashboard_visibility::check_embed_chart_write(
+                        state,
+                        principal,
+                        &axum::http::HeaderMap::new(),
+                        &spec,
+                    )
+                    .await,
+                )?;
+            }
+            let caps = caps_in_statement(&input, &spec.spec.sql);
+            Ok(ChartDraft {
+                definition: definition_digest(&input, caps),
+                default_cap: default_cap(&input, caps),
+            })
+        }
         Err(err) => Err(upstream_error::bi(&upstream_error::DATABASE, &err).to_json()),
     }
 }
 
+/// What a draft says about the chart it would save (F5): the definition
+/// digest, and the builder's default cap only when the chart relies on it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ChartDraft {
+    pub(super) definition: String,
+    pub(super) default_cap: Option<u32>,
+}
+
 pub(super) async fn update_chart(
+    state: &AppState,
+    viewer: &Viewer,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+    time: &lakehouse_bi::grain::TimeContext,
+) -> Value {
+    update_chart_inner(
+        &state.clickhouse,
+        Some(state),
+        viewer,
+        principal,
+        args,
+        time,
+    )
+    .await
+}
+
+async fn update_chart_inner(
     ch: &ChClient,
+    state: Option<&AppState>,
     viewer: &Viewer,
     principal: Option<&Principal>,
     args: &Map<String, Value>,
@@ -916,6 +1064,22 @@ pub(super) async fn update_chart(
     };
     match store::spec_from_input(ch, &input, ChartSource::Ai, "ai", Some(id), time).await {
         Ok(spec) => {
+            // SEC-90 Opus R1 review fix (BLOCKER 1): editing or moving a chart
+            // onto an already embed-enabled board must pass embed publisher
+            // coverage before freezing layout or writing the chart row.
+            if let (Some(state), Some(principal)) = (state, principal)
+                && let Err(reply) = super::api_error_reply(
+                    crate::dashboard_visibility::check_embed_chart_write(
+                        state,
+                        principal,
+                        &axum::http::HeaderMap::new(),
+                        &spec,
+                    )
+                    .await,
+                )
+            {
+                return reply;
+            }
             // The new row takes a new version, which sorts the chart last on
             // a board where its tile has no stored box. When the chart stays
             // on its board, the board is boxed first so the tile stays where
@@ -929,12 +1093,16 @@ pub(super) async fn update_chart(
             {
                 return upstream_error::bi(&upstream_error::DATABASE, &err).to_json();
             }
-            match insert_chart_checked(ch, &spec).await {
+            // SEC-96: the tile records the acting person's tenant.
+            let tenant =
+                principal.map_or_else(String::new, crate::routes::dashboard_access::first_tenant);
+            match insert_chart_checked(ch, &spec, &tenant).await {
                 Ok(()) => {
                     if old_board != spec.board {
                         snapshot_as(ch, &old_board, principal).await;
                     }
                     snapshot_as(ch, &spec.board, principal).await;
+                    let caps = caps_in_statement(&input, &spec.spec.sql);
                     let mut reply = json!({
                         "updated": true,
                         "id": spec.spec.id,
@@ -942,12 +1110,14 @@ pub(super) async fn update_chart(
                         "kind": spec.spec.kind,
                         "mart": spec.spec.mart,
                         "board": spec.board,
-                        "definition": definition_digest(
-                            &input,
-                            caps_in_statement(&input, &spec.spec.sql),
-                        ),
+                        "definition": definition_digest(&input, caps),
                         "formattingKept": formatting_kept,
                     });
+                    // F5: as on create, the marker is a number the turn can
+                    // read without parsing the digest.
+                    if let Some(cap) = default_cap(&input, caps) {
+                        reply["defaultCap"] = json!(cap);
+                    }
                     if source_kept {
                         reply["sourceKept"] = json!(true);
                     }
@@ -976,11 +1146,15 @@ pub(super) async fn create_board(
     // `created_by` is left empty: the assistant is not a person, and naming
     // it as the author would put a non-account into a column the UI shows
     // as an owner.
+    // SEC-96 (QA LH-ADM-18-04): a board the assistant makes belongs to the
+    // tenant the person it acts for belongs to.
+    let tenant = principal.map_or_else(String::new, crate::routes::dashboard_access::first_tenant);
     match store::create_board(
         ch,
         &arg_str(args, "name"),
         &arg_str(args, "description"),
         "",
+        &tenant,
     )
     .await
     {
@@ -1264,6 +1438,38 @@ mod tests {
 
     use super::*;
 
+    async fn create_chart(
+        ch: &ChClient,
+        viewer: &Viewer,
+        principal: Option<&Principal>,
+        args: &Map<String, Value>,
+        id: Option<String>,
+        time: &lakehouse_bi::grain::TimeContext,
+    ) -> Value {
+        super::create_chart_inner(ch, None, viewer, principal, args, id, time).await
+    }
+
+    async fn update_chart(
+        ch: &ChClient,
+        viewer: &Viewer,
+        principal: Option<&Principal>,
+        args: &Map<String, Value>,
+        time: &lakehouse_bi::grain::TimeContext,
+    ) -> Value {
+        super::update_chart_inner(ch, None, viewer, principal, args, time).await
+    }
+
+    #[allow(dead_code)]
+    async fn check_chart_draft(
+        ch: &ChClient,
+        viewer: &Viewer,
+        args: &Map<String, Value>,
+        id: Option<String>,
+        time: &lakehouse_bi::grain::TimeContext,
+    ) -> Result<ChartDraft, Value> {
+        super::check_chart_draft_inner(ch, None, viewer, None, args, id, time).await
+    }
+
     /// The tests' stand-in for `super::viewer_for`: the baseline reading, as
     /// no rule exists in a unit test.
     fn as_viewer(principal: Option<&Principal>) -> Viewer {
@@ -1428,13 +1634,13 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "b_draft" })],
         )
         .await;
         rows(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "someone-else" })],
         )
         .await;
@@ -1456,7 +1662,7 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             Vec::new(),
         )
         .await;
@@ -1478,7 +1684,7 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "default" })],
         )
         .await;
@@ -1501,7 +1707,7 @@ mod tests {
         let server = MockServer::start().await;
         rows(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 2, "owner_id": "" })],
         )
         .await;
@@ -2080,7 +2286,7 @@ mod tests {
         );
         rows_first(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "default" })],
         )
         .await;
@@ -2138,7 +2344,7 @@ mod tests {
     async fn stored_chart_server_on(server: MockServer, def: Value) -> MockServer {
         rows_first(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": "b_board" })],
         )
         .await;
@@ -2156,7 +2362,7 @@ mod tests {
         .await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "" })],
         )
         .await;
@@ -2987,7 +3193,7 @@ mod tests {
             if let Some(state) = row {
                 rows_first(
                     &server,
-                    "SELECT is_deleted, board FROM console.bi_chart",
+                    "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
                     vec![json!({ "is_deleted": state, "board": "b_board" })],
                 )
                 .await;
@@ -3537,6 +3743,105 @@ mod tests {
         assert!(counted.contains("bin: 10 bins"), "{counted}");
     }
 
+    /// F5: a chart whose number dimension is binned and that sets no `limit`
+    /// shows only the builder's default rows, so the digest must say the cap
+    /// and that a `limit` shows more. Without that the model cannot warn the
+    /// person that the bins are cut.
+    #[test]
+    fn a_definition_digest_says_the_default_cap_for_a_bin_without_a_limit() {
+        let digest = definition_digest(
+            &input(json!({
+                "title": "T", "kind": "bar", "mart": "mart_x", "dimension": "visitors",
+                "measures": ["spend"],
+                "bin": { "mode": "count", "count": 10 },
+            })),
+            false,
+        );
+        assert!(digest.contains("at most 20 values"), "{digest}");
+        assert!(digest.contains("default"), "{digest}");
+        assert!(digest.contains("`limit`"), "{digest}");
+    }
+
+    /// F5 (review round 2): a bin with a `limit` shows the limit's rows, so no
+    /// default cap is reported for it.
+    #[test]
+    fn default_cap_is_none_for_a_bin_that_sets_a_limit() {
+        let def = input(json!({
+            "title": "T", "kind": "bar", "mart": "mart_x", "dimension": "visitors",
+            "measures": ["spend"],
+            "bin": { "mode": "count", "count": 10 },
+            "limit": 5,
+        }));
+        assert_eq!(default_cap(&def, false), None);
+    }
+
+    /// F5 (review round 2): a chart with no bin is cut by no default cap.
+    #[test]
+    fn default_cap_is_none_for_a_chart_without_a_bin() {
+        let def = input(json!({
+            "title": "T", "kind": "bar", "mart": "mart_x", "dimension": "visitors",
+            "measures": ["spend"],
+        }));
+        assert_eq!(default_cap(&def, false), None);
+    }
+
+    /// F5 (review round 2): when the statement already caps a breakdown, the
+    /// default cap is not reported for a bin that has no `limit`.
+    #[test]
+    fn default_cap_is_none_for_a_bin_without_a_limit_when_the_caps_are_built() {
+        let def = input(json!({
+            "title": "T", "kind": "bar", "mart": "mart_x", "dimension": "visitors",
+            "measures": ["spend"],
+            "bin": { "mode": "count", "count": 10 },
+        }));
+        assert_eq!(default_cap(&def, true), None);
+    }
+
+    /// F5 (review round 2): a bin with no `limit` and no built breakdown cap
+    /// reports the builder's default of 20.
+    #[test]
+    fn default_cap_is_twenty_for_a_bin_without_a_limit() {
+        let def = input(json!({
+            "title": "T", "kind": "bar", "mart": "mart_x", "dimension": "visitors",
+            "measures": ["spend"],
+            "bin": { "mode": "count", "count": 10 },
+        }));
+        assert_eq!(default_cap(&def, false), Some(20));
+    }
+
+    /// F5: the cap the tool reports must track the builder's own default. The
+    /// builder has no public constant, so read its source at compile time and
+    /// fail here if any of its three `limit_value().unwrap_or(N)` sites drifts
+    /// from `DEFAULT_CHART_LIMIT`.
+    #[test]
+    fn the_reported_default_cap_matches_every_builder_default() {
+        let source = include_str!("../../../../../lakehouse-bi/src/builder.rs");
+        let marker = "limit_value().unwrap_or(";
+        let mut found = Vec::new();
+        for line in source.lines() {
+            if let Some(at) = line.find(marker) {
+                let rest = &line[at + marker.len()..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                found.push(
+                    digits
+                        .parse::<u32>()
+                        .expect("a decimal number at every builder default"),
+                );
+            }
+        }
+        assert_eq!(
+            found.len(),
+            3,
+            "the builder has three default-cap sites: {found:?}"
+        );
+        for n in found {
+            assert_eq!(
+                n, DEFAULT_CHART_LIMIT,
+                "the reported cap must match the builder"
+            );
+        }
+    }
+
     /// A breakdown with no limit keeps every value of the dimension: the
     /// digest says so, because that is what "top N" is not.
     #[test]
@@ -3616,7 +3921,10 @@ mod tests {
             ),
             "{saved}"
         );
-        assert_eq!(saved["definition"].as_str(), Some(draft.as_str()));
+        assert_eq!(
+            saved["definition"].as_str(),
+            Some(draft.definition.as_str())
+        );
     }
 
     /// A stored bar whose formatting names a column the chart no longer
@@ -3641,7 +3949,7 @@ mod tests {
         let server = wide_mart_server().await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "someone-else" })],
         )
         .await;
@@ -3721,7 +4029,7 @@ mod tests {
         .await
         .expect("the draft builds");
         assert_eq!(
-            draft,
+            draft.definition,
             "dimension: province; breakdown: region; measures: visitors; limit: none (default applies)"
         );
     }
@@ -3740,6 +4048,7 @@ mod tests {
             created_by: String::new(),
             updated_at: None,
             owner_id: String::new(),
+            tenant_id: String::new(),
         }];
         AccessMap::new(
             "u7",
@@ -3871,7 +4180,7 @@ mod tests {
         let server = mart_server().await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 2, "owner_id": "" })],
         )
         .await;
@@ -3965,7 +4274,7 @@ mod tests {
         }
         rows_first(
             &server,
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
             vec![json!({ "is_deleted": 0, "board": board })],
         )
         .await;
@@ -3988,7 +4297,7 @@ mod tests {
         .await;
         rows_first(
             &server,
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
             vec![json!({ "is_deleted": 0, "owner_id": "" })],
         )
         .await;

@@ -1,7 +1,8 @@
 import { displayColumn } from "@/lib/chart-joins";
 import { escapeHtml } from "@/lib/geo-points";
 import type { EChartsOption } from "echarts";
-import { decimalsFor, formatNumber, monthlyAxisLabel } from "@/lib/chart-axis";
+import { decimalsFor, formatNumber, isOrderedAxis, monthlyAxisLabel } from "@/lib/chart-axis";
+import { categoryAxisLabel } from "./category-labels";
 import { DEFAULT_PALETTE, resolvePalette } from "@/lib/chart-palettes";
 import type { ResolvedReferenceLine, StyleFields, ValueFormat } from "@/lib/chart-style";
 import { formatAxisValue, formatValue } from "@/lib/value-format";
@@ -153,13 +154,13 @@ export function buildOption(
     type: "value" as const,
     name, nameTextStyle: { color: axis, fontSize: 10 }, nameGap: 8,
     position: (right ? "right" : "left") as "right" | "left",
-    axisLabel: { color: axis, fontSize: 11, formatter: (v: number) => fmtCompact(v) },
+    axisLabel: { color: axis, fontSize: 11, hideOverlap: true, formatter: (v: number) => fmtCompact(v) },
     splitLine: { show: !right, lineStyle: { color: split } },
     axisLine: { show: false }, axisTick: { show: false },
   });
   const catAxis = (data: string[]) => ({
     type: "category" as const, data,
-    axisLabel: { color: axis, fontSize: 11, interval: 0, hideOverlap: true, rotate: data.length > 6 ? 28 : 0, ...monthlyAxisLabel(data) },
+    axisLabel: { ...categoryAxisLabel(axis), ...monthlyAxisLabel(data) },
     axisLine: { lineStyle: { color: split } }, axisTick: { show: false },
   });
   type PieP = { name: string; value: number; percent: number };
@@ -272,7 +273,7 @@ export function buildOption(
       yAxis: [{ ...valAxis(labelOf(m1)), alignTicks: false }, { ...valAxis(labelOf(m2), true), alignTicks: false }],
       series: [
         { name: labelOf(m1), type: "bar", data: rows.map((r) => num(r[m1])), barMaxWidth: 34, itemStyle: { borderRadius: [4, 4, 0, 0] } },
-        { name: labelOf(m2), type: "line", yAxisIndex: 1, smooth: true, symbolSize: 6, lineStyle: { width: 2 }, data: rows.map((r) => num(r[m2])) },
+        { name: labelOf(m2), type: "line", yAxisIndex: 1, smooth: isOrderedAxis(cat), symbolSize: 6, lineStyle: { width: 2 }, data: rows.map((r) => num(r[m2])) },
       ],
     } as EChartsOption;
   }
@@ -312,7 +313,7 @@ export function buildOption(
     const maxV = Math.max(1, ...data.map((d) => d[2]));
     return { ...base, grid: { ...base.grid, top: 8, bottom: 48, left: 8, right: 12 },
       tooltip: { ...base.tooltip, trigger: "item", formatter: (p: unknown) => { const o = p as { value: number[] }; return `${escapeHtml(xCats[o.value[0]] ?? "")} · ${escapeHtml(yCats[o.value[1]] ?? "")}<br/><b>${fmtInt(o.value[2])}</b>`; } },
-      xAxis: { type: "category", data: xCats, splitArea: { show: true }, axisLabel: { color: axis, fontSize: 10, interval: 0, hideOverlap: true, rotate: xCats.length > 6 ? 30 : 0 }, axisLine: { lineStyle: { color: split } }, axisTick: { show: false } },
+      xAxis: { type: "category", data: xCats, splitArea: { show: true }, axisLabel: categoryAxisLabel(axis, 10), axisLine: { lineStyle: { color: split } }, axisTick: { show: false } },
       yAxis: { type: "category", data: yCats, splitArea: { show: true }, axisLabel: { color: axis, fontSize: 10 }, axisLine: { lineStyle: { color: split } }, axisTick: { show: false } },
       visualMap: { min: 0, max: maxV, calculable: false, orient: "horizontal", left: "center", bottom: 0, itemHeight: 60, textStyle: { color: axis, fontSize: 10 }, inRange: { color: dark ? ["#1e1b4b", "#6366f1", "#a5b4fc"] : ["#eef2ff", "#818cf8", "#4338ca"] } },
       series: [{ type: "heatmap", data, label: { show: false }, emphasis: { itemStyle: { shadowBlur: 6, shadowColor: "rgba(0,0,0,0.3)" } } }],
@@ -400,7 +401,7 @@ export function buildOption(
   const horizontal = spec.kind === "hbar";
   const valueAxis = {
     type: "value" as const,
-    axisLabel: { color: axis, fontSize: 11, formatter: (v: number) => fmtCompact(v) },
+    axisLabel: { color: axis, fontSize: 11, hideOverlap: true, formatter: (v: number) => fmtCompact(v) },
     splitLine: { lineStyle: { color: split } },
     axisLine: { show: false },
     axisTick: { show: false },
@@ -408,13 +409,10 @@ export function buildOption(
   const categoryAxis = {
     type: "category" as const,
     data: horizontal ? [...cat].reverse() : cat,
-    axisLabel: {
-      color: axis,
-      fontSize: 11,
-      interval: 0,
-      hideOverlap: true,
-      ...(horizontal ? {} : { rotate: cat.length > 6 ? 28 : 0, ...monthlyAxisLabel(cat) }),
-    },
+    // Horizontal bars name their categories on the value side: no rotation (BI-73 a).
+    axisLabel: horizontal
+      ? { color: axis, fontSize: 11, interval: 0, hideOverlap: true }
+      : { ...categoryAxisLabel(axis), ...monthlyAxisLabel(cat) },
     axisLine: { lineStyle: { color: split } },
     axisTick: { show: false },
   };
@@ -435,12 +433,13 @@ export function buildOption(
     }
     const orderedCats = horizontal ? [...cats].reverse() : cats;
     const isLine = spec.kind === "line" || spec.kind === "area";
+    const smoothAxis = isOrderedAxis(cats);
     const stack = spec.kind === "stacked";
     const series = groups.map((g) => ({
       name: g,
       type: isLine ? "line" : "bar",
       stack: stack ? "total" : undefined,
-      smooth: isLine,
+      smooth: isLine && smoothAxis,
       showSymbol: showsPointMarkers(spec.kind, orderedCats.length),
       symbolSize: 5,
       areaStyle: spec.kind === "area" ? { opacity: 0.15 } : undefined,
@@ -482,6 +481,8 @@ export function buildOption(
   // Bar / hbar / line / area — a single series, or (BI-6) one series per
   // measure when the chart lists several; they share the value axis.
   const isLine = spec.kind === "line" || spec.kind === "area";
+  // BI-73 (c): a line is smoothed only over an axis that has an order.
+  const smoothAxis = isOrderedAxis(cat);
   const measureCols = Array.isArray(spec.y) ? spec.y : [spec.y];
   if (measureCols.length > 1) {
     const ordered = horizontal ? [...rows].reverse() : rows;
@@ -497,7 +498,7 @@ export function buildOption(
         type: isLine ? "line" : "bar",
         data: ordered.map((r) => num(r[col])),
         barMaxWidth: 26,
-        smooth: isLine,
+        smooth: isLine && smoothAxis,
         showSymbol: showsPointMarkers(spec.kind, ordered.length),
         symbolSize: 6,
         lineStyle: isLine ? { width: 2 } : undefined,
@@ -523,7 +524,7 @@ export function buildOption(
         type: isLine ? "line" : "bar",
         data: values,
         barMaxWidth: 34,
-        smooth: isLine,
+        smooth: isLine && smoothAxis,
         showSymbol: showsPointMarkers(spec.kind, values.length),
         symbolSize: 6,
         lineStyle: isLine ? { width: 2 } : undefined,
@@ -698,6 +699,35 @@ export function forecastNote(lines: readonly ReferenceLine[] | undefined, ctx: L
   return forecastOf(lines, ctx, horizontal)?.plan.note;
 }
 
+/** One number as the person wrote it: digits with grouping separators ("1,000", "1 000", "1'000") and a decimal point. */
+const NUMBER = /\d[\d' \u00a0\u202f,.]*/g;
+
+/** A number as digits and its decimal point, grouping separators dropped; trailing periods are a sentence's, not the number's. */
+const plainNumber = (t: string) => t.replace(/[' \u00a0\u202f,]/g, "").replace(/\.+$/, "");
+
+/**
+ * Whether a person's own label already holds the line's number as a whole
+ * number, compared against both the formatted value (the chart's locale and
+ * format) and the plain number, grouping separators ignored. "Goal 1,000" for
+ * a 1,000 line carries it; "Goal 21000" does not (its 1,000 sits inside
+ * another number), so the second still shows the line's number once
+ * (`BI-72`; whole-number tokens, `PR #651 review 2`).
+ */
+function carriesNumber(label: string, formatted: string, value: number): boolean {
+  const wanted = [plainNumber(formatted), plainNumber(String(value))].filter((w) => w !== "");
+  const numbers = label.match(NUMBER) ?? [];
+  return numbers.some((n) => wanted.includes(plainNumber(n)));
+}
+
+/** The next 1, 2, 2.5 or 5 x 10^n step above `top`, with steps sized for about five intervals from `min` (BI-72). */
+function niceCeil(top: number, min: number): number {
+  const raw = (top - Math.min(min, 0)) / 5;
+  if (!(raw > 0)) return top;
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * p).find((c) => c >= raw) ?? raw;
+  return Math.ceil(top / step) * step;
+}
+
 function withMarkLines(
   option: EChartsOption,
   lines: readonly ReferenceLine[] | undefined,
@@ -773,7 +803,9 @@ function withMarkLines(
       formatter: (p: { name?: string; value?: unknown }) => {
         // A trend line has two ends and no single value to write.
         const v = typeof p.value === "number" ? write(g.measure, p.value) : "";
-        return `${p.name ? `${p.name} ` : ""}${v}`.trim();
+        // BI-72: a label that already holds the number is not given it again ("Goal 1,000 1,000").
+        const written = typeof p.value === "number" && p.name && carriesNumber(p.name, v, p.value) ? "" : v;
+        return `${p.name ? `${p.name} ` : ""}${written}`.trim();
       },
     },
     data: g.lineData,
@@ -791,7 +823,8 @@ function withMarkLines(
   const widen = (axis: unknown, top: number) => {
     if (!axis || typeof axis !== "object" || (axis as { type?: string }).type !== "value") return axis;
     if (!Number.isFinite(top)) return axis;
-    return { ...(axis as object), max: (range: { max: number }) => Math.max(range.max, top) };
+    // BI-72: end on a round tick above the line, not on its raw value, so no second max label sits beside the last tick.
+    return { ...(axis as object), max: (range: { max: number; min?: number }) => (top <= range.max ? range.max : niceCeil(top, range.min ?? 0)) };
   };
   const valueAxes = horizontal ? option.xAxis : option.yAxis;
   const widened = Array.isArray(valueAxes)

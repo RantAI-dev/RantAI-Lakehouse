@@ -303,7 +303,13 @@ pub(super) async fn trigger_pipeline(
         return json!({ "error": "id is required" });
     }
     let run_config = args.get("runConfig").cloned();
-    let body = Json(TriggerBody { run_config });
+    // BLD-12: `fullRefresh` on a tool call means the same thing as on the
+    // console's button — a full atomic rebuild of the authored target.
+    let full_refresh = args.get("fullRefresh").and_then(Value::as_bool);
+    let body = Json(TriggerBody {
+        run_config,
+        full_refresh,
+    });
     let extension = principal.cloned().map(Extension);
     response_to_value(
         crate::routes::pipelines::trigger(
@@ -614,8 +620,8 @@ pub(super) async fn set_pipeline_target_lag(
     .await;
     match res {
         Ok(updated) => {
-            let reloaded = crate::routes::authored_pipelines::reload_orchestrator(state).await;
-            crate::routes::authored_pipelines::with_orchestrator(&updated, reloaded)
+            state.orchestrator_reloader.request_reload();
+            crate::routes::authored_pipelines::with_orchestrator(&updated, false)
         }
         Err(err) => api_result_to_value::<()>(Err(err)).await,
     }
@@ -1237,6 +1243,127 @@ mod t1_3_tests {
         );
     }
 
+    /// BLD-17 P15: the assistant's `create_pipeline` takes `published` and
+    /// `onColumnChange`, and they reach the same CREATE route the console
+    /// uses — so P1/P3 and the save-time gate apply with no second copy.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_pipeline_accepts_a_published_step_and_the_column_choice(pool: PgPool) {
+        let (state, _dagster) = state_with_pg(&pool).await;
+        let user: Uuid =
+            sqlx::query_scalar("SELECT id FROM app_user WHERE email = 'fajar@meridian.example'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let tenant: Uuid =
+            sqlx::query_scalar("SELECT tenant_id FROM app_user_tenant WHERE user_id = $1 LIMIT 1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let principal = Principal {
+            id: PrincipalId::User(user),
+            tenant_ids: vec![tenant],
+            display_name: "Platform Admin".to_owned(),
+            permissions: PermissionSet::parse("*:*"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+
+        let mut args = Map::new();
+        args.insert("name".to_owned(), json!("tool-published"));
+        args.insert(
+            "inputs".to_owned(),
+            json!([{ "name": "orders", "zone": "silver", "table": "orders" }]),
+        );
+        args.insert(
+            "steps".to_owned(),
+            json!([
+                { "name": "paid", "kind": "sql", "sql": "SELECT * FROM orders" },
+                { "name": "final", "kind": "sql", "sql": "SELECT * FROM paid" },
+            ]),
+        );
+        args.insert(
+            "published".to_owned(),
+            json!([{ "step": "paid", "zone": "silver", "table": "tool_published_paid" }]),
+        );
+        args.insert("onColumnChange".to_owned(), json!("fail"));
+        args.insert("targetZone".to_owned(), json!("silver"));
+        args.insert("targetTable".to_owned(), json!("tool_published_out"));
+
+        let created = create_pipeline(&state, Some(&principal), &args).await;
+        assert_eq!(created["name"], "tool-published", "{created}");
+        assert_eq!(
+            created["publishedTables"],
+            json!(["silver.tool_published_paid"]),
+            "{created}"
+        );
+        let id = created["id"].as_str().expect("the created pipeline's id");
+        let definition = lakehouse_store::pipelines::get_definition(&pool, id)
+            .await
+            .expect("get_definition")
+            .expect("the pipeline exists");
+        assert_eq!(definition.published.len(), 1);
+        assert_eq!(definition.published[0].step, "paid");
+        assert_eq!(definition.on_column_change, "fail");
+    }
+
+    /// BLD-19: the assistant's `create_pipeline` advertises `serving` as
+    /// the Gold zone and lands on the same CREATE route as the console.
+    /// A Gold pipeline it authors must therefore store `serving.mart` —
+    /// the id the catalog and lineage use — not an orphan `gold.mart`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_pipeline_with_a_serving_target_stores_serving(pool: PgPool) {
+        let (state, _dagster) = state_with_pg(&pool).await;
+        let user: Uuid =
+            sqlx::query_scalar("SELECT id FROM app_user WHERE email = 'fajar@meridian.example'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let tenant: Uuid =
+            sqlx::query_scalar("SELECT tenant_id FROM app_user_tenant WHERE user_id = $1 LIMIT 1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let principal = Principal {
+            id: PrincipalId::User(user),
+            tenant_ids: vec![tenant],
+            display_name: "Platform Admin".to_owned(),
+            permissions: PermissionSet::parse("*:*"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+
+        let mut args = Map::new();
+        args.insert("name".to_owned(), json!("tool-serving-target"));
+        args.insert(
+            "inputs".to_owned(),
+            json!([{ "name": "mart", "zone": "serving", "table": "mart_source" }]),
+        );
+        args.insert(
+            "steps".to_owned(),
+            json!([{ "name": "projected", "kind": "sql", "sql": "SELECT * FROM mart" }]),
+        );
+        args.insert("targetZone".to_owned(), json!("serving"));
+        args.insert("targetTable".to_owned(), json!("tool_serving_out"));
+
+        let created = create_pipeline(&state, Some(&principal), &args).await;
+        assert_eq!(created["target"], "serving.tool_serving_out", "{created}");
+        let id = created["id"].as_str().expect("the created pipeline's id");
+        let stored = lakehouse_store::pipelines::get_pipeline(&pool, id)
+            .await
+            .expect("get_pipeline")
+            .expect("the pipeline exists");
+        assert_eq!(stored.target, "serving.tool_serving_out");
+        let definition = lakehouse_store::pipelines::get_definition(&pool, id)
+            .await
+            .expect("get_definition")
+            .expect("the definition exists");
+        assert_eq!(definition.inputs[0].zone, "serving");
+    }
+
     /// BLD-16 / J8: the assistant's `create_pipeline` takes a `join` and an
     /// `aggregate` form step, and the created definition keeps them — the
     /// tool calls the CREATE route, so the whole save-time check (D2–D6,
@@ -1394,6 +1521,11 @@ mod t1_3_tests {
         let created = lakehouse_store::pipelines::create_pipeline(
             &pool,
             &lakehouse_store::pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
                 inputs: Vec::new(),
                 steps: Vec::new(),
                 name: "b-pipeline".to_owned(),

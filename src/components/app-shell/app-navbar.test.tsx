@@ -20,11 +20,12 @@ mock.module("next/navigation", () => ({
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { notifyMentionsRead } from "@/lib/mention-events"
-import { AuthProvider } from "@/features/auth/auth-provider"
+import { AuthProvider, useAuth } from "@/features/auth/auth-provider"
 import { CopilotProvider } from "@/features/copilot/use-copilot"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { notificationsService } from "@/services"
-import { AppNavbar, UserMenu } from "./app-navbar"
+import { AppNavbar } from "./app-navbar"
+import { UserMenu } from "./user-menu"
 import { CONSOLE_VERSION } from "@/features/version/console-version"
 
 afterEach(() => {
@@ -41,7 +42,7 @@ describe("AppNavbar notification panel (BI-19 QA-2)", () => {
     spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
       const path = String(input)
       if (path.includes("/api/auth/me")) {
-        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: [], tenants: [] }))
+        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: ["alert:read"], tenants: [] }))
       }
       return Promise.resolve(json({}))
     }) as unknown as typeof fetch)
@@ -91,7 +92,7 @@ describe("AppNavbar notification panel (BI-19 QA-2)", () => {
     spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
       const path = String(input)
       if (path.includes("/api/auth/me")) {
-        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: [], tenants: [] }))
+        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: ["alert:read"], tenants: [] }))
       }
       return Promise.resolve(json({}))
     }) as unknown as typeof fetch)
@@ -130,6 +131,68 @@ describe("the account menu", () => {
     render(<UserMenu userName="Ada" userEmail="ada@example.com" onLogout={() => {}} />)
     fireEvent.click(screen.getByRole("button", { name: /Account menu/ }))
     expect(screen.getByText(`Version ${CONSOLE_VERSION}`)).toBeTruthy()
+  })
+
+  it("capitalises every word of a role name (owner decision 2026-11-15)", () => {
+    render(<UserMenu userName="Ada" userEmail="ada@example.com" roles={["data_analyst"]} onLogout={() => {}} />)
+    fireEvent.click(screen.getByRole("button", { name: /Account menu/ }))
+    expect(screen.getByText("Data Analyst")).toBeTruthy()
+  })
+
+  it("heads the menu with the role above the email, muted, and ends with Sign out", () => {
+    render(<UserMenu userName="Ada Lovelace" userEmail="ada@example.com" roles={["platform_admin", "viewer", "editor"]} onLogout={() => {}} />)
+    fireEvent.click(screen.getByRole("button", { name: /Account menu/ }))
+    expect(screen.getByText("ada@example.com")).toBeTruthy()
+    expect(screen.getByText("Platform Admin, Viewer +1")).toBeTruthy()
+    // Owner QA 2026-11-15: the role comes first, the email below it.
+    const role = screen.getByText("Platform Admin, Viewer +1")
+    expect(role.nextElementSibling?.textContent).toBe("ada@example.com")
+    const items = screen.getAllByRole("menuitem")
+    expect(items[items.length - 1].textContent).toBe("Sign out")
+  })
+})
+
+// Owner 2026-11-14 ("AI ini bisa ditempatkan di paling kanan dan kasih label dong"): the AI Copilot
+// is the navbar's last item, named, with the assistant's mark, and pressed while its panel is open.
+describe("AppNavbar AI Copilot entry", () => {
+  // PR #541 review 1: the click below opens the Copilot, and `setExpanded`
+  // persists `copilot-dock-exp=1`. localStorage is shared by every file in a
+  // `bun test` process, so a later file that renders the dock (per-role
+  // navigation) would mount with it open and fail on the pill-to-box handover.
+  // Clear what this describe left behind, as `dashboard-refused-param.test.tsx` does.
+  afterEach(() => {
+    window.localStorage.clear()
+  })
+
+  it("is the last button, labelled, and toggles its pressed state", async () => {
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/auth/me")) {
+        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: ["assistant:use"], tenants: [] }))
+      }
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    spyOn(notificationsService, "list").mockResolvedValue({
+      supported: true, openAlerts: [], pendingApprovals: [], unreadMentions: [], unreadMentionsUnavailable: null,
+    } as never)
+
+    render(
+      <AuthProvider>
+        <CopilotProvider>
+          <SidebarProvider>
+            <AppNavbar />
+          </SidebarProvider>
+        </CopilotProvider>
+      </AuthProvider>,
+    )
+
+    const copilot = await screen.findByRole("button", { name: "Open AI Copilot" })
+    expect(copilot.textContent).toContain("AI Copilot")
+    expect(copilot.getAttribute("aria-pressed")).toBe("false")
+    const header = copilot.closest("header") as HTMLElement
+    const controls = header.querySelectorAll("button, a[href]")
+    expect(controls[controls.length - 1]).toBe(copilot)
+    fireEvent.click(copilot)
+    await waitFor(() => expect(screen.getByRole("button", { name: "Collapse AI Copilot" }).getAttribute("aria-pressed")).toBe("true"))
   })
 })
 
@@ -173,5 +236,103 @@ describe("the navbar's page title", () => {
     // The product's own name is not the fallback any more: a workspace that
     // set a name must not be called RantAI Lakehouse.
     expect(screen.queryByText("RantAI Lakehouse")).toBeNull()
+  })
+})
+
+/**
+ * QA `LH-ADM-13-04` (ADM-22): the bell's /alerts parts are drawn only for a
+ * caller the route guard lets into `/alerts`; it follows the same table
+ * (`canOpen`) the guard and the sidebar read. Review 1 on ADM-22: only those
+ * parts — the @mention rows open a dashboard's comments, so a role without
+ * alert access keeps them.
+ */
+describe("the notifications bell follows /alerts' permission (ADM-22)", () => {
+  type Mention = {
+    id: string
+    board: string
+    title: string
+    at: string
+  }
+
+  function mockMe(permissions: string[], unreadMentions: Mention[] = []) {
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) {
+        return Promise.resolve(
+          json({ id: "u1", name: "Analyst", email: null, roles: [], permissions, tenants: [] }),
+        )
+      }
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    const list = spyOn(notificationsService, "list").mockResolvedValue({
+      supported: true,
+      openAlerts: [],
+      pendingApprovals: [],
+      unreadMentions,
+      unreadMentionsUnavailable: null,
+    } as never)
+    return list
+  }
+
+  function renderNavbar() {
+    return render(
+      <AuthProvider>
+        <CopilotProvider>
+          <SidebarProvider>
+            <AppNavbar />
+            {/* Proves the principal has loaded before the bell is asserted:
+                before `/me` answers, a "no bell" check would pass because
+                nobody is signed in yet, not because of the permission. */}
+            <PermissionsProbe />
+          </SidebarProvider>
+        </CopilotProvider>
+      </AuthProvider>,
+    )
+  }
+
+  function PermissionsProbe() {
+    const { user } = useAuth()
+    return <span data-testid="principal">{user ? "loaded" : "waiting"}</span>
+  }
+
+  it("does not draw the bell for a role that cannot open /alerts", async () => {
+    mockMe(["dashboard:read"])
+    renderNavbar()
+    expect(await screen.findByText("loaded")).toBeTruthy()
+    expect(screen.queryByLabelText("Notifications")).toBeNull()
+  })
+
+  it("draws the bell for a role that may open /alerts", async () => {
+    mockMe(["alert:read"])
+    renderNavbar()
+    expect(await screen.findByText("loaded")).toBeTruthy()
+    expect(screen.getByLabelText("Notifications")).toBeTruthy()
+  })
+
+  it("keeps the mention panel for a role without alert access, without the Alerts item", async () => {
+    mockMe(["dashboard:read"], [
+      {
+        id: "c1",
+        board: "b_new",
+        title: "Bob mentioned you on New",
+        at: new Date().toISOString(),
+      },
+    ])
+    renderNavbar()
+    expect(await screen.findByText("loaded")).toBeTruthy()
+    // Mentions make the bell a dropdown, whoever the caller is: its rows open
+    // a dashboard's comments, not /alerts.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Notifications" }).getAttribute("aria-haspopup"),
+      ).toBe("menu"),
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Notifications" }))
+    const items = await screen.findAllByRole("menuitem")
+    expect(items).toHaveLength(1)
+    expect(items[0].textContent).toContain("Bob mentioned you on New")
+    expect(items[0].getAttribute("href")).toBe("/dashboards/b_new?comments=1")
+    // The one row that leaves for /alerts is not offered.
+    expect(screen.queryByText("Alerts and approvals")).toBeNull()
   })
 })

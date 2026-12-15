@@ -32,6 +32,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, jest, mock, spyOn } from "bun:test"
 import { AuthProvider } from "@/features/auth/auth-provider"
 import type { PipelineDetail, PipelineRun } from "@/services/contracts/pipelines"
+import { notifyPipelinesChanged } from "./pipeline-events"
 import { PipelineDetailPage } from "./pipeline-detail-page"
 
 const originalFetch = global.fetch
@@ -126,19 +127,49 @@ type Stub = {
   triggerError?: string
   /** The detail read after a status POST (Mark ready). */
   readyPipeline?: PipelineDetail
+  /** Pipeline ids sent to the pause/resume routes (BLD-18). */
+  paused?: string[]
+  resumed?: string[]
+  /** Permissions for `/api/auth/me` (BLD-27, LH-BLD-1-11). Defaults to read+write for operator tests. */
+  permissions?: string[]
+  /** Override runs list response (BLD-27, LH-BLD-1-01/07/09). */
+  runs?: () => PipelineRun[]
+  /** Simulate orchestrator unreachable on `/runs` (BLD-22). */
+  runsError?: string
 }
 
+/** Every `POST .../trigger` body, so a full refresh can be pinned. */
+const triggerBodies: unknown[] = []
+
 function stubApi(stub: Stub) {
+  triggerBodies.length = 0
   let detailIndex = 0
   let current = stub.pipeline ?? PIPELINE
   return spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input)
     const method = init?.method ?? "GET"
     if (path.includes("/api/auth/me")) {
-      return json({ id: "u1", name: "Operator", email: null, roles: [], permissions: ["pipeline:read"], tenants: [] })
+      return json({
+        id: "u1",
+        name: "Operator",
+        email: null,
+        roles: [],
+        permissions: stub.permissions ?? ["pipeline:read", "pipeline:write"],
+        tenants: [],
+      })
     }
     if (path.endsWith("/api/pipelines/pl-connector-1/status") && method === "POST") {
       current = stub.readyPipeline ?? { ...current, status: "ready" }
+      return json(current)
+    }
+    if (path.endsWith("/api/pipelines/pl-connector-1/pause") && method === "POST") {
+      stub.paused?.push("pl-connector-1")
+      current = { ...current, status: "paused" }
+      return json(current)
+    }
+    if (path.endsWith("/api/pipelines/pl-connector-1/resume") && method === "POST") {
+      stub.resumed?.push("pl-connector-1")
+      current = { ...current, status: "ready" }
       return json(current)
     }
     if (path.endsWith("/api/pipelines/pl-connector-1")) {
@@ -150,10 +181,15 @@ function stubApi(stub: Stub) {
       return json(current)
     }
     if (path.endsWith("/api/pipelines/pl-connector-1/trigger") && method === "POST") {
+      triggerBodies.push(init?.body ? JSON.parse(String(init.body)) : {})
       if (stub.triggerError) return json({ error: stub.triggerError }, 409)
       return json(run("running"))
     }
-    if (path.endsWith("/api/pipelines/pl-connector-1/runs")) return json({ runs: [run(stub.status())], unavailable: null })
+    if (path.endsWith("/api/pipelines/pl-connector-1/runs")) {
+      if (stub.runsError) return json({ error: stub.runsError }, 503)
+      const list = stub.runs ? stub.runs() : [run(stub.status())]
+      return json({ runs: list, unavailable: null })
+    }
     if (path.includes("/runs/run-0001/logs")) {
       return json({ lines: stub.logLines ?? [], cursor: "0", truncated: false })
     }
@@ -247,9 +283,10 @@ describe("the pipeline page's run state (BLD-8)", () => {
 })
 
 // BLD-11 F2/D3: the target lag is the trigger when one is set, whatever the
-// stored `schedule` says. A stored cron with a target lag never fires, and
-// the page must say neither "Manual only" nor offer a Pause for it.
-describe("the pipeline page's trigger (BLD-11)", () => {
+// stored `schedule` says. BLD-18 adds the other half: a lag-driven pipeline
+// is pausable (and visibly paused), because the API now stops its freshness
+// sensor instead of only pausing a cron that never fires.
+describe("the pipeline page's trigger (BLD-11 / BLD-18)", () => {
   it("a pipeline with a target lag and no schedule never says 'Manual only'", async () => {
     const pipeline: PipelineDetail = {
       ...PIPELINE,
@@ -264,33 +301,43 @@ describe("the pipeline page's trigger (BLD-11)", () => {
     expect(screen.getByText("Runs when an input changes")).toBeTruthy()
   })
 
-  it("a pipeline with a target lag and a stored cron offers no Pause schedule button", async () => {
+  it("a ready target-lag pipeline offers Pause and clicking it calls the pause route", async () => {
+    const paused: string[] = []
     const pipeline: PipelineDetail = {
       ...PIPELINE,
       schedule: "cron: 0 * * * * (RUNNING)",
       targetLag: { kind: "lag", minutes: 120 },
     }
-    stubApi({ status: () => "completed", pipeline })
+    stubApi({ status: () => "completed", pipeline, paused })
     renderPage()
 
     expect(await screen.findByText("Within 2 h of its inputs")).toBeTruthy()
-    expect(screen.queryByRole("button", { name: /pause schedule/i })).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Pause" }))
+
+    await waitFor(() => expect(paused).toEqual(["pl-connector-1"]))
+    // The page reflects the pause with the same `· paused` cue as a cron.
+    expect(await screen.findByRole("button", { name: "Resume" })).toBeTruthy()
+    expect(screen.getAllByText(/· paused/).length).toBeGreaterThan(0)
   })
 
-  // BLD-11 review R1: D3 must hide Pause for a target-lag pipeline, but a
-  // pipeline already paused still needs its Resume to get running again.
-  it("a paused target-lag pipeline still offers Resume", async () => {
+  it("a paused target-lag pipeline shows a paused chip and offers Resume", async () => {
+    const resumed: string[] = []
     const pipeline: PipelineDetail = {
       ...PIPELINE,
       schedule: "cron: 0 * * * * (PAUSED)",
       status: "paused",
       targetLag: { kind: "lag", minutes: 10 },
     }
-    stubApi({ status: () => "completed", pipeline })
+    stubApi({ status: () => "completed", pipeline, resumed })
     renderPage()
 
-    expect(await screen.findByRole("button", { name: /resume schedule/i })).toBeTruthy()
-    expect(screen.queryByRole("button", { name: /pause schedule/i })).toBeNull()
+    expect(await screen.findByText("Within 10 min of its inputs")).toBeTruthy()
+    expect(screen.getAllByText(/· paused/).length).toBeGreaterThan(0)
+    const button = await screen.findByRole("button", { name: "Resume" })
+    fireEvent.click(button)
+    await waitFor(() => expect(resumed).toEqual(["pl-connector-1"]))
   })
 
   it("a refused Run now shows the API's reason under the masthead", async () => {
@@ -348,6 +395,27 @@ describe("the pipeline page's trigger (BLD-11)", () => {
       })
     ).toBeTruthy()
     expect(screen.queryByRole("button", { name: /mark ready/i })).toBeNull()
+  })
+
+  // BLD-22 review fix (SHOULD-FIX S2): when `/runs` fails and `orchestratorJob`
+  // is null, report only what was observed rather than claiming proof that the
+  // catalog read failed.
+  it("when orchestratorJob is null and runs fail to load, the banner reports the observed error honestly", async () => {
+    const missingJob: PipelineDetail = { ...PIPELINE, orchestratorJob: null }
+    stubApi({ status: () => "completed", pipeline: missingJob, runsError: "orchestrator unavailable" })
+    renderPage()
+
+    expect(
+      await screen.findByText(
+        /Runs could not be loaded and the orchestrator has no job for this pipeline; the orchestrator may be unreachable or unable to read the catalog/i,
+        undefined,
+        {
+          timeout: 8000,
+        }
+      )
+    ).toBeTruthy()
+    expect(screen.queryByText(/The orchestrator could not read the pipeline catalog/i)).toBeNull()
+    expect(screen.queryByText("The orchestrator is loading this pipeline's job.")).toBeNull()
   })
 })
 
@@ -447,6 +515,114 @@ describe("the pipeline page's flow of inputs and steps (BLD-1 part 1)", () => {
   })
 })
 
+// BLD-17 S2-T6: the read view shows the published tables and the column
+// choice with the output, and draws each published table.
+describe("the pipeline page's published steps (BLD-17)", () => {
+  const withPublished: PipelineDetail = {
+    ...PIPELINE,
+    definition: {
+      ...PIPELINE.definition!,
+      inputs: [{ name: "orders", zone: "bronze", table: "northwind_orders" }],
+      steps: [
+        { name: "paid", kind: "transform", reads: "orders", transforms: ["filter(status = 'paid')"] },
+        { name: "by_country", kind: "sql", sql: "SELECT country, count() AS n FROM paid GROUP BY country" },
+      ],
+      published: [{ step: "paid", zone: "silver", table: "orders_paid" }],
+      onColumnChange: "fail",
+    },
+  }
+
+  it("draws the published table and shows both tables and the choice on the output's panel", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: withPublished })
+    renderPage()
+
+    const chart = await screen.findByRole("group", { name: "Pipeline flowchart" })
+    expect(within(chart).getByText("silver.orders_paid")).toBeTruthy()
+    within(chart).getByText("silver.northwind_orders").closest("button")?.click()
+    expect(await screen.findByText("Output table")).toBeTruthy()
+    const list = screen.getByRole("list", { name: "Published steps" })
+    expect(list.textContent).toBe("paid → silver.orders_paid")
+    expect(screen.getByText("Stop the run")).toBeTruthy()
+
+    within(chart).getByText("silver.orders_paid").closest("button")?.click()
+    expect(await screen.findByText("Published table")).toBeTruthy()
+  })
+
+  it("says a pipeline stored before BLD-17 publishes nothing and takes the new columns", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: PIPELINE })
+    renderPage()
+    const chart = await screen.findByRole("group", { name: "Pipeline flowchart" })
+    within(chart).getAllByRole("button").at(-1)?.click()
+    expect(await screen.findByText("None: only the output table is written.")).toBeTruthy()
+    expect(screen.getByText("Take the new columns")).toBeTruthy()
+  })
+})
+
+// BLD-1 part 1, the pipeline as text (plan X6; task T3): the "Stored
+// definition" panel shows the text form, with Copy, in place of the JSON.
+describe("the pipeline page's stored definition as text (BLD-1 part 1)", () => {
+  const twoInputs: PipelineDetail = {
+    ...PIPELINE,
+    definition: {
+      ...PIPELINE.definition!,
+      inputs: [
+        { name: "orders", zone: "bronze", table: "northwind_orders" },
+        { name: "customers", zone: "bronze", table: "northwind_customers" },
+      ],
+      steps: [
+        { name: "paid", kind: "transform", reads: "orders", transforms: ["filter(status = 'paid')"] },
+        {
+          name: "by_country",
+          kind: "sql",
+          sql: "SELECT c.country, count() AS n\nFROM paid AS p\nJOIN customers AS c ON p.customer_id = c.id\nGROUP BY c.country",
+        },
+      ],
+      published: [{ step: "paid", zone: "silver", table: "orders_paid" }],
+      onColumnChange: "add",
+    },
+  }
+
+  /** The text the panel's CodeView holds. */
+  async function panelText(): Promise<string> {
+    const title = await screen.findByText("Stored definition")
+    const panel = title.closest("section") as HTMLElement
+    const content = await waitFor(() => {
+      const found = panel.querySelector(".cm-content")
+      if (!found) throw new Error("no code view yet")
+      return found as HTMLElement
+    })
+    return [...content.querySelectorAll(".cm-line")].map((line) => line.textContent ?? "").join("\n")
+  }
+
+  it("shows the text form of a two-input pipeline with a SQL step and a published step, and copies it", async () => {
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: twoInputs })
+    const writeText = mock(async () => {})
+    const before = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
+    try {
+      renderPage()
+      const text = await panelText()
+      expect(text.startsWith("version: 1\n")).toBe(true)
+      expect(text).toContain("  - name: customers\n    zone: bronze\n    table: northwind_customers")
+      expect(text).toContain("    sql: |-\n      SELECT c.country, count() AS n\n      FROM paid AS p\n")
+      expect(text).toContain("published:\n  - step: paid\n    zone: silver\n    table: orders_paid")
+      expect(text).toContain("  onColumnChange: add")
+      expect(text).not.toContain("sourceZone")
+      const panel = screen.getByText("Stored definition").closest("section") as HTMLElement
+      fireEvent.click(within(panel).getByRole("button", { name: "Copy" }))
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+      const copied = (writeText.mock.calls[0] as unknown[])[0] as string
+      expect(copied.endsWith("\n")).toBe(true)
+      expect(copied.trimEnd()).toBe(text.trimEnd())
+    } finally {
+      if (before) Object.defineProperty(navigator, "clipboard", before)
+    }
+  })
+})
+
 // WEB-3 S3-D9: a pipeline that names its target table opens that table's
 // Lineage tab; one that names none keeps the Lineage page.
 describe("the pipeline page's lineage link (WEB-3 S3-D9)", () => {
@@ -463,7 +639,7 @@ describe("the pipeline page's lineage link (WEB-3 S3-D9)", () => {
     stubApi({ status: () => "completed" })
     renderPage()
     const link = await screen.findByRole("link", { name: "open in Lineage" })
-    expect(link.getAttribute("href")).toBe("/lineage?focus=pl-connector-1")
+    expect(link.getAttribute("href")).toBe("/lineage?focus=silver.northwind_orders")
   })
 })
 
@@ -578,5 +754,156 @@ describe("the pipeline page's form steps in words (BLD-16)", () => {
     within(chart).getByText("joined").closest("button")?.click()
     expect(await screen.findByText("Step 1 of 1 · join")).toBeTruthy()
     expect(document.body.textContent).toContain('"left": "orders"')
+  })
+})
+
+describe("BLD-12 materialization on the pipeline page", () => {
+  const incremental: PipelineDetail = {
+    ...PIPELINE,
+    kind: "incremental",
+    incrementalColumn: "event_time",
+    incrementalStrategy: "partition_replace",
+    partitionGranularity: "month",
+    lookbackHours: 24,
+  }
+
+  it("shows the materialization settings in the Settings tab", async () => {
+    search = "tab=settings"
+    stubApi({ status: () => "completed", pipeline: incremental })
+    renderPage()
+
+    const settings = await screen.findByRole("tabpanel", { name: "Settings" })
+    expect(within(settings).getByText("Incremental")).toBeTruthy()
+    expect(within(settings).getByText("Replace time partitions")).toBeTruthy()
+    expect(within(settings).getByText("event_time")).toBeTruthy()
+    expect(within(settings).getByText("Month")).toBeTruthy()
+    expect(within(settings).getByText("24")).toBeTruthy()
+  })
+
+  it("offers Full refresh only for an authored incremental pipeline and sends fullRefresh: true", async () => {
+    stubApi({ status: () => "completed", pipeline: incremental })
+    renderPage()
+    expect(await screen.findByRole("button", { name: /full refresh/i })).toBeTruthy()
+    expect(triggerBodies).toEqual([])
+
+    fireEvent.click(screen.getByRole("button", { name: /full refresh/i }))
+    await waitFor(() => expect(triggerBodies.length).toBe(1))
+    expect(triggerBodies[0]).toEqual({ fullRefresh: true })
+  })
+
+  it("does not offer Full refresh for a full-rebuild pipeline", async () => {
+    stubApi({ status: () => "completed" })
+    renderPage()
+    await screen.findByRole("button", { name: /run now/i })
+    expect(screen.queryByRole("button", { name: /full refresh/i })).toBeNull()
+  })
+})
+
+describe("BLD-27 auto-refresh, freshness sync, lineage focus, and permissions", () => {
+  it("polls across multiple ticks while a run is non-terminal and stops once terminal (LH-BLD-1-01, LH-BLD-1-07)", async () => {
+    // BLD-27 review fix (BLOCKER B1): never call Testing Library's waitFor()
+    // while fake timers are active under Bun (it looks up global `jest` and
+    // leaks timer/act state across subsequent tests). Flush with act() and
+    // assert directly, matching the loading-job poll test above.
+    jest.useFakeTimers()
+    try {
+      let polls = 0
+      const sequence: PipelineRun["status"][] = ["running", "running", "completed"]
+      stubApi({
+        status: () => {
+          const next = sequence[Math.min(polls, sequence.length - 1)]
+          polls += 1
+          return next
+        },
+      })
+      renderPage()
+
+      await act(async () => {})
+      expect(banner().queryByText("Running")).not.toBeNull()
+      expect(polls).toBe(1)
+
+      // First poll tick: still running — polling MUST continue (previously stopped after tick 1).
+      await act(async () => {
+        jest.advanceTimersByTime(4_100)
+      })
+      await act(async () => {})
+      expect(polls).toBe(2)
+      expect(banner().queryByText("Running")).not.toBeNull()
+
+      // Second poll tick: run transitions to completed.
+      await act(async () => {
+        jest.advanceTimersByTime(4_100)
+      })
+      await act(async () => {})
+      expect(banner().queryByText("Completed")).not.toBeNull()
+      const settledPolls = polls
+
+      // Subsequent ticks after reaching terminal state must NOT poll again.
+      await act(async () => {
+        jest.advanceTimersByTime(12_000)
+      })
+      await act(async () => {})
+      expect(polls).toBe(settledPolls)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it("refreshes the Freshness card immediately when Copilot mutates the pipeline (LH-BLD-2-07)", async () => {
+    const before: PipelineDetail = { ...PIPELINE, targetLag: null, lag: null }
+    const after: PipelineDetail = {
+      ...PIPELINE,
+      targetLag: { kind: "lag", minutes: 15 },
+      lag: { status: "not_measured", lagSeconds: null, lastCheckAt: null, reason: "Waiting for first check" },
+    }
+    stubApi({ status: () => "completed", details: [before, after] })
+    renderPage()
+
+    const freshness = await screen.findByRole("region", { name: "Freshness" })
+    expect(within(freshness).getByText("Not configured")).toBeTruthy()
+
+    act(() => {
+      notifyPipelinesChanged()
+    })
+
+    await waitFor(() => expect(within(freshness).getByText("15 minutes")).toBeTruthy())
+  })
+
+  it("links the Lineage button to the output dataset key instead of the pipeline id (LH-BLD-15-08)", async () => {
+    search = "tab=runs"
+    stubApi({ status: () => "completed" })
+    renderPage()
+
+    const lineageBtn = await screen.findByText("Lineage")
+    expect(lineageBtn.closest("a")?.getAttribute("href")).toBe("/lineage?focus=silver.northwind_orders")
+  })
+
+  it("renders legacy Dagster pipeline Last run fallback and honest dashes (LH-BLD-1-09)", async () => {
+    const legacy: PipelineDetail = {
+      ...PIPELINE,
+      id: "legacy_job",
+      engine: "dagster",
+      definition: null,
+      target: null,
+      lastRunAt: "2026-10-23T04:00:00.000Z",
+    }
+    stubApi({ status: () => "completed", pipeline: legacy, runs: () => [] })
+    renderPage()
+
+    expect(await screen.findByText("No finished run yet")).toBeTruthy()
+    expect(screen.queryByText("No run in the orchestrator's history")).toBeNull()
+  })
+
+  it("hides write actions when caller lacks pipeline:write while keeping read-only view intact (LH-BLD-1-11)", async () => {
+    search = "tab=runs"
+    stubApi({ status: () => "failed", permissions: ["pipeline:read"] })
+    renderPage()
+
+    expect(await screen.findByRole("heading", { name: PIPELINE.name })).toBeTruthy()
+    expect((await screen.findByText("Lineage")).closest("a")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: /run now/i })).toBeNull()
+    expect(screen.queryByRole("button", { name: /more actions/i })).toBeNull()
+    expect(screen.queryByRole("button", { name: /re-run/i })).toBeNull()
+    expect(screen.queryByRole("button", { name: /configure target lag/i })).toBeNull()
   })
 })

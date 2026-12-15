@@ -42,11 +42,15 @@ nothing recorded that it had.
    at the left of the composer's bottom row, next to the "Tools" button, and
    it is in every composer: Home's, the one on the conversation page, the
    floating dock and the right sidebar. **Ask** answers and reads; **Build**
-   can also change things.
+   can also change things. The panel keeps the mode you chose on this browser,
+   and starts in Ask when nothing is saved or the browser blocks storage.
 5. Narrow what the assistant may use. The "Tools" button lists the
    capabilities (Query Data, Dashboard Builder, Pipeline Builder, Alerts,
    Connectors, Saved Queries, Governance, Operations); each is a switch, and
    one that is off is not offered to the model in that chat.
+   The menu is an upper bound: a tool that no switch names is never offered
+   to the model, whatever the question says. In Ask mode a write capability
+   offers only its read tools (`AI-21` follow-up).
 6. Confirm a change the assistant wants to make. A change that only touches
    the lakehouse comes back as a card under the answer that says what will
    happen, with a Confirm button and a Cancel button; "Confirm" runs it and
@@ -58,14 +62,19 @@ nothing recorded that it had.
 8. Approve a waiting action on Approvals. The action runs once, and only if
    the approver holds the permission the action itself needs — and only if
    the approver is somebody other than the person who asked for it.
-9. Find an old conversation. History lists the signed-in user's
-   conversations, newest first and grouped by recency, with a search over
-   titles and messages and a filter for Ask or Build.
+9. Find an old conversation (`WEB-18`): on a conversation page
+   (`/copilot?id=…`) the app sidebar itself is the list of the signed-in
+   user's conversations, newest first and grouped by day (Today, Yesterday,
+   Previous 7 days, Previous 30 days, Earlier), with a search over titles
+   and messages. "Back to menu" slides the main menu back for that visit,
+   and the "AI chats" part of Home's row opens the list on any page without
+   navigating. The old `/copilot/history` address redirects to the newest
+   conversation, or to Home when there is none.
 10. Reopen an old conversation, with its messages, its tool steps and its
     mode, and continue it: type in the composer and the answer joins that
     conversation.
 11. Rename a conversation and delete one. Both are on the "…" menu of a row
-    on the History page.
+    in the sidebar's chat list.
 12. Stop an answer that is on its way, ask it again, edit a message and send
     it again, or delete a message from the conversation.
 13. Be told honestly when the model endpoint is not configured: the question
@@ -74,6 +83,18 @@ nothing recorded that it had.
 14. Be told honestly when the assistant may not do what was asked: the tool
     step says which permission is missing, or that Ask mode cannot change
     anything.
+15. Point the chat at a table with `@`: the text you type after `@` filters
+    the catalog tables you may read in place, with no separate search field.
+    ArrowUp/ArrowDown move the highlight, Enter or Tab picks the highlighted
+    match, the first one by default, and Esc closes the list and keeps what
+    you typed. A pick inserts an inline token like
+    `@Mart Wisman`, which shows as a pill — a tinted chip behind the token —
+    in the composer and in the sent message. Only picked tokens pill: an
+    `@word` that was never picked stays plain text. Backspace right after a
+    token removes the whole token and its mention. At most
+    five mentions fit in one message. On a table's own page the chat already
+    knows the table, so "describe this dataset's columns" names it without a
+    mention (`AI-26`).
 
 A conversation is private to the person who had it. Another user cannot
 list it, open it or delete it; the address of someone else's conversation
@@ -85,10 +106,11 @@ answers 404 (not found).
   (ADR 0012) and in the "Tools" menu of the composer, in the capability
   names rather than the tool names.
 - Attaching a file to a chat.
-- The assistant making a dashboard public or embeddable, changing who can
-  see one, or emailing anyone outside the company. There is no tool for it
-  today; it is `AI-11`, which is planned and blocked by `BI-19`, `BI-26`
-  and `DEC-8`.
+- Changing who can see a dashboard, or emailing anyone outside the
+  company. Making a dashboard public or embeddable is offered through the
+  assistant now (`AI-11`): the public link waits for a person's approval,
+  ending one is a confirm in the chat, and the assistant never grants
+  permissions.
 - Grounding the assistant in documents. There is no vector store in the
   product; the assistant is a tool-calling agent over its registry.
 - Scheduled or headless runs for the ordinary user. The digital employees
@@ -116,6 +138,7 @@ and a change it may not make is refused with the permission it lacks.
 | 6 | Everything is written to the audit | One immutable row per gate decision and per executed tool call, with secrets in the arguments replaced by `[redacted]` | ADR 0012 decision 4 |
 | 7 | The requester cannot decide their own approval | A person who asked for a high-risk action cannot approve it: the API refuses the decision with 403 and the request waits for somebody else. A catalog access request obeys the same rule | `SEC-57`, product owner 2026-11-02 |
 | 8 | One name: AI Copilot | Every screen that names the assistant says "AI Copilot" — never "Copilot" alone and never "the assistant" — and the reserved employee row (`emp-copilot`) carries the same name | `AI-23`, product owner 2026-11-02 |
+| 9 | A table mention is page context, not a new tool or prompt text | The chat body carries `mentions: [{ kind: "table", key }]`. The server checks each key with the catalog's own reach helpers, drops one the caller may not read without a trace, and adds the survivors' name and described columns to the page context inside its 6,000-character cap, cut last-first if over. At most five per message | Owner, 2026-11-27 (`AI-26`) |
 
 ## Limits to tell a customer
 
@@ -129,6 +152,12 @@ and a change it may not make is refused with the permission it lacks.
   permission.
 - Its SQL runs inside the person's own permissions, with the same masking
   and row filters as Query Studio (`SEC-9`).
+- The `@` picker lists catalog tables, so it needs `catalog:read`. A person
+  whose only grant is a per-table `query:read` gets no picker. The server
+  still checks every mention a message carries, and a table they may not
+  read adds nothing to the answer, whatever the client sent (`AI-26`).
+- A mention covers Silver and Gold tables; Bronze tables are not in the data
+  map, so the picker does not offer them.
 - Ask mode cannot change anything. A tool that changes something is refused
   with "refused: Ask mode cannot run a tool that changes anything; switch to
   Build mode".
@@ -146,7 +175,8 @@ and a change it may not make is refused with the permission it lacks.
   that is cut off says so and can be asked again.
 - A conversation is saved after every message, under the person's own
   account, and is kept until it is deleted. The header menus list the last
-  eight conversations; the History page lists them all, thirty at a time.
+  eight conversations; the sidebar's chat list lists them all, thirty at a
+  time.
 - A conversation's title is taken from its first message (up to 80
   characters) until it is renamed; a renamed title sticks.
 - The assistant cannot ask a question in the middle of a turn that has
@@ -191,19 +221,19 @@ so a refusal here means the rest of the list cannot be run.
 | `AI-18-AC13` | (operator) Send `POST /api/agents/approvals/{id}/decide` twice for the same approval | The first answers 200 and runs the action; the second answers 409 ("Approval ... has already been decided"). The action ran once | |
 | `AI-18-AC14` | As Analyst, open Approvals | The list is refused: the permission to approve is missing | |
 | `AI-18-AC15` | As Analyst, ask the assistant to create a chart | No chart is created. The answer says it may not create charts; if the model tried the call anyway, the step shows "refused: this user lacks the 'dashboard:write' permission this tool needs" | |
-| `AI-18-AC16` | Open History | The conversations of this user are listed, newest first, grouped by recency | |
-| `AI-18-AC17` | Type a word of one of your conversations in the search box | Only the conversations that hold it are listed | |
-| `AI-18-AC18` | Click a conversation's title | It opens at `/copilot?id=…`, with its messages and its tool steps, and the mode it was had | |
-| `AI-18-AC19` | Type a message in that conversation | The answer joins that conversation, and the conversation's time in History changes | |
-| `AI-18-AC20` | On History, open the "…" menu of a conversation and choose "Rename", then save a new title | The row shows the new title, and the conversation's title bar shows it too | |
-| `AI-18-AC21` | On History, open the "…" menu of a conversation and choose "Delete", then confirm | The conversation leaves the list; opening its address says not found | |
-| `AI-18-AC22` | Sign in as the Analyst and open the address of a conversation of the Platform Admin | The conversation does not open; the page reports that it could not be loaded, and the conversation is not in the Analyst's History | |
+| `AI-18-AC16` | Open a conversation (`/copilot?id=…`) | The app sidebar lists this user's conversations instead of the main menu, newest first, grouped by day (Today, Yesterday, Previous 7 days, Previous 30 days, Earlier); "Back to menu" slides the main menu back without leaving the conversation (`WEB-18`) | |
+| `AI-18-AC17` | Type a word of one of your conversations in the sidebar's search box | Only the conversations that hold it are listed (titles and message text, on the server) | |
+| `AI-18-AC18` | Click a conversation's row in the sidebar's chat list | It opens at `/copilot?id=…`, with its messages and its tool steps, and the mode it was had | |
+| `AI-18-AC19` | Type a message in that conversation | The answer joins that conversation, and its row moves to the top of the sidebar's chat list | |
+| `AI-18-AC20` | In the sidebar's chat list, open the "…" menu of a conversation and choose "Rename", then save a new title | The row shows the new title. The conversation's visible title bar no longer exists (replaced by `WEB-18`); the title stays only as the page's hidden heading | |
+| `AI-18-AC21` | In the sidebar's chat list, open the "…" menu of a conversation and choose "Delete", then confirm | The conversation leaves the list; opening its address says not found | |
+| `AI-18-AC22` | Sign in as the Analyst and open the address of a conversation of the Platform Admin | The conversation does not open; the page reports that it could not be loaded, and the conversation is not in the Analyst's chat list | |
 | `AI-18-AC23` | Ask a question, then press "Stop" while the answer is on its way | The answer stops and the conversation shows that it was stopped; it can be asked again | |
 | `AI-18-AC24` | Make a question fail (for example, stop the model endpoint), then look at the page | The failure is shown in a red panel with a "Retry" button and a reference id; no empty answer is shown as a success | |
 | `AI-18-AC25` | (operator) Unset `LLM_KEY` and restart the API service; ask a question | The question is refused with "AI Copilot is unavailable." and the reference id; the page does not show a made-up answer | |
 | `AI-18-AC26` | Open the Audit page and look for the conversation of `AI-18-AC2` | The list holds an event for every tool call of that conversation, with the action that was run | |
 | `AI-18-AC27` | Ask a question about a table that has a masking policy (the setup of `SEC-9-AC1`) | The answer shows the masked value, not the raw one | |
-| `AI-18-AC28` | As A, ask for a high-risk action; then, as A, open that row on Approvals and try to approve it. Then, as B (a second principal with approval rights), approve the same row | As A the Approve and Reject buttons are disabled and the API refuses the decision (403, "tidak boleh menyetujui permintaan milik sendiri"); the action never runs. As B the action runs once, exactly as in `AI-18-AC12` | |
+| `AI-18-AC28` | As A, ask for a high-risk action; then, as A, open that row on Approvals and try to approve it. Then, as B (a second principal with approval rights), approve the same row | As A the Approve and Reject buttons are disabled and the API refuses the decision (403, "you cannot approve your own request"); the action never runs. As B the action runs once, exactly as in `AI-18-AC12` | |
 
 **Acceptor** (not the Owner): __________ **Date:** ______ **Build:** ______
 
@@ -217,10 +247,13 @@ The code does not settle these, so they are not decided here.
    question is sent?** Today the only sign is the refusal after the question
    was sent (`AI-18-AC25`). A line on Home, or in the status area, would be
    a change to the console and a decision about what it shows.
-2. **Where should a conversation live in the navigation?** Today the
-   conversation is at `/copilot` and the navigation entry is "History"
-   (`/copilot/history`), and Home is where a conversation starts. Whether
-   `/copilot` deserves its own entry is a navigation question.
+2. **Where should a conversation live in the navigation?** Settled by
+   `WEB-18` (owner, 2026-11-14): the conversation is at `/copilot` and has
+   no navigation entry of its own — on a conversation the app sidebar lists
+   the chats, elsewhere they are reached from Home (its "AI chats" part
+   opens the list) and the navbar's AI Copilot panel, and Home is where a
+   conversation starts. The old `/copilot/history` address redirects to
+   the newest conversation.
 3. **Should a chat that was had with a colleague be shareable?** Today a
    conversation belongs to one person and cannot be seen by another. The
    product says the assistant is the way the team works; sharing a

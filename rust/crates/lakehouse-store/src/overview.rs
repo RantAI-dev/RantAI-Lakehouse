@@ -174,6 +174,21 @@ pub async fn list_alerts(pool: &PgPool) -> Result<Vec<AlertItem>, StoreError> {
     Ok(rows.into_iter().map(AlertItem::from).collect())
 }
 
+/// Fetch one alert instance by id, or `None` when absent (`SEC-91`).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] if the query fails.
+pub async fn get_alert(pool: &PgPool, id: &str) -> Result<Option<AlertItem>, StoreError> {
+    let sql = format!("SELECT {ALERT_COLUMNS} FROM alert_instance WHERE id = $1");
+    // safe: only the constant `ALERT_COLUMNS` is formatted in; values are bound.
+    let row: Option<AlertRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(AlertItem::from))
+}
+
 /// Mark an alert acknowledged, matching `mock/overview.ts`'s
 /// `acknowledgeAlert`.
 ///

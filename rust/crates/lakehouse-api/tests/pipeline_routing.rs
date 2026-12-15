@@ -210,3 +210,158 @@ async fn both_paths_resolve_to_their_own_handler() {
          reached runs_step_matrix instead), got {per_run_body:?}"
     );
 }
+
+async fn seed_authored_pipeline(pool: &sqlx::PgPool) -> String {
+    let created = lakehouse_store::pipelines::create_pipeline(
+        pool,
+        &lakehouse_store::pipelines::CreatePipelineInput {
+            published: Vec::new(),
+            on_column_change: "replace".to_owned(),
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            name: format!("retry-id-{}", uuid::Uuid::new_v4().simple()),
+            kind: "batch".to_owned(),
+            source_zone: "bronze".to_owned(),
+            source_table: "orders".to_owned(),
+            incremental_column: None,
+            transforms: Vec::new(),
+            fbic_enabled: false,
+            target_zone: "silver".to_owned(),
+            target_table: format!("retry_id_{}", uuid::Uuid::new_v4().simple()),
+            schedule: "manual".to_owned(),
+            owner: None,
+            description: None,
+            max_retries: None,
+            tenant_id: Some(
+                common::CATALOG_TENANT
+                    .parse()
+                    .expect("seeded catalog tenant"),
+            ),
+            depends_on: Vec::new(),
+            connector_id: None,
+            id: None,
+            target_lag: None,
+            run_as: None,
+        },
+        None,
+    )
+    .await
+    .expect("seed authored pipeline");
+    created.id
+}
+
+async fn post_empty_json(
+    app: &axum::Router,
+    path: &str,
+    cookie: &str,
+) -> (StatusCode, serde_json::Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .expect("build POST request"),
+        )
+        .await
+        .expect("router handles POST");
+    let status = resp.status();
+    let body = serde_json::from_slice(
+        &to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("collect POST body"),
+    )
+    .expect("valid JSON");
+    (status, body)
+}
+
+/// BLD-26 (`LH-BLD-15-03` finding 3): `POST /api/pipelines/runs/{runId}/retry`
+/// (and `/cancel`) must return the real authored `pipelineId` (`pl-...`
+/// resolved from Postgres via `authored__<safe>`), never `""`.
+#[tokio::test]
+async fn retry_and_cancel_return_the_real_authored_pipeline_id() {
+    let server = wiremock::MockServer::start().await;
+    let mut overrides = HashMap::new();
+    overrides.insert(
+        "DAGSTER_URL".to_owned(),
+        format!("{}/graphql", server.uri()),
+    );
+    let app = spin_up_with_env(&overrides).await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "fajar@meridian.example").await;
+
+    let pipeline_id = seed_authored_pipeline(&app.pool).await;
+    let job_name = format!("authored__{}", pipeline_id.replace('-', "_"));
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_string_contains(
+            "pipelineRunOrError",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "pipelineRunOrError": {
+                    "__typename": "Run",
+                    "runId": "r-authored",
+                    "pipelineName": job_name,
+                    "status": "FAILURE",
+                    "startTime": 1_700_000_000.0
+                } }
+            })),
+        )
+        .mount(&server)
+        .await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_string_contains(
+            "launchRunReexecution",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "launchRunReexecution": {
+                    "__typename": "LaunchRunSuccess",
+                    "run": { "runId": "r-authored-retry" }
+                } }
+            })),
+        )
+        .mount(&server)
+        .await;
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_string_contains("terminateRun"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "terminateRun": {
+                    "__typename": "TerminateRunSuccess",
+                    "run": { "runId": "r-authored" }
+                } }
+            })),
+        )
+        .mount(&server)
+        .await;
+
+    let (retry_status, retry_body) =
+        post_empty_json(&app.router, "/api/pipelines/runs/r-authored/retry", &cookie).await;
+    assert_eq!(retry_status, StatusCode::OK);
+    assert_eq!(retry_body["id"], "r-authored-retry");
+    assert_eq!(
+        retry_body["pipelineId"], pipeline_id,
+        "retry must return the real authored pipeline id, got {retry_body:?}"
+    );
+
+    let (cancel_status, cancel_body) = post_empty_json(
+        &app.router,
+        "/api/pipelines/runs/r-authored/cancel",
+        &cookie,
+    )
+    .await;
+    assert_eq!(cancel_status, StatusCode::OK);
+    assert_eq!(cancel_body["id"], "r-authored");
+    assert_eq!(
+        cancel_body["pipelineId"], pipeline_id,
+        "cancel must return the real authored pipeline id, got {cancel_body:?}"
+    );
+}

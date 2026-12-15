@@ -10,21 +10,31 @@
 //! create, 404 on a missing id, 409 on a duplicate name or a re-decided
 //! approval, 400 on a malformed body, 503 with no database pool.
 //!
-//! # Scope: no execution runtime
+//! # Scope: no general agent runtime
 //!
-//! `AgentService` has no "run this agent"/"invoke this tool" method, and
-//! this module does not add one. `listRuns`/`getRun` serve historical run
-//! *records* (seeded the same way every other Phase 2 domain seeds its
-//! fixtures) — nothing here launches an agent or a tool. See
-//! `lakehouse_store::agents`'s module doc comment.
+//! `getRun` serves a historical run *record* — nothing here launches an
+//! arbitrary agent or tool. The one real execution door is the headless
+//! employee run (`POST /api/agents/employees/{id}/run`), which dispatches
+//! only the registered copilot tools. See `lakehouse_store::agents`'s
+//! module doc comment.
 //!
-//! # Console surface removed
+//! # Retired and retained surfaces (`WEB-4`)
 //!
-//! `WS1` task 1.11 removed the Agent Workflows and Tool Registry pages:
-//! nothing executes an authored workflow, and the agent runtime never
-//! reads the tool registry. `/api/agents/workflows` still serves real
-//! `Postgres` CRUD, stays registered and `POLICY_TABLE`-classified, and is
-//! left for a later workstream to reuse or retire.
+//! `WS1` task 1.11 removed the Agent Workflows and Tool Registry pages,
+//! and `WEB-3` slice 1 removed the employee and runs-list pages. `WEB-4`
+//! audited every caller before retiring the routes those pages used:
+//! workflows (GET/POST), employee creation and the suspend/resume/revoke
+//! lifecycle, and the runs LIST had no assistant tool, console page, CLI or
+//! script caller, so their handlers, policy entries, audit entries and
+//! tests were removed with them.
+//!
+//! Three `/api/agents/employees*` routes stayed because they are **live**,
+//! not console leftovers: `GET /employees` is read at code-load by Dagster's
+//! schedule factory (`dagster/dispar_orchestrate/agent_runs.py`), `GET
+//! /employees/{id}` names the employee on the retained run-detail page, and
+//! `POST /employees/{id}/run` is the scheduled/manual trigger that same
+//! job calls. `GET /runs/{id}` stays because an assistant approval creates
+//! a real `agent_run` and `/agents/runs/[runId]` shows its trace.
 //!
 //! `GET /api/agents/tools` (WS7 item G4) no longer serves that unread
 //! `agent_tool` Postgres table — it now reflects
@@ -41,13 +51,16 @@
 
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use lakehouse_auth::{PermissionSet, Principal};
+// SEC-68's run-principal builder needs `PrincipalId`; WEB-4 removed the
+// retired create/lifecycle handlers that were the only users of a
+// module-level `StatusCode` (the tests import their own).
+use axum::http::HeaderMap;
+use lakehouse_auth::{PermissionSet, Principal, PrincipalId};
 use lakehouse_core::ApiError;
 use lakehouse_store::PgPool;
+use lakehouse_store::StoreError;
 use lakehouse_store::agents::{
-    self, AgentRun, AgentWorkflow, ApprovalItem, CreateEmployeeInput, CreateWorkflowInput,
-    Decision, DigitalEmployee, LinkedApprovalRequest, RunStep,
+    self, AgentRun, ApprovalItem, Decision, DigitalEmployee, LinkedApprovalRequest, RunStep,
 };
 use lakehouse_store::audit::NewAuditEvent;
 use serde::Deserialize;
@@ -78,14 +91,6 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, ApiErro
     serde_json::from_slice(body).map_err(|err| ApiError::BadRequest(format!("invalid JSON: {err}")))
 }
 
-fn required(field: &str, value: &str) -> Result<String, ApiError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::BadRequest(format!("{field} is required")));
-    }
-    Ok(trimmed.to_owned())
-}
-
 /// The detail a run's step, or a run's outcome, keeps of a tool's result.
 ///
 /// A run's detail is read by a browser on the run page, so it takes the
@@ -99,215 +104,305 @@ fn stored_tool_detail(shown: &Value) -> String {
     serde_json::to_string(shown).unwrap_or_default()
 }
 
-const VALID_AUTONOMY: [&str; 4] = ["L1", "L2", "L3", "L4"];
-
-/// `agent_employee.mode`'s `CHECK` constraint values
-/// (`0025_agent_schedule.sql`) — a headless run uses this to pick the
-/// copilot's `SYSTEM_ASK_SUFFIX`/`SYSTEM_BUILD_SUFFIX` equivalent.
-const VALID_MODE: [&str; 2] = ["ask", "build"];
-
-// ── Workflows ──────────────────────────────────────────────────────────
-
-/// `GET /api/agents/workflows`.
-///
-/// # Errors
-///
-/// 503 if no pool is configured; 500 on a database failure.
-pub async fn list_workflows(
-    State(state): State<AppState>,
-) -> ApiResult<ApiJson<Vec<AgentWorkflow>>> {
-    Ok(ApiJson(agents::list_workflows(pool(&state)?).await?))
-}
-
-/// The `POST /api/agents/workflows` body. Mirrors `CreateWorkflowInput`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateWorkflowBody {
-    name: String,
-    trigger: String,
-    #[serde(default)]
-    step_kinds: Vec<String>,
-    approval_required: bool,
-    #[serde(default)]
-    owner: Option<String>,
-}
-
-/// `POST /api/agents/workflows` — create a workflow. Returns 201.
-///
-/// # Errors
-///
-/// 400 on a malformed body or a blank required field; 409 if the name is
-/// taken; 503/500 as above.
-pub async fn create_workflow(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> ApiResult<(StatusCode, ApiJson<AgentWorkflow>)> {
-    let body: CreateWorkflowBody = parse_body(&body)?;
-    let input = CreateWorkflowInput {
-        name: required("name", &body.name)?,
-        trigger: required("trigger", &body.trigger)?,
-        step_count: i64::try_from(body.step_kinds.len()).unwrap_or(i64::MAX),
-        approval_required: body.approval_required,
-        owner: body.owner,
-    };
-    let created = agents::create_workflow(pool(&state)?, &input).await?;
-    Ok((StatusCode::CREATED, ApiJson(created)))
-}
-
 // ── Employees ──────────────────────────────────────────────────────────
 
-/// `GET /api/agents/employees`.
+/// Whether `presented` is the configured agent run token. `None` on either
+/// side never matches, so with no token configured nothing matches (fail
+/// closed). Shared by [`check_employee_run_auth`] and
+/// [`visible_agent_tenants`], so the run route and the agent reads compare the
+/// token the same way.
+fn run_token_matches(configured: Option<&str>, presented: Option<&str>) -> bool {
+    matches!((configured, presented), (Some(need), Some(got)) if need == got)
+}
+
+/// The organisations whose agents the caller may see (`SEC-76`, decision 1).
+///
+/// `None` means every agent, one with no organisation included. That is the
+/// answer for an unrestricted caller (`*:*`) and for the scheduler, which
+/// presents the run token in `x-run-token` (decision 2). Every other caller
+/// gets `Some` of its own organisations, so an agent with no organisation is
+/// seen by none of them. The narrowing runs in SQL, in the store call that
+/// takes the result.
+fn visible_agent_tenants(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+) -> Option<Vec<Uuid>> {
+    let presented = headers
+        .get("x-run-token")
+        .and_then(|value| value.to_str().ok());
+    let scheduler = run_token_matches(state.config.agent_run_token.as_deref(), presented);
+    if scheduler || crate::routes::catalog::is_unrestricted(principal) {
+        None
+    } else {
+        Some(principal.tenant_ids.clone())
+    }
+}
+
+/// `GET /api/agents/employees`, narrowed to the caller's organisations
+/// (`SEC-76`, decision 1). See [`visible_agent_tenants`].
 ///
 /// # Errors
 ///
 /// 503 if no pool is configured; 500 on a database failure.
 pub async fn list_employees(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
 ) -> ApiResult<ApiJson<Vec<DigitalEmployee>>> {
-    Ok(ApiJson(agents::list_employees(pool(&state)?).await?))
+    let tenants = visible_agent_tenants(&state, &principal, &headers);
+    Ok(ApiJson(
+        agents::list_employees_in(pool(&state)?, tenants.as_deref()).await?,
+    ))
 }
 
 /// `GET /api/agents/employees/{id}`. Uses
-/// [`agents::get_employee_with_metrics`] (WS7 item G3), not the lighter
+/// [`agents::get_employee_with_metrics_in`] (WS7 item G3, narrowed by `SEC-76`
+/// decision 1), not the lighter
 /// [`agents::get_employee`] `list_employees` uses — a single-row DETAIL
 /// read can afford the four real metric columns `list_employees` skips.
 ///
+/// An agent the caller may not see (`SEC-76`, decision 1) is `404`, the same
+/// answer as an unknown id, never `403`, so the answer does not reveal that
+/// the agent exists.
+///
 /// # Errors
 ///
-/// 404 if `id` is unknown; 503/500 as above.
+/// 404 if `id` is unknown or not visible to the caller; 503/500 as above.
 pub async fn get_employee(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<DigitalEmployee>> {
-    let employee = agents::get_employee_with_metrics(pool(&state)?, &id)
+    let tenants = visible_agent_tenants(&state, &principal, &headers);
+    let employee = agents::get_employee_with_metrics_in(pool(&state)?, &id, tenants.as_deref())
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Employee {id} not found")))?;
     Ok(ApiJson(employee))
 }
 
-/// The `POST /api/agents/employees` body. Mirrors `CreateEmployeeInput`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateEmployeeBody {
-    name: String,
-    purpose: String,
-    autonomy: String,
-    #[serde(default)]
-    allowed_tools: Vec<String>,
-    data_scope: String,
-    budget_limit: f64,
-    #[serde(default)]
-    owner: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    schedule_cron: Option<String>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    permissions: Option<String>,
+// WEB-4 retired `POST /api/agents/employees` (and with it the request body,
+// the `agent:manage` permission ceiling and the create-time validation).
+// The store function stays, so a future scheduler or operator tool can
+// reuse it without a migration. SEC-68's dedicated read-roles route and its
+// validation helpers below were NOT retired — they are live.
+
+/// A role set is a set: trim, drop blanks, dedupe in first-seen order so the
+/// same name is never validated or stored twice (ADM-4 D1's shape, reused
+/// here rather than re-derived — `SEC-68`).
+fn normalize_role_names(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in raw {
+        let name = name.trim();
+        if !name.is_empty() && !out.iter().any(|held| held == name) {
+            out.push(name.to_owned());
+        }
+    }
+    out
 }
 
-/// `POST /api/agents/employees` — create a digital employee. Returns 201.
+/// `SEC-68` no-escalation check for an agent's explicit read grant.
 ///
-/// # T3.2 fix: `mode` used to reach the database unvalidated
+/// 1. Every name must exist in Postgres `role` (`400` for an unknown name).
+///    Role names are readable by any authenticated user
+///    (`GET /api/identity/roles`), so answering `400` here leaks nothing.
+/// 2. A caller who is NOT unrestricted (`*:*`) and does NOT hold
+///    `identity:write` may grant ONLY roles it holds itself. This is the
+///    privilege ceiling: a person who may manage agents must not be able
+///    to let one read a table their own role hides. The `403` names the
+///    first role it tried to grant.
 ///
-/// `agent_employee.mode` carries a `CHECK (mode IN ('ask', 'build'))`
-/// constraint (`0025_agent_schedule.sql`), but nothing validated `body.mode`
-/// before this handler handed it to [`agents::create_employee`] — an
-/// invalid value (`{"mode": "sleep"}`) surfaced as a raw Postgres
-/// constraint-violation error (an opaque 500) instead of a clean 400,
-/// exactly the gap [`VALID_MODE`] closes here, the same way [`VALID_AUTONOMY`]
-/// already does for `autonomy`.
-///
-/// # The permissions never exceed the creator's (`SEC-20`, plan 97)
-///
-/// A scheduled run takes its [`PermissionSet`] from the employee's own
-/// `permissions` column and needs no `agent:manage`, so an employee holding
-/// more than its creator would let the creator read what their own roles do
-/// not allow. The route needs `agent:manage` (`POLICY_TABLE`), and
-/// [`check_permission_ceiling`] refuses every permission the creator does not
-/// hold, `*:*` included.
+/// A grant of `[]` is valid and means "reads no tables" (fail closed) —
+/// there is nothing to escalate.
 ///
 /// # Errors
 ///
-/// 400 on a malformed body, a blank required field, an unrecognized
-/// `autonomy`, an unrecognized `mode`, or a `permissions` token that is not
-/// `resource:action`; 403 when `permissions` names one the creator does not
-/// hold; 409 if the name is taken; 503/500 as above.
-pub async fn create_employee(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    body: Bytes,
-) -> ApiResult<(StatusCode, ApiJson<DigitalEmployee>)> {
-    let body: CreateEmployeeBody = parse_body(&body)?;
-    let autonomy = required("autonomy", &body.autonomy)?;
-    if !VALID_AUTONOMY.contains(&autonomy.as_str()) {
-        return Err(ApiError::BadRequest(format!(
-            "autonomy must be one of {VALID_AUTONOMY:?}, got {autonomy:?}"
-        ))
-        .into());
+/// `400` for an unknown role name; `403` for a role the caller does not hold;
+/// `500` (classified) if the role names cannot be read at all — a store that
+/// cannot say which roles exist must not be read as "any grant is fine".
+async fn validate_read_roles(
+    pg: &PgPool,
+    caller: &Principal,
+    requested: &[String],
+) -> Result<(), ApiError> {
+    if requested.is_empty() {
+        return Ok(());
     }
-    if let Some(mode) = &body.mode
-        && !VALID_MODE.contains(&mode.as_str())
+    // Names are bound, never formatted into the statement (rule 4).
+    let found: Vec<String> = sqlx::query_scalar("SELECT name FROM role WHERE name = ANY($1)")
+        .bind(requested)
+        .fetch_all(pg)
+        .await
+        .map_err(StoreError::from)?;
+    if found.len() != requested.len() {
+        let unknown = requested
+            .iter()
+            .find(|name| !found.iter().any(|existing| existing == *name))
+            .cloned()
+            .unwrap_or_default();
+        return Err(ApiError::BadRequest(format!(
+            "unknown role name: {}",
+            unknown.chars().take(64).collect::<String>()
+        )));
+    }
+    if !may_go_beyond_own_roles(caller)
+        && let Some(role) = requested
+            .iter()
+            .find(|name| !caller.role_names.iter().any(|held| held == *name))
     {
-        return Err(ApiError::BadRequest(format!(
-            "mode must be one of {VALID_MODE:?}, got {mode:?}"
-        ))
-        .into());
-    }
-    check_permission_ceiling(&principal, body.permissions.as_deref())?;
-    let input = CreateEmployeeInput {
-        name: required("name", &body.name)?,
-        purpose: required("purpose", &body.purpose)?,
-        autonomy,
-        allowed_tools: body.allowed_tools,
-        data_scope: required("dataScope", &body.data_scope)?,
-        budget_limit: body.budget_limit,
-        owner: body.owner,
-        prompt: body.prompt,
-        schedule_cron: body.schedule_cron,
-        mode: body.mode,
-        permissions: body.permissions,
-    };
-    let created = agents::create_employee(pool(&state)?, &input).await?;
-    Ok((StatusCode::CREATED, ApiJson(created)))
-}
-
-/// `SEC-20`, plan 97: refuses a `permissions` value that grants more than
-/// `creator` holds.
-///
-/// Walks the tokens [`PermissionSet::parse`] yields, because a run parses the
-/// stored column the same way. A non-blank token that does not parse as
-/// `resource:action` would grant nothing when parsed and so slip past this
-/// check unseen; it is refused with a 400 instead of being stored, which keeps
-/// the stored string equal to what was checked. [`PermissionSet::has`] answers
-/// per token, so `*:*` and `resource:*` pass only for a creator whose own
-/// grant is as wide.
-///
-/// # Errors
-///
-/// 400 for a token that is not `resource:action`; 403 naming the first
-/// permission `creator` does not hold. The name comes from the request.
-fn check_permission_ceiling(creator: &Principal, asked: Option<&str>) -> Result<(), ApiError> {
-    for token in asked.unwrap_or("").split(',') {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        let Some(permission) = PermissionSet::parse(token).as_strings().pop() else {
-            return Err(ApiError::BadRequest(
-                "permissions must be comma-separated resource:action pairs".to_owned(),
-            ));
-        };
-        if !creator.permissions.has(&permission) {
-            return Err(ApiError::PermissionDenied(format!(
-                "you cannot give an employee the permission {permission}, which you do not hold"
-            )));
-        }
+        return Err(ApiError::PermissionDenied(format!(
+            "you cannot grant the role {role} to an agent because you do not hold it"
+        )));
     }
     Ok(())
 }
+
+/// The `PUT /api/agents/employees/{id}/read-roles` body. A complete
+/// replacement, not a delta: omitting a role revokes it, and `[]` means the
+/// agent reads no tables at all.
+#[derive(Debug, Deserialize)]
+pub struct SetEmployeeReadRolesBody {
+    roles: Vec<String>,
+}
+
+/// `PUT /api/agents/employees/{id}/read-roles` — set an employee's explicit
+/// table-access grant (`SEC-68`). Needs `agent:manage` (`POLICY_TABLE`) AND
+/// passes [`validate_read_roles`]'s unknown-name and no-escalation checks.
+/// The central audit writer records the change under `agent.read_roles.set`.
+///
+/// # Errors
+///
+/// `400` on a malformed body or an unknown role name; `403` when a restricted
+/// caller names a role it does not hold; `404` if `id` is unknown; `503` with
+/// no Postgres pool; `500` (classified) on a storage failure.
+pub async fn set_employee_read_roles(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<ApiJson<DigitalEmployee>> {
+    let body: SetEmployeeReadRolesBody = parse_body(&body)?;
+    let roles = normalize_role_names(&body.roles);
+    let pg = pool(&state)?;
+    validate_read_roles(pg, &principal, &roles).await?;
+    let result = agents::set_employee_read_roles(pg, &id, &roles).await;
+    map_transition_result(&id, result)
+}
+
+/// The `PUT /api/agents/employees/{id}/tenant` body: the organisation the
+/// agent works in, as a camelCase `tenantId`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetEmployeeTenantBody {
+    tenant_id: Uuid,
+}
+
+/// The 403 sentence a caller gets when it lacks the anti-escalation bar
+/// ([`may_go_beyond_own_roles`]) and tries to change an agent's organisation
+/// (SEC-76 review, BLOCKER 1). It is this crate's own fixed sentence.
+const ORGANISATION_NEEDS_ADMIN_SENTENCE: &str =
+    "changing an agent's organisation needs an administrator";
+
+/// The 409 sentence when the agent's organisation changed between the check
+/// and the write. Nothing is written, so the caller simply asks again.
+const ORGANISATION_CHANGED_SENTENCE: &str =
+    "this agent's organisation changed while you were setting it; try again";
+
+/// `PUT /api/agents/employees/{id}/tenant` — set the organisation an agent
+/// works in (`SEC-76`, decision 3). Needs `agent:manage` (`POLICY_TABLE`).
+///
+/// Checks, in this order, before anything is written:
+///
+/// 1. The caller is unrestricted (`*:*`) or holds `identity:write`
+///    ([`may_go_beyond_own_roles`], the bar #714 uses for read roles). Anyone
+///    else gets `403` with [`ORGANISATION_NEEDS_ADMIN_SENTENCE`].
+/// 2. When the agent already has an organisation, a caller who is not
+///    unrestricted belongs to that CURRENT one.
+/// 3. A caller who is not unrestricted belongs to the TARGET one.
+/// 4. The target organisation exists.
+///
+/// Refusals in 2 to 4 are the same `404` `tenant_scope` gives, so the answer
+/// never shows whether an organisation exists. The write then checks that the
+/// current organisation is still the one checked, and refuses with `409` if it
+/// moved. The change is audited as `agent.tenant.set`, with the old and new
+/// organisation ids in `args`.
+///
+/// # Errors
+///
+/// `400` on a malformed body; `403` for a caller without the bar above; `404`
+/// if `id` is unknown, an organisation is not reachable for the caller, or the
+/// target does not exist; `409` if the agent's organisation changed under the
+/// request; `503` with no Postgres pool; `500` (classified) on a storage
+/// failure.
+pub async fn set_employee_tenant(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<ApiJson<DigitalEmployee>> {
+    let body: SetEmployeeTenantBody = parse_body(&body)?;
+    let pg = pool(&state)?;
+    if !may_go_beyond_own_roles(&principal) {
+        return Err(
+            ApiError::PermissionDenied(ORGANISATION_NEEDS_ADMIN_SENTENCE.to_owned()).into(),
+        );
+    }
+    let agent = agents::get_employee_run_config(pg, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Employee {id} not found")))?;
+    let unrestricted = crate::routes::catalog::is_unrestricted(&principal);
+    if let Some(current) = agent.tenant_id
+        && !unrestricted
+        && !principal.in_tenant(current)
+    {
+        return Err(ApiError::NotFound("tenant not found".to_owned()).into());
+    }
+    // Membership is checked before existence, so the two refusals look the
+    // same to a caller who may not reach the organisation at all.
+    if !unrestricted && !principal.in_tenant(body.tenant_id) {
+        return Err(ApiError::NotFound("tenant not found".to_owned()).into());
+    }
+    if !lakehouse_store::identity::tenant_exists(pg, body.tenant_id).await? {
+        return Err(ApiError::NotFound("tenant not found".to_owned()).into());
+    }
+    let change = agents::set_employee_tenant(pg, &id, agent.tenant_id, body.tenant_id)
+        .await
+        .map_err(|err| match err {
+            StoreError::NotFound => ApiError::NotFound(format!("Employee {id} not found")),
+            other => other.into(),
+        })?
+        .ok_or_else(|| ApiError::Conflict(ORGANISATION_CHANGED_SENTENCE.to_owned()))?;
+    audit_coverage::record_best_effort(
+        &state,
+        ai_audit::build_event(
+            principal.kind_for_audit(),
+            Some(&principal),
+            None,
+            AGENT_TENANT_SET_ACTION,
+            Some("digital_employee"),
+            Some(&id),
+            &json!({
+                "old_tenant_id": change.old_tenant_id.map(|tenant| tenant.to_string()),
+                "new_tenant_id": body.tenant_id.to_string(),
+            }),
+            "executed",
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    let employee = agents::get_employee_with_metrics(pg, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Employee {id} not found")))?;
+    Ok(ApiJson(employee))
+}
+
+/// The audit action [`set_employee_tenant`] writes. The coverage table in
+/// `crate::audit_coverage` names it, and its guard test looks for this
+/// literal in `src/routes/`.
+const AGENT_TENANT_SET_ACTION: &str = "agent.tenant.set";
 
 fn map_transition_result(
     id: &str,
@@ -322,44 +417,11 @@ fn map_transition_result(
     }
 }
 
-/// `POST /api/agents/employees/{id}/suspend`.
-///
-/// # Errors
-///
-/// 404 if `id` is unknown; 503/500 as above.
-pub async fn suspend_employee(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<ApiJson<DigitalEmployee>> {
-    let result = agents::suspend_employee(pool(&state)?, &id).await;
-    map_transition_result(&id, result)
-}
-
-/// `POST /api/agents/employees/{id}/resume`.
-///
-/// # Errors
-///
-/// 404 if `id` is unknown; 503/500 as above.
-pub async fn resume_employee(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<ApiJson<DigitalEmployee>> {
-    let result = agents::resume_employee(pool(&state)?, &id).await;
-    map_transition_result(&id, result)
-}
-
-/// `POST /api/agents/employees/{id}/revoke`.
-///
-/// # Errors
-///
-/// 404 if `id` is unknown; 503/500 as above.
-pub async fn revoke_employee(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<ApiJson<DigitalEmployee>> {
-    let result = agents::revoke_employee(pool(&state)?, &id).await;
-    map_transition_result(&id, result)
-}
+// WEB-4 retired the `{id}/{suspend,resume,revoke}` lifecycle routes (no
+// caller outside the removed console pages). The store functions stay, so a
+// future scheduler or operator tool can reuse them without a migration.
+// The `map_transition_result` helper above is retained: SEC-68's
+// `PUT /employees/{id}/read-roles` still needs it.
 
 // ── Tools ──────────────────────────────────────────────────────────────
 
@@ -460,49 +522,23 @@ pub async fn list_tools(
 
 // ── Runs ───────────────────────────────────────────────────────────────
 
-/// Query parameters shared by `GET /api/agents/runs` and
-/// `GET /api/agents/approvals`.
+/// Query parameters for `GET /api/agents/approvals`.
+///
+/// The runs LIST was retired by WEB-4 (no caller), so this filter is now
+/// only the approvals inbox's `?employeeId=`.
 #[derive(Debug, Deserialize)]
 pub struct EmployeeQuery {
     /// `?employeeId=<id>` — restrict to one employee.
     employee_id: Option<String>,
 }
 
-/// `GET /api/agents/runs?employeeId=` — mirrors `AgentService::listRuns`.
-///
-/// `SEC-20` (plan ai-118): a run belongs to the deployment, not to a tenant
-/// — `agent_employee` has no tenant column and its `owner` is free text — so
-/// the shared catalog's own rule decides who reads the run history: the
-/// tenant that owns the shared catalog, or an unrestricted caller. A caller
-/// the rule refuses gets the empty list, so the answer says nothing about
-/// what the deployment ran.
-///
-/// # Errors
-///
-/// 503 if no pool is configured; 500 on a database failure.
-pub async fn list_runs(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    headers: HeaderMap,
-    Query(query): Query<EmployeeQuery>,
-) -> ApiResult<ApiJson<Vec<AgentRun>>> {
-    if crate::routes::catalog::catalog_tenant_refusal(&state, &principal, &headers)
-        .await?
-        .is_some()
-    {
-        return Ok(ApiJson(Vec::new()));
-    }
-    Ok(ApiJson(
-        agents::list_runs(pool(&state)?, query.employee_id.as_deref()).await?,
-    ))
-}
-
 /// `GET /api/agents/runs/{id}`.
 ///
 /// `SEC-20` (plan ai-118): the run history is the deployment's, so the
-/// shared catalog's own rule decides who reads it (see [`list_runs`]). A
-/// caller the rule refuses gets the unknown 404, so the answer says nothing
-/// about whether the run exists.
+/// shared catalog's own rule decides who reads it. A caller the rule
+/// refuses gets the unknown 404, so the answer says nothing about whether
+/// the run exists. This route stays: an assistant approval creates a real
+/// `agent_run` and `/agents/runs/[runId]` shows its trace (`WEB-3` D3).
 ///
 /// # Errors
 ///
@@ -520,7 +556,11 @@ pub async fn get_run(
     {
         return Err(ApiError::NotFound(format!("Run {id} not found")).into());
     }
-    let run = agents::get_run(pool(&state)?, &id)
+    // SEC-76, decision 4: a run is found only through its agent's organisation.
+    // A valid x-run-token (the scheduler) finds every run, as it sees every
+    // agent: the token already authorises running any agent.
+    let tenants = visible_agent_tenants(&state, &principal, &headers);
+    let run = agents::get_run_in(pool(&state)?, &id, tenants.as_deref())
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Run {id} not found")))?;
     Ok(ApiJson(run))
@@ -535,10 +575,22 @@ pub async fn get_run(
 /// 503 if no pool is configured; 500 on a database failure.
 pub async fn list_approvals(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     Query(query): Query<EmployeeQuery>,
 ) -> ApiResult<ApiJson<Vec<ApprovalItem>>> {
+    // SEC-76, decision 4: a tool call's approval is listed only to a caller who
+    // may see its agent, so the list shows nothing the caller could not decide.
+    // A valid x-run-token (the scheduler) lists every approval, as it sees every
+    // agent: the token already authorises running any agent.
+    let tenants = visible_agent_tenants(&state, &principal, &headers);
     Ok(ApiJson(
-        agents::list_approvals(pool(&state)?, query.employee_id.as_deref()).await?,
+        agents::list_approvals_in(
+            pool(&state)?,
+            query.employee_id.as_deref(),
+            tenants.as_deref(),
+        )
+        .await?,
     ))
 }
 
@@ -594,11 +646,9 @@ pub(crate) fn refuse_own_request(
     principal: &Principal,
 ) -> Result<(), ApiError> {
     match (existing.requested_by_user_id, principal.user_id()) {
-        (Some(requester), Some(decider)) if requester == decider => {
-            Err(ApiError::PermissionDenied(
-                "tidak boleh menyetujui permintaan milik sendiri".to_owned(),
-            ))
-        }
+        (Some(requester), Some(decider)) if requester == decider => Err(
+            ApiError::PermissionDenied("you cannot approve your own request".to_owned()),
+        ),
         _ => Ok(()),
     }
 }
@@ -698,6 +748,32 @@ fn decide_approval_audit_event(
     )
 }
 
+/// Writes the one `refused` audit row a refused decision leaves (`AI-28`,
+/// `LH-AI-18-10`): the approval's own action, naming why the decision was
+/// refused. Nothing is decided when this runs.
+async fn audit_refused_decision(
+    state: &AppState,
+    principal: &Principal,
+    approval: &ApprovalItem,
+    id: &str,
+    comment: Option<&str>,
+    reason: &str,
+) {
+    audit_coverage::record_best_effort(
+        state,
+        decide_approval_audit_event(
+            principal,
+            &approval.action,
+            id,
+            comment,
+            "refused",
+            approval.run_id.as_deref(),
+            Some(reason),
+        ),
+    )
+    .await;
+}
+
 /// The name `crate::audit_coverage::AUDIT_TABLE` gives `POST
 /// /api/agents/approvals/{id}/decide`, and the action of the `refused` row
 /// `auth_gate` writes when it turns the call away (`GOV-1`). The row a
@@ -761,24 +837,51 @@ pub async fn decide_approval(
         Err(err) => return Err(ApiError::from(err).into()),
     };
 
+    // SEC-76, decision 3: the approval's agent sets the organisation its call
+    // runs in, so the approver must belong to it. Checked before the requester
+    // rule and before the store call, so a refusal decides nothing.
+    //
+    // The copilot (`emp-copilot`) is exempt from the agent rule (SEC-76,
+    // decision 3 exemption). It is interactive, serves every organisation, and
+    // has no organisation of its own (NULL). SEC-86 gives it its own rule: an
+    // APPROVE resolves the requester from `requested_by_user_id` and replays in
+    // the organisations the approver and the requester share
+    // (`copilot_replay_tenants`, below). A REJECT resolves nothing and executes
+    // nothing, so any `agent:approve` holder can still reject.
+    let is_copilot = existing
+        .as_ref()
+        .is_some_and(|existing| existing.employee_id == agents::COPILOT_EMPLOYEE_ID);
+    let agent_tenant = match existing.as_ref() {
+        Some(existing) if !is_copilot => {
+            Some(approval_agent(&state, &principal, existing, &id, body.comment.as_deref()).await?)
+        }
+        _ => None,
+    };
+
     if let Some(existing) = existing.as_ref()
         && let Err(err) = refuse_own_request(existing, &principal)
     {
-        audit_coverage::record_best_effort(
+        audit_refused_decision(
             &state,
-            decide_approval_audit_event(
-                &principal,
-                &existing.action,
-                &id,
-                body.comment.as_deref(),
-                "refused",
-                existing.run_id.as_deref(),
-                Some("the requester may not decide their own request"),
-            ),
+            &principal,
+            existing,
+            &id,
+            body.comment.as_deref(),
+            "the requester may not decide their own request",
         )
         .await;
         return Err(err.into());
     }
+
+    // SEC-86: the copilot's replay organisations are resolved before the store
+    // call, so a refusal decides nothing and the approval stays `pending`.
+    let copilot_tenants = match existing.as_ref() {
+        Some(existing) if is_copilot && decision == Decision::Approved => Some(
+            copilot_replay_tenants(&state, &principal, existing, &id, body.comment.as_deref())
+                .await?,
+        ),
+        _ => None,
+    };
 
     let approval = match agents::decide_approval(pg, &id, decision, body.comment.as_deref()).await {
         Ok(updated) => updated,
@@ -790,17 +893,13 @@ pub async fn decide_approval(
             // lost the pending→decided race writes one `refused` audit row
             // naming why, instead of silently returning.
             if let Some(existing) = existing.as_ref() {
-                audit_coverage::record_best_effort(
+                audit_refused_decision(
                     &state,
-                    decide_approval_audit_event(
-                        &principal,
-                        &existing.action,
-                        &id,
-                        body.comment.as_deref(),
-                        "refused",
-                        existing.run_id.as_deref(),
-                        Some("already decided"),
-                    ),
+                    &principal,
+                    existing,
+                    &id,
+                    body.comment.as_deref(),
+                    "already decided",
                 )
                 .await;
             }
@@ -930,7 +1029,21 @@ pub async fn decide_approval(
             "notExecuted": { "reason": "permission", "required": spec.permission },
         })));
     }
-    let result = ai_tools::run_tool(&state, Some(&principal), &pending.tool, &args).await;
+    // SEC-76, decision 3: the call runs in the agent's own organisation, as the
+    // approver's principal narrowed to that organisation. The audit below still
+    // names the approver. The copilot's call runs in the organisations the
+    // approver shares with the requester (SEC-86).
+    let replay = match (agent_tenant, copilot_tenants) {
+        (Some(tenant_id), _) => approval_replay_principal(&principal, tenant_id),
+        (None, Some(tenants)) => approval_replay_principal_in(&principal, tenants),
+        (None, None) => {
+            return Err(ApiError::Internal(format!(
+                "approval {id} has no agent to run its call for"
+            ))
+            .into());
+        }
+    };
+    let result = ai_tools::run_tool(&state, Some(&replay), &pending.tool, &args).await;
     // LH-QS-2-08 (owner 2026-11-12): this run's outcome is read by a browser,
     // and so is this route's answer, so both carry the browser's copy of an
     // engine failure. No model reads the result here.
@@ -982,6 +1095,11 @@ pub struct RunEmployeeQuery {
     token: Option<String>,
 }
 
+/// The 409 sentence a run of an agent with no organisation gets (`SEC-76`,
+/// decision 5). It is this crate's own fixed sentence, so no upstream text
+/// reaches the response.
+const NO_ORGANISATION_SENTENCE: &str = "this agent has no organisation; set one before it runs";
+
 /// `POST /api/agents/employees/{id}/run` request body: an optional prompt
 /// override for this one run, in place of the employee's own
 /// `agent_employee.prompt`.
@@ -1011,13 +1129,229 @@ enum RunAuth {
 /// the live principal the auth middleware built for this request, so
 /// `RunAuth::Principal` hands it back by reference and `RunAuth::Token`
 /// (a schedule or service token, with no interactive user behind it)
-/// yields `None`. `run_headless_loop` forwards this same value to every
-/// `ai_tools::run_tool` call for the run's whole duration.
+/// yields `None`. `SEC-68` now derives the run's actual tool principal from
+/// the employee's read grant instead, so this stays for the auth-shape
+/// tests only.
+#[cfg(test)]
 fn principal_for_run_auth(auth: &RunAuth) -> Option<&Principal> {
     match auth {
         RunAuth::Token => None,
         RunAuth::Principal(p) => Some(p),
     }
+}
+
+/// `SEC-68` (#714)'s anti-escalation bar: a caller may give an agent roles it
+/// does not hold, and may change an agent's organisation, only when it is
+/// unrestricted (`*:*`) or holds `identity:write`. Every check that needs this
+/// bar calls this function, so the bar lives in one place.
+fn may_go_beyond_own_roles(caller: &Principal) -> bool {
+    crate::routes::catalog::is_unrestricted(caller) || caller.has("identity:write")
+}
+
+/// `SEC-68`: the role names an agent run uses for table access, derived from
+/// the agent's OWN explicit grant — never from whatever the trigger happens
+/// to carry.
+///
+/// * A scheduled/service run (`RunAuth::Token`, no caller) uses strictly
+///   `grant`.
+/// * An unrestricted caller (`*:*`) or one holding `identity:write` also
+///   uses `grant` in full — they are allowed to manage agents whose tables
+///   exceed their own role's.
+/// * Any other human is intersected with the grant: the run can read only
+///   roles the human actually holds AND the agent was granted.
+/// * An empty result becomes [`NO_GRANT_ROLE`], a name no role carries, so
+///   every `for_roles` call site resolves it to ZERO tables. That is the
+///   fail-closed case: a grant-less agent run never becomes `All`.
+///
+/// [`NO_GRANT_ROLE`]: crate::table_access::NO_GRANT_ROLE
+fn effective_read_roles(grant: &[String], caller: Option<&Principal>) -> Vec<String> {
+    let may_exceed = caller.is_some_and(may_go_beyond_own_roles);
+    let mut roles: Vec<String> = match caller {
+        None => grant.to_vec(),
+        Some(_) if may_exceed => grant.to_vec(),
+        Some(human) => grant
+            .iter()
+            .filter(|role| human.role_names.iter().any(|held| held == *role))
+            .cloned()
+            .collect(),
+    };
+    roles.dedup();
+    if roles.is_empty() {
+        vec![crate::table_access::NO_GRANT_ROLE.to_owned()]
+    } else {
+        roles
+    }
+}
+
+/// The [`Principal`] an agent run acts as for every tool call (`SEC-68`,
+/// `SEC-76`).
+///
+/// A human-triggered run keeps the human's id, display name and permissions,
+/// so the audit stays truthful, but it acts in the agent's organisation
+/// (`agent_tenant_id`) and carries the narrowed [`effective_read_roles`] as
+/// its role names. A scheduled run has no caller, so it acts as the agent
+/// itself: its id is the agent's `principal_id` (`agent_principal_id`), its
+/// tenant is the agent's, and it carries the same roles and the employee's
+/// own permission ceiling. Tools that require a principal run it only within
+/// the grant. Audit identity is derived separately from [`RunAuth`] and is
+/// unaffected.
+fn build_run_principal(
+    auth: &RunAuth,
+    roles: Vec<String>,
+    perms: &PermissionSet,
+    actor_label: &str,
+    agent_principal_id: Uuid,
+    agent_tenant_id: Uuid,
+) -> Principal {
+    match auth {
+        RunAuth::Principal(human) => {
+            let mut run = human.clone();
+            run.role_names = roles;
+            run.tenant_ids = vec![agent_tenant_id];
+            run
+        }
+        RunAuth::Token => Principal {
+            id: PrincipalId::Service(agent_principal_id),
+            tenant_ids: vec![agent_tenant_id],
+            display_name: actor_label.to_owned(),
+            permissions: perms.clone(),
+            provider: "service".to_owned(),
+            must_change_password: false,
+            role_names: roles,
+        },
+    }
+}
+
+/// The [`Principal`] an approved tool call runs as (`SEC-76`, decision 3, as
+/// revised 2026-11-27).
+///
+/// The approver's id, name, permissions and roles stay, so the call runs with
+/// the rights the approver holds and the audit names the person who decided.
+/// Only the organisation narrows: the call sees `tenant_id`, the agent's
+/// organisation, and none of the approver's other organisations. The approver's
+/// broad roles are not narrowed to the agent's grant, so the approver's own deny
+/// and visibility checks (for example `may_download`) still apply to the call.
+fn approval_replay_principal(approver: &Principal, tenant_id: Uuid) -> Principal {
+    approval_replay_principal_in(approver, vec![tenant_id])
+}
+
+/// [`approval_replay_principal`] for a set of organisations: the copilot's
+/// replay runs in every organisation the approver and the requester share
+/// (`SEC-86`), which can be more than one.
+fn approval_replay_principal_in(approver: &Principal, tenant_ids: Vec<Uuid>) -> Principal {
+    let mut replay = approver.clone();
+    replay.tenant_ids = tenant_ids;
+    replay
+}
+
+/// The fixed sentence an APPROVE of a copilot approval with no recorded
+/// requester gets (`SEC-86`). A service identity asked, so no organisation can
+/// be resolved for the replay; the approval can still be rejected.
+const NO_REQUESTER_SENTENCE: &str = "this approval does not say which organisation it was asked in; \
+                                     reject it and ask again from the chat";
+
+/// The organisations a copilot approval's call replays in (`SEC-86`): the ones
+/// the approver and the requester both belong to.
+///
+/// The copilot has no organisation of its own, and the chat's active
+/// organisation is not stored with the approval, so the requester's reach is
+/// what bounds the call: the requester's organisations are read NOW from
+/// `app_user_tenant` (a person who has left an organisation no longer reaches
+/// it), through the same query `RPT-1` uses. For an unrestricted approver the
+/// set is the requester's organisations, since such a principal belongs to all
+/// of them. Each refusal writes its one `refused` audit row and decides
+/// nothing, so the approval stays `pending`.
+///
+/// # Errors
+///
+/// `409` with [`NO_REQUESTER_SENTENCE`] when the approval records no requester;
+/// `404` when the approver shares no organisation with the requester; `503`/`500`
+/// on a database failure.
+async fn copilot_replay_tenants(
+    state: &AppState,
+    principal: &Principal,
+    approval: &ApprovalItem,
+    id: &str,
+    comment: Option<&str>,
+) -> ApiResult<Vec<Uuid>> {
+    let Some(requester) = approval.requested_by_user_id else {
+        audit_refused_decision(
+            state,
+            principal,
+            approval,
+            id,
+            comment,
+            "the approval records no requester",
+        )
+        .await;
+        return Err(ApiError::Conflict(NO_REQUESTER_SENTENCE.to_owned()).into());
+    };
+    let mut tenants = lakehouse_store::identity::user_tenant_ids(pool(state)?, requester).await?;
+    if !crate::routes::catalog::is_unrestricted(principal) {
+        tenants.retain(|tenant| principal.in_tenant(*tenant));
+    }
+    if tenants.is_empty() {
+        audit_refused_decision(
+            state,
+            principal,
+            approval,
+            id,
+            comment,
+            "the approver shares no organisation with the requester",
+        )
+        .await;
+        return Err(ApiError::NotFound(format!("Approval {id} not found")).into());
+    }
+    Ok(tenants)
+}
+
+/// The organisation of the agent a pending approval acts for, when `principal`
+/// may decide it (`SEC-76`, decision 3).
+///
+/// An agent with no organisation is a `409` with [`NO_ORGANISATION_SENTENCE`]
+/// for every approver, an unrestricted one included. An approver who is neither
+/// in the agent's organisation nor unrestricted gets the approval's own
+/// not-found answer, so the answer does not reveal the agent. Each refusal
+/// writes its one `refused` audit row and decides nothing, so the approval
+/// stays `pending`.
+///
+/// # Errors
+///
+/// `409` for an agent with no organisation; `404` for an approver outside the
+/// agent's organisation and for an agent that no longer exists; `503`/`500` on a
+/// database failure.
+async fn approval_agent(
+    state: &AppState,
+    principal: &Principal,
+    approval: &ApprovalItem,
+    id: &str,
+    comment: Option<&str>,
+) -> ApiResult<Uuid> {
+    let agent = agents::get_employee_run_config(pool(state)?, &approval.employee_id).await?;
+    let (error, reason) = match agent {
+        Some(agent) => match agent.tenant_id {
+            Some(tenant)
+                if principal.in_tenant(tenant)
+                    || crate::routes::catalog::is_unrestricted(principal) =>
+            {
+                return Ok(tenant);
+            }
+            Some(_) => (
+                ApiError::NotFound(format!("Approval {id} not found")),
+                "the approver is outside the agent's organisation",
+            ),
+            None => (
+                ApiError::Conflict(NO_ORGANISATION_SENTENCE.to_owned()),
+                "the agent has no organisation",
+            ),
+        },
+        None => (
+            ApiError::NotFound(format!("Approval {id} not found")),
+            "the agent of this approval no longer exists",
+        ),
+    };
+    audit_refused_decision(state, principal, approval, id, comment, reason).await;
+    Err(error.into())
 }
 
 /// The `(trigger, principal_id, principal_kind, actor)` tuple
@@ -1071,9 +1405,7 @@ fn check_employee_run_auth(
     query_token: Option<&str>,
     principal: Option<&Principal>,
 ) -> Result<RunAuth, ApiError> {
-    if let Some(need) = configured
-        && header_token.or(query_token) == Some(need)
-    {
+    if run_token_matches(configured, header_token.or(query_token)) {
         return Ok(RunAuth::Token);
     }
     match principal {
@@ -1369,10 +1701,11 @@ async fn run_headless_loop_inner(
     ];
     let tools = headless_tools(perms, is_build);
 
-    // `principal` is the SAME `Principal` `run_employee`'s auth guard
-    // already built for this request (`principal_for_run_auth`) — passed
-    // down once, not reloaded, and used for the run's entire duration: a
-    // user-triggered run acts as that one user for every tool call below.
+    // `principal` is the run principal `run_employee` built once, before the
+    // run starts (`build_run_principal`, `SEC-68`/`SEC-76`), and it is used
+    // for the run's entire duration: a scheduled run acts as the agent's own
+    // identity in the agent's organisation, and a manual run acts as the
+    // triggering person in that organisation.
 
     let mut step_no: u32 = 0;
     let mut budget_consumed: f64 = 0.0;
@@ -1710,9 +2043,8 @@ async fn run_headless_loop_inner(
                         // SEC-57: the approval names the HUMAN who started
                         // this run, when a person started it — so the API
                         // can refuse them deciding their own request. A
-                        // scheduled run (`RunAuth::Token`) has no
-                        // principal at all, and a service identity's id
-                        // is never an `app_user.id`, so both record NULL:
+                        // scheduled run acts as its agent's service identity,
+                        // which `user_id` does not name, so it records NULL:
                         // nobody asked in person, so nobody is refused as
                         // "the requester".
                         requested_by: principal.and_then(Principal::user_id),
@@ -1775,12 +2107,12 @@ async fn run_headless_loop_inner(
             // itself is the authorization, mirroring how `gold_export_job`
             // already runs its own `WriteLow`-equivalent export unattended.
             step_no += 1;
-            // `principal` is `run_employee`'s own auth-guard result,
-            // forwarded unchanged (C2-F2/C2-F3): a manually-triggered run
-            // acts as the triggering user for every tool call in this run,
-            // a schedule-triggered run passes `None`, and a principal-
-            // requiring tool (`run_saved_query`) is responsible for
-            // refusing `None` with a named reason rather than a bare 401.
+            // `principal` is the run principal from `build_run_principal`,
+            // forwarded unchanged. A manual run acts as the triggering person
+            // for every tool call, and a scheduled run acts as the agent's
+            // own identity (`SEC-76`), so a run always has a principal here.
+            // A principal-requiring tool still refuses `None` with a named
+            // reason, as a defence for callers that pass none.
             let result = ai_tools::run_tool(state, principal, &call.function.name, &args).await;
             // LH-QS-2-08 (owner 2026-11-12): the step's detail is read by a
             // browser, so it stores the browser's copy of an engine failure
@@ -1896,9 +2228,12 @@ fn push_tool_result(
 /// * 400 — `id` is the reserved `emp-copilot` row (interactive-only, never
 ///   runnable headlessly); or the employee has no `prompt` and none was
 ///   supplied in the body; or the body is malformed JSON.
-/// * 404 — `id` is unknown.
+/// * 404 — `id` is unknown, or the caller is a person outside the
+///   employee's organisation who is not unrestricted (the same answer as an
+///   unknown id, so the organisation is not revealed).
 /// * 409 — the employee's `status` is `"paused"` (suspended) or
-///   `"cancelled"` (revoked).
+///   `"cancelled"` (revoked), or the employee has no organisation (`"this
+///   agent has no organisation; set one before it runs"`).
 /// * 503 — no Postgres pool configured.
 ///
 /// # The permission ceiling (plan invariant 7)
@@ -1958,6 +2293,21 @@ pub async fn run_employee(
         .into());
     }
 
+    // SEC-76 decisions 5 and 6: a run works in the agent's organisation, so
+    // an agent with none set does not run, scheduled or manual, and no tool
+    // or model call is made. A person outside that organisation who is not
+    // unrestricted gets the same 404 an unknown employee gets, so the answer
+    // reveals nothing about the agent's organisation.
+    let Some(tenant_id) = config.tenant_id else {
+        return Err(ApiError::Conflict(NO_ORGANISATION_SENTENCE.to_owned()).into());
+    };
+    if let RunAuth::Principal(human) = &auth
+        && !human.in_tenant(tenant_id)
+        && !crate::routes::catalog::is_unrestricted(human)
+    {
+        return Err(ApiError::NotFound(format!("Employee {id} not found")).into());
+    }
+
     let body: RunEmployeeBody = if body.is_empty() {
         RunEmployeeBody::default()
     } else {
@@ -1974,13 +2324,23 @@ pub async fn run_employee(
 
     let (trigger, principal_id, principal_kind, actor) =
         run_employee_audit_identity(&auth, &config.name);
-    let principal = principal_for_run_auth(&auth);
+    let perms = PermissionSet::parse(&config.permissions);
+    let is_build = config.mode == "build";
+
+    // SEC-68: table access for this run comes from the agent's OWN explicit
+    // grant, narrowed further by a restricted human trigger. Resolve it
+    // BEFORE the run starts: a store that cannot say what the grant reads is
+    // a refusal (500, no upstream text), never an implicit "all tables".
+    let roles = effective_read_roles(
+        &config.read_roles,
+        principal.as_ref().map(|Extension(principal)| principal),
+    );
+    let run_principal =
+        build_run_principal(&auth, roles, &perms, &actor, config.principal_id, tenant_id);
+    crate::table_access::for_principal(state.pg.as_deref(), &run_principal).await?;
 
     let run_id = format!("run-emp-{}", Uuid::new_v4());
     agents::create_run(pg, &run_id, &id, trigger, &actor).await?;
-
-    let perms = PermissionSet::parse(&config.permissions);
-    let is_build = config.mode == "build";
 
     let outcome = run_headless_loop(
         &state,
@@ -1989,7 +2349,7 @@ pub async fn run_employee(
         &prompt,
         is_build,
         &perms,
-        principal,
+        Some(&run_principal),
         principal_id,
         principal_kind,
         &actor,
@@ -2016,7 +2376,7 @@ mod tests {
     use std::collections::HashMap;
 
     use axum::body::to_bytes;
-    use axum::http::Request;
+    use axum::http::{Request, StatusCode};
     use lakehouse_auth::PrincipalId;
     use serde_json::Value;
     use tower::ServiceExt;
@@ -2032,12 +2392,13 @@ mod tests {
 
     #[tokio::test]
     async fn every_database_backed_route_returns_503_without_a_pool() {
+        // Only the routes WEB-4 kept: the retired workflows, employee
+        // create/lifecycle and runs-list paths are asserted 404 in
+        // `tests/route_auth.rs`'s WEB-4 regression instead.
         let paths = [
-            "/api/agents/workflows",
             "/api/agents/employees",
             "/api/agents/employees/emp-x",
             "/api/agents/tools",
-            "/api/agents/runs",
             "/api/agents/runs/run-x",
             "/api/agents/approvals",
         ];
@@ -2104,22 +2465,277 @@ mod tests {
         );
     }
 
+    // ── SEC-68: runtime narrowing and grant validation ──────────────────
+
+    fn principal_with(permissions: &str, roles: &[&str]) -> Principal {
+        Principal {
+            id: PrincipalId::User(Uuid::from_u128(7)),
+            tenant_ids: Vec::new(),
+            display_name: "Tester".to_owned(),
+            permissions: PermissionSet::parse(permissions),
+            provider: "local".to_owned(),
+            must_change_password: false,
+            role_names: roles.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn grant(roles: &[&str]) -> Vec<String> {
+        roles.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// SEC-68 D1: a grant-less scheduled run carries the sentinel role, so
+    /// `for_roles` resolves it to ZERO tables — never `All`.
     #[test]
-    fn create_employee_body_rejects_unknown_autonomy() {
-        let body = CreateEmployeeBody {
-            name: "n".to_owned(),
-            purpose: "p".to_owned(),
-            autonomy: "L9".to_owned(),
-            allowed_tools: vec![],
-            data_scope: "d".to_owned(),
-            budget_limit: 0.0,
-            owner: None,
-            prompt: None,
-            schedule_cron: None,
-            mode: None,
-            permissions: None,
-        };
-        assert!(!VALID_AUTONOMY.contains(&body.autonomy.as_str()));
+    fn a_grantless_scheduled_run_carries_the_no_grant_sentinel() {
+        assert_eq!(
+            effective_read_roles(&[], None),
+            vec![crate::table_access::NO_GRANT_ROLE.to_owned()]
+        );
+    }
+
+    /// SEC-76 decision 3 (as revised 2026-11-27): an approved call runs in the
+    /// agent's organisation, and the approver's id, name, permissions and roles
+    /// stay. Only `tenant_ids` changes, so the audit names the approver.
+    #[test]
+    fn an_approved_call_replays_in_the_agents_organisation_keeping_the_approvers_roles() {
+        let tenant_b = Uuid::from_u128(0xb);
+        let tenant_a = Uuid::from_u128(0xa);
+        let mut approver = fixture_user_principal();
+        approver.tenant_ids = vec![tenant_a, tenant_b];
+        approver.role_names = vec!["Finance".to_owned(), "Analyst".to_owned()];
+
+        let replay = approval_replay_principal(&approver, tenant_b);
+
+        assert_eq!(replay.tenant_ids, vec![tenant_b]);
+        assert_eq!(
+            replay.role_names,
+            vec!["Finance".to_owned(), "Analyst".to_owned()],
+            "the approver's roles are not narrowed to the agent's grant"
+        );
+        assert_eq!(
+            replay.id, approver.id,
+            "the audit identity stays the approver"
+        );
+        assert_eq!(replay.display_name, approver.display_name);
+        assert_eq!(replay.permissions, approver.permissions);
+        let mut expected = approver;
+        expected.tenant_ids = vec![tenant_b];
+        assert_eq!(replay, expected, "only the organisation changes");
+    }
+
+    /// An approver who holds none of the agent's roles keeps their own roles on
+    /// replay: the replay never adds a grant the approver does not hold, and it
+    /// never narrows the approver's own roles to the agent's grant.
+    #[test]
+    fn an_approver_holding_none_of_the_agents_roles_replays_with_their_own_roles() {
+        let tenant_b = Uuid::from_u128(0xb);
+        let mut approver = fixture_user_principal();
+        approver.tenant_ids = vec![tenant_b];
+        approver.role_names = vec!["Finance".to_owned()];
+
+        let replay = approval_replay_principal(&approver, tenant_b);
+
+        assert_eq!(replay.role_names, vec!["Finance".to_owned()]);
+        assert_eq!(replay.tenant_ids, vec![tenant_b]);
+    }
+
+    /// SEC-68 D2: a scheduled run uses strictly its own grant; an empty grant
+    /// fails closed even when the trigger is a restricted human.
+    #[test]
+    fn a_scheduled_run_uses_only_the_agents_grant() {
+        assert_eq!(
+            effective_read_roles(&grant(&["Finance"]), None),
+            grant(&["Finance"])
+        );
+        assert_eq!(
+            effective_read_roles(&[], Some(&principal_with("agent:manage", &[]))),
+            vec![crate::table_access::NO_GRANT_ROLE.to_owned()]
+        );
+    }
+
+    /// SEC-68 D3: a restricted human cannot widen an agent past its grant OR
+    /// its own roles; an admin/identity writer keeps the whole grant.
+    #[test]
+    fn a_restricted_human_is_intersected_with_the_grant() {
+        let human = principal_with("agent:manage", &["Finance"]);
+        assert_eq!(
+            effective_read_roles(&grant(&["Finance", "HR"]), Some(&human)),
+            grant(&["Finance"])
+        );
+        let admin = principal_with("*:*", &["Finance"]);
+        assert_eq!(
+            effective_read_roles(&grant(&["Finance", "HR"]), Some(&admin)),
+            grant(&["Finance", "HR"])
+        );
+        let identity_writer = principal_with("identity:write", &[]);
+        assert_eq!(
+            effective_read_roles(&grant(&["HR"]), Some(&identity_writer)),
+            grant(&["HR"])
+        );
+    }
+
+    /// The tool principal carries the narrowed roles while keeping the
+    /// human's identity, and a scheduled run gets a synthetic service
+    /// principal bounded by the employee's permission ceiling.
+    #[test]
+    fn the_run_principal_carries_the_narrowed_roles() {
+        let human = principal_with("agent:manage, query:read", &["Finance"]);
+        let auth = RunAuth::Principal(human);
+        let run = build_run_principal(
+            &auth,
+            grant(&["Finance"]),
+            &PermissionSet::parse(""),
+            "x",
+            AGENT_PRINCIPAL,
+            AGENT_TENANT,
+        );
+        assert_eq!(run.role_names, grant(&["Finance"]));
+        assert_eq!(run.id, PrincipalId::User(Uuid::from_u128(7)));
+        assert!(run.has("query:read"));
+
+        let run = build_run_principal(
+            &RunAuth::Token,
+            grant(&[crate::table_access::NO_GRANT_ROLE]),
+            &PermissionSet::parse("query:read"),
+            "Scheduled Agent",
+            AGENT_PRINCIPAL,
+            AGENT_TENANT,
+        );
+        // SEC-76 decision 4: a scheduled run is the agent's own identity,
+        // not the nil UUID it carried before this change.
+        assert_eq!(run.id, PrincipalId::Service(AGENT_PRINCIPAL));
+        assert_eq!(run.role_names, grant(&[crate::table_access::NO_GRANT_ROLE]));
+        assert!(run.has("query:read"));
+    }
+
+    /// The agent `Uuid` and organisation the run-principal tests use. Fixed
+    /// constants, never real ids (AGENTS.md: no real tenant ids in tests).
+    const AGENT_PRINCIPAL: Uuid = Uuid::from_u128(0x5ec7_6000_0000_0000_0000_0000_0000_0001);
+    const AGENT_TENANT: Uuid = Uuid::from_u128(0x5ec7_6000_0000_0000_0000_0000_0000_0002);
+    const OTHER_TENANT: Uuid = Uuid::from_u128(0x5ec7_6000_0000_0000_0000_0000_0000_0003);
+
+    /// SEC-76 decision 4: a scheduled run acts as its agent. Its id is the
+    /// agent's `principal_id`, its one tenant is the agent's organisation,
+    /// and the name is the employee's, so the run is never the shared
+    /// `Service(nil)` any more.
+    #[test]
+    fn a_scheduled_run_acts_as_its_agents_principal_in_its_tenant() {
+        let run = build_run_principal(
+            &RunAuth::Token,
+            grant(&["Finance"]),
+            &PermissionSet::parse("query:read"),
+            "Nightly Ingest Bot",
+            AGENT_PRINCIPAL,
+            AGENT_TENANT,
+        );
+        assert_eq!(run.id, PrincipalId::Service(AGENT_PRINCIPAL));
+        assert_eq!(run.tenant_ids, vec![AGENT_TENANT]);
+        assert_eq!(run.display_name, "Nightly Ingest Bot");
+    }
+
+    /// Two agents never share a scheduled-run identity: each run's id is
+    /// its own agent's `principal_id`.
+    #[test]
+    fn two_agents_get_different_scheduled_run_identities() {
+        let other_agent = Uuid::from_u128(0x5ec7_6000_0000_0000_0000_0000_0000_0004);
+        let first = build_run_principal(
+            &RunAuth::Token,
+            grant(&[]),
+            &PermissionSet::parse(""),
+            "first",
+            AGENT_PRINCIPAL,
+            AGENT_TENANT,
+        );
+        let second = build_run_principal(
+            &RunAuth::Token,
+            grant(&[]),
+            &PermissionSet::parse(""),
+            "second",
+            other_agent,
+            AGENT_TENANT,
+        );
+        assert_ne!(first.id, second.id);
+    }
+
+    /// SEC-76 decision 6: a manual run keeps the person's id, name and
+    /// permissions, and acts in the agent's organisation, not the person's
+    /// own first one.
+    #[test]
+    fn a_manual_run_keeps_the_person_and_uses_the_agents_tenant() {
+        let mut human = principal_with("agent:manage, query:read", &["Finance"]);
+        human.tenant_ids = vec![OTHER_TENANT];
+        let auth = RunAuth::Principal(human);
+        let run = build_run_principal(
+            &auth,
+            grant(&["Finance"]),
+            &PermissionSet::parse(""),
+            "x",
+            AGENT_PRINCIPAL,
+            AGENT_TENANT,
+        );
+        assert_eq!(run.id, PrincipalId::User(Uuid::from_u128(7)));
+        assert_eq!(run.display_name, "Tester");
+        assert!(run.has("query:read"));
+        assert_eq!(run.tenant_ids, vec![AGENT_TENANT]);
+    }
+
+    async fn seed_role(pool: &PgPool, name: &str, permissions: &str) {
+        sqlx::query(
+            "INSERT INTO role (name, permissions) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(name)
+        .bind(permissions)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// An unknown role name is a 400, whatever the caller's own roles.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_unknown_role_name_is_a_bad_request(pool: PgPool) -> sqlx::Result<()> {
+        let admin = principal_with("identity:write", &[]);
+        let err = validate_read_roles(&pool, &admin, &["No Such Role".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
+        Ok(())
+    }
+
+    /// SEC-68 no-escalation: a restricted `agent:manage` caller may grant a
+    /// role it holds, but not one it does not.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_restricted_caller_cannot_grant_a_role_it_does_not_hold(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        seed_role(&pool, "Finance", "query:read").await;
+        seed_role(&pool, "HR", "query:read").await;
+        let manager = principal_with("agent:manage", &["Finance"]);
+        assert!(
+            validate_read_roles(&pool, &manager, &["Finance".to_owned()])
+                .await
+                .is_ok()
+        );
+        let err = validate_read_roles(&pool, &manager, &["HR".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::PermissionDenied(_)), "{err:?}");
+        Ok(())
+    }
+
+    /// A caller holding `identity:write` may grant any EXISTING role, and an
+    /// empty grant is always valid (it means "reads no tables").
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_identity_writer_may_grant_any_existing_role(pool: PgPool) -> sqlx::Result<()> {
+        seed_role(&pool, "HR", "query:read").await;
+        let admin = principal_with("identity:write", &[]);
+        assert!(
+            validate_read_roles(&pool, &admin, &["HR".to_owned()])
+                .await
+                .is_ok()
+        );
+        let restricted = principal_with("agent:manage", &[]);
+        assert!(validate_read_roles(&pool, &restricted, &[]).await.is_ok());
+        Ok(())
     }
 
     #[test]
@@ -2312,28 +2928,6 @@ mod tests {
         assert_eq!(actor, "Nightly Ingest Bot");
     }
 
-    /// D (T3.2's fix): `create_employee` must validate `mode` the same way
-    /// it already validates `autonomy` — an unrecognized value never
-    /// reaches `agents::create_employee` to surface as a raw DB `CHECK`
-    /// violation.
-    #[test]
-    fn create_employee_body_rejects_unknown_mode() {
-        let body = CreateEmployeeBody {
-            name: "n".to_owned(),
-            purpose: "p".to_owned(),
-            autonomy: "L1".to_owned(),
-            allowed_tools: vec![],
-            data_scope: "d".to_owned(),
-            budget_limit: 0.0,
-            owner: None,
-            prompt: None,
-            schedule_cron: None,
-            mode: Some("sleep".to_owned()),
-            permissions: None,
-        };
-        assert!(!VALID_MODE.contains(&body.mode.as_deref().unwrap()));
-    }
-
     fn admin_perms() -> PermissionSet {
         PermissionSet::parse("*:*")
     }
@@ -2475,6 +3069,16 @@ mod tests {
         assert!(matches!(err, ApiError::Unauthorized(_)));
     }
 
+    /// SEC-76: with no run token configured, no presented token matches, so the
+    /// run-token check fails closed (the scheduler sees every agent only when
+    /// the token is configured and presented).
+    #[test]
+    fn run_token_matches_fails_closed_when_no_token_is_configured() {
+        assert!(!run_token_matches(None, Some("x")));
+        assert!(!run_token_matches(None, None));
+        assert!(run_token_matches(Some("x"), Some("x")));
+    }
+
     /// Wrong/absent token AND a principal that lacks `agent:manage` is a
     /// 403, not a 401 — the caller IS authenticated, just not permitted.
     #[test]
@@ -2603,7 +3207,7 @@ mod tests {
 
             let state = state_for(&pool, &server.uri());
 
-            let input = CreateEmployeeInput {
+            let input = store_agents::CreateEmployeeInput {
                 name: "budget-test-employee".to_owned(),
                 purpose: "p".to_owned(),
                 autonomy: "L2".to_owned(),
@@ -2615,6 +3219,7 @@ mod tests {
                 schedule_cron: None,
                 mode: Some("build".to_owned()),
                 permissions: Some("*:*".to_owned()),
+                read_roles: Vec::new(),
             };
             let employee = store_agents::create_employee(&pool, &input).await.unwrap();
             store_agents::create_run(&pool, "run-budget-1", &employee.id, "manual", "tester")
@@ -2682,7 +3287,7 @@ mod tests {
 
             let state = state_for(&pool, &server.uri());
 
-            let input = CreateEmployeeInput {
+            let input = store_agents::CreateEmployeeInput {
                 name: "under-budget-employee".to_owned(),
                 purpose: "p".to_owned(),
                 autonomy: "L2".to_owned(),
@@ -2694,6 +3299,7 @@ mod tests {
                 schedule_cron: None,
                 mode: Some("build".to_owned()),
                 permissions: Some("*:*".to_owned()),
+                read_roles: Vec::new(),
             };
             let employee = store_agents::create_employee(&pool, &input).await.unwrap();
             store_agents::create_run(&pool, "run-budget-2", &employee.id, "manual", "tester")
@@ -2755,7 +3361,7 @@ mod tests {
 
             let state = state_for(&pool, &server.uri());
 
-            let input = CreateEmployeeInput {
+            let input = store_agents::CreateEmployeeInput {
                 name: "unconfigured-budget-employee".to_owned(),
                 purpose: "p".to_owned(),
                 autonomy: "L2".to_owned(),
@@ -2767,6 +3373,7 @@ mod tests {
                 schedule_cron: None,
                 mode: Some("build".to_owned()),
                 permissions: Some("*:*".to_owned()),
+                read_roles: Vec::new(),
             };
             let employee = store_agents::create_employee(&pool, &input).await.unwrap();
             store_agents::create_run(&pool, "run-budget-3", &employee.id, "manual", "tester")

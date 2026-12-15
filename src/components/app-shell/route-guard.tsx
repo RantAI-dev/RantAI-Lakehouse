@@ -1,10 +1,33 @@
 "use client"
 
 import * as React from "react"
+import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
-import { useAuth } from "@/features/auth/auth-provider"
+import { KeyRound } from "lucide-react"
+import { PASSWORD_CHANGE_PATH, useAuth } from "@/features/auth/auth-provider"
 import { canOpen, isKnownRoute, NAV_GROUPS } from "./nav-config"
-import { NotFoundState, PermissionState } from "@/components/patterns/page-states"
+import { Button } from "@/components/ui/button"
+import { EmptyState, NotFoundState, PermissionState } from "@/components/patterns/page-states"
+import { ServiceError } from "@/services/errors"
+
+/**
+ * LH-QS-1-04 (QS-11): a person without `query:read` who opens Query Studio
+ * is told which permission the page needs. The four Query Studio entries
+ * that take `query:read` name it; `/query-studio/save-source` takes
+ * `dashboard:sql` (`nav-config.ts`), so it keeps the generic sentence.
+ */
+function queryStudioDenial(pathname: string): ServiceError | undefined {
+  const normPath = pathname.split("?")[0].replace(/\/+$/, "")
+  const underStudio = normPath === "/query-studio" || normPath.startsWith("/query-studio/")
+  if (!underStudio || normPath === "/query-studio/save-source") return undefined
+  return new ServiceError(
+    "permission_denied",
+    "This needs the query:read permission.",
+    undefined,
+    undefined,
+    "This needs the query:read permission.",
+  )
+}
 
 /**
  * ADM-13 (D8): Route guard mounted in AppFrame around the page content.
@@ -21,10 +44,12 @@ import { NotFoundState, PermissionState } from "@/components/patterns/page-state
 export function RouteGuard({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() ?? "/"
   const router = useRouter()
-  const { hasPermission } = useAuth()
+  const { hasPermission, user } = useAuth()
 
   const hasAssistant =
     hasPermission("assistant:use") || hasPermission("assistant:ask")
+
+  const rotationPending = user?.mustChangePassword === true
 
   const firstAllowedHref = React.useMemo(() => {
     for (const group of NAV_GROUPS) {
@@ -42,6 +67,27 @@ export function RouteGuard({ children }: { children: React.ReactNode }) {
       router.replace(firstAllowedHref)
     }
   }, [pathname, hasAssistant, firstAllowedHref, router])
+
+  // QA LH-ADM-11-03 (ADM-20): while a password rotation is pending, no page
+  // but the password screen may mount. Mounting one would fire its requests,
+  // which the API refuses with "password rotation required", and the page
+  // would report that as a permission problem. The provider redirects in the
+  // same commit; this keeps the tick before that redirect honest and offers
+  // the way out even if the redirect never lands.
+  if (rotationPending && pathname.replace(/\/+$/, "") !== PASSWORD_CHANGE_PATH) {
+    return (
+      <EmptyState
+        icon={KeyRound}
+        title="Set a new password"
+        description="Your account needs a new password before you can use the console. This page stays closed until it has one."
+        action={
+          <Button size="sm" render={<Link href={PASSWORD_CHANGE_PATH} />}>
+            Set a new password
+          </Button>
+        }
+      />
+    )
+  }
 
   // Exception for Home ('/'):
   if (pathname === "/") {
@@ -64,7 +110,7 @@ export function RouteGuard({ children }: { children: React.ReactNode }) {
 
   // All other pages: check canOpen
   if (!canOpen(pathname, hasPermission)) {
-    return <PermissionState />
+    return <PermissionState error={queryStudioDenial(pathname)} />
   }
 
   return <>{children}</>

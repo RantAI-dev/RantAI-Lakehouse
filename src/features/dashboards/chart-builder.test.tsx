@@ -312,7 +312,7 @@ describe("ChartBuilder inspector placement (phase 2 QA R10, BI-58 T4)", () => {
 
   it("has no Next button, even once the source is picked (phase 2 QA R19)", async () => {
     renderBuilder()
-    fireEvent.click(await screen.findByRole("combobox", { name: /pick a mart/i }).catch(() => screen.getByText(/pick a mart/)))
+    fireEvent.click(await screen.findByRole("combobox", { name: /pick a mart/i }).catch(() => screen.getByText(/pick a mart or sql/i)))
     fireEvent.click(await screen.findByRole("option", { name: /mart_visits/ }))
     await screen.findByText("Data source")
     expect(screen.queryByRole("button", { name: /^Next/ })).toBeNull()
@@ -588,7 +588,7 @@ describe("ChartBuilder scatter (BI-17 B QA fix F2)", () => {
     renderBuilder()
     fireEvent.click(screen.getByRole("button", { name: "More chart types" }))
     fireEvent.click(await screen.findByRole("button", { name: "Bubble" }))
-    fireEvent.click(await screen.findByRole("combobox", { name: /pick a mart/i }).catch(() => screen.getByText(/pick a mart/)))
+    fireEvent.click(await screen.findByRole("combobox", { name: /pick a mart/i }).catch(() => screen.getByText(/pick a mart or sql/i)))
     fireEvent.click(await screen.findByRole("option", { name: /mart_visits/ }))
     await screen.findByText("Data source")
     // `BI-58` T4: the Data tab is the one a new chart opens on.
@@ -751,7 +751,7 @@ describe("ChartBuilder breakdown grain and limit label (QA LH-BI-6-01)", () => {
   it("a grain pick beside a breakdown keeps the untouched limit at twenty", async () => {
     withDateColumn()
     renderBuilder()
-    fireEvent.click(await screen.findByRole("combobox", { name: /pick a mart/i }).catch(() => screen.getByText(/pick a mart/)))
+    fireEvent.click(await screen.findByRole("combobox", { name: /pick a mart/i }).catch(() => screen.getByText(/pick a mart or sql/i)))
     fireEvent.click(await screen.findByRole("option", { name: /mart_visits/ }))
     // The Data tab is open; its pickers wait for the source's columns.
     const dimensionField = await waitFor(() => {

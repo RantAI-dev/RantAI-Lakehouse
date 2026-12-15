@@ -821,6 +821,10 @@ const TEST_EMAIL_TOO_SOON: &str = "Wait a moment before asking for another test 
 const NO_INSTALLATION_KEY: &str =
     "The installation key is not configured, so a password cannot be saved.";
 
+/// The product's name as a person reads it in an email (`RPT-3`): the test
+/// email and the scheduled report's sign-off both use it, so it lives here.
+pub(crate) const PRODUCT_NAME: &str = "RantAI Lakehouse";
+
 /// The subject of the test email (plan D10).
 const TEST_EMAIL_SUBJECT: &str = "Test email from RantAI Lakehouse";
 
@@ -1225,6 +1229,17 @@ fn deployment_features(
 /// `GET /api/settings/deployment` — which of the deployment's features are
 /// set up, and what is missing for the ones that are not (plan D8).
 ///
+/// `installMode` and `queryEngine` (`BI-44`) are additive top-level fields
+/// naming the configuration this process resolved at boot. They let the
+/// console and an operator see which installation they are looking at
+/// without reading the deployment's environment; they are facts about the
+/// deployment, not a claim that any service is healthy.
+///
+/// In `bi-only` mode the answer also carries `supportedInPlaceSources`, the
+/// source matrix of the one installed engine. It is omitted in `full` mode,
+/// where the three-field body is byte-compatible with the console's older
+/// readers and no source is read in place.
+///
 /// It reports configuration, never health: a feature is "on" when its
 /// settings are in place. Backups are not in the list — the API cannot see
 /// the backup container's settings (feature page, Limits).
@@ -1245,9 +1260,23 @@ pub async fn get_deployment(State(state): State<AppState>) -> ApiResult<ApiJson<
         .await
         .map_err(|err| upstream_error::internal_error(&upstream_error::STORE, &err))?;
     let single_sign_on = crate::runtime_settings::oidc(&state).await.is_some();
-    Ok(ApiJson(json!({
+    let mut body = json!({
         "features": deployment_features(&state, &email, &assistant, &sso, single_sign_on),
-    })))
+        "installMode": state.config.install_mode.name(),
+        "queryEngine": state.config.default_query_engine_name(),
+    });
+    // `BI-44` slice 2: the source matrix is a fact about a `bi-only`
+    // installation, so it is reported from the same single source of truth
+    // the connector gate uses. In `full` mode the body keeps the three keys
+    // the console has always read — an additive field here would break the
+    // byte-shaped deployment test, and a full stack does not read sources
+    // in place.
+    if state.config.is_bi_only() {
+        let supported: Vec<&str> =
+            crate::in_place::supported_source_types(state.config.query_engine).to_vec();
+        body["supportedInPlaceSources"] = json!(supported);
+    }
+    Ok(ApiJson(body))
 }
 
 /// `PUT /api/settings/email` — save the mail server, the account, the
@@ -1436,7 +1465,7 @@ fn test_email_html(console_public_url: Option<&str>) -> String {
         None => "<p>Open the console to see your dashboards.</p>".to_owned(),
     };
     format!(
-        "<div style=\"font-family:system-ui,sans-serif\"><p>This is a test email from your RantAI Lakehouse console.</p>{link}</div>"
+        "<div style=\"font-family:system-ui,sans-serif\"><p>This is a test email from your {PRODUCT_NAME} console.</p>{link}</div>"
     )
 }
 
@@ -2196,6 +2225,19 @@ pub(crate) async fn audit_settings_refusal(
 
 // ── Single Sign-On / OIDC (`ADM-12`) ─────────────────────────────────────
 
+/// What a caller who is not a Platform Admin is told when they try to save,
+/// test or read a test of the single sign-on connection (`ADM-12` D5).
+///
+/// QA LH-ADM-12-04 (`ADM-21`): these three refusals answered
+/// `ApiError::Forbidden`, whose body is the embed feature's fixed
+/// `embedding_disabled` — a sentence about a different feature entirely, and
+/// no explanation of what the caller would need. The global
+/// [`ApiError::Forbidden`] body stays as it is (embed clients depend on it);
+/// this is a permission refusal, so it is [`ApiError::PermissionDenied`] with
+/// one sentence, which the console renders as written
+/// (`src/services/errors.ts` `readDenied`).
+const SSO_ADMIN_ONLY: &str = "Only a Platform Admin can change single sign-on settings.";
+
 /// What the person is told when the body is not the SSO fields.
 const SSO_BODY_SHAPE: &str = "body must be {\"issuer\"?: string|null, \"clientId\"?: string|null, \
 \"clientSecret\"?: string|null, \"providerName\"?: string|null, \"groupsClaim\"?: string|null, \
@@ -2354,8 +2396,8 @@ pub async fn get_sso(
 /// `PUT /api/settings/sso` — save the SSO / OIDC settings (`ADM-12`, plan D1, D5).
 ///
 /// Floor: `RequiresPermission("settings:write")`.
-/// Choke point: Also requires `crate::routes::catalog::is_unrestricted(&principal)`
-/// returning 403 Forbidden because a role map can grant Platform Admin.
+/// Choke point: Also requires `crate::routes::catalog::is_unrestricted(&principal)`,
+/// answering 403 with [`SSO_ADMIN_ONLY`] because a role map can grant Platform Admin.
 #[allow(
     clippy::too_many_lines,
     reason = "validates each SSO setting field against server ownership, saves sealed secret and role map, clears cache and records audit"
@@ -2367,8 +2409,10 @@ pub async fn put_sso(
 ) -> ApiResult<ApiJson<Value>> {
     // Choke point (D5): only a Platform Admin (*:*) may configure SSO or role mapping,
     // because role mapping can grant Platform Admin.
+    // QA LH-ADM-12-04 (`ADM-21`): a permission refusal says so, not the
+    // embed feature's `embedding_disabled`.
     if !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::Forbidden.into());
+        return Err(ApiError::PermissionDenied(SSO_ADMIN_ONLY.to_owned()).into());
     }
 
     let parsed = parse_body(&body, &SSO_FIELDS, SSO_BODY_SHAPE)?;
@@ -2563,8 +2607,10 @@ pub async fn post_sso_test(
     body: Bytes,
 ) -> ApiResult<Response> {
     // Choke point (D5): only a Platform Admin (*:*) may test SSO settings.
+    // QA LH-ADM-12-04 (`ADM-21`): a permission refusal says so, not the
+    // embed feature's `embedding_disabled`.
     if !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::Forbidden.into());
+        return Err(ApiError::PermissionDenied(SSO_ADMIN_ONLY.to_owned()).into());
     }
 
     let parsed = parse_body(&body, &SSO_FIELDS, SSO_BODY_SHAPE)?;
@@ -2805,8 +2851,11 @@ pub async fn get_sso_test(
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> ApiResult<ApiJson<Value>> {
     // Choke point (D5): only a Platform Admin (*:*) may view SSO test results.
+    // QA LH-ADM-12-04 (`ADM-21`): the same refusal the save and test routes
+    // give — a permission refusal says so, not the embed feature's
+    // `embedding_disabled`.
     if !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::Forbidden.into());
+        return Err(ApiError::PermissionDenied(SSO_ADMIN_ONLY.to_owned()).into());
     }
 
     let Some(pool) = state.pg.as_deref() else {

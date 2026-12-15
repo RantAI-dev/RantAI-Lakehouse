@@ -45,6 +45,16 @@ const ONLY_VALUE_FILTERS: &str = "Only a filter that picks values can be locked 
 /// The routes' sentence for a mode on a column the dashboard has no filter for.
 const NOT_A_FILTER: &str = "A mode can only be set for a filter the dashboard has.";
 
+/// `AI-11`: the refusal when nobody other than the requester can
+/// both decide the approval and run it as its approver.
+const NO_OTHER_APPROVER: &str = "Only another manager of this dashboard can approve this, and it has none; make the change yourself in Share > Embed.";
+
+/// `AI-11` follow-up, PR 0: the sentence an approved replay answers with
+/// when the approver does not manage the board — the card already says the
+/// action ran and failed, so the reason is a sentence, never the guard's
+/// `permission_denied: …` code.
+const APPROVAL_COULD_NOT_RUN: &str = "This approval could not run: only someone who manages this dashboard can approve it. Ask a dashboard manager to approve the request.";
+
 /// The dashboards the stand-in holds: `(id, embed_enabled)`.
 const BOARDS: [(&str, &str); 2] = [("b1", "0"), ("b2", "1")];
 
@@ -283,6 +293,9 @@ fn manage(user: Uuid) -> NewRule {
 /// `b2` through their own rules.
 async fn manager(app: &TestApp) -> (Uuid, String) {
     let user = create_assistant_principal(&app.pool, "").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, user).await;
     for board in ["b1", "b2"] {
         replace_item(&app.pool, "board", board, &[manage(user)], false, None)
             .await
@@ -357,6 +370,9 @@ async fn approval_reason(app: &TestApp, id: &str) -> String {
 /// `replace_item` replaces an item's whole rule list.
 async fn approver(app: &TestApp, boards: &[&str], also: &[Uuid]) -> String {
     let user = create_principal_with_permissions(&app.pool, "agent:approve").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, user).await;
     for board in boards {
         let mut rules: Vec<NewRule> = also.iter().map(|u| manage(*u)).collect();
         rules.push(manage(user));
@@ -406,6 +422,68 @@ async fn a_requester_without_manage_is_refused_and_no_approval_is_written() {
         assert_eq!(body["outcome"], "failed", "{body}");
         assert_eq!(approvals_for(&app, tool).await, 0, "{body}");
     }
+}
+
+#[tokio::test]
+async fn an_embed_write_nobody_else_can_approve_is_refused_and_makes_no_approval_row() {
+    // The requester manages `b1` through their rule alone: nobody else holds
+    // a manage rule on it, so neither write asks a person who could never
+    // run the call — the fixed sentence, and no approval row (`AI-11`
+    // decision 1).
+    let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
+    let (user, cookie) = manager(&app).await;
+    // The seeded Platform Admin holds `*:*`, so it could decide and run the
+    // call; deactivating every other account leaves the requester alone, which
+    // is the case this test is about (`AI-11`).
+    sqlx::query("UPDATE app_user SET status = 'inactive' WHERE id <> $1")
+        .bind(user)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    for (tool, args) in [
+        (
+            "enable_embed",
+            json!({ "board": "b1", "sites": ["https://example.com"] }),
+        ),
+        (
+            "set_embed_filter_modes",
+            json!({ "board": "b1", "modes": { "region": "locked" } }),
+        ),
+    ] {
+        let body = call(&app, &cookie, tool, args, "build").await;
+        assert_eq!(
+            body["result"]["error"],
+            json!(NO_OTHER_APPROVER),
+            "{tool}: {body}"
+        );
+        assert_eq!(body["outcome"], "failed", "{tool}: {body}");
+        assert_eq!(approvals_for(&app, tool).await, 0, "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn an_embed_approver_who_cannot_manage_the_board_does_not_make_a_request_creatable() {
+    // `AI-11`: as for the public link, an approver without manage on `b1`
+    // could never run the embed write, so nothing is asked of them.
+    let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
+    let (user, cookie) = manager(&app).await;
+    sqlx::query("UPDATE app_user SET status = 'inactive' WHERE id <> $1")
+        .bind(user)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let _outsider = create_principal_with_permissions(&app.pool, "agent:approve").await;
+    let body = call(
+        &app,
+        &cookie,
+        "enable_embed",
+        json!({ "board": "b1", "sites": ["https://example.com"] }),
+        "build",
+    )
+    .await;
+    assert_eq!(body["result"]["error"], json!(NO_OTHER_APPROVER), "{body}");
+    assert_eq!(approvals_for(&app, "enable_embed").await, 0);
 }
 
 #[tokio::test]
@@ -541,6 +619,9 @@ async fn ask_mode_refuses_the_three_writes() {
 async fn an_approved_enable_embed_turns_it_on_and_adds_the_site_to_the_earlier_ones() {
     let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
     let (user, cookie) = manager(&app).await;
+    // The approver exists before the ask, so the request is creatable
+    // (`AI-11`).
+    let approver_cookie = approver(&app, &["b1"], &[user]).await;
     let asked = call(
         &app,
         &cookie,
@@ -559,8 +640,7 @@ async fn an_approved_enable_embed_turns_it_on_and_adds_the_site_to_the_earlier_o
     assert!(reason.contains("https://example.com"), "{reason}");
     assert_eq!(approvals_for(&app, "enable_embed").await, 1);
 
-    let (status, decided) =
-        decide(&app, &approver(&app, &["b1"], &[user]).await, &approval_id).await;
+    let (status, decided) = decide(&app, &approver_cookie, &approval_id).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     assert_eq!(decided["executed"], json!(true), "{decided}");
     assert_eq!(decided["result"]["enabled"], json!(true), "{decided}");
@@ -586,9 +666,12 @@ async fn an_approved_enable_embed_turns_it_on_and_adds_the_site_to_the_earlier_o
 }
 
 #[tokio::test]
-async fn an_approver_without_manage_is_recorded_and_the_enable_does_not_run() {
+async fn an_approver_without_manage_is_recorded_with_the_sentence_and_the_enable_does_not_run() {
     let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
-    let (_user, cookie) = manager(&app).await;
+    let (user, cookie) = manager(&app).await;
+    // The approval exists because another manager could run it (`AI-11`
+    // decision 1); the person who decides it below is not that person.
+    let _other_manager_approver = approver(&app, &["b1"], &[user]).await;
     let asked = call(
         &app,
         &cookie,
@@ -604,13 +687,21 @@ async fn an_approver_without_manage_is_recorded_and_the_enable_does_not_run() {
     // dashboard and does not manage it.
     let outsider =
         create_principal_with_permissions(&app.pool, "agent:approve,dashboard:read").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, outsider).await;
     let outsider_cookie = session_cookie_for_user(&app.pool, outsider).await;
     let (status, decided) = decide(&app, &outsider_cookie, approval_id).await;
     assert_eq!(status, StatusCode::OK, "{decided}");
     // The embed settings are managed as somebody with a dashboard level: an
-    // approver who holds none is refused by the guard's own sentence.
-    let error = decided["result"]["error"].as_str().unwrap_or_default();
-    assert!(error.contains("manage on this dashboard"), "{decided}");
+    // approver who holds none is refused at replay, and the card carries the
+    // sentence, never the guard's `permission_denied: …` code (`AI-11`
+    // follow-up, PR 0).
+    assert_eq!(
+        decided["result"]["error"],
+        json!(APPROVAL_COULD_NOT_RUN),
+        "{decided}"
+    );
     let run = lakehouse_store::agents::get_run(&app.pool, run_id)
         .await
         .unwrap()
@@ -633,12 +724,62 @@ async fn an_approver_without_manage_is_recorded_and_the_enable_does_not_run() {
     assert_eq!(snippet["result"]["embedding"], json!(false), "{snippet}");
 }
 
+#[tokio::test]
+async fn an_approver_without_manage_gets_the_sentence_and_no_mode_is_set() {
+    let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
+    let (user, cookie) = manager(&app).await;
+    // The approver exists before the ask, so the request is creatable
+    // (`AI-11`).
+    let _other_manager = approver(&app, &["b1"], &[user]).await;
+    let asked = call(
+        &app,
+        &cookie,
+        "set_embed_filter_modes",
+        json!({ "board": "b1", "modes": { "region": "locked" } }),
+        "build",
+    )
+    .await;
+    assert_eq!(asked["result"]["needs_approval"], json!(true), "{asked}");
+    let approval_id = asked["result"]["approval_id"].as_str().unwrap();
+
+    // `agent:approve` and `dashboard:read` but no rule on b1: it sees the
+    // dashboard and does not manage it.
+    let outsider =
+        create_principal_with_permissions(&app.pool, "agent:approve,dashboard:read").await;
+    // SEC-86: a copilot approval replays in the organisations the approver and the
+    // requester share, so both are in the catalog tenant.
+    crate::common::in_the_catalog_tenant(&app.pool, outsider).await;
+    let outsider_cookie = session_cookie_for_user(&app.pool, outsider).await;
+    let (status, decided) = decide(&app, &outsider_cookie, approval_id).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(
+        decided["result"]["error"],
+        json!(APPROVAL_COULD_NOT_RUN),
+        "{decided}"
+    );
+    // Nothing was written: the snippet lists no locked filter for `region`.
+    let snippet = call(
+        &app,
+        &cookie,
+        "get_embed_snippet",
+        json!({ "board": "b1" }),
+        "build",
+    )
+    .await;
+    let locked = snippet["result"]["lockedFilters"].as_array().unwrap();
+    assert!(locked.is_empty(), "{snippet}");
+    assert_no_secret(&decided["result"]);
+}
+
 // ── set_embed_filter_modes ─────────────────────────────────────────────
 
 #[tokio::test]
 async fn set_embed_filter_modes_waits_for_approval_then_the_snippet_lists_the_locked_column() {
     let (app, _ch) = app(Some(SECRET), Store::with_earlier_site()).await;
     let (user, cookie) = manager(&app).await;
+    // The approver exists before the ask, so the request is creatable
+    // (`AI-11`).
+    let approver_cookie = approver(&app, &["b1"], &[user]).await;
     let asked = call(
         &app,
         &cookie,
@@ -654,7 +795,7 @@ async fn set_embed_filter_modes_waits_for_approval_then_the_snippet_lists_the_lo
 
     let (status, decided) = decide(
         &app,
-        &approver(&app, &["b1"], &[user]).await,
+        &approver_cookie,
         asked["result"]["approval_id"].as_str().unwrap(),
     )
     .await;

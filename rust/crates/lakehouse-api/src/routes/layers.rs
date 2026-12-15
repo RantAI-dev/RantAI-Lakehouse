@@ -130,29 +130,20 @@ pub(crate) enum LayerCause {
     Access,
 }
 
-/// The viewer's roles, placeholders and the policy obligations: the same
-/// arguments every tile statement is run with.
+/// The viewer's [`crate::policy_engine::ReadAs`] subject and the policy
+/// obligations: the same arguments every tile statement is run with.
 pub(crate) struct RoleRunner<'a> {
     pub ch: &'a ChClient,
     /// `SEC-50` slice 2 M1: the tenant gate every layer statement passes
     /// before its rewrite — the same gate the tile's own statement passes.
     pub gate: &'a crate::routes::query::StatementGate<'a>,
-    pub roles: &'a [String],
-    pub placeholders: &'a crate::sql_rewrite::PlaceholderValues,
+    pub read_as: &'a crate::policy_engine::ReadAs,
     pub obligations: &'a crate::policy_engine::PolicyEngineObligations<'a>,
 }
 
 impl LayerRunner for RoleRunner<'_> {
     async fn run(&self, sql: &str) -> Result<Value, SpecRunFailure> {
-        try_run_spec_sql(
-            self.ch,
-            self.gate,
-            sql,
-            self.roles,
-            self.placeholders,
-            self.obligations,
-        )
-        .await
+        try_run_spec_sql(self.ch, self.gate, sql, self.read_as, self.obligations).await
     }
 
     async fn access_is_the_cause(
@@ -172,11 +163,11 @@ impl LayerRunner for RoleRunner<'_> {
         };
         let cause = if asked {
             self.obligations
-                .access_cause(
+                .access_cause_for(
                     sql,
                     &sqlparser::dialect::ClickHouseDialect {},
                     columns,
-                    self.roles,
+                    self.read_as,
                 )
                 .await
         } else {

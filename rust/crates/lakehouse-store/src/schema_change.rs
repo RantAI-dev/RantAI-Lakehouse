@@ -1299,7 +1299,7 @@ async fn lift_pause_if_nothing_waits(
         return Ok(false);
     }
     Ok(sqlx::query(
-        "UPDATE connector SET paused_reason = NULL, paused_at = NULL \
+        "UPDATE connector SET paused_reason = NULL, paused_at = NULL, capture_resumed_at = now() \
          WHERE id = $1 AND paused_reason = $2",
     )
     .bind(connector_id)

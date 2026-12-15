@@ -76,6 +76,7 @@ _CASES = [
     # api_unreachable
     (schema_observer.ObservationUnreachable("down"), e.API_UNREACHABLE),
     (e.ApiUnreachable("down"), e.API_UNREACHABLE),
+    (e.StoreUnreachable("down"), e.API_UNREACHABLE),
     # sign_in_refused
     (_driver_error("pymysql")(1045, "Access denied"), e.SIGN_IN_REFUSED),
     (_driver_error("pyodbc")("28000", "Login failed"), e.SIGN_IN_REFUSED),
@@ -120,6 +121,7 @@ def test_every_class_a_failure_can_get_is_in_the_closed_list_the_api_accepts() -
     assert e.ERROR_CLASSES == {
         "unreachable", "timeout", "source_busy", "api_unreachable", "sign_in_refused", "address_refused",
         "unsupported", "setting_rejected", "schema_decision_pending", "other", "permission_missing", "rate_limited",
+        "not_signed_in",
     }
     assert {c for _, c in _CASES} <= e.ERROR_CLASSES
     assert set(e.CLASS_PHRASES) == e.ERROR_CLASSES

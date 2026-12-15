@@ -273,3 +273,35 @@ describe("governanceService: audit search, one event and export (GOV-1)", () => 
     await expect(service.exportAuditCsv({})).rejects.toMatchObject({ code: "permission_denied", status: 403 })
   })
 })
+
+// BLD-17 S2-T1 (P11): a rule says whether it stops a pipeline from publishing,
+// and both save bodies carry the switch.
+describe("governanceService: blocksPublish on a quality rule (BLD-17)", () => {
+  it("reads blocksPublish from the rule list", async () => {
+    stubFetch(() => json({ quality: [{ id: "r1", name: "rows", asset: "silver.orders", blocksPublish: true }] }))
+    const rules = await service.listQuality()
+    expect(rules[0]?.blocksPublish).toBe(true)
+  })
+
+  it("sends blocksPublish on create and on update", async () => {
+    const calls = stubFetch(() => json({ id: "r1" }))
+    await service.createQualityRule({
+      name: "rows",
+      asset: "silver.orders",
+      dimension: "volume",
+      threshold: "rows >= 1",
+      severity: "high",
+      blocksPublish: true,
+    })
+    await service.updateQualityRule("r1", {
+      asset: "silver.orders",
+      threshold: "rows >= 1",
+      severity: "high",
+      blocksPublish: false,
+    })
+    expect(calls[0]?.url).toBe("/api/governance/quality")
+    expect(JSON.parse(String(calls[0]?.init.body)).blocksPublish).toBe(true)
+    expect(calls[1]?.init.method).toBe("PUT")
+    expect(JSON.parse(String(calls[1]?.init.body)).blocksPublish).toBe(false)
+  })
+})

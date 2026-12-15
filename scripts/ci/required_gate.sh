@@ -16,6 +16,7 @@
 #   SCOPE_FRONTEND        "true" if frontend changed
 #   SCOPE_DAGSTER         "true" if dagster changed
 #   SCOPE_STACK           "true" if stack/ops changed
+#   SCOPE_SITE            "true" if the Lakehouse site (site/**) changed (WEB-5 D12)
 #   SCOPE_DOCS_ONLY       "true" if docs only
 #   SCOPE_ALL             "true" if all jobs forced
 #   PUSH_PROVEN           "true" when a push was proven to repeat a passed
@@ -31,6 +32,7 @@
 #   CHANGES_RESULT        result of `changes` job
 #   REPO_LINTS_RESULT     result of `repo-lints` job
 #   FRONTEND_RESULT       result of `verify` job
+#   SITE_RESULT           result of `site` job (WEB-5 D12)
 #   RUST_FMT_RESULT       result of `fmt` job
 #   RUST_CLIPPY_RESULT    result of `clippy` job
 #   RUST_BUILD_RESULT     result of `build` job
@@ -72,6 +74,14 @@
 #                         accepted. An unset, empty or malformed value, or a
 #                         map that does not place the job in a group, requires
 #                         every gate job (fail closed).
+#   SCOPE_IMAGES          `false` when the two shared images were not needed
+#                         (`changes.outputs.images_needed`, OPS-CI-FAST). Only
+#                         the exact string `false` excuses a skipped `images`
+#                         and `image-smoke`; unset, empty, `TRUE` or any other
+#                         value keeps both required (fail closed). The scope
+#                         script answers `true` for every change that can alter
+#                         either image, for a selected gate group (every gate
+#                         job `needs: images`) and for `all`.
 #   GATE_PATHS_FILE       the gate path map: its `group` lines say which group
 #                         each gate job belongs to (OPS-25 D2). Defaults to
 #                         `gate_paths.txt` next to this script.
@@ -88,6 +98,7 @@ run_gate() {
   local scope_frontend="${SCOPE_FRONTEND:-false}"
   local scope_dagster="${SCOPE_DAGSTER:-false}"
   local scope_stack="${SCOPE_STACK:-false}"
+  local scope_site="${SCOPE_SITE:-false}"
   local scope_docs_only="${SCOPE_DOCS_ONLY:-false}"
   local scope_all="${SCOPE_ALL:-false}"
   # OPS-24 D6: the proof excuses a gate only on the event `push`. Any other
@@ -110,10 +121,12 @@ run_gate() {
   echo "SCOPE_FRONTEND:       $scope_frontend"
   echo "SCOPE_DAGSTER:        $scope_dagster"
   echo "SCOPE_STACK:          $scope_stack"
+  echo "SCOPE_SITE:           $scope_site"
   echo "SCOPE_DOCS_ONLY:      $scope_docs_only"
   echo "SCOPE_ALL:            $scope_all"
   echo "PUSH_PROVEN:          $push_proven"
   echo "PR_DRAFT:             $pr_draft"
+  echo "SCOPE_IMAGES:         ${SCOPE_IMAGES:-unset}"
   if [ "$pr_draft" = "true" ]; then
     echo "PR is a draft: running fast checks only (heavy Rust, Dagster, image, and gate checks skipped)."
   fi
@@ -178,6 +191,13 @@ run_gate() {
     req_frontend="true"
   fi
 
+  # WEB-5 D12: the site job is required exactly as `verify` is, on its own
+  # scope: a PR that touches only site/ must not merge with it skipped.
+  local req_site="false"
+  if [ "$req_all" = "true" ] || [ "$scope_site" = "true" ]; then
+    req_site="true"
+  fi
+
   local req_rust="false"
   if [ "$req_all" = "true" ] || [ "$scope_rust" = "true" ]; then
     req_rust="true"
@@ -213,6 +233,22 @@ run_gate() {
   local req_gates="$req_acceptance"
   if [ "$push_proven" = "true" ]; then
     req_gates="false"
+  fi
+
+  # OPS-CI-FAST: `images` and `image-smoke` follow the acceptance scope, minus
+  # the one case the scope script proved cannot change either image (a
+  # lakehousectl-only, test-only, bench-only, `ops/bi-only` or
+  # `ops/landing-pages` change). Only the exact string `false` removes them:
+  # the scope script answers `true` for a selected gate group (`g1-rustfs`
+  # starts the images), for `all` and for an unreadable map, and an absent or
+  # mistyped value here keeps both required.
+  local req_images="$req_acceptance"
+  if [ "$req_acceptance" = "true" ] && [ "${SCOPE_IMAGES:-}" = "false" ]; then
+    req_images="false"
+  fi
+  local req_image_smoke="$req_gates"
+  if [ "$req_images" != "true" ]; then
+    req_image_smoke="false"
   fi
 
   # OPS-25 D7: a gate job is required when its group was selected. The value
@@ -295,6 +331,9 @@ run_gate() {
   # Frontend
   check_job "verify" "${FRONTEND_RESULT:-skipped}" "$req_frontend"
 
+  # Site
+  check_job "site" "${SITE_RESULT:-skipped}" "$req_site"
+
   # Rust fast feedback & tests
   check_job "fmt" "${RUST_FMT_RESULT:-skipped}" "$req_rust"
   check_job "clippy" "${RUST_CLIPPY_RESULT:-skipped}" "$req_rust_heavy"
@@ -342,8 +381,11 @@ run_gate() {
   # OPS-24 D5: `images` stays required on a proven push too, because it is the
   # only writer of the image layer cache the pull requests read; only
   # `image-smoke` is excused there.
-  check_job "images" "${IMAGES_RESULT:-skipped}" "$req_acceptance"
-  check_job "image-smoke" "${IMAGE_SMOKE_RESULT:-skipped}" "$req_gates"
+  # OPS-CI-FAST: `req_images` is that same requirement minus a change proved
+  # unable to alter either image (see above); `req_image_smoke` is it minus the
+  # proven push.
+  check_job "images" "${IMAGES_RESULT:-skipped}" "$req_images"
+  check_job "image-smoke" "${IMAGE_SMOKE_RESULT:-skipped}" "$req_image_smoke"
 
   if [ "$failures" -gt 0 ]; then
     echo "ci-required gate FAILED: $failures check(s) did not meet requirements."

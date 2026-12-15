@@ -34,7 +34,7 @@ use crate::policy_engine::PolicyEngineObligations;
 use crate::routes::dashboard_access::{require_entitled, viewer_for};
 use crate::routes::dashboard_organise::{
     BOARD_NOT_FOUND, drop_tile, place_new_chart, require_board, require_chart_board,
-    require_editable_chart, snapshot, visible_live_chart_board,
+    require_editable_chart, snapshot, snapshot_as, visible_live_chart_board,
 };
 use crate::routes::support::{
     effective_chart, is_numeric_type, mart_columns, render_stored_spec, run_spec_sql, sources_for,
@@ -467,6 +467,9 @@ async fn get_body(
         && !viewer.sees_board(
             &board,
             board_obj.map_or("", |b| b.owner_id.as_deref().unwrap_or("")),
+            // SEC-96 (QA LH-ADM-18-04): the in-memory check agrees with the
+            // tenant clause the store read used; a foreign board is 404.
+            board_obj.map_or("", |b| b.tenant_id.as_str()),
         )
     {
         return Err(BodyError::NotFound);
@@ -591,11 +594,12 @@ async fn get_body(
     // only fails the questions that need it.
     let layer_sources =
         crate::routes::layers::layer_sources(ch, stored_for_board.iter().copied()).await;
+    let read_as = crate::policy_engine::ReadAs::for_roles(roles, placeholders.clone());
+    let read_as_ref = &read_as;
     let layer_runner = crate::routes::layers::RoleRunner {
         ch,
         gate,
-        roles,
-        placeholders,
+        read_as: read_as_ref,
         obligations,
     };
     let layer_ctx = crate::routes::layers::LayerContext {
@@ -631,7 +635,7 @@ async fn get_body(
                 let sql = lakehouse_bi::builder::apply_builtin_year_filter(
                     sql_text, mart, years_ref, cols_ref,
                 );
-                run_spec_sql(ch, gate, id, &sql, roles, placeholders, obligations).await
+                run_spec_sql(ch, gate, id, &sql, read_as_ref, obligations).await
             }));
         }
     }
@@ -683,8 +687,7 @@ async fn get_body(
                         gate,
                         &c.spec.id,
                         &filtered.sql,
-                        roles,
-                        placeholders,
+                        read_as_ref,
                         obligations,
                     ),
                 )
@@ -706,7 +709,7 @@ async fn get_body(
                     gate,
                     &mut val,
                     &filtered,
-                    (roles, placeholders, obligations),
+                    (read_as_ref, obligations),
                 )
                 .await;
                 crate::routes::layers::annotate_layers(
@@ -1050,6 +1053,7 @@ fn parse_chart_input(body: &Bytes) -> Result<ChartInput, ApiError> {
 pub async fn specs_create(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
@@ -1085,10 +1089,18 @@ pub async fn specs_create(
     )
     .await
     .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): adding a chart onto an already
+    // embed-enabled board must pass embed publisher coverage before any write.
+    crate::dashboard_visibility::check_embed_chart_write(&state, &principal, &headers, &spec)
+        .await?;
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the statement is checked under the
     // caller's limit, and a limit that ends it is a 422 with the sentence
     // instead of a stored chart.
-    crate::routes::support::insert_chart_checked(&state.clickhouse, &spec)
+    // SEC-96 (QA LH-ADM-18-04): the tile records the caller's tenant. A chart
+    // is read in its own tenant OR through its dashboard's, so a board shared
+    // with another of the caller's tenants still shows it.
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
+    crate::routes::support::insert_chart_checked(&state.clickhouse, &spec, &tenant)
         .await
         .map_err(|failure| {
             crate::routes::support::failure_as_api_error(failure, |err| {
@@ -1230,6 +1242,7 @@ pub async fn specs_preview(
             headers: &headers,
         },
     );
+    let read_as = crate::policy_engine::ReadAs::for_roles(&principal.role_names, placeholders);
     // BI-5 review B1: the preview reads as many rows as the tile will.
     let (_, mut result) = crate::routes::support::with_tile_rows(
         spec.spec.kind,
@@ -1239,8 +1252,7 @@ pub async fn specs_preview(
             &gate,
             &spec.spec.id,
             &spec.spec.sql,
-            &principal.role_names,
-            &placeholders,
+            &read_as,
             &obligations,
         ),
     )
@@ -1265,8 +1277,7 @@ pub async fn specs_preview(
     let layer_runner = crate::routes::layers::RoleRunner {
         ch: &state.clickhouse,
         gate: &gate,
-        roles: &principal.role_names,
-        placeholders: &placeholders,
+        read_as: &read_as,
         obligations: &obligations,
     };
     crate::routes::layers::annotate_preview_layers(
@@ -1284,7 +1295,7 @@ pub async fn specs_preview(
         &gate,
         &mut result,
         &bin_reads,
-        (&principal.role_names, &placeholders, &obligations),
+        (&read_as, &obligations),
     )
     .await;
     // BI-6 part 2: the last result's rows for the table beside the chart.
@@ -1293,7 +1304,7 @@ pub async fn specs_preview(
         &gate,
         &spec,
         &result,
-        (&principal.role_names, &placeholders, &obligations),
+        (&read_as, &obligations),
     )
     .await;
     Ok(ApiJson(json!({
@@ -1326,6 +1337,7 @@ pub async fn specs_preview(
 pub async fn specs_update(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
@@ -1378,10 +1390,18 @@ pub async fn specs_update(
     let spec = store::spec_from_input(ch, &input, ChartSource::Ui, "ui", Some(id), &time)
         .await
         .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?;
+    // SEC-90 Opus R1 review fix (BLOCKER 1): editing or moving a chart onto an
+    // already embed-enabled board must pass embed publisher coverage before
+    // any write.
+    crate::dashboard_visibility::check_embed_chart_write(&state, &principal, &headers, &spec)
+        .await?;
     // QA `LH-BI-5-01` (`BI-45`, plan D5): as a create, the statement runs once
     // under the caller's limit first; a limit that ends it is a 422 with the
     // sentence and the old chart stays as it was.
-    crate::routes::support::insert_chart_checked(ch, &spec)
+    // SEC-96 (QA LH-ADM-18-04): the tile records the caller's tenant (see the
+    // create path).
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
+    crate::routes::support::insert_chart_checked(ch, &spec, &tenant)
         .await
         .map_err(|failure| {
             crate::routes::support::failure_as_api_error(failure, |err| {
@@ -1542,6 +1562,16 @@ pub async fn boards_list(
     (StatusCode::OK, ApiJson(json!({ "boards": out }))).into_response()
 }
 
+/// `SEC-96`: the tenant a board (or the personal space that holds one) is
+/// written in. Empty when nobody is attached — the AI tool surface creates
+/// boards with no principal, and a row with no tenant is read as the shared
+/// catalog's own rather than guessed into somebody else's.
+fn board_writing_tenant(principal: Option<&Extension<Principal>>) -> String {
+    principal.map_or_else(String::new, |Extension(p)| {
+        crate::routes::dashboard_access::first_tenant(p)
+    })
+}
+
 /// `{name?, description?, duplicate?}` — the `POST /api/dashboard/boards`
 /// body shape.
 #[derive(Debug, Deserialize, Default)]
@@ -1657,6 +1687,9 @@ pub async fn boards_create(
                 }
             })?
     } else {
+        // SEC-96 (QA LH-ADM-18-04): a new dashboard belongs to the tenant that
+        // made it, so it is invisible to every other tenant from its first row.
+        let tenant = board_writing_tenant(principal.as_ref());
         store::create_board_in(
             &state.clickhouse,
             &parsed.name.unwrap_or_default(),
@@ -1664,6 +1697,7 @@ pub async fn boards_create(
             &author,
             &folder_id,
             &folder_owner,
+            &tenant,
         )
         .await
         .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?
@@ -1681,10 +1715,14 @@ pub async fn boards_create(
             // An administrator duplicating somebody else's draft: the copy is the
             // administrator's own draft, not a second one in the other user's
             // space.
+            // SEC-96: the personal space is the tenant's too, so it stays
+            // visible to its owner.
+            let tenant = board_writing_tenant(principal.as_ref());
             let mine = lakehouse_bi::folders::ensure_personal_folder(
                 &state.clickhouse,
                 viewer.id(),
                 &author,
+                &tenant,
             )
             .await
             .map_err(|err| crate::routes::dashboard_folders::classify_ch_error(&err))?;
@@ -2096,16 +2134,52 @@ async fn file_in_folder(
 ///
 /// 400 when `id` is missing, when `"default"` is sent anything but a
 /// layout, or on a validation/`ClickHouse` failure.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one ordered pipeline (check everything, then write, then snapshot); the \
-              BI-17 theme check pushed it one line over and splitting it would scatter \
-              the order that keeps a bad save from leaving a board half-edited"
-)]
 pub async fn boards_update(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     body: Bytes,
+) -> ApiResult<ApiJson<Value>> {
+    boards_update_with_headers(state, principal, &headers, body, SavedBy::Person).await
+}
+
+/// Who a board save is for (`PR #748 review BLOCKER 1`). A person's save is
+/// recorded as the person's own change. The assistant's tools save as the person
+/// they act for, and their version is labelled as the assistant's change, so
+/// `undo_last_change` can take it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavedBy {
+    Person,
+    Assistant,
+}
+
+/// [`boards_update`] for a save made by `saved_by`: the same checks and writes,
+/// with the version it records labelled for the assistant when it is one.
+///
+/// # Errors
+///
+/// As [`boards_update`].
+pub(crate) async fn boards_update_saved_by(
+    state: AppState,
+    principal: Principal,
+    body: Bytes,
+    saved_by: SavedBy,
+) -> ApiResult<ApiJson<Value>> {
+    boards_update_with_headers(state, principal, &HeaderMap::new(), body, saved_by).await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered pipeline (check everything, then write, then snapshot); the \
+              BI-17 theme check and SEC-90 embed coverage guard stay inline so a refused \
+              save never leaves a board half-edited"
+)]
+async fn boards_update_with_headers(
+    state: AppState,
+    principal: Principal,
+    headers: &HeaderMap,
+    body: Bytes,
+    saved_by: SavedBy,
 ) -> ApiResult<ApiJson<Value>> {
     // BI-19 B2 (plan D8): a caller who holds less than `edit` everywhere is
     // refused first, whatever the request says.
@@ -2150,6 +2224,20 @@ pub async fn boards_update(
         parsed.level_needed(),
     )
     .await?;
+    // SEC-90 (LH-GOV-6-02): signed embeds read as `Dashboard Viewer`. Turning
+    // embedding ON (`embed: true`) is refused BEFORE any write when the
+    // caller's own live view is narrower (table restrictions, column masks,
+    // row filters, or tenant reach). Turning embedding OFF (`embed: false`)
+    // narrows access and stays permitted for any `manage` holder.
+    if parsed.embed == Some(true)
+        && let crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) =
+            crate::dashboard_visibility::publisher_covers_embed_viewer(
+                &state, &principal, headers, &id,
+            )
+            .await?
+    {
+        return Err(ApiError::PermissionDenied(reason.to_owned()).into());
+    }
     if let Some(folder_id) = &parsed.folder_id {
         scope.require_on_folder(folder_id.trim(), Level::Edit)?;
     }
@@ -2207,7 +2295,12 @@ pub async fn boards_update(
     // BI-18 part C, part 2: one version per request that changed the content.
     let changes_content = parsed.changes_content();
     if changes_content {
-        snapshot(ch, &id, &principal).await;
+        match saved_by {
+            // PR #748 review BLOCKER 1: the assistant's save is labelled as its
+            // change, so the history can tell it from a person's edit.
+            SavedBy::Person => snapshot(ch, &id, &principal).await,
+            SavedBy::Assistant => snapshot_as(ch, &id, Some(&principal)).await,
+        }
     }
     // SEC-12. Merged into whichever response below is returned, so a body
     // that also sets `embed` still reports them.
@@ -2369,6 +2462,19 @@ pub struct FieldsQuery {
 
 /// `GET /api/dashboard/fields` — mart list, or one mart's columns split
 /// into dimensions/measures.
+///
+/// # Shared catalog names (SEC-58)
+///
+/// The mart list and every mart's columns come from `serving` tables of the
+/// deployment's single shared catalog. `SEC-20`/`SEC-50` gate ROWS; the names
+/// of those tables and columns are gated here by the exact
+/// [`crate::routes::catalog::catalog_tenant_refusal`] check the catalog uses.
+/// A caller whose tenant does not own the shared catalog gets the empty mart
+/// list (the shape `fields_body(…, None)` returns) or, when it names a mart,
+/// the same `404` a hidden mart answers — so neither a name nor the existence
+/// of a mart is confirmed. The `?source=` branch reads a saved SQL source, not
+/// shared catalog metadata: it is scoped by `viewer_for` (folder ACL and the
+/// GOV-17 hidden-source resolver), so it keeps its existing behaviour.
 pub async fn fields(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -2380,6 +2486,14 @@ pub async fn fields(
     if let Err(err) = require_entitled(&state, &principal).await {
         return crate::error::ApiRejection(err).into_response();
     }
+    // SEC-58: decide this once, before any `system.tables`/`system.columns`
+    // read behind the mart branches. An error is returned unchanged (fail
+    // closed: an invalid `X-Tenant` or a store failure is never softened).
+    let catalog_refusal =
+        match crate::routes::catalog::catalog_tenant_refusal(&state, &principal, &headers).await {
+            Ok(refusal) => refusal,
+            Err(err) => return crate::error::ApiRejection(err).into_response(),
+        };
     // `GOV-7` D6: which tables the caller's roles hide, asked once per
     // request and applied to every list and detail below.
     let access = match crate::routes::catalog::table_access_for(&state, &principal).await {
@@ -2396,6 +2510,16 @@ pub async fn fields(
         return match source_fields_body(&state.clickhouse, &viewer, id).await {
             Ok(body) => (StatusCode::OK, ApiJson(body)).into_response(),
             Err(err) => crate::error::ApiRejection(err).into_response(),
+        };
+    }
+    // SEC-58: a caller that does not own the shared catalog learns none of
+    // its names. The unqualified list is the empty list the builder already
+    // handles; a named mart (with or without joins) is the GOV-7 404, so an
+    // outsider cannot confirm the mart exists either.
+    if catalog_refusal.is_some() {
+        return match q.mart.as_deref() {
+            None => (StatusCode::OK, ApiJson(json!({ "marts": [] }))).into_response(),
+            Some(mart) => crate::error::ApiRejection(mart_not_found(mart)).into_response(),
         };
     }
     if let (Some(mart), Some(raw)) = (
@@ -2416,14 +2540,10 @@ pub async fn fields(
         Ok(mut body) => {
             retain_visible_marts(&access, &mut body);
             if q.mart.is_none() {
-                // PR #106 review R1 BLOCKER 2, SHOULD-FIX DATA-12 2:
-                // Only decorate marts if catalog_tenant_refusal allows it:
-                if let Ok(None) =
-                    crate::routes::catalog::catalog_tenant_refusal(&state, &principal, &headers)
-                        .await
-                {
-                    mark_marts(&state, &mut body).await;
-                }
+                // PR #106 review R1 BLOCKER 2, SHOULD-FIX DATA-12 2: the
+                // tenant gate above already proved `catalog_refusal` is
+                // `None`, so decoration is safe without a second read.
+                mark_marts(&state, &mut body).await;
             }
             (StatusCode::OK, ApiJson(body)).into_response()
         }
@@ -2652,6 +2772,13 @@ async fn source_fields_body(ch: &ChClient, viewer: &Viewer, id: &str) -> Result<
 /// rewrite: governance here masks and filters DATA, and the builder needs
 /// the column list to exist at all. (`/values`, which reads data, is
 /// rewritten.)
+///
+/// QA `LH-DATA-1-03` (`DATA-70`): a `View` is not a mart — it stores no rows
+/// of its own, cannot be published, and used to appear in the publish
+/// overview (and the chart builder's picker) as a table with 0 rows. A
+/// `MaterializedView` stays: `catalog::gold_catalog_row` treats only
+/// `engine == "View"` as a view, and a materialized view holds its own
+/// parts, so it is a publishable mart.
 async fn fields_body(
     ch: &ChClient,
     mart: Option<&str>,
@@ -2660,7 +2787,8 @@ async fn fields_body(
         let rows = ch
             .rows(
                 "SELECT name, toString(total_rows) AS total_rows FROM system.tables \
-                 WHERE database='serving' AND name NOT LIKE '%\\_baru' ORDER BY name",
+                 WHERE database='serving' AND name NOT LIKE '%\\_baru' AND engine != 'View' \
+                 ORDER BY name",
                 None,
             )
             .await?;
@@ -2762,12 +2890,25 @@ pub struct JoinSuggestionsQuery {
 pub async fn join_suggestions(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     Query(q): Query<JoinSuggestionsQuery>,
 ) -> Response {
     // BI-19 B2 (plan D8): "signed in" at the router; a person with neither
     // `dashboard:read` nor a rule is refused here, as the router refused them.
     if let Err(err) = crate::routes::dashboard_access::require_entitled(&state, &principal).await {
         return crate::error::ApiRejection(err).into_response();
+    }
+    // SEC-58: `system.columns` here names the columns of two `serving`
+    // marts — exactly the names `GET /api/dashboard/fields` lists. Gate them
+    // with the same SEC-20/SEC-50 check; an outsider gets the unknown-mart
+    // 404 (no column name, no confirmation that the mart exists).
+    match crate::routes::catalog::catalog_tenant_refusal(&state, &principal, &headers).await {
+        Ok(Some(_)) => {
+            let name = q.left.as_deref().unwrap_or("");
+            return crate::error::ApiRejection(mart_not_found(name)).into_response();
+        }
+        Err(err) => return crate::error::ApiRejection(err).into_response(),
+        Ok(None) => {}
     }
     let access = match crate::routes::catalog::table_access_for(&state, &principal).await {
         Ok(access) => access,
@@ -4199,7 +4340,7 @@ pub async fn chart_export(
     // BI-19 part D (plan D13): an image is made by the renderer, not by a row
     // stream, so it has its own path (and its own audit action).
     if q.format.as_deref() == Some("png") {
-        return crate::routes::pdf_export::export_chart_png(&state, &principal, &q).await;
+        return crate::routes::pdf_export::export_chart_png(&state, &principal, &q, &headers).await;
     }
     export_chart(
         &state,
@@ -5537,6 +5678,7 @@ pub struct EmbedInfoQuery {
 pub async fn embed_info(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     Query(q): Query<EmbedInfoQuery>,
 ) -> Response {
     if let Err(err) =
@@ -5571,36 +5713,27 @@ pub async fn embed_info(
         }
         Err(err) => return crate::error::ApiRejection(err).into_response(),
     };
-    match embed_info_body(&state, &id, q.chart.as_deref(), &viewer).await {
+    match embed_info_body(
+        &state,
+        &id,
+        q.chart.as_deref(),
+        &viewer,
+        &principal,
+        &headers,
+    )
+    .await
+    {
         Ok(Some(body)) => (StatusCode::OK, ApiJson(body)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             ApiJson(json!({ "error": "not_found" })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ApiJson(upstream_error::report_ch(&upstream_error::DATABASE, &err).to_json()),
-        )
-            .into_response(),
+        Err(err) => crate::error::ApiRejection(err).into_response(),
     }
 }
 
-async fn embed_info_body(
-    state: &AppState,
-    id: &str,
-    chart: Option<&str>,
-    viewer: &Viewer,
-) -> Result<Option<Value>, lakehouse_clickhouse::ChError> {
-    let Some(board) = store::get_board(&state.clickhouse, id, viewer).await? else {
-        return Ok(None);
-    };
-    let enabled = board.embed_enabled.unwrap_or(false);
-    // `ADM-8`: the longest life a token may have comes from the resolver,
-    // so a console's saved limit is what the Share dialog shows.
-    let max_lifetime = crate::runtime_settings::sign_in(state)
-        .await
-        .embed_max_lifetime_secs;
+fn embed_info_access(board: &store::Board, max_lifetime: u64) -> Value {
     // SEC-12: what the Share dialog shows beside the sample token. `null`
     // when nothing has been withdrawn, so the dialog does not print "1970".
     let revoked_before = if board.embed_access.revoked_before == 0 {
@@ -5608,7 +5741,7 @@ async fn embed_info_body(
     } else {
         json!(board.embed_access.revoked_before)
     };
-    let access = json!({
+    json!({
         "maxLifetimeSeconds": max_lifetime,
         "revokedBefore": revoked_before,
         "allowedOrigins": board.embed_access.origins,
@@ -5631,7 +5764,36 @@ async fn embed_info_body(
             .filter(|f| !f.column.is_empty())
             .map(|f| f.column.clone())
             .collect::<std::collections::BTreeSet<_>>(),
-    });
+    })
+}
+
+async fn embed_info_body(
+    state: &AppState,
+    id: &str,
+    chart: Option<&str>,
+    viewer: &Viewer,
+    principal: &Principal,
+    headers: &HeaderMap,
+) -> Result<Option<Value>, ApiError> {
+    let Some(board) = store::get_board(&state.clickhouse, id, viewer)
+        .await
+        .map_err(|err| {
+            upstream_error::ch_error_as(
+                &upstream_error::DATABASE,
+                &err,
+                upstream_error::FailedAs::Internal,
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+    let enabled = board.embed_enabled.unwrap_or(false);
+    // `ADM-8`: the longest life a token may have comes from the resolver,
+    // so a console's saved limit is what the Share dialog shows.
+    let max_lifetime = crate::runtime_settings::sign_in(state)
+        .await
+        .embed_max_lifetime_secs;
+    let access = embed_info_access(&board, max_lifetime);
     let with_access = |mut body: Value| {
         if let (Some(map), Some(extra)) = (body.as_object_mut(), access.as_object()) {
             map.extend(extra.clone());
@@ -5647,6 +5809,20 @@ async fn embed_info_body(
             "reason": crate::routes::embed::EMBEDDING_NOT_CONFIGURED,
         }))));
     };
+    // SEC-90 (LH-GOV-6-02): a sample token executes as `Dashboard Viewer`.
+    // Never mint one for a manager whose own live view is narrower (table
+    // restrictions, column masks, row filters, or tenant reach); report
+    // `supported: false` with an honest reason and omit `sampleToken`.
+    if let crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) =
+        crate::dashboard_visibility::publisher_covers_embed_viewer(state, principal, headers, id)
+            .await?
+    {
+        return Ok(Some(with_access(json!({
+            "enabled": enabled,
+            "supported": false,
+            "reason": reason,
+        }))));
+    }
     let iat = now_unix_seconds();
     // The sample lives an hour, or the configured maximum when that is lower:
     // a sample the API would refuse is no sample.
@@ -5661,7 +5837,14 @@ async fn embed_info_body(
     let named_chart = match chart {
         Some(c)
             if store::list_stored_charts(&state.clickhouse, viewer)
-                .await?
+                .await
+                .map_err(|err| {
+                    upstream_error::ch_error_as(
+                        &upstream_error::DATABASE,
+                        &err,
+                        upstream_error::FailedAs::Internal,
+                    )
+                })?
                 .iter()
                 .any(|s| s.spec.id == c && s.board == id) =>
         {
@@ -9556,6 +9739,409 @@ mod table_tiles {
         assert_eq!(tile["grain"], json!("month"));
         assert_eq!(tile["rows"].as_array().unwrap().len(), 2);
         assert_eq!(tile["rows"][1]["v"], json!("7"));
+    }
+}
+
+#[cfg(test)]
+mod sec58_mart_name_gate {
+    //! SEC-58: the shared `serving` catalog's table and column names must not
+    //! be listed to a tenant that does not own it. The gate is
+    //! `catalog::catalog_tenant_refusal` (SEC-20/SEC-50), already the one
+    //! catalog and pipelines use. These tests use the same two-harness shape
+    //! as `catalog::tenant_scoping`: a real seeded Postgres for the tenant
+    //! count and a wiremock `ClickHouse` for the `system.tables`/`system.columns`
+    //! reads that must never happen for an outsider.
+
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use axum::Extension;
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::Response;
+    use lakehouse_auth::{PermissionSet, Principal, PrincipalId};
+    use lakehouse_store::PgPool;
+    // Force-links the `#[ctor]` Postgres testcontainer bootstrap.
+    use lakehouse_test_support as _;
+    use uuid::Uuid;
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{FieldsQuery, JoinSuggestionsQuery, fields, join_suggestions};
+    use crate::config::Config;
+    use crate::state::AppState;
+
+    const TENANT_A: &str = "11111111-1111-4111-8111-000000000001";
+    const TENANT_B: &str = "11111111-1111-4111-8111-000000000002";
+
+    fn state_for(pool: &PgPool, ch_url: &str, catalog_tenant_id: Option<&str>) -> AppState {
+        let options = pool.connect_options();
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "DATABASE_URL".to_owned(),
+            format!(
+                "postgres://{}:postgres@{}:{}/{}",
+                options.get_username(),
+                options.get_host(),
+                options.get_port(),
+                options.get_database().expect("a named test database"),
+            ),
+        );
+        env.insert("CH_URL".to_owned(), ch_url.to_owned());
+        if let Some(id) = catalog_tenant_id {
+            env.insert("CATALOG_TENANT_ID".to_owned(), id.to_owned());
+        }
+        AppState::new(Config::from_map(&env).expect("a valid test Config"))
+    }
+
+    fn principal(tenant_ids: &[Uuid], permissions: &str) -> Principal {
+        Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: tenant_ids.to_vec(),
+            display_name: "Test Principal".to_owned(),
+            permissions: PermissionSet::parse(permissions),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        }
+    }
+
+    /// A `ClickHouse` that reports two `serving` marts and their columns, and
+    /// answers every other read (calculated fields, BI table setup) with an
+    /// empty but well-formed result.
+    async fn mock_serving_catalog() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.tables"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "meta": [
+                    {"name": "name", "type": "String"},
+                    {"name": "total_rows", "type": "String"},
+                ],
+                "data": [
+                    {"name": "sales", "total_rows": "42"},
+                    {"name": "stock", "total_rows": "7"},
+                ],
+                "rows": 2,
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.columns"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "meta": [
+                    {"name": "name", "type": "String"},
+                    {"name": "type", "type": "String"},
+                    {"name": "position", "type": "UInt64"},
+                    {"name": "table", "type": "String"},
+                    {"name": "key", "type": "String"},
+                ],
+                "data": [
+                    {"name": "amount", "type": "UInt64", "position": "1", "table": "sales", "key": "0"},
+                    {"name": "region", "type": "String", "position": "2", "table": "sales", "key": "0"},
+                    {"name": "qty", "type": "UInt64", "position": "1", "table": "stock", "key": "0"},
+                ],
+                "rows": 3,
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "meta": [], "data": [], "rows": 0,
+            })))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn json_of(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn no_metadata_was_read(server: &MockServer) {
+        let queries: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(
+            !queries.iter().any(|q| q.contains("system.tables")),
+            "an outsider must not read system.tables: {queries:?}"
+        );
+        assert!(
+            !queries.iter().any(|q| q.contains("system.columns")),
+            "an outsider must not read system.columns: {queries:?}"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_outsider_tenant_gets_an_empty_mart_list_and_no_metadata_query(pool: PgPool) {
+        let ch = mock_serving_catalog().await;
+        let state = state_for(&pool, &ch.uri(), Some(TENANT_A));
+        let outsider = principal(&[TENANT_B.parse().unwrap()], "dashboard:read");
+
+        let (status, body) = json_of(
+            fields(
+                State(state),
+                Extension(outsider),
+                HeaderMap::new(),
+                Query(FieldsQuery {
+                    mart: None,
+                    source: None,
+                    joins: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "marts": [] }));
+        no_metadata_was_read(&ch).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_outsider_naming_a_mart_or_joins_gets_the_hidden_mart_404(pool: PgPool) {
+        let ch = mock_serving_catalog().await;
+        let state = state_for(&pool, &ch.uri(), Some(TENANT_A));
+
+        for query in [
+            FieldsQuery {
+                mart: Some("sales".to_owned()),
+                source: None,
+                joins: None,
+            },
+            FieldsQuery {
+                mart: Some("sales".to_owned()),
+                source: None,
+                joins: Some(
+                    r#"[{"mart":"stock","type":"left","on":[{"left":"amount","op":"=","right":"qty"}]}]"#
+                        .to_owned(),
+                ),
+            },
+        ] {
+            let (status, body) = json_of(
+                fields(
+                    State(state.clone()),
+                    Extension(principal(&[TENANT_B.parse().unwrap()], "dashboard:read")),
+                    HeaderMap::new(),
+                    Query(query),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(
+                !body.to_string().contains("amount"),
+                "no column name may leak: {body}"
+            );
+            assert!(
+                !body.to_string().contains("qty"),
+                "no joined column name may leak: {body}"
+            );
+        }
+        no_metadata_was_read(&ch).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_forged_x_tenant_header_is_refused_before_any_metadata_query(pool: PgPool) {
+        let ch = mock_serving_catalog().await;
+        let state = state_for(&pool, &ch.uri(), Some(TENANT_A));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant", TENANT_B.parse().unwrap());
+
+        let (status, _) = json_of(
+            fields(
+                State(state),
+                Extension(principal(&[TENANT_A.parse().unwrap()], "dashboard:read")),
+                headers,
+                Query(FieldsQuery {
+                    mart: None,
+                    source: None,
+                    joins: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        no_metadata_was_read(&ch).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_catalog_tenant_member_and_an_admin_still_see_marts_and_columns(pool: PgPool) {
+        let ch = mock_serving_catalog().await;
+        let state = state_for(&pool, &ch.uri(), Some(TENANT_A));
+        let callers = [
+            principal(&[TENANT_A.parse().unwrap()], "dashboard:read"),
+            principal(&[], "*:*"),
+        ];
+        for caller in callers {
+            let (status, body) = json_of(
+                fields(
+                    State(state.clone()),
+                    Extension(caller.clone()),
+                    HeaderMap::new(),
+                    Query(FieldsQuery {
+                        mart: None,
+                        source: None,
+                        joins: None,
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let names: Vec<&str> = body["marts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, vec!["sales", "stock"]);
+
+            let (status, body) = json_of(
+                fields(
+                    State(state.clone()),
+                    Extension(caller.clone()),
+                    HeaderMap::new(),
+                    Query(FieldsQuery {
+                        mart: Some("sales".to_owned()),
+                        source: None,
+                        joins: None,
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                body["columns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["name"] == "amount")
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_outsider_gets_no_join_suggestions_but_a_catalog_member_does(pool: PgPool) {
+        let ch = mock_serving_catalog().await;
+        let state = state_for(&pool, &ch.uri(), Some(TENANT_A));
+        let query = || {
+            Query(JoinSuggestionsQuery {
+                left: Some("sales".to_owned()),
+                right: Some("stock".to_owned()),
+            })
+        };
+
+        let (status, body) = json_of(
+            join_suggestions(
+                State(state.clone()),
+                Extension(principal(&[TENANT_B.parse().unwrap()], "dashboard:read")),
+                HeaderMap::new(),
+                query(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        let (status, body) = json_of(
+            join_suggestions(
+                State(state),
+                Extension(principal(&[TENANT_A.parse().unwrap()], "dashboard:read")),
+                HeaderMap::new(),
+                query(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["pairs"].is_array());
+    }
+}
+
+// QA `LH-DATA-1-03` (`DATA-70`): the mart list used to be every table in
+// `serving`, Views included, so the publish overview listed a view as a
+// mart with 0 rows and offered to publish it. The regression this guards:
+// dropping the engine filter puts the view back in the list.
+#[cfg(test)]
+mod mart_list_views {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use lakehouse_clickhouse::ChClient;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::fields_body;
+
+    /// What `ClickHouse` answers for a mart list: `name` and `total_rows` as
+    /// strings, exactly the shape [`fields_body`] parses.
+    fn marts_body(names: &[&str]) -> Value {
+        json!({
+            "meta": [
+                {"name": "name", "type": "String"},
+                {"name": "total_rows", "type": "String"},
+            ],
+            "data": names
+                .iter()
+                .map(|name| json!({"name": name, "total_rows": "7"}))
+                .collect::<Vec<_>>(),
+            "rows": names.len(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_mart_list_leaves_views_out_and_keeps_a_materialized_view() {
+        let server = MockServer::start().await;
+        // The view-excluding statement is answered with what `ClickHouse`
+        // would return for it. Anything else — the pre-fix statement, which
+        // carried no engine filter — gets the `View` row too, so a regression
+        // fails the assertion below instead of hiding in the mock.
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.tables"))
+            .and(body_string_contains("engine != 'View'"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(marts_body(&["mart_atlas", "mart_mv"])),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.tables"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marts_body(&[
+                "mart_atlas",
+                "mart_mv",
+                "replication_slot_health",
+            ])))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let body = fields_body(&ch, None).await.expect("the mart list answers");
+
+        let names: Vec<&str> = body["marts"]
+            .as_array()
+            .expect("marts is an array")
+            .iter()
+            .filter_map(|mart| mart["name"].as_str())
+            .collect();
+        // `replication_slot_health` is a `View` (the Dagster replication view);
+        // `mart_mv` is a `MaterializedView`, which the catalog lists as a mart.
+        assert_eq!(names, ["mart_atlas", "mart_mv"]);
     }
 }
 

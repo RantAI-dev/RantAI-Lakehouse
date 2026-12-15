@@ -2809,11 +2809,12 @@ async fn a_drop_whose_rows_cannot_be_counted_still_drops_with_a_null_row_count()
     }
 }
 
-/// `DATA-55` D13 (review R5): an unrestricted caller in no tenant is shown
-/// nothing — the tenant rule has no "every tenant" reading for this list — even
-/// when its own tables are on record.
+/// `DATA-69` (`LH-EXTRA-07`, superseding `DATA-55` D13 for `*:*`): an
+/// unrestricted (`*:*`) caller has full reach (`TenantReach::All`) and sees
+/// unexpired dropped tables across all tenants even when it belongs to no
+/// tenant itself.
 #[tokio::test]
-async fn the_dropped_list_of_an_unrestricted_caller_in_no_tenant_is_empty() {
+async fn the_dropped_list_of_an_unrestricted_caller_shows_drops_across_all_tenants() {
     let server = MockServer::start().await;
     let TestApp { router, pool } = drop_app(&server, true).await;
     let tenant_id = Uuid::parse_str(CATALOG_TENANT).expect("a tenant id");
@@ -2835,7 +2836,17 @@ async fn the_dropped_list_of_an_unrestricted_caller_in_no_tenant_is_empty() {
 
     let (status, body) = call(&router, "GET", "/api/catalog/dropped/tables", &cookie).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["tables"], json!([]), "nothing is shown: {body}");
+    let names: Vec<&str> = body["tables"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| row["table"].as_str().expect("a table name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["bronze.orders"],
+        "full-reach admin sees drops across all tenants: {body}"
+    );
 }
 
 /// `DATA-55` D13 (review R5): the list stops at 100 rows, newest first.
@@ -2878,4 +2889,269 @@ async fn the_dropped_list_stops_at_one_hundred_rows() {
     );
     assert!(listed.contains(&"bronze.t_100"), "the newest is listed");
     assert!(listed.contains(&"bronze.t_001"), "the hundredth is listed");
+}
+
+const TENANT_B: &str = "11111111-1111-4111-8111-000000000002";
+
+/// `DATA-69` (`LH-EXTRA-07`): a full-reach (`*:*`) admin whose active tenant
+/// is the catalog tenant can assess and drop a Bronze table claimed by another
+/// tenant (`TENANT_B`). The drop is recorded with `tenant_id == TENANT_B` (the
+/// owning tenant, not the admin's catalog tenant) and `dropped_by == admin`.
+#[tokio::test]
+async fn full_reach_admin_in_catalog_tenant_assesses_and_drops_other_tenants_bronze_table() {
+    let server = MockServer::start().await;
+    mount_row_count(&server, 7).await;
+    mount_registry(&server, "orders").await;
+    mount_drop(&server, ResponseTemplate::new(204), 1).await;
+    let TestApp { router, pool } = drop_app(&server, true).await;
+    claim(&pool, TENANT_B, "orders").await;
+
+    let admin_id = create_principal_with_permissions(&pool, "*:*").await;
+    in_the_catalog_tenant(&pool, admin_id).await;
+    let admin_name: String = sqlx::query_scalar("SELECT name FROM app_user WHERE id = $1")
+        .bind(admin_id)
+        .fetch_one(&pool)
+        .await
+        .expect("admin display name");
+    let cookie = session_cookie_for_user(&pool, admin_id).await;
+
+    let (status, body) = call(&router, "GET", DROP, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["droppable"], json!(true), "{body}");
+    assert_eq!(body["table"], json!("bronze.orders"));
+
+    let (status, body) = call(&router, "POST", DROP, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(true), "{body}");
+    assert_eq!(body["table"], json!("bronze.orders"));
+
+    let record = uploads::dropped_table(&pool, "orders")
+        .await
+        .unwrap()
+        .expect("drop is recorded");
+    let tenant_b = Uuid::parse_str(TENANT_B).expect("tenant B id");
+    assert_eq!(
+        record.tenant_id,
+        Some(tenant_b),
+        "drop record must belong to the owning tenant B, not the admin's catalog tenant"
+    );
+    assert_eq!(
+        record.dropped_by, admin_name,
+        "dropped_by records the admin who performed the drop"
+    );
+    assert_eq!(
+        uploads::table_claim_holder(&pool, "orders").await.unwrap(),
+        Some(tenant_b),
+        "table claim stays owned by tenant B"
+    );
+}
+
+/// `DATA-69` (`LH-EXTRA-07`): a full-reach (`*:*`) admin lists dropped tables
+/// across all tenants, sees tenant B's dropped table, and restores it cleanly
+/// with ownership preserved for tenant B.
+#[tokio::test]
+async fn full_reach_admin_lists_and_restores_other_tenants_dropped_table() {
+    let server = MockServer::start().await;
+    mount_row_count(&server, 5).await;
+    mount_registry(&server, "orders").await;
+    mount_drop(&server, ResponseTemplate::new(204), 1).await;
+    mount_missing_table(&server).await;
+    mount_dropped(&server, "2099-01-01T00:00:00Z").await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/management/v1/warehouse/wh-1/deleted-tabulars/undrop",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let TestApp { router, pool } = drop_app(&server, true).await;
+    claim(&pool, TENANT_B, "orders").await;
+
+    let admin_id = create_principal_with_permissions(&pool, "*:*").await;
+    in_the_catalog_tenant(&pool, admin_id).await;
+    let cookie = session_cookie_for_user(&pool, admin_id).await;
+
+    let (status, body) = call(&router, "POST", DROP, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(&router, "GET", "/api/catalog/dropped/tables", &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<&str> = body["tables"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| row["table"].as_str().expect("a table name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["bronze.orders"],
+        "admin sees tenant B's dropped table: {body}"
+    );
+
+    let (status, body) = call(&router, "GET", RESTORE, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["restorable"], json!(true), "{body}");
+
+    let (status, body) = call(&router, "POST", RESTORE, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(true), "{body}");
+
+    let (status, body) = call(&router, "GET", "/api/catalog/dropped/tables", &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tables"], json!([]), "gone from list after restore");
+
+    let tenant_b = Uuid::parse_str(TENANT_B).expect("tenant B id");
+    assert_eq!(
+        uploads::table_claim_holder(&pool, "orders").await.unwrap(),
+        Some(tenant_b),
+        "claim remains owned by tenant B after restore"
+    );
+}
+
+/// `DATA-69` (`LH-EXTRA-07`): when a `*:*` admin drops tenant B's table, a
+/// non-`*:*` user belonging to tenant B (with catalog access and drop/restore
+/// permissions) can also see and restore their dropped table because
+/// `upload_table_drop.tenant_id` was recorded as tenant B.
+#[tokio::test]
+async fn owning_tenant_user_can_see_and_restore_their_admin_dropped_table() {
+    let server = MockServer::start().await;
+    mount_row_count(&server, 4).await;
+    mount_registry(&server, "orders").await;
+    mount_drop(&server, ResponseTemplate::new(204), 1).await;
+    mount_missing_table(&server).await;
+    mount_dropped(&server, "2099-01-01T00:00:00Z").await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/management/v1/warehouse/wh-1/deleted-tabulars/undrop",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let TestApp { router, pool } = drop_app(&server, true).await;
+    claim(&pool, TENANT_B, "orders").await;
+
+    // Admin in catalog tenant drops tenant B's table.
+    let admin_id = create_principal_with_permissions(&pool, "*:*").await;
+    in_the_catalog_tenant(&pool, admin_id).await;
+    let admin_cookie = session_cookie_for_user(&pool, admin_id).await;
+    let (status, body) = call(&router, "POST", DROP, &admin_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Tenant B user (non-`*:*`, holds catalog + tenant B membership) sees and
+    // restores their own dropped table.
+    let tenant_b_user =
+        create_principal_with_permissions(&pool, "catalog:read, governance:write").await;
+    in_the_catalog_tenant(&pool, tenant_b_user).await;
+    crate::common::in_tenant(&pool, tenant_b_user, TENANT_B).await;
+    let tenant_b_cookie = session_cookie_for_user(&pool, tenant_b_user).await;
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/catalog/dropped/tables",
+        &tenant_b_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<&str> = body["tables"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| row["table"].as_str().expect("a table name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["bronze.orders"],
+        "tenant B user sees their dropped table: {body}"
+    );
+
+    let (status, body) = call(&router, "GET", RESTORE, &tenant_b_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["restorable"], json!(true), "{body}");
+
+    let (status, body) = call(&router, "POST", RESTORE, &tenant_b_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(true), "{body}");
+
+    assert!(
+        uploads::dropped_table(&pool, "orders")
+            .await
+            .unwrap()
+            .is_none(),
+        "drop record cleared after restore"
+    );
+    let tenant_b = Uuid::parse_str(TENANT_B).expect("tenant B id");
+    assert_eq!(
+        uploads::table_claim_holder(&pool, "orders").await.unwrap(),
+        Some(tenant_b)
+    );
+}
+
+/// `DATA-69` (`LH-EXTRA-07`): cross-tenant isolation is preserved. A narrow
+/// tenant A user (in `CATALOG_TENANT` only, NOT `*:*`) cannot assess, drop,
+/// list, or restore tenant B's uploaded Bronze table.
+#[tokio::test]
+async fn narrow_tenant_a_user_cannot_assess_drop_list_or_restore_tenant_b_table() {
+    let server = MockServer::start().await;
+    mount_row_count(&server, 9).await;
+    mount_registry(&server, "orders").await;
+    mount_drop(&server, ResponseTemplate::new(204), 1).await;
+    mount_missing_table(&server).await;
+    mount_dropped(&server, "2099-01-01T00:00:00Z").await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/management/v1/warehouse/wh-1/deleted-tabulars/undrop",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let TestApp { router, pool } = drop_app(&server, true).await;
+    claim(&pool, TENANT_B, "orders").await;
+
+    let tenant_a_cookie = governor(&pool, "catalog:read, governance:write").await;
+
+    // 1. Narrow tenant A user cannot assess or drop tenant B's table.
+    let (status, body) = call(&router, "GET", DROP, &tenant_a_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["droppable"], json!(false), "{body}");
+    assert_eq!(body["reason"], json!(ONLY_UPLOAD));
+
+    let (status, body) = call(&router, "POST", DROP, &tenant_a_cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], json!(ONLY_UPLOAD));
+    assert_eq!(deletes(&server).await, 0, "catalog was not asked");
+
+    // 2. Now `*:*` admin drops tenant B's table.
+    let admin_id = create_principal_with_permissions(&pool, "*:*").await;
+    in_the_catalog_tenant(&pool, admin_id).await;
+    let admin_cookie = session_cookie_for_user(&pool, admin_id).await;
+    let (status, body) = call(&router, "POST", DROP, &admin_cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 3. Narrow tenant A user does NOT see tenant B's dropped table in the list.
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/catalog/dropped/tables",
+        &tenant_a_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["tables"],
+        json!([]),
+        "tenant B's dropped table must be absent from tenant A's list: {body}"
+    );
+
+    // 4. Narrow tenant A user cannot check restore status or restore tenant B's table.
+    let (status, body) = call(&router, "GET", RESTORE, &tenant_a_cookie).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], json!("Asset not found"));
+
+    let (status, body) = call(&router, "POST", RESTORE, &tenant_a_cookie).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], json!("Asset not found"));
 }

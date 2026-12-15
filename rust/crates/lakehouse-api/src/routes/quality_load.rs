@@ -95,13 +95,23 @@ async fn after_load(state: &AppState, tables: &[String]) {
     crate::routes::quality::run_on_load(state, tables).await;
 }
 
-/// The tables of the authored pipeline `pipeline_id`'s target.
+/// The tables of the authored pipeline `pipeline_id`: its target, then every
+/// table it publishes (BLD-17 P8 — a published table is an output of its
+/// pipeline, so its `on_load` rules run after a successful run too).
 async fn pipeline_loaded(pool: &PgPool, pipeline_id: &str) -> Option<Loaded> {
     match pipelines::get_pipeline(pool, pipeline_id).await {
-        Ok(Some(pipeline)) => Some((
-            pipeline_id.to_owned(),
-            pipeline_table(&pipeline.target).into_iter().collect(),
-        )),
+        Ok(Some(pipeline)) => {
+            let tables = pipeline_table(&pipeline.target)
+                .into_iter()
+                .chain(
+                    pipeline
+                        .published_tables
+                        .iter()
+                        .filter_map(|table| pipeline_table(table)),
+                )
+                .collect();
+            Some((pipeline_id.to_owned(), tables))
+        }
         Ok(None) => None,
         Err(err) => {
             tracing::warn!(

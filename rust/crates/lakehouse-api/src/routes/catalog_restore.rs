@@ -52,17 +52,21 @@ use lakehouse_core::ApiError;
 use lakehouse_iceberg::rest::{self, RestError};
 use lakehouse_store::PgPool;
 use lakehouse_store::audit::NewAuditEvent;
-use lakehouse_store::uploads;
+use lakehouse_store::uploads::{self, TableClaim};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::catalog::{annotation_pool, catalog_tenant_refusal, validate_annotation_id};
+use super::catalog::{
+    annotation_pool, asset_not_found, catalog_tenant_refusal, ensure_key_readable_with,
+    table_access_for, validate_annotation_id,
+};
 use super::catalog_drop::{audit_after, audit_first};
-use super::catalog_profile::bronze_table_name;
+use crate::bronze_inventory::{RestoreResolution, resolve_with_dropped_fallback};
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::lakehouse_catalog::{self, CatalogAccessError};
+use crate::routes::query::{TenantReach, resolve_reach, table_is_reachable};
 use crate::state::AppState;
 
 /// The namespace Bronze datasets' Iceberg tables live in.
@@ -162,11 +166,48 @@ enum Target {
     },
 }
 
-async fn target(state: &AppState, id: &str) -> Result<Target, ApiError> {
+/// Resolves the restore target for `id` and enforces tenant reach via the one
+/// [`ensure_restore_in_reach`] guard (`DATA-69` + `DATA-67` Opus R2 review
+/// fix: unify restore reach guard with `DATA-69`) and role table access
+/// (`GOV-7` D6) before revealing whether restore is configured or supported
+/// (`DATA-67` review fix, `BLOCKER B1`).
+async fn resolve_authorized_target(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<Target, ApiError> {
+    let access = table_access_for(state, principal).await?;
     if id.starts_with("silver.") || id.starts_with("serving.") {
+        ensure_restore_in_reach(state, principal, headers, RestoreScope::Unclaimable).await?;
+        if !access.is_all() {
+            ensure_key_readable_with(&access, id)?;
+        }
         return Ok(Target::Unsupported(NOT_ICEBERG));
     }
-    let table = bronze_table_name(state, id).await?;
+    // DATA-67 review fix (BLOCKER B1): resolve live (`bronze_meta` + Lakekeeper)
+    // first, then fall back to unexpired `upload_table_drop` records so dropped
+    // unregistered Bronze tables remain inspectable and restorable throughout
+    // their 7-day soft-delete window.
+    let resolved = resolve_with_dropped_fallback(state, id).await?;
+    let table = resolved.table_name().to_owned();
+    let scope = match &resolved {
+        RestoreResolution::Live(_) if table.is_empty() => RestoreScope::Unclaimable,
+        RestoreResolution::Live(_) => RestoreScope::LiveBronze(&table),
+        RestoreResolution::DroppedUpload(_) => RestoreScope::DroppedUpload(&table),
+    };
+    // DATA-67 Opus R2 review fix (unify restore reach guard with DATA-69):
+    // apply the single `ensure_restore_in_reach` guard to both live and
+    // dropped-record paths before role table access and before `NO_TABLE` /
+    // `NOT_CONFIGURED` so out-of-reach tables cannot be probed.
+    ensure_restore_in_reach(state, principal, headers, scope).await?;
+    // GOV-7 D6: a hidden asset's restore status/action answers the same 404 as
+    // an unknown id — checked before returning `Unsupported(NO_TABLE | NOT_CONFIGURED)`.
+    if !access.is_all() {
+        let key = (!table.is_empty()).then(|| format!("{BRONZE_NAMESPACE}.{table}"));
+        let access_key = key.as_deref().unwrap_or("bronze.");
+        ensure_key_readable_with(&access, access_key)?;
+    }
     if table.is_empty() {
         return Ok(Target::Unsupported(NO_TABLE));
     }
@@ -308,6 +349,85 @@ fn restore_event(
     }
 }
 
+/// Target scope passed to [`ensure_restore_in_reach`] (`DATA-67` Opus R2 review
+/// fix: unify restore reach guard with `DATA-69`).
+enum RestoreScope<'a> {
+    /// Non-`Iceberg` (`silver.` / `serving.`) or a live Bronze dataset with no
+    /// physical table name — never upload-claimed, governed by shared-catalog
+    /// reach.
+    Unclaimable,
+    /// A live Bronze table (`bronze_meta` or `Lakekeeper`), which may be
+    /// upload-claimed or a shared unclaimed catalog table.
+    LiveBronze(&'a str),
+    /// An unexpired `upload_table_drop` fallback for a dropped Bronze table;
+    /// narrow callers must match a live `upload_table_claim` holder (fail
+    /// closed when no claim exists).
+    DroppedUpload(&'a str),
+}
+
+/// `DATA-69` (`LH-EXTRA-07`) + `DATA-67` Opus R2 review fix (unify restore
+/// reach guard with `DATA-69`): enforce cross-tenant isolation on restore
+/// status and execution while allowing full-reach (`*:*`) callers to restore
+/// any tenant's dropped table (registered or unregistered).
+///
+/// - [`TenantReach::All`] (`*:*` admin or single-tenant install): allowed.
+/// - Upload-claimed table: allowed only when the caller belongs to the
+///   claiming tenant (`principal.tenant_ids`). A tenantless claim
+///   (`tenant_id IS NULL`) belongs to nobody and is refused (fail closed).
+/// - Dropped-record fallback ([`RestoreScope::DroppedUpload`]) with no
+///   `upload_table_claim` row: refused (fail closed — an orphaned upload drop
+///   record is never treated as a shared unclaimed catalog table).
+/// - Unclaimed table ([`RestoreScope::Unclaimable`] or unclaimed
+///   [`RestoreScope::LiveBronze`]): allowed only when [`table_is_reachable`]
+///   admits unclaimed tables (`owns_catalog`).
+///
+/// Refusals answer the same `404 Asset not found` as an unknown slug, so
+/// another tenant's table cannot be probed.
+///
+/// # Errors
+///
+/// `404` when the table is outside the caller's reach or `X-Tenant` is
+/// forged; `500`/`503` when the claim or tenant count cannot be read.
+async fn ensure_restore_in_reach(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    scope: RestoreScope<'_>,
+) -> Result<(), ApiError> {
+    let reach = resolve_reach(state, principal, headers).await?;
+    if reach == TenantReach::All {
+        return Ok(());
+    }
+    let (table, require_claim) = match scope {
+        RestoreScope::Unclaimable => {
+            return if table_is_reachable(reach, TableClaim::Unclaimed) {
+                Ok(())
+            } else {
+                Err(asset_not_found())
+            };
+        }
+        RestoreScope::LiveBronze(table) => (table, false),
+        RestoreScope::DroppedUpload(table) => (table, true),
+    };
+    let Some(pool) = state.pg.as_deref() else {
+        return Err(asset_not_found());
+    };
+    if let Some(holder) = uploads::table_claim_holder(pool, table).await? {
+        if principal.tenant_ids.contains(&holder) {
+            return Ok(());
+        }
+        return Err(asset_not_found());
+    }
+    if uploads::table_claimed(pool, table).await? || require_claim {
+        return Err(asset_not_found());
+    }
+    if table_is_reachable(reach, TableClaim::Unclaimed) {
+        Ok(())
+    } else {
+        Err(asset_not_found())
+    }
+}
+
 /// `GET /api/catalog/{id}/restore` — see the module doc.
 ///
 /// # Errors
@@ -324,10 +444,7 @@ pub async fn status(
         return Ok(ApiJson(json!({ "supported": false, "reason": reason })));
     }
     validate_annotation_id(&id)?;
-    // GOV-7 D6: a hidden asset's restore status answers the same 404 as an
-    // unknown id.
-    crate::routes::catalog::ensure_asset_readable(&state, &principal, &id).await?;
-    let (admin, table) = match target(&state, &id).await? {
+    let (admin, table) = match resolve_authorized_target(&state, &principal, &headers, &id).await? {
         Target::Ready { admin, table } => (admin, table),
         Target::Unsupported(reason) => {
             return Ok(ApiJson(json!({ "supported": false, "reason": reason })));
@@ -380,11 +497,7 @@ pub async fn restore(
         return Err(ApiError::PermissionDenied(reason.to_owned()).into());
     }
     validate_annotation_id(&id)?;
-    // GOV-7 D6: a hidden asset's restore answers the same 404 as an unknown
-    // id, exactly as the status read above does.
-    crate::routes::catalog::ensure_asset_readable(&state, &principal, &id).await?;
-    let pool = annotation_pool(&state)?.clone();
-    let (admin, table) = match target(&state, &id).await? {
+    let (admin, table) = match resolve_authorized_target(&state, &principal, &headers, &id).await? {
         Target::Ready { admin, table } => (admin, table),
         Target::Unsupported(reason) if reason == NOT_CONFIGURED => {
             return Err(ApiError::Unavailable(NOT_CONFIGURED.to_owned()).into());
@@ -396,6 +509,7 @@ pub async fn restore(
             .into());
         }
     };
+    let pool = annotation_pool(&state)?.clone();
     let (assessment, warehouse) = inspect(&state, &admin, &table).await?;
     let (tabular, expires_at) = match assessment {
         Assessment::Exists => {
@@ -603,6 +717,12 @@ impl RestoreJob {
                 "restore: no record of the drop was read, so this restore clears none; the next read heals a leftover"
             );
         }
+        // DATA-67 review fix (SHOULD-FIX S3) / AI-38: drop the cached `bronze`
+        // namespace listing, catalog search copy, and assistant DATA MAP so the
+        // restored table reappears immediately without waiting for TTL.
+        self.state.bronze_stats_cache.invalidate_table_names();
+        self.state.catalog_search_cache.invalidate().await;
+        self.state.data_map_cache.clear().await;
         audit_after(&self.state, self.event("executed", None)).await;
     }
 

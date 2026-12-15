@@ -103,6 +103,16 @@ chat's saved-query tools know who asks (owner's exception, 2026-10-23 for the on
 - A member of another tenant cannot list tables or databases (`SHOW TABLES`, `SHOW DATABASES`), and `DESCRIBE`
   of another tenant's table reads as not found, like a `SELECT` of it.
 
+## Internal console tables are not readable from user SQL
+
+A follow-up to this item (SEC-20 follow-up, security finding 2026-11-28): user SQL can never read `console.*`,
+`bronze_meta.*` or `bronze_meta_sec.*`, for every principal including administrators. The refusal holds however the
+table is named — through a CTE, a subquery, a join, a `UNION` or an `EXPLAIN`, and through a three-part name such as
+``lake.`bronze_meta.x` `` — because the canonical table name is what is checked, not the spelling in the statement.
+These objects hold other users' chat transcripts, dashboard definitions and the source catalog; the server reads them
+through its own paths, and administrators use the console pages instead of SQL. Ordinary `bronze.*`, `silver.*` and
+`gold.*` tables and `system.columns` are unaffected for every principal.
+
 ## Acceptance checklist
 
 Run on a running console by the product owner. A step not performed is never a pass. Needs two tenants and a user in

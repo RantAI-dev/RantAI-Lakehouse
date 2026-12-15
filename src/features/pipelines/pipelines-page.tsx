@@ -3,7 +3,7 @@
 import * as React from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { PlusIcon, RefreshCw, SparklesIcon } from "lucide-react"
+import { BotIcon, PlusIcon, RefreshCw } from "lucide-react"
 
 import { DataTable } from "@/components/data-table/data-table"
 import { DataTableAdvancedToolbar } from "@/components/data-table/data-table-advanced-toolbar"
@@ -24,9 +24,11 @@ import {
   toggleFilterValue,
 } from "@/lib/table-filter-link"
 import { useSearchParams } from "next/navigation"
+import { useAuth } from "@/features/auth/auth-provider"
 import { pipelineService } from "@/services"
 import { AgenticBuilderDialog } from "./agentic-builder-dialog"
 import { getPipelineColumns } from "./pipeline-columns"
+import { usePipelinesChanged } from "./pipeline-events"
 
 /** Statuses worth a one-click filter on an operational list. */
 const QUICK_STATUSES = [
@@ -39,14 +41,33 @@ const QUICK_STATUSES = [
 export function PipelinesPage() {
   const router = useRouter()
   const searchParams = useSearchParams()
+  const { hasPermission } = useAuth()
+  const canWrite = hasPermission("pipeline:write")
   const state = useService((s) => pipelineService.listPipelines(s), [])
   const [agenticOpen, setAgenticOpen] = React.useState(false)
   const tableUrlState = useTableUrlState()
+  const reloadPipelines = state.reload
+  usePipelinesChanged(reloadPipelines)
 
   const triggerAction = useServiceAction(
     withNotify(
       { success: "Run triggered", error: "Could not trigger a run" },
       (signal, id: string) => pipelineService.triggerRun(id, signal)
+    )
+  )
+  // BLD-18: the row menu offers Pause/Resume for authored pipelines. The
+  // service calls the same routes the detail page uses, which stop/start
+  // the cron schedule, dependency sensor and target-lag freshness sensor.
+  const pauseAction = useServiceAction(
+    withNotify(
+      { success: "Automatic runs paused", error: "Could not pause the pipeline" },
+      (signal, id: string) => pipelineService.pausePipeline(id, signal)
+    )
+  )
+  const resumeAction = useServiceAction(
+    withNotify(
+      { success: "Automatic runs resumed", error: "Could not resume the pipeline" },
+      (signal, id: string) => pipelineService.resumePipeline(id, signal)
     )
   )
 
@@ -57,12 +78,25 @@ export function PipelinesPage() {
         // BLD-11 review R4: the trigger route launches authored pipelines
         // too (only drafts are refused), so this handler is shared with the
         // Dagster rows; the menu says "mark it ready first" only for drafts.
-        onTrigger: async (p) => {
-          const run = await triggerAction.run(p.id)
-          if (run) state.reload()
-        },
+        // BLD-27 (LH-BLD-1-11): omit write row actions when lacking `pipeline:write`.
+        onTrigger: canWrite
+          ? async (p) => {
+              const run = await triggerAction.run(p.id)
+              if (run) state.reload()
+            }
+          : undefined,
+        onPause: canWrite
+          ? async (p) => {
+              if (await pauseAction.run(p.id)) state.reload()
+            }
+          : undefined,
+        onResume: canWrite
+          ? async (p) => {
+              if (await resumeAction.run(p.id)) state.reload()
+            }
+          : undefined,
       }),
-    [router, triggerAction, state]
+    [canWrite, router, triggerAction, pauseAction, resumeAction, state]
   )
 
   const pipelines = React.useMemo(
@@ -142,14 +176,18 @@ export function PipelinesPage() {
               />
               Refresh
             </Button>
-            <Button variant="outline" size="sm" onClick={() => setAgenticOpen(true)}>
-              <SparklesIcon data-icon="inline-start" />
-              Agentic Builder
-            </Button>
-            <Button size="sm" render={<Link href="/pipelines/create" />}>
-              <PlusIcon data-icon="inline-start" />
-              Create Pipeline
-            </Button>
+            {canWrite ? (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setAgenticOpen(true)}>
+                  <BotIcon data-icon="inline-start" />
+                  Agentic Builder
+                </Button>
+                <Button size="sm" render={<Link href="/pipelines/create" />}>
+                  <PlusIcon data-icon="inline-start" />
+                  Create Pipeline
+                </Button>
+              </>
+            ) : null}
           </>
         }
       />
@@ -182,11 +220,13 @@ export function PipelinesPage() {
       {state.status === "success" && pipelines.length === 0 ? (
         <EmptyState
           title="No pipelines"
-          description="Create a pipeline."
+          description={canWrite ? "Create a pipeline." : "No pipelines are available yet."}
           action={
-            <Button size="sm" render={<Link href="/pipelines/create" />}>
-              Create Pipeline
-            </Button>
+            canWrite ? (
+              <Button size="sm" render={<Link href="/pipelines/create" />}>
+                Create Pipeline
+              </Button>
+            ) : undefined
           }
         />
       ) : null}
@@ -235,11 +275,13 @@ export function PipelinesPage() {
         </DataTable>
       ) : null}
 
-      <AgenticBuilderDialog
-        open={agenticOpen}
-        onOpenChange={setAgenticOpen}
-        onCreated={() => state.reload()}
-      />
+      {canWrite ? (
+        <AgenticBuilderDialog
+          open={agenticOpen}
+          onOpenChange={setAgenticOpen}
+          onCreated={() => state.reload()}
+        />
+      ) : null}
     </div>
   )
 }

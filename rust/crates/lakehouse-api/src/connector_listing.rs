@@ -213,10 +213,11 @@ pub(crate) fn class_of_object_store(err: &object_store::Error) -> ErrorClass {
 }
 
 /// The class of a refusal from [`connector_probe::resolve_checked`]: its message
-/// is a fixed sentence of the product's own. The address check's refusal starts
-/// "refusing to dial"; anything else is a name that did not resolve.
+/// is a fixed sentence of the product's own. The address check's refusal is
+/// [`connector_probe::INTERNAL_ADDRESS_REFUSED`] (`SEC-99`: one sentence that
+/// names no address or setting); anything else is a name that did not resolve.
 fn class_of_address_error(message: &str) -> ErrorClass {
-    if message.starts_with("refusing to dial") {
+    if connector_probe::is_internal_address_refusal(message) {
         ErrorClass::AddressRefused
     } else {
         ErrorClass::Unreachable
@@ -1494,7 +1495,7 @@ mod tests {
         );
         assert_eq!(class_of_sqlx(&sqlx::Error::RowNotFound), ErrorClass::Failed);
         assert_eq!(
-            class_of_address_error("refusing to dial \"db\": ..."),
+            class_of_address_error(connector_probe::INTERNAL_ADDRESS_REFUSED),
             ErrorClass::AddressRefused
         );
         assert_eq!(

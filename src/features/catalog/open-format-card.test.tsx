@@ -47,6 +47,46 @@ function mockApi(impl: (url: string) => Response, consumers?: unknown): void {
   }) as unknown as typeof fetch
 }
 
+/**
+ * `DATA-66`: a card whose publication `PUT` changes what the next `GET`
+ * answers, so a test can assert both the request body and the mode line
+ * after the save. Every other route answers as the card expects.
+ */
+function mockSyncCard(initial: Record<string, unknown>) {
+  const calls: { method?: string; url: string; body?: unknown }[] = []
+  let current = { ...initial }
+  global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString()
+    if (url.includes("/consumers")) return jsonResponse(consumersRefusalBody)
+    if (url.includes("/publication")) {
+      if (init?.method === "PUT") {
+        const body = init.body ? JSON.parse(String(init.body)) : null
+        calls.push({ method: "PUT", url, body })
+        current = { ...current, ...(body as Record<string, unknown>) }
+        return jsonResponse(current)
+      }
+      return jsonResponse(current)
+    }
+    if (url.includes("/api/gold/exports")) return jsonResponse(emptyRunsBody)
+    if (url.includes("/api/gold/export/mart_a")) return mockReadBack()
+    throw new Error(`unexpected fetch: ${init?.method} ${url}`)
+  }) as unknown as typeof fetch
+  return calls
+}
+
+function pickOption(option: HTMLElement) {
+  fireEvent.pointerDown(option, { button: 0, pointerType: "mouse" })
+  fireEvent.mouseDown(option, { button: 0 })
+  fireEvent.pointerUp(option, { button: 0 })
+  fireEvent.mouseUp(option, { button: 0 })
+  fireEvent.click(option)
+}
+
+async function chooseSyncMode(label: string) {
+  fireEvent.click(screen.getByRole("combobox", { name: "Sync mode" }))
+  pickOption(await screen.findByRole("option", { name: label }))
+}
+
 const publicationBody: Record<string, unknown> = {
   mart: "mart_a",
   enabled: true,
@@ -56,6 +96,11 @@ const publicationBody: Record<string, unknown> = {
   changedSinceExport: false,
   lastFailure: null,
   canEdit: true,
+  // DATA-66: the sync setting the detail route always answers.
+  syncMode: "on_update",
+  schedule: null,
+  timeZone: null,
+  nextSyncAt: null,
 }
 
 const readBackBody = {
@@ -867,4 +912,298 @@ describe("OpenFormatCard", () => {
     expect(screen.queryByTestId("latest-copy-failure")).toBeNull()
   })
 
+  // ── DATA-66: the sync setting ─────────────────────────────────────────
+
+  it("says how an on_update table syncs", async () => {
+    mockSyncCard(publicationBody)
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await waitFor(() =>
+      expect(screen.getByTestId("sync-line").textContent).toBe(
+        "Synced after each pipeline write, and checked every 15 seconds for other changes.",
+      ),
+    )
+  })
+
+  it("picking Manual only saves at once and says so", async () => {
+    const calls = mockSyncCard(publicationBody)
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await screen.findByTestId("sync-setting")
+    await chooseSyncMode("Manual only")
+
+    await waitFor(() => {
+      const put = calls.find((c) => c.method === "PUT")
+      expect(put?.body).toEqual({ enabled: true, syncMode: "manual" })
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId("sync-line").textContent).toBe(
+        "Synced only when you press Publish now.",
+      ),
+    )
+  })
+
+  it("picking On every update saves the mode alone", async () => {
+    const calls = mockSyncCard({ ...publicationBody, syncMode: "manual" })
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await screen.findByTestId("sync-setting")
+    await chooseSyncMode("On every update")
+    await waitFor(() => {
+      const put = calls.find((c) => c.method === "PUT")
+      expect(put?.body).toEqual({ enabled: true, syncMode: "on_update" })
+    })
+  })
+
+  it("shows the next sync and its zone for a scheduled table", async () => {
+    mockSyncCard({
+      ...publicationBody,
+      syncMode: "scheduled",
+      schedule: { kind: "daily", hour: 4, minute: 0 },
+      timeZone: "Asia/Jakarta",
+      nextSyncAt: "2026-11-28T21:00:00Z",
+    })
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await waitFor(() => {
+      const line = screen.getByTestId("sync-line").textContent ?? ""
+      expect(line).toContain("Next sync:")
+      expect(line).toContain("Asia/Jakarta")
+    })
+  })
+
+  it("saving a daily schedule sends the kind, the time and the zone", async () => {
+    const calls = mockSyncCard(publicationBody)
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await screen.findByTestId("sync-setting")
+    await chooseSyncMode("On a schedule")
+
+    // D4: prefilled daily 04:00 in the browser's zone.
+    const time = (await screen.findByLabelText("Time of day")) as HTMLInputElement
+    expect(time.value).toBe("04:00")
+    fireEvent.change(time, { target: { value: "06:30" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }))
+
+    await waitFor(() => {
+      const put = calls.find((c) => c.method === "PUT")
+      expect(put?.body).toMatchObject({
+        enabled: true,
+        syncMode: "scheduled",
+        schedule: { kind: "daily", hour: 6, minute: 30 },
+      })
+      expect(typeof (put?.body as Record<string, unknown>).timeZone).toBe("string")
+      expect(((put?.body as Record<string, unknown>).timeZone as string).length).toBeGreaterThan(0)
+    })
+  })
+
+  it("saving an hourly schedule sends the minute and the zone", async () => {
+    const calls = mockSyncCard(publicationBody)
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await screen.findByTestId("sync-setting")
+    await chooseSyncMode("On a schedule")
+
+    // The frequency picker switches the form from a time to a minute.
+    fireEvent.click(screen.getByRole("combobox", { name: "Frequency" }))
+    pickOption(await screen.findByRole("option", { name: "Hourly" }))
+    const minute = (await screen.findByLabelText("Minute")) as HTMLInputElement
+    fireEvent.change(minute, { target: { value: "30" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }))
+
+    await waitFor(() => {
+      const put = calls.find((c) => c.method === "PUT")
+      expect(put?.body).toMatchObject({
+        syncMode: "scheduled",
+        schedule: { kind: "hourly", minute: 30 },
+      })
+    })
+  })
+
+  it("editing a saved daily schedule opens it prefilled and saves the new hour", async () => {
+    // DATA-66 review R3: with the stored mode already `scheduled`, choosing
+    // it again changes nothing, so the editor opens from "Edit schedule".
+    const calls = mockSyncCard({
+      ...publicationBody,
+      syncMode: "scheduled",
+      schedule: { kind: "daily", hour: 4, minute: 0 },
+      timeZone: "Asia/Jakarta",
+      nextSyncAt: "2026-11-28T21:00:00Z",
+    })
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await screen.findByTestId("sync-setting")
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit schedule" }))
+    const time = (await screen.findByLabelText("Time of day")) as HTMLInputElement
+    // The stored slot is prefilled.
+    expect(time.value).toBe("04:00")
+    fireEvent.change(time, { target: { value: "09:15" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }))
+
+    await waitFor(() => {
+      const put = calls.find((c) => c.method === "PUT")
+      expect(put?.body).toMatchObject({
+        enabled: true,
+        syncMode: "scheduled",
+        schedule: { kind: "daily", hour: 9, minute: 15 },
+        timeZone: "Asia/Jakarta",
+      })
+    })
+  })
+
+  it("Cancel closes the schedule editor and sends nothing", async () => {
+    // DATA-66 review R3: leaving the editor without saving must not PUT.
+    const calls = mockSyncCard({
+      ...publicationBody,
+      syncMode: "scheduled",
+      schedule: { kind: "daily", hour: 4, minute: 0 },
+      timeZone: "Asia/Jakarta",
+      nextSyncAt: "2026-11-28T21:00:00Z",
+    })
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await screen.findByTestId("sync-setting")
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit schedule" }))
+    await screen.findByTestId("sync-schedule-editor")
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+
+    await waitFor(() => expect(screen.queryByTestId("sync-schedule-editor")).toBeNull())
+    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(0)
+  })
+
+  it("shows the sync choice read-only without canEdit", async () => {
+    mockSyncCard({ ...publicationBody, canEdit: false })
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    const select = await screen.findByRole("combobox", { name: "Sync mode" })
+    expect(
+      select.hasAttribute("disabled") ||
+        select.hasAttribute("data-disabled") ||
+        select.getAttribute("aria-disabled") === "true",
+    ).toBe(true)
+  })
+
+})
+
+describe("OpenFormatCard — Silver assets (DATA-65)", () => {
+  const silverPublication = {
+    ...publicationBody,
+    zone: "silver",
+    mart: "orders_clean",
+    latestCopy: {
+      table: "silver.orders_clean_latest",
+      holds: { copyExportedAt: "2026-10-02T04:00:00Z", rows: 42, replacedAt: "2026-10-02T04:00:01Z" },
+      lastRun: { status: "success", reason: null, cleanup: null, finishedAt: "2026-10-02T04:00:01Z" },
+    },
+  }
+
+  it("renders the card for a silver asset with the silver Iceberg name and copy details", async () => {
+    const urls: string[] = []
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString()
+      urls.push(url)
+      if (url.includes("/consumers")) return jsonResponse(consumersRefusalBody)
+      if (url.includes("/publication")) return jsonResponse(silverPublication)
+      if (url.includes("/api/gold/export/orders_clean") && !url.includes("/exports")) {
+        return jsonResponse({ ...readBackBody, zone: "silver", namespace: "silver", table: "orders_clean" })
+      }
+      if (url.includes("/api/gold/exports")) return jsonResponse({ mart: "orders_clean", runs: [] })
+      throw new Error(`unexpected fetch: ${url}`)
+    }) as unknown as typeof fetch
+
+    render(<OpenFormatCard assetId="silver.orders_clean" />)
+    await waitFor(() =>
+      expect(screen.getByTestId("iceberg-table").textContent).toBe("silver.orders_clean"),
+    )
+    expect(screen.getByText("silver.orders_clean_latest")).toBeDefined()
+    expect(screen.getByText(/The copy published/)).toBeDefined()
+    expect(urls.some((u) => u.includes("/api/gold/export/orders_clean/publication?zone=silver"))).toBe(true)
+    expect(urls.some((u) => u.includes("/api/gold/exports?mart=orders_clean&zone=silver"))).toBe(true)
+  })
+
+  it("toggles publication with ?zone=silver", async () => {
+    const calls: { url: string; method?: string }[] = []
+    global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString()
+      calls.push({ url, method: init?.method })
+      if (url.includes("/consumers")) return jsonResponse(consumersRefusalBody)
+      if (url.includes("/publication")) {
+        return jsonResponse(init?.method === "PUT" ? { ...silverPublication, enabled: true } : silverPublication)
+      }
+      if (url.includes("/api/gold/export/orders_clean") && !url.includes("/exports")) {
+        return jsonResponse({ ...readBackBody, zone: "silver", namespace: "silver" })
+      }
+      if (url.includes("/api/gold/exports")) return jsonResponse({ mart: "orders_clean", runs: [] })
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`)
+    }) as unknown as typeof fetch
+
+    render(<OpenFormatCard assetId="silver.orders_clean" />)
+    await waitFor(() => expect(screen.getByTestId("iceberg-table")).toBeDefined())
+    fireEvent.click(screen.getByTestId("open-format-toggle"))
+    await waitFor(() =>
+      expect(calls.some((c) => c.method === "PUT" && c.url.includes("?zone=silver") && c.url.includes("/publication"))).toBe(true),
+    )
+  })
+
+  it("publishes now with ?zone=silver", async () => {
+    const posts: string[] = []
+    global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/consumers")) return jsonResponse(consumersRefusalBody)
+      if (url.includes("/publication")) return jsonResponse(silverPublication)
+      if (init?.method === "POST" && url.includes("/api/gold/export/orders_clean")) {
+        posts.push(url)
+        return jsonResponse({
+          zone: "silver",
+          namespace: "silver",
+          table: "orders_clean",
+          formatVersion: 2,
+          rowsExported: 42,
+          snapshotId: { value: 1, measured: true },
+          exportedAt: "2026-10-02T04:00:00Z",
+          copyExportedAt: null,
+          latestCopy: null,
+        })
+      }
+      if (url.includes("/api/gold/export/orders_clean") && !url.includes("/exports")) {
+        return jsonResponse({ ...readBackBody, zone: "silver", namespace: "silver" })
+      }
+      if (url.includes("/api/gold/exports")) return jsonResponse({ mart: "orders_clean", runs: [] })
+      throw new Error(`unexpected fetch: ${init?.method} ${url}`)
+    }) as unknown as typeof fetch
+
+    render(<OpenFormatCard assetId="silver.orders_clean" />)
+    await waitFor(() => expect(screen.getByTestId("iceberg-table")).toBeDefined())
+    fireEvent.click(screen.getByRole("button", { name: "Publish now" }))
+    await waitFor(() => expect(posts.length).toBe(1))
+    expect(posts[0]).toBe("/api/gold/export/orders_clean?zone=silver")
+  })
+
+  it("fetches and displays Silver outside readers with ?zone=silver (DATA-4)", async () => {
+    const consumerUrls: string[] = []
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/consumers")) {
+        consumerUrls.push(url)
+        return jsonResponse({
+          mart: "orders_clean",
+          zone: "silver",
+          supported: true,
+          windowDays: 7,
+          consumers: [
+            {
+              identityId: "00000000-0000-0000-0000-000000000099",
+              name: "duckdb-silver-reader",
+              reads: 4,
+              lastReadAt: "2026-11-29T05:00:00Z",
+            },
+          ],
+        })
+      }
+      if (url.includes("/publication")) return jsonResponse(silverPublication)
+      if (url.includes("/api/gold/export/orders_clean") && !url.includes("/exports")) {
+        return jsonResponse({ ...readBackBody, zone: "silver", namespace: "silver", table: "orders_clean" })
+      }
+      if (url.includes("/api/gold/exports")) return jsonResponse({ mart: "orders_clean", runs: [] })
+      throw new Error(`unexpected fetch: ${url}`)
+    }) as unknown as typeof fetch
+
+    render(<OpenFormatCard assetId="silver.orders_clean" />)
+    await waitFor(() => expect(screen.getByText(/duckdb-silver-reader/)).toBeDefined())
+    expect(consumerUrls).toEqual(["/api/gold/export/orders_clean/consumers?zone=silver"])
+    expect(screen.getByText(/4 reads/)).toBeDefined()
+  })
 })

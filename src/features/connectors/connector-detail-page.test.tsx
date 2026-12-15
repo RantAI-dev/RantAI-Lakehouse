@@ -250,7 +250,8 @@ describe("ConnectorDetailPage", () => {
         json({ signedIn: false, callbackUrl: "https://console.test/api/connectors/oauth/callback", revocationConfigured: false }),
     })
     render(<ConnectorDetailPage connectorId="conn-a" />)
-    expect(await screen.findByText("Not signed in")).toBeDefined()
+    // SRC-50: the panel's pill and the header's badge both say it now.
+    expect((await screen.findAllByText("Not signed in")).length).toBeGreaterThanOrEqual(2)
     expect(screen.getByRole("button", { name: "Sign in" })).toBeDefined()
     expect(count("GET /api/connectors/conn-a/oauth")).toBeGreaterThan(0)
   })
@@ -262,6 +263,59 @@ describe("ConnectorDetailPage", () => {
     await settle()
     expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull()
     expect(count("GET /api/connectors/conn-a/oauth")).toBe(0)
+  })
+
+  /** `SRC-50`: what a signed-out OAuth connector says in the header and on the Ingest tab. */
+  const oauthStatus = (signedIn: boolean) => () =>
+    json({ signedIn, callbackUrl: "https://console.test/api/connectors/oauth/callback", revocationConfigured: true })
+
+  it("says Not signed in in the header and the Credential fact, and holds Run now back, while the connector is signed out (SRC-50)", async () => {
+    url.search = "?tab=ingest"
+    stubFetch({
+      "GET /api/connectors/conn-a/ingest-spec": () =>
+        json({ ...OAUTH_SPEC, sourceObjects: [{ name: "/items", target: "items", loadMode: "replace" }] }),
+      "GET /api/connectors/conn-a/oauth": oauthStatus(false),
+    })
+    const { container } = render(<ConnectorDetailPage connectorId="conn-a" />)
+    const title = await screen.findByRole("heading", { level: 1, name: "db demo" })
+    await waitFor(() =>
+      expect(within(title.parentElement as HTMLElement).getByText("Not signed in")).toBeDefined()
+    )
+    // The stored health is not claimed while there is no token.
+    expect(within(title.parentElement as HTMLElement).queryByText("Healthy")).toBeNull()
+    const facts = within(container.querySelector("dl") as HTMLElement)
+    expect(facts.getByText("Credential").nextElementSibling?.textContent).toBe("Not signed in: no token is stored")
+    expect(await screen.findByText("Sign in on the connector page before running.")).toBeDefined()
+    expect((screen.getByRole("button", { name: "Run now" }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it("keeps today's header and Run now for a signed-in OAuth connector, and while the status is loading (SRC-50)", async () => {
+    url.search = "?tab=ingest"
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    stubFetch({
+      "GET /api/connectors/conn-a/ingest-spec": () =>
+        json({ ...OAUTH_SPEC, sourceObjects: [{ name: "/items", target: "items", loadMode: "replace" }] }),
+      "GET /api/connectors/conn-a/oauth": async () => {
+        await gate
+        return oauthStatus(true)()
+      },
+    })
+    const { container } = render(<ConnectorDetailPage connectorId="conn-a" />)
+    const title = await screen.findByRole("heading", { level: 1, name: "db demo" })
+    await settle()
+    // Loading: no claim the page may have to take back.
+    expect(within(title.parentElement as HTMLElement).queryByText("Not signed in")).toBeNull()
+    expect(screen.queryByText("Sign in on the connector page before running.")).toBeNull()
+    release?.()
+    await screen.findByText("Signed in")
+    const facts = within(container.querySelector("dl") as HTMLElement)
+    expect(facts.getByText("Credential").nextElementSibling?.textContent).toBe("Stored by lakehouse, encrypted")
+    expect(within(title.parentElement as HTMLElement).getByText("Healthy")).toBeDefined()
+    expect(screen.queryByText("Sign in on the connector page before running.")).toBeNull()
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Run now" }) as HTMLButtonElement).disabled).toBe(false)
+    )
   })
 
   it("tells the person, before deleting an OAuth connector, whether the provider can be told", async () => {

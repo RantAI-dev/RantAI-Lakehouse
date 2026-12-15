@@ -9,7 +9,7 @@ import type {
   DroppedTableEntry,
   AssetProfile,
   AssetFilter,
-  CatalogNamespace,
+  CatalogListing,
   DecideAccessRequestResult,
   RequestAccessInput,
 } from "../contracts/assets";
@@ -35,12 +35,13 @@ function errorFor(status: number, body: { error?: string } | null, fallback: str
 }
 
 /**
- * AssetService is real — the data catalog from the lakehouse (bronze_meta +
- * silver) via the server route `/api/catalog`. The free-text term (`q`) is
- * matched server-side (`rust/crates/lakehouse-api/src/routes/catalog_search.rs`,
- * the one matcher the Data Explorer's `search` also uses, `DATA-11`) rather
- * than in the browser, so there is one implementation of the term match, not
- * two (WS2 §13). The server's rank order is kept. Facet filters
+ * AssetService is real — the data catalog from the lakehouse (Lakekeeper
+ * bronze namespace + bronze_meta + silver/serving) via `/api/catalog`. The
+ * free-text term (`q`) is matched server-side
+ * (`rust/crates/lakehouse-api/src/routes/catalog_search.rs`, the one matcher
+ * the Data Explorer's `search` also uses, `DATA-11`) rather than in the
+ * browser, so there is one implementation of the term match, not two (WS2
+ * §13). The server's rank order is kept. Facet filters
  * (`tier`/`layer`/`type`/`classification`) stay client-side, applied to the
  * returned list below.
  */
@@ -55,7 +56,7 @@ async function loadCatalog(
   q: string | undefined,
   limit: number | undefined,
   signal?: AbortSignal,
-): Promise<{ assets: Asset[]; namespaces: CatalogNamespace[]; total?: number }> {
+): Promise<CatalogListing> {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
   if (limit !== undefined) params.set("limit", String(limit));
@@ -78,6 +79,9 @@ async function loadCatalog(
 }
 
 export const clickhouseAssetService: AssetService = {
+  async listCatalog(signal) {
+    return loadCatalog(undefined, undefined, signal);
+  },
   async listAssets(filter: AssetFilter, signal) {
     const term = (filter.search ?? "").trim();
     const { assets } = await loadCatalog(term || undefined, filter.limit, signal);

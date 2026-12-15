@@ -5,6 +5,11 @@ import { usePathname, useRouter } from "next/navigation";
 import * as authClient from "@/services/clients/auth";
 import type { AuthUser } from "@/services/clients/auth";
 import { clearActiveTenantId, readActiveTenantId, writeActiveTenantId } from "@/services/http";
+// The sidebar's remembered Dashboards row holds a title, so it is scoped to
+// the signed-in person here, next to the tenant key (PR #541 review
+// SHOULD-FIX 1). A browser-storage concern of the session, not a dashboard
+// read, so it is imported from its module rather than through `@/services`.
+import { forgetRow, setRowOwner } from "@/features/dashboards/dashboards-row";
 
 /**
  * Route prefixes reachable without a session. Kept in sync with
@@ -18,26 +23,24 @@ import { clearActiveTenantId, readActiveTenantId, writeActiveTenantId } from "@/
  * be shared with people who never sign in (Metabase-style public dashboard
  * links and embeds) — gating them would silently break that feature.
  *
- * `/landing` is the marketing page (WEB-1, `docs/superpowers/plans/
- * 2026-10-11-landing-page.md`). It is static, calls no API and must render
- * for a visitor who has no session, without the console chrome.
- *
- * The prefix stays here for the dev server (`bun run dev`), which serves
- * the page from the source tree. An INSTALLED Lakehouse does not contain it
- * at all: the console image excludes `src/app/landing` and
- * `src/features/landing` (WEB-2, product owner 2026-11-02), so there
- * `/landing` answers with the console's page-not-found — without the
- * chrome, because the path is under this public prefix.
- *
  * `/render` is the PDF print view (`BI-1`): the Gotenberg container that makes
  * the PDF has no session, so the page reads its data with a render token in
  * the address (`POST /api/render/data`) and renders without the console chrome.
  */
-const PUBLIC_PREFIXES = ["/login", "/public", "/embed", "/landing", "/render"];
+const PUBLIC_PREFIXES = ["/login", "/public", "/embed", "/render"];
 
 export function isPublicPath(pathname: string): boolean {
   return PUBLIC_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
+
+/**
+ * Where a session with a password rotation pending is sent (`ADM-20`,
+ * QA LH-ADM-11-03). The page is the console's own change-password form, which
+ * renders the forced variant (no current-password field) for such a session;
+ * it is the same screen the sign-in page shows inline after a login that
+ * answers `mustChangePassword`.
+ */
+export const PASSWORD_CHANGE_PATH = "/account/change-password";
 
 export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
 
@@ -161,12 +164,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (resolved === null) clearActiveTenantId();
       else if (resolved !== stored) writeActiveTenantId(resolved);
       setStoredActiveTenantId(resolved);
+      // PR #541 review SHOULD-FIX 1: the remembered Dashboards row is this
+      // person's only; another person's left-over entry is removed before the
+      // sidebar renders.
+      setRowOwner(me.id);
       setUser(me);
       setStatus("authenticated");
     } catch {
       // D5: a failed session check (no session, or the network) changes
       // nothing in storage — the person's own choice survives their next
       // sign-in, and the next person's session check corrects it anyway.
+      // The same for the remembered Dashboards row: kept, but shown to nobody
+      // until a session names its owner (PR #541 review SHOULD-FIX 1).
+      setRowOwner(null);
       setUser(null);
       setStatus("unauthenticated");
     }
@@ -186,11 +196,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     router.replace(`/login${next}`);
   }, [status, pathname, router]);
 
+  // QA LH-ADM-11-03 (ADM-20): a session minted from a temporary credential
+  // reaches only the page that changes it. Every other page's requests are
+  // refused by the API with "password rotation required", which the page then
+  // shows as a permission problem ("Ask a workspace admin") — the one thing
+  // the person can fix themselves is a password change, so send them there.
+  // `/login` is public and decides the same way in its own effect.
+  const rotationPending = user?.mustChangePassword === true;
+  React.useEffect(() => {
+    if (status !== "authenticated" || !rotationPending) return;
+    if (pathname === PASSWORD_CHANGE_PATH || isPublicPath(pathname)) return;
+    router.replace(PASSWORD_CHANGE_PATH);
+  }, [status, rotationPending, pathname, router]);
+
   const logout = React.useCallback(async () => {
     // ADM-15 (#483 review, D5): the key goes before the request, so it is gone
     // even when that request never returns — otherwise the next person to sign
     // in on this browser would start in this person's tenant.
     clearActiveTenantId();
+    // PR #541 review SHOULD-FIX 1: the remembered Dashboards row names the
+    // last dashboard or report this person opened; it goes with them, for the
+    // same reason and at the same moment.
+    forgetRow();
+    setRowOwner(null);
     const result = await authClient.logout();
     setStoredActiveTenantId(null);
     setUser(null);

@@ -7,10 +7,12 @@ import {
   CalendarClockIcon,
   EllipsisIcon,
   HandIcon,
+  HistoryIcon,
   PauseIcon,
   PencilIcon,
   PlayIcon,
   RadarIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   Trash2Icon,
 } from "lucide-react"
@@ -51,12 +53,15 @@ import {
 import { RunHistoryStrip, runFill, statusLabel } from "./run-history-strip"
 import { authorChoices, readsAs } from "./pipeline-reads-as"
 import { RunInspector } from "./run-inspector"
+import { ReuploadChainNote } from "./reupload-chain-note"
 import { ScheduleHistory } from "./schedule-history"
 import { PipelineFreshnessPanel } from "./pipeline-freshness-panel"
+import { PipelineHistoryDialog } from "./pipeline-history-dialog"
+import { usePipelinesChanged } from "./pipeline-events"
+import { lineageFocusKey } from "./pipeline-zones"
 
-/** Poll cadence: fast while a run is live or one was just launched, slow otherwise. */
+/** Poll cadence while a run is non-terminal or one was just launched (BLD-27, LH-BLD-1-01/07). */
 const LIVE_POLL_MS = 4000
-const IDLE_POLL_MS = 30_000
 /** How long after a launch to keep polling fast: the new run may take a few seconds to be listed. */
 const LAUNCH_WINDOW_MS = 20_000
 /** BLD-11 D10: bounded detail poll while a just-marked-ready job is loading. */
@@ -146,6 +151,30 @@ function SettingsTab({ p, scheduleText }: { p: PipelineDetail; scheduleText: str
             // so one job-level boolean would not be honest (routes::pipelines).
             { label: "SLA", value: p.slaOk === null ? "Not defined per pipeline" : p.slaOk ? "OK" : "Breached" },
             { label: "Freshness", value: <FreshnessIndicator lagSeconds={p.freshnessLagSeconds} /> },
+            // BLD-12: the materialization config is a fact about the stored
+            // definition, so it belongs beside the other pipeline settings.
+            {
+              label: "Materialization",
+              value: p.kind === "incremental" ? "Incremental" : "Full rebuild",
+            },
+            ...(p.kind === "incremental"
+              ? [
+                  {
+                    label: "Strategy",
+                    value: p.incrementalStrategy === "partition_replace" ? "Replace time partitions" : "Append new rows",
+                  },
+                  { label: "Cursor column", value: p.incrementalColumn ?? "—" },
+                  ...(p.incrementalStrategy === "partition_replace"
+                    ? [
+                        {
+                          label: "Partition granularity",
+                          value: p.partitionGranularity === "month" ? "Month" : "Day",
+                        },
+                        { label: "Lookback hours", value: String(p.lookbackHours ?? 0) },
+                      ]
+                    : []),
+                ]
+              : []),
           ]}
         />
       </section>
@@ -227,6 +256,7 @@ export function PipelineDetailPage() {
   // for a caller who can use it, rather than 403-ing on every pipeline
   // page an ordinary operator opens.
   const { hasPermission } = useAuth()
+  const canWrite = hasPermission("pipeline:write")
   const canAssignReadsAs = hasPermission("identity:write")
   const usersState = useService(
     (s) => (canAssignReadsAs ? identityService.listUsers(s) : Promise.resolve([])),
@@ -245,28 +275,57 @@ export function PipelineDetailPage() {
   }, [pipelineId])
 
   const [now, setNow] = React.useState(() => Date.now())
-  const fastUntil = React.useRef(0)
+  const [launchWindowActive, setLaunchWindowActive] = React.useState(false)
+  const reloadDetail = state.reload
   const reloadRuns = runsState.reload
-  // BLD-8: this effect re-arms the poll timer, so its dependencies decide
-  // whether a live run's list ever refreshes again. `runsStatus` (not
-  // `runsState`) is deliberate: `useService` returns a fresh object on
-  // every render, and while a run is live the `now` interval below renders
-  // the page once a second -- with the whole object here, each tick cleared
-  // and re-armed the timeout, it never fired, and a run that had ended
-  // stayed "Running" until a manual reload. `runsStatus` changes only when
-  // a reload actually starts or finishes, so the timer survives a tick.
-  const runsStatus = runsState.status
+
+  // BLD-27 (LH-BLD-2-07): refresh pipeline detail (including Freshness card)
+  // and run history whenever Copilot mutates a pipeline.
+  const onPipelineChanged = React.useCallback(() => {
+    reloadDetail()
+    reloadRuns()
+  }, [reloadDetail, reloadRuns])
+  usePipelinesChanged(onPipelineChanged)
+
+  // BLD-27 (LH-BLD-1-01, LH-BLD-1-07): poll run history every 4 s while any
+  // run is in a non-terminal state (or briefly after a launch until the new
+  // run appears), then stop polling as soon as all runs reach terminal states
+  // or on unmount. Previously `setTimeout` depended on `runsStatus`, which
+  // never changed under `keepDataOnReload: true`, so polling stopped after the
+  // very first tick.
+  const shouldPollRuns = anyLive || launchWindowActive
   React.useEffect(() => {
-    const fast = anyLive || Date.now() < fastUntil.current
-    const t = setTimeout(
-      () => {
-        setNow(Date.now())
-        reloadRuns()
-      },
-      fast ? LIVE_POLL_MS : IDLE_POLL_MS
-    )
+    if (!shouldPollRuns) return
+    const t = setInterval(() => {
+      setNow(Date.now())
+      reloadRuns()
+    }, LIVE_POLL_MS)
+    return () => clearInterval(t)
+  }, [shouldPollRuns, reloadRuns])
+
+  // Clear the post-launch polling window once a live run shows up or the
+  // bounded window elapses, so polling stops cleanly if the launch finished
+  // before the first poll or never appeared.
+  React.useEffect(() => {
+    if (!launchWindowActive) return
+    if (anyLive) {
+      setLaunchWindowActive(false)
+      return
+    }
+    const t = setTimeout(() => setLaunchWindowActive(false), LAUNCH_WINDOW_MS)
     return () => clearTimeout(t)
-  }, [anyLive, reloadRuns, runsStatus])
+  }, [launchWindowActive, anyLive])
+
+  // When all live runs finish, refresh the pipeline detail too so status,
+  // lastRunAt and freshness lag reflect the completed run without a reload.
+  const wasLiveRef = React.useRef(false)
+  React.useEffect(() => {
+    if (wasLiveRef.current && !anyLive) {
+      reloadDetail()
+    }
+    wasLiveRef.current = anyLive
+  }, [anyLive, reloadDetail])
+
   // A live run's clock ticks every second; the rest of the page does not need it.
   React.useEffect(() => {
     if (!anyLive) return
@@ -293,13 +352,21 @@ export function PipelineDetailPage() {
       pipelineService.triggerRun(id, signal)
     )
   )
+  // BLD-12: an authored incremental pipeline can be rebuilt in full without
+  // editing its definition. The toast confirms what the launch actually does.
+  const fullRefresh = useServiceAction(
+    withNotify(
+      { success: "Full refresh launched — the whole target is being rebuilt", error: "The full refresh could not be launched" },
+      (_signal, id: string) => pipelineService.triggerPipeline(id, { fullRefresh: true })
+    )
+  )
   const pause = useServiceAction(
-    withNotify({ success: "Schedule paused", error: "The schedule could not be paused" }, (signal, id: string) =>
+    withNotify({ success: "Pipeline paused", error: "The pipeline could not be paused" }, (signal, id: string) =>
       pipelineService.pausePipeline(id, signal)
     )
   )
   const resume = useServiceAction(
-    withNotify({ success: "Schedule resumed", error: "The schedule could not be resumed" }, (signal, id: string) =>
+    withNotify({ success: "Pipeline resumed", error: "The pipeline could not be resumed" }, (signal, id: string) =>
       pipelineService.resumePipeline(id, signal)
     )
   )
@@ -310,6 +377,8 @@ export function PipelineDetailPage() {
   )
   const [pauseOpen, setPauseOpen] = React.useState(false)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
+  // BLD-30 (QA LH-BLD-15-04): the version history and restore dialog.
+  const [historyOpen, setHistoryOpen] = React.useState(false)
   const remove = useServiceAction(
     withNotify({ success: "Pipeline deleted", error: "The pipeline could not be deleted" }, async (signal, id: string) => {
       await pipelineService.deletePipeline(id, signal)
@@ -333,13 +402,13 @@ export function PipelineDetailPage() {
 
   const afterLaunch = React.useCallback(
     (focusNewest: boolean) => {
-      fastUntil.current = Date.now() + LAUNCH_WINDOW_MS
+      setLaunchWindowActive(true)
       // Follow the new run: dropping `?run=` selects the newest one.
       if (focusNewest) setParam("run", null)
       reloadRuns()
-      state.reload()
+      reloadDetail()
     },
-    [reloadRuns, setParam, state]
+    [reloadRuns, reloadDetail, setParam]
   )
 
   // Step statuses for the Definition tab's graph come from the selected run.
@@ -374,6 +443,12 @@ export function PipelineDetailPage() {
   // cron text is stored; a cron the orchestrator never builds must not be
   // named as if it fired.
   const trigger = triggerSummary(schedule, p.targetLag)
+  // BLD-18: any automatic authored trigger can be paused. A target lag
+  // runs a freshness sensor (not the stored cron), a dependency chain runs
+  // an `_after` sensor, and a cron runs a schedule — pausing stops all
+  // three in Dagster, so none of them is a reason to hide the button.
+  const hasAutomaticTrigger =
+    authored && (schedule.kind === "cron" || isLagTrigger(trigger) || (p.dependsOn?.length ?? 0) > 0)
   const scheduleText = isLagTrigger(trigger)
     ? trigger.label
     : schedule.kind === "manual"
@@ -388,7 +463,9 @@ export function PipelineDetailPage() {
 
   // Edit and delete exist only for an authored pipeline: a Dagster job is
   // defined in its code location.
-  const authoredMenu = authored ? (
+  // BLD-27 (LH-BLD-1-11): write actions require `pipeline:write`; read-only
+  // callers (`pipeline:read`) still inspect runs, logs, lineage and settings.
+  const authoredMenu = authored && canWrite ? (
     <DropdownMenu>
       <DropdownMenuTrigger
         render={
@@ -402,6 +479,12 @@ export function PipelineDetailPage() {
           <PencilIcon />
           Edit definition
         </DropdownMenuItem>
+        {/* BLD-30 (QA LH-BLD-15-04): the versions the API has always exposed,
+            and the restore that used to be reachable only through it. */}
+        <DropdownMenuItem onClick={() => setHistoryOpen(true)}>
+          <HistoryIcon />
+          History
+        </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" onClick={() => setDeleteOpen(true)}>
           <Trash2Icon />
@@ -411,7 +494,7 @@ export function PipelineDetailPage() {
     </DropdownMenu>
   ) : null
 
-  const actions = isDraft ? (
+  const actions = !canWrite ? null : isDraft ? (
     <>
       {authoredMenu}
       <Button
@@ -434,10 +517,9 @@ export function PipelineDetailPage() {
   ) : (
     <>
       {authoredMenu}
-      {/* BLD-11 review R1: D3 hides Pause for a target-lag pipeline (its
-          lag sensor is only skipped at the next orchestrator reload, F10),
-          but a pipeline that is ALREADY paused must keep Resume so an
-          operator can get it running again. */}
+      {/* BLD-18: Pause is offered for target-lag pipelines too — the API
+          now stops the freshness sensor explicitly before the reload. A
+          paused pipeline always keeps Resume so it can be turned back on. */}
       {schedulePaused ? (
         <Button
           variant="outline"
@@ -448,12 +530,12 @@ export function PipelineDetailPage() {
           }}
         >
           <PlayIcon data-icon="inline-start" />
-          {resume.status === "pending" ? "Resuming…" : "Resume schedule"}
+          {resume.status === "pending" ? "Resuming…" : "Resume"}
         </Button>
-      ) : schedule.kind === "cron" && !p.targetLag ? (
+      ) : hasAutomaticTrigger ? (
         <Button variant="outline" size="sm" disabled={pause.status === "pending"} onClick={() => setPauseOpen(true)}>
           <PauseIcon data-icon="inline-start" />
-          Pause schedule
+          Pause
         </Button>
       ) : null}
       <Button
@@ -466,6 +548,20 @@ export function PipelineDetailPage() {
         <PlayIcon data-icon="inline-start" />
         {runNow.status === "pending" ? "Launching…" : "Run now"}
       </Button>
+      {p.engine === "authored" && p.kind === "incremental" ? (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={fullRefresh.status === "pending"}
+          onClick={async () => {
+            if (await fullRefresh.run(pipelineId)) afterLaunch(true)
+          }}
+          title="Rebuild the whole target atomically instead of applying the incremental strategy"
+        >
+          <RefreshCwIcon data-icon="inline-start" />
+          {fullRefresh.status === "pending" ? "Rebuilding…" : "Full refresh"}
+        </Button>
+      ) : null}
     </>
   )
 
@@ -542,13 +638,22 @@ export function PipelineDetailPage() {
 
       {authored && !isDraft && !p.orchestratorJob ? (
         <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-          {jobLoadActive ? (
+          {/* BLD-22 review fix (SHOULD-FIX S2, S3): state only what the page
+              observed when `/runs` fails, and keep the fallback honest ("has
+              not loaded … yet") while a reload may still be pending. */}
+          {runsState.status === "error" ? (
+            <>
+              Runs could not be loaded and the orchestrator has no job for this pipeline; the orchestrator may be
+              unreachable or unable to read the catalog. Check that the Dagster code location can reach the API and that{" "}
+              <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both services.
+            </>
+          ) : jobLoadActive ? (
             "The orchestrator is loading this pipeline's job."
           ) : (
             <>
               The orchestrator has not loaded this pipeline&apos;s job yet. Run now asks it to reload first; if it still
-              has no job, check that <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both the API and
-              the Dagster code location.
+              has no job, check that the Dagster code location can reach the API and that{" "}
+              <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both services.
             </>
           )}
         </p>
@@ -558,6 +663,8 @@ export function PipelineDetailPage() {
         <PipelineVitals
           summary={summary}
           latest={runs[0] ?? null}
+          lastRunAt={p.lastRunAt}
+          runsUnavailable={runsState.status === "error"}
           nextRunAt={p.nextRunAt}
           schedule={schedule}
           schedulePaused={schedulePaused}
@@ -579,6 +686,8 @@ export function PipelineDetailPage() {
         </TabsList>
 
         <TabsContent value="runs" className="mt-3">
+          {/* BLD-14 D8: why this pipeline did or did not run after a re-upload. */}
+          {!isDraft && p.engine === "authored" ? <ReuploadChainNote pipelineId={p.id} /> : null}
           {runsState.status === "loading" ? (
             <LoadingSkeleton rows={6} />
           ) : runsState.status === "error" ? (
@@ -641,6 +750,8 @@ export function PipelineDetailPage() {
                       key={selectedRun.id}
                       run={selectedRun}
                       now={now}
+                      lineageFocus={lineageFocusKey(p)}
+                      canWrite={canWrite}
                       onSelectRun={selectRun}
                       onChanged={afterLaunch}
                     />
@@ -681,7 +792,7 @@ export function PipelineDetailPage() {
                 open its target table&apos;s Lineage tab
               </Link>
             ) : (
-              <Link href={`/lineage?focus=${encodeURIComponent(p.id)}`} className="text-primary hover:underline">
+              <Link href={`/lineage?focus=${encodeURIComponent(lineageFocusKey(p))}`} className="text-primary hover:underline">
                 open in Lineage
               </Link>
             )}
@@ -707,10 +818,10 @@ export function PipelineDetailPage() {
       <ConfirmActionDialog
         open={pauseOpen}
         onOpenChange={setPauseOpen}
-        title="Pause schedule"
-        description={`Pause ${p.name}'s schedule? It will not fire until resumed.`}
+        title="Pause pipeline"
+        description={`Pause ${p.name}'s automatic runs? Its schedule, dependency sensor and target-lag sensor stop until resumed.`}
         impact="Runs already in flight continue. Run now still works while paused."
-        confirmLabel="Pause schedule"
+        confirmLabel="Pause"
         confirming={pause.status === "pending"}
         onConfirm={async () => {
           if (await pause.run(pipelineId)) {
@@ -719,6 +830,13 @@ export function PipelineDetailPage() {
           }
         }}
       />
+      {historyOpen ? (
+        <PipelineHistoryDialog
+          pipeline={p}
+          onClose={() => setHistoryOpen(false)}
+          onRestored={state.reload}
+        />
+      ) : null}
     </div>
   )
 }
