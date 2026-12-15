@@ -441,6 +441,7 @@ pub const AUDIT_TABLE: &[(&str, &str, Coverage)] = &[
     ("POST", "/api/connectors/{id}/schema-observations/tables", Coverage::Excluded { reason: EX_MACHINE }),
     ("POST", "/api/connectors/{id}/resume", Coverage::Handler { action: "connector.resume", resource_kind: "connector" }),
     ("POST", "/api/connectors/{id}/pause", Coverage::Handler { action: "connector.pause", resource_kind: "connector" }),
+    ("POST", "/api/connectors/{id}/change-capture/restart", Coverage::Handler { action: "connector.capture_restart", resource_kind: "connector" }),
     ("PUT", "/api/connectors/{id}/lag-limit", Coverage::Handler { action: "connector.lag_limit", resource_kind: "connector" }),
     ("POST", "/api/connectors/{id}/capture/observations", Coverage::Excluded { reason: EX_MACHINE }),
     ("POST", "/api/connectors/{id}/run-reports", Coverage::Excluded { reason: EX_MACHINE }),

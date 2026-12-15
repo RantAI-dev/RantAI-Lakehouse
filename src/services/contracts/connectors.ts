@@ -548,8 +548,8 @@ export type CdcDial = {
 /** The `dial` of a MongoDB change-capture connector (`ingest_spec.rs`'s `CdcMongoDial`, `SRC-4`
  * slice 5, decision S5-a): a `cdc` dial whose `driver` is `mongodb`. `hosts` are the replica set's
  * explicit `host:port` seeds; `replicaSet` is required (change streams need a replica set). There is
- * no connection string and no `mongodb+srv`: the server refuses an unknown field. `sslMode`
- * is omitted unless chosen; the server then takes `require`. */
+ * no connection string and no `mongodb+srv`: the server refuses an unknown field. The server takes
+ * `require` for a missing `sslMode`; the console's form always sends one (`SRC-57`). */
 export type CdcMongoDial = {
   driver: "mongodb"
   hosts: string[]
@@ -1112,6 +1112,9 @@ export type ResumeConnectorResponse = { resumed: boolean }
 /** `POST /api/connectors/{id}/pause` (`SRC-4` decision S2-e). */
 export type PauseConnectorResponse = { paused: boolean }
 
+/** `POST /api/connectors/{id}/change-capture/restart` (`SRC-55`). */
+export type RestartCaptureResponse = { restarted: boolean }
+
 /**
  * `GET /api/connectors/{id}/change-capture`'s response (`SRC-4` decision S2-h). Mirrors Rust
  * `ChangeCaptureResponse` (`rust/crates/lakehouse-api/src/routes/connector_runs.rs`).
@@ -1127,6 +1130,8 @@ export type ChangeCaptureState = {
   /** Why a failed Oracle connector failed, when its trace carries one of the two messages Debezium throws for a
    * source that is not set up (`ARCHIVELOG` off, minimal supplemental logging off; `SRC-4` Amendment 11, S11-d). */
   setupChecks?: SetupCheck[]
+  /** RFC 3339 time since which the source has given no sign of life while the capture says `running` (`SRC-53`). */
+  silentSince?: string
   /** How far behind the source each table is, the limit and whether its alert is open (`SRC-4` slice 4). */
   lag?: ChangeCaptureLag
 }
@@ -1217,6 +1222,8 @@ export interface ConnectorService {
   resumeConnector(connectorId: string, signal?: AbortSignal): Promise<ResumeConnectorResponse>
   /** `POST /api/connectors/{id}/pause` (`SRC-4`): pauses the connector until a person resumes it. */
   pauseConnector(connectorId: string, signal?: AbortSignal): Promise<PauseConnectorResponse>
+  /** `POST /api/connectors/{id}/change-capture/restart` (`SRC-55`): starts the failed parts of a capture again. */
+  restartCapture(connectorId: string, signal?: AbortSignal): Promise<RestartCaptureResponse>
   /** `GET /api/connectors/{id}/change-capture` (`SRC-4`): the connector's state in the capture service. */
   getChangeCapture(connectorId: string, signal?: AbortSignal): Promise<ChangeCaptureState>
   /** `PUT /api/connectors/{id}/lag-limit` (`SRC-4`): the lag, in minutes (1 to 1440), at which an alert is sent. */

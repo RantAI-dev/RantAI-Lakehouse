@@ -263,6 +263,7 @@ POST /api/catalog/{id}/grants RequiresPermission("access:approve")
 POST /api/catalog/{id}/restore RequiresPermission("governance:write")
 POST /api/connectors RequiresPermission("connector:manage")
 POST /api/connectors/{id}/capture/observations RequiresPermission("ingest:read")
+POST /api/connectors/{id}/change-capture/restart RequiresPermission("connector:manage")
 POST /api/connectors/{id}/discovery-results RequiresPermission("ingest:read")
 POST /api/connectors/{id}/discovery/{kind} RequiresPermission("connector:manage")
 POST /api/connectors/{id}/ingest/run RequiresPermission("connector:manage")
@@ -683,6 +684,7 @@ POST /api/catalog/{id}/grants
 POST /api/catalog/{id}/restore
 POST /api/connectors
 POST /api/connectors/{id}/capture/observations
+POST /api/connectors/{id}/change-capture/restart
 POST /api/connectors/{id}/discovery-results
 POST /api/connectors/{id}/discovery/{kind}
 POST /api/connectors/{id}/ingest/run

@@ -7,9 +7,10 @@ use lakehouse_test_support as _;
 
 use lakehouse_store::StoreError;
 use lakehouse_store::capture_lag::{
-    flip_lag_alert_open, get_lag_limit, list_tables, record_backlog, record_last_change,
-    set_lag_limit,
+    CaptureHeartbeat, flip_lag_alert_open, get_heartbeat, get_lag_limit, list_tables,
+    record_backlog, record_heartbeat, record_last_change, set_lag_limit,
 };
+use lakehouse_store::connectors::{pause_connector, resume_connector};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 
@@ -162,5 +163,47 @@ async fn a_resume_counts_the_lag_from_the_resume(pool: PgPool) -> sqlx::Result<(
         );
     }
     assert_eq!(tables.len(), 2);
+    Ok(())
+}
+
+/// `SRC-53` (migration `0172`): the heartbeat never moves backwards, the read
+/// time follows the reader, and ending a pause is stamped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_heartbeat_never_moves_backwards_and_a_resume_is_stamped(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    assert_eq!(
+        get_heartbeat(&pool, PG).await.unwrap(),
+        CaptureHeartbeat::default()
+    );
+    let t0 = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - Duration::minutes(5);
+    record_heartbeat(&pool, PG, t0, t0).await.unwrap();
+    record_heartbeat(
+        &pool,
+        PG,
+        t0 - Duration::seconds(9),
+        t0 + Duration::seconds(30),
+    )
+    .await
+    .unwrap();
+    let stored = get_heartbeat(&pool, PG).await.unwrap();
+    assert_eq!(stored.newest, Some(t0));
+    assert_eq!(stored.last_read, Some(t0 + Duration::seconds(30)));
+    assert_eq!(stored.last_resume, None);
+
+    pause_connector(&pool, PG).await.unwrap();
+    resume_connector(&pool, PG).await.unwrap();
+    assert!(
+        get_heartbeat(&pool, PG)
+            .await
+            .unwrap()
+            .last_resume
+            .is_some()
+    );
+
+    let err = record_heartbeat(&pool, "no-such", t0, t0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotFound));
     Ok(())
 }
