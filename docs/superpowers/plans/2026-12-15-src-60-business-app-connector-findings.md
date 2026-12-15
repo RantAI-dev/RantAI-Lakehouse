@@ -374,6 +374,22 @@ every poll (2 seconds): `useService` gets `reloadKey` among its `deps`, so
 sits in that panel. **Decide** whether to fix it here (call `reload()`
 instead).
 
+### Third handoff (2026-12-15, after review round 1)
+
+Commit `147a2a3cc` SRC-63 fix(console): the sign-in panel does not flash while it
+waits. Both hooks of the panel are asked again with `reload()`. The new test
+keeps the status unanswered during a poll and expects the same "Stop waiting"
+button on screen; it fails against the panel as it was.
+
+| Command, on `147a2a3cc` | Result |
+| --- | --- |
+| `bun run typecheck` | clean |
+| `bun run lint` | 0 errors, 14 warnings, none in the panel |
+| `bun test src/features/connectors/connector-oauth-panel.test.tsx` | 15 pass, 0 fail |
+
+Not run: the rest of the TypeScript suite (the detail page's tests also draw
+this panel), and no browser check. Nothing is pushed.
+
 ## Review
 
 (planner)
