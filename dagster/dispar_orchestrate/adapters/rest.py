@@ -73,6 +73,12 @@ token of the two OAuth kinds:
   access token in hand is valid, and refusing the data would not bring the
   retired refresh token back. The next run then finds the connector signed
   out, which says "sign in again".
+- A refresh refused with HTTP 400 or 401 reads the stored refresh token again,
+  once, and retries only if it is another token (`SRC-60`, QA `SF-F2`): a
+  provider that rotates revokes the token the moment another session uses it,
+  and that session's report has already replaced the stored one. An unchanged
+  token keeps the refusal. The runs of such a connector also read their tables
+  one at a time (`ingest_factory._ingest_run_config`).
 - A refresh the provider refuses (HTTP 400, 401 or 403 from the token
   address) raises `OAuthSignInRefused`, which `ingest_errors` classifies as
   `sign_in_refused` (not retried); its message is the fixed text "sign in
@@ -132,10 +138,12 @@ class OAuthSignInRefused(Exception):
     revoked or expired, or a client the provider no longer accepts), or nobody
     has signed in to the connector yet. Not retried: the same answer would
     come back (`ingest_errors` classifies it `sign_in_refused`). The message
-    is the fixed text `SIGN_IN_AGAIN`."""
+    is the fixed text `SIGN_IN_AGAIN`. `status` is the token address's HTTP
+    status when a request was answered, never its words (`SRC-60`)."""
 
-    def __init__(self) -> None:
+    def __init__(self, status: int | None = None) -> None:
         super().__init__(SIGN_IN_AGAIN)
+        self.status = status
 
 
 class OAuthNotSignedIn(Exception):
@@ -214,7 +222,7 @@ def _token_request(
             "redirect target (WS3 plan review Z5)"
         )
     if resp.status_code in (400, 401, 403):
-        raise OAuthSignInRefused()
+        raise OAuthSignInRefused(resp.status_code)
     resp.raise_for_status()
     body = resp.json()
     if not isinstance(body, dict) or not isinstance(body.get("access_token"), str) or not body["access_token"]:
@@ -231,6 +239,9 @@ class AuthSession:
     `report_refresh_token`, when given, is called with a refresh token the
     provider issued in place of the one used; it is never called with anything
     else, and an exception from it is logged (fixed text) and not raised.
+
+    `reread_refresh_token`, when given, returns the refresh token stored NOW; it
+    is asked once when a refresh is refused with 400 or 401 (`SRC-60`).
     """
 
     def __init__(
@@ -241,6 +252,7 @@ class AuthSession:
         resolve_checked=ssrf_guard.resolve_checked,
         clock: Callable[[], float] = time.monotonic,
         report_refresh_token: Callable[[str], None] | None = None,
+        reread_refresh_token: Callable[[], str] | None = None,
     ) -> None:
         self._auth = auth
         self._type = auth.get("type", "basic")
@@ -248,6 +260,7 @@ class AuthSession:
         self._resolve_checked = resolve_checked
         self._clock = clock
         self._report = report_refresh_token
+        self._reread = reread_refresh_token
         self._refresh_token = secrets.get("refreshToken")
         self._headers: dict | None = None
         self._expires_at: float | None = None
@@ -299,31 +312,58 @@ class AuthSession:
             if not self._refresh_token:
                 # SRC-50: no token to send, so the provider refused nothing.
                 raise OAuthNotSignedIn()
-            if auth.get("clientAuth") == "basic":
-                # SRC-3 AD8: only a `saas` vendor sets this (the vendor table's
-                # `clientAuth`); a `rest` dial has no such field.
-                body = _token_request(
-                    auth["tokenUrl"],
-                    {"grant_type": "refresh_token", "refresh_token": self._refresh_token},
-                    resolve_checked=self._resolve_checked,
-                    basic=(auth["clientId"], secrets["clientSecret"]),
-                )
-            else:
-                body = _token_request(
-                    auth["tokenUrl"],
-                    {
-                        "grant_type": "refresh_token",
-                        "refresh_token": self._refresh_token,
-                        "client_id": auth["clientId"],
-                        "client_secret": secrets["clientSecret"],
-                    },
-                    resolve_checked=self._resolve_checked,
-                    # `client_secret_post_json` (BLOCKER 3): same fields, JSON body.
-                    as_json=auth.get("clientAuth") == "post_json",
-                )
+            try:
+                body = self._refresh_grant()
+            except OAuthSignInRefused as refused:
+                # SRC-60 (QA SF-F2): another session may have used, and so
+                # retired, the token this one was built with.
+                if refused.status not in (400, 401) or not self._take_stored_token():
+                    raise
+                body = self._refresh_grant()
             self._keep_rotated(body.get("refresh_token"))
             return self._with_token(body)
         raise ValueError(f"rest adapter does not know auth type {auth_type!r}")
+
+    def _refresh_grant(self) -> dict:
+        """One `grant_type=refresh_token` request with the token held now."""
+        auth, secrets = self._auth, self._secrets
+        if auth.get("clientAuth") == "basic":
+            # SRC-3 AD8: only a `saas` vendor sets this (the vendor table's
+            # `clientAuth`); a `rest` dial has no such field.
+            return _token_request(
+                auth["tokenUrl"],
+                {"grant_type": "refresh_token", "refresh_token": self._refresh_token},
+                resolve_checked=self._resolve_checked,
+                basic=(auth["clientId"], secrets["clientSecret"]),
+            )
+        return _token_request(
+            auth["tokenUrl"],
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": self._refresh_token,
+                "client_id": auth["clientId"],
+                "client_secret": secrets["clientSecret"],
+            },
+            resolve_checked=self._resolve_checked,
+            # `client_secret_post_json` (BLOCKER 3): same fields, JSON body.
+            as_json=auth.get("clientAuth") == "post_json",
+        )
+
+    def _take_stored_token(self) -> bool:
+        """Read the stored refresh token again and hold it if it is another one
+        than the refused one. False when it cannot be read or has not changed:
+        the refusal then stands (`SRC-60`)."""
+        if self._reread is None:
+            return False
+        try:
+            stored = self._reread()
+        except Exception as exc:  # noqa: BLE001 -- the refusal is what the run reports
+            logger.warning("could not read the stored refresh token again (%s)", type(exc).__name__)
+            return False
+        if not stored or stored == self._refresh_token:
+            return False
+        self._refresh_token = stored
+        return True
 
     def _with_token(self, body: dict) -> dict:
         returned = body.get("instance_url")
@@ -476,6 +516,7 @@ def _prepare(
     http_get: Callable | None,
     connector_id: str | None = None,
     report_refresh_token: Callable[[str], None] | None = None,
+    reread_refresh_token: Callable[[], str] | None = None,
 ) -> tuple[Callable, ssrf_guard.ResolvedAddress]:
     """Resolve and check `baseUrl`, build the auth session, and pick the GET: the
     part of a read that `build_source` and `first_page_records` share, so a
@@ -494,7 +535,13 @@ def _prepare(
     auth = spec["auth"]
     if report_refresh_token is None and connector_id and auth.get("type") == "oauth2_authorization_code":
         report_refresh_token = report_refresh_token_to_api(connector_id)
-    session = AuthSession(auth, secrets, resolve_checked=resolve_checked, report_refresh_token=report_refresh_token)
+    session = AuthSession(
+        auth,
+        secrets,
+        resolve_checked=resolve_checked,
+        report_refresh_token=report_refresh_token,
+        reread_refresh_token=reread_refresh_token,
+    )
     session.headers()
 
     def _real_http_get(url, *, headers, params):
@@ -517,6 +564,7 @@ def build_source(
     http_get: Callable | None = None,
     connector_id: str | None = None,
     report_refresh_token: Callable[[str], None] | None = None,
+    reread_refresh_token: Callable[[], str] | None = None,
 ) -> AdapterBuildResult:
     # SRC-13 decision D3: a source object that NAMES a declared endpoint (its
     # `name` is that endpoint's `path`, which is what the console's Find flow
@@ -537,6 +585,7 @@ def build_source(
         http_get=http_get,
         connector_id=connector_id,
         report_refresh_token=report_refresh_token,
+        reread_refresh_token=reread_refresh_token,
     )
 
     def _rows():

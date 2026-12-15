@@ -4186,6 +4186,24 @@ async fn stop_overdue_run(
     Ok(())
 }
 
+/// The run config of one `ingest_job` launch.
+///
+/// `SRC-60` (QA `SF-F2`): the tables of a connector signed in through the
+/// browser (`OAuth2` authorization code) are read one at a time. Each mapped
+/// step refreshes the stored token on its first request, so two at once send
+/// the same token and a provider that rotates it refuses the second.
+/// `max_concurrent: 1` bounds this run's steps only. The schedule sensor builds
+/// the same config (`ingest_factory.py::_ingest_run_config`): keep the two in
+/// step.
+fn ingest_run_config(op_config: &Value, dial: &Value) -> Value {
+    let mut run_config = json!({"ops": {"run_ingest": {"config": op_config}}});
+    let auth_type = dial.pointer("/auth/type").and_then(Value::as_str);
+    if auth_type == Some(lakehouse_store::saas_vendors::OAUTH_AUTH_TYPE) {
+        run_config["execution"] = json!({"config": {"multiprocess": {"max_concurrent": 1}}});
+    }
+    run_config
+}
+
 /// The run itself; see [`ingest_run_request`] for the order of the answers.
 /// `principal` is the caller, for the audit event of a run of one table.
 async fn launch_ingest(
@@ -4270,7 +4288,7 @@ async fn launch_ingest(
         op_config["object"] = json!(object);
         op_config["action"] = json!(action.as_str());
     }
-    let run_config = json!({"ops": {"run_ingest": {"config": op_config}}});
+    let run_config = ingest_run_config(&op_config, &spec.dial);
     // The stop is the last thing before the launch, so every answer above is
     // free of side effects (`review round 1, R3`).
     let now = time::OffsetDateTime::now_utc();
@@ -4591,6 +4609,30 @@ mod tests {
             end_time: (status == "SUCCESS").then_some(started + 42.0),
             creation_time: Some(started),
             run_config: json!({ "ops": { "run_ingest": { "config": { "connector_id": connector } } } }),
+        }
+    }
+
+    /// `SRC-60` (QA `SF-F2`): only a browser sign-in's run is launched with one
+    /// step at a time; every other connector keeps its parallel steps.
+    #[test]
+    fn only_a_browser_sign_in_run_is_launched_with_one_step_at_a_time() {
+        let op_config = json!({"connector_id": "conn-a"});
+        let parallel = json!({"ops": {"run_ingest": {"config": {"connector_id": "conn-a"}}}});
+        let serial = ingest_run_config(
+            &op_config,
+            &json!({"auth": {"type": "oauth2_authorization_code"}}),
+        );
+        assert_eq!(serial["ops"], parallel["ops"]);
+        assert_eq!(
+            serial["execution"],
+            json!({"config": {"multiprocess": {"max_concurrent": 1}}})
+        );
+        for dial in [
+            json!({"auth": {"type": "integration"}}),
+            json!({"auth": {"type": "oauth2_client_credentials"}}),
+            json!({"driver": "postgres"}),
+        ] {
+            assert_eq!(ingest_run_config(&op_config, &dial), parallel, "{dial}");
         }
     }
 

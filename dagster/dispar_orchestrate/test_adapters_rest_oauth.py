@@ -14,6 +14,7 @@ import requests
 
 from dispar_orchestrate import ingest_errors, ingest_factory, schema_observer
 from dispar_orchestrate.adapters import rest
+from dispar_orchestrate.adapters import saas as saas_adapter
 from dispar_orchestrate.adapters.rest import AuthSession, OAuthNotSignedIn, OAuthSignInRefused, build_source
 from dispar_orchestrate.secret_resolver import SecretRefRejected
 from dispar_orchestrate.ssrf_guard import ResolvedAddress, SsrfBlocked
@@ -435,3 +436,114 @@ def test_both_secrets_of_an_authorization_code_connector_are_resolved(monkeypatc
         "clientSecret": "value-of-a",
         "refreshToken": "value-of-b",
     }
+
+
+# --- a refresh token another session has used (SRC-60, QA SF-F2) ---------------------
+
+
+class _RotatingProvider:
+    """A token endpoint that replaces the refresh token on every use and refuses
+    any other one (`invalid_grant`), as a provider with rotation does."""
+
+    def __init__(self) -> None:
+        self.issued = 1
+        self.current = "refresh-1"
+        self.sent: list[str] = []
+
+    def __call__(self, url, timeout, allow_redirects, data=None, json=None, headers=None):
+        form = data or json
+        self.sent.append(form["refresh_token"])
+        if form["refresh_token"] != self.current:
+            return _Resp(400, {"error": "invalid_grant"})
+        self.issued += 1
+        self.current = f"refresh-{self.issued}"
+        return _token(f"access-{self.issued}", refresh_token=self.current)
+
+
+@pytest.fixture
+def rotating(monkeypatch) -> _RotatingProvider:
+    fake = _RotatingProvider()
+    monkeypatch.setattr("dispar_orchestrate.adapters.rest.requests.post", fake)
+    monkeypatch.delenv("CONNECTOR_OAUTH_ALLOW_HTTP", raising=False)
+    return fake
+
+
+def test_a_second_session_reads_the_stored_token_again_after_the_first_one_used_it(rotating):
+    stored = {"token": "refresh-1"}
+    # Both sessions are built with the secret as it was when the run started.
+    first, second = (
+        _session(
+            report_refresh_token=lambda token: stored.update(token=token),
+            reread_refresh_token=lambda: stored["token"],
+        )
+        for _ in range(2)
+    )
+    assert first.headers() == {"Authorization": "Bearer access-2"}
+    assert second.headers() == {"Authorization": "Bearer access-3"}
+    assert rotating.sent == ["refresh-1", "refresh-1", "refresh-2"]
+    assert stored["token"] == "refresh-3", "the newest token is the one kept"
+
+
+def test_a_refusal_stands_when_the_stored_token_has_not_changed(rotating):
+    rotating.current = "refresh-9"  # revoked at the provider; nobody stored another
+    reads = []
+
+    def reread() -> str:
+        reads.append(True)
+        return "refresh-1"
+
+    with pytest.raises(OAuthSignInRefused):
+        _session(reread_refresh_token=reread).headers()
+    assert rotating.sent == ["refresh-1"], "the same token is not sent twice"
+    assert len(reads) == 1
+
+
+def test_a_stored_token_that_is_refused_too_is_read_once_only(rotating):
+    rotating.current = "refresh-9"
+    with pytest.raises(OAuthSignInRefused):
+        _session(reread_refresh_token=lambda: "refresh-2").headers()
+    assert rotating.sent == ["refresh-1", "refresh-2"]
+
+
+def test_a_stored_token_that_cannot_be_read_leaves_the_refusal(rotating, caplog):
+    rotating.current = "refresh-9"
+
+    def reread() -> str:
+        raise SecretRefRejected("secretRef could not be read")
+
+    with caplog.at_level(logging.WARNING), pytest.raises(OAuthSignInRefused):
+        _session(reread_refresh_token=reread).headers()
+    assert rotating.sent == ["refresh-1"]
+    assert "refresh-1" not in caplog.text
+
+
+def test_a_403_does_not_read_the_stored_token_again(provider):
+    provider(_Resp(403, {"error": "access_denied"}))
+    with pytest.raises(OAuthSignInRefused) as raised:
+        _session(reread_refresh_token=lambda: pytest.fail("not read for a 403")).headers()
+    assert raised.value.status == 403
+
+
+def test_a_rest_load_hands_the_reader_to_its_session(rotating):
+    rotating.current = "refresh-2"  # another session used refresh-1 already
+    result = build_source(
+        _spec(),
+        CODE_SECRETS,
+        resolve_checked=_public,
+        http_get=lambda url, *, headers, params: [],
+        reread_refresh_token=lambda: "refresh-2",
+    )
+    assert list(result.source) == []
+    assert rotating.sent == ["refresh-1", "refresh-2"]
+
+
+def test_a_business_app_load_hands_the_reader_to_its_session(rotating):
+    rotating.current = "refresh-2"
+    # Salesforce asks for its first token when the session is opened.
+    saas_adapter.open_session(
+        {"vendor": "salesforce", "account": "acme", "auth": {"type": "oauth2_authorization_code", "clientId": "app-1"}},
+        dict(CODE_SECRETS),
+        resolve_checked=_public,
+        reread_refresh_token=lambda: "refresh-2",
+    )
+    assert rotating.sent == ["refresh-1", "refresh-2"]

@@ -43,7 +43,7 @@ use lakehouse_store::connectors::{CredentialKind, CredentialSource, derive_secre
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use tower::ServiceExt;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request as WireRequest, ResponseTemplate};
 
 use common::{
@@ -755,6 +755,42 @@ async fn a_signed_out_connector_cannot_be_run_and_leaves_no_run_behind() {
         !body.to_string().contains("is not signed in"),
         "a bearer connector is not asked to sign in: {body}"
     );
+}
+
+/// `SRC-60` (QA `SF-F2`): "Run now" of a signed-in connector asks `Dagster` to
+/// read its tables one at a time, so two steps never refresh the stored token
+/// at once.
+#[tokio::test]
+async fn run_now_of_a_signed_in_connector_asks_for_one_table_at_a_time() {
+    let dagster = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("runsOrError"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "runsOrError": { "__typename": "Runs", "results": [] } }
+        })))
+        .mount(&dagster)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("launchRun"))
+        .and(body_partial_json(json!({ "variables": { "cfg": {
+            "execution": { "config": { "multiprocess": { "max_concurrent": 1 } } }
+        } } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "launchRun": { "__typename": "LaunchRunSuccess",
+                "run": { "runId": "run-src60" } } }
+        })))
+        .expect(1)
+        .mount(&dagster)
+        .await;
+    let url = format!("{}/graphql", dagster.uri());
+    let fx = fixture_with(&[("DAGSTER_URL", url.as_str())], true).await;
+    save_client_secret(&fx).await;
+    sign_in(&fx).await;
+
+    let (status, body) = send(&fx, "POST", &url_of("ingest/run"), None).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runId"], "run-src60", "{body}");
 }
 
 async fn ingest_service_bearer(pool: &sqlx::PgPool) -> String {
