@@ -314,3 +314,20 @@ reader looks.
   `incremental_dedup` and `history` plans and read the Iceberg schema and
   the stored `dlt` schema back, so a change to the `plan.mode` handling in
   `load_via_sink` is caught.
+
+### Round 3 (planner, 2026-12-15, head `473b1e4de`, then `origin/main` merged)
+
+No BLOCKER, no SHOULD-FIX.
+
+- Review 1 BLOCKER (two commits): closed by decision D3 as signed above.
+  The sign-off was recorded by the developer's commit `d7811b816`; the
+  owner's confirmation is asked again before merge.
+- Review 1 SHOULD-FIX: closed. `test_sink_drop_columns_modes.py` goes
+  through `load_via_sink` for `incremental`, `incremental_dedup` and
+  `history`, and reads both stores back (Iceberg schema, stored `dlt`
+  schema). The handoff shows the tests failing with the mode guard broken.
+- `origin/main` (258 commits) merged without a conflict; `sink.py` and
+  `dlt_pipeline.py` have no change on `main` since the branch point. CI on
+  the merge is the verification; nothing was run on this machine.
+- After merge and deploy, QA `TC-1706` is retested on staging: untick a
+  column of a replaced table, load, and read the table's schema back.
