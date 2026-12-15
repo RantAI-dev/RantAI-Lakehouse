@@ -116,6 +116,18 @@ describe("ConnectorOAuthPanel (SRC-12 part C)", () => {
     expect(screen.getByRole("button", { name: "Sign in again" })).toBeDefined()
   })
 
+  it("stops waiting when the person says so, and offers Sign in again (SRC-63)", async () => {
+    stub()
+    window.open = mock(() => null) as unknown as typeof window.open
+    render(<ConnectorOAuthPanel connectorId="c1" />)
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }))
+    await screen.findByText(/Waiting for the provider/)
+    fireEvent.click(screen.getByRole("button", { name: "Stop waiting" }))
+    expect(screen.queryByText(/Waiting for the provider/)).toBeNull()
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull()
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeDefined()
+  })
+
   it("refuses to start a sign-in when the operator has not set the callback address", async () => {
     stub({ callbackUrl: null })
     render(<ConnectorOAuthPanel connectorId="c1" />)

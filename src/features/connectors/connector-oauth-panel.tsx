@@ -199,9 +199,15 @@ export function ConnectorOAuthPanel({
             {start.status === "pending" ? "Opening…" : signedIn ? "Sign in again" : "Sign in"}
           </Button>
           {waiting ? (
-            <Button size="sm" variant="outline" onClick={refresh}>
-              Check again
-            </Button>
+            <>
+              <Button size="sm" variant="outline" onClick={refresh}>
+                Check again
+              </Button>
+              {/* `SRC-63` (QA `SN-F2`): a provider such as ServiceNow does not come back after Deny. */}
+              <Button size="sm" variant="ghost" onClick={() => setWaiting(false)}>
+                Stop waiting
+              </Button>
+            </>
           ) : null}
           {signedIn ? (
             <Button size="sm" variant="ghost" onClick={() => setConfirmingSignOut(true)}>
