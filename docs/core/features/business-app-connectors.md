@@ -259,10 +259,17 @@ What changes:
   vendor may replace the refresh token at each use. Such a run takes longer
   than before. A run launched by hand in Dagster's own console does not get
   this setting; a refused refresh there reads the stored token once more.
+- **A new column, "Add only new rows, one per key"** (`SRC-61`): the run
+  adds the column and merges; a table an earlier failed run left behind loads
+  on its next run. The table's history gets one extra version with no row
+  changes each time a column is added this way.
 - **A refused client secret** (`SRC-62`): signing in and testing the
   connection say to check the client ID, the client secret and the scopes,
   not to sign in again.
-- **Waiting for the provider** (`SRC-63`): a "Stop waiting" button.
+- **Waiting for the provider** (`SRC-63`): the panel stops waiting when the
+  new sign-in is stored, also on a connector that was already signed in, and
+  "The provider refused the last run" goes for a run that ended before it. A
+  "Stop waiting" button covers a provider that does not come back after Deny.
 - **ServiceNow table names** (`SRC-64`): a name must start with a lowercase
   letter and hold only lowercase letters, digits and `_`, at most 80
   characters; the form and the API refuse any other at save.
@@ -275,15 +282,9 @@ What changes:
 
 Still limits:
 
-- **"Add only new rows, one per key" fails when the data has a column the
-  Bronze table lacks** (`SRC-61`, not fixed yet). "Replace all rows" once,
-  then switch back.
-- After **Sign in again** on a connector that is already signed in, the panel
-  keeps waiting until ten minutes have passed or "Stop waiting" is pressed,
-  and "The provider refused the last run" stays until a new run (`SRC-63`,
-  part not fixed yet).
 - HubSpot, Zendesk and Google Analytics name the new-row column per object;
-  the console is not told it, so a wrong column still fails at the run.
+  the console is not told it, so a wrong column still fails at the run
+  (`SRC-66`).
 - Whether a typed ServiceNow table exists is not checked at save.
 
 ## Acceptance checklist
