@@ -392,4 +392,31 @@ this panel), and no browser check. Nothing is pushed.
 
 ## Review
 
-(planner)
+Round 1 (planner, 2026-12-15), on the whole diff, by reading: nothing was
+compiled on the development machine (owner's rule: Rust builds run in CI).
+The verdict on the Rust code is the CI run of the pull request.
+
+**No open BLOCKER.** Accepted as built:
+
+- `SRC-60`: `max_concurrent: 1` on the run's multiprocess executor, set by both
+  the API ("Run now", `ingest_run_config`) and the schedule
+  (`_ingest_run_config`, checked with `validate_run_config`). A run launched by
+  hand from Dagster's console is not serial; written on the feature page. The
+  re-read after a refused refresh goes through the allowlisted resolver.
+- `SRC-61`: the plan's premise was wrong (dlt already unions the schema); the
+  developer stopped and reported, and the empty snapshot was decided in the
+  planner's answers. Three of the new tests fail without the fix.
+- `SRC-62`: only a closed `RefusalCode` is read from a refusal and logged;
+  the body is capped at 2 KiB and never reaches a response or a log.
+- `SRC-63`: migration `0173` is additive and nullable, written only by the
+  callback; the dead `postMessage` is gone; the panel compares `signedInAt`
+  with the value held when Sign in was pressed (no browser clock involved).
+- `SRC-64`: 422 with a fixed rule text, not echoing the name.
+- `SRC-65`: one-cursor vendors only; the per-object vendors are `SRC-66`.
+
+`origin/main` with #850 merged in without conflicts; `0173` follows `0172`.
+
+To check on staging before the QA retest, because no gate covers it: a
+Salesforce run of two tables with rotation on; an incremental HubSpot load
+after a new property gets values; a ServiceNow sign-in with a wrong secret,
+then Sign in again with the right one.
