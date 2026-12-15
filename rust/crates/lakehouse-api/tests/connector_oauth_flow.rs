@@ -64,6 +64,8 @@ enum Mode {
     /// to the next one (`refresh-1` -> `refresh-2` -> ...).
     Issue,
     Refuse,
+    /// Refuse the app's own credentials (`invalid_client`, `SRC-62`).
+    RefuseClient,
     NoRefreshToken,
 }
 
@@ -97,6 +99,13 @@ fn form(request: &WireRequest) -> HashMap<String, String> {
         .collect()
 }
 
+/// The answer of a provider that refuses the app's own credentials.
+fn refused_client() -> ResponseTemplate {
+    ResponseTemplate::new(401).set_body_json(json!({
+        "error": "invalid_client", "error_description": PROVIDER_WORDS
+    }))
+}
+
 async fn provider_server(provider: &Arc<Mutex<Provider>>) -> MockServer {
     let server = MockServer::start().await;
     let state = Arc::clone(provider);
@@ -112,6 +121,9 @@ async fn provider_server(provider: &Arc<Mutex<Provider>>) -> MockServer {
             };
             if matches!(p.mode, Mode::Refuse) {
                 return refuse();
+            }
+            if matches!(p.mode, Mode::RefuseClient) {
+                return refused_client();
             }
             let form = form(request);
             if form.get("client_id").map(String::as_str) != Some("app-1")
@@ -634,6 +646,42 @@ async fn a_provider_that_refuses_the_exchange_changes_nothing_and_its_words_stay
     );
     assert_eq!(token_calls(&fx), 1);
     assert_eq!(stored_files(&fx), before);
+}
+
+/// `SRC-62` (QA `SN-F1`): a wrong client secret is not something signing in
+/// again can fix, and the page and the connection test say what to check.
+#[tokio::test]
+async fn refused_app_credentials_say_what_to_check_and_keep_the_providers_words_out() {
+    let fx = fixture().await;
+    save_client_secret(&fx).await;
+    let before = stored_files(&fx);
+    fx.provider.lock().unwrap().mode = Mode::RefuseClient;
+    let (state, _) = start(&fx, &fx.cookie).await;
+    let (_, page) = callback(&fx, &fx.cookie, &format!("code=CODE-1&state={state}")).await;
+    assert!(
+        page.contains("Check the client ID, the client secret and the scopes"),
+        "{page}"
+    );
+    assert!(page.contains("Nothing was saved"), "{page}");
+    assert!(
+        !page.contains(PROVIDER_WORDS) && !page.contains("invalid_client"),
+        "{page}"
+    );
+    assert_eq!(stored_files(&fx), before);
+
+    // The connection test of a signed-in connector says the same.
+    fx.provider.lock().unwrap().mode = Mode::Issue;
+    sign_in(&fx).await;
+    fx.provider.lock().unwrap().mode = Mode::RefuseClient;
+    let (status, body) = send(&fx, "POST", &url_of("test"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false);
+    let text = body.to_string();
+    assert!(text.contains("refused this app's credentials"), "{text}");
+    assert!(
+        !text.contains(PROVIDER_WORDS) && !text.contains("invalid_client"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

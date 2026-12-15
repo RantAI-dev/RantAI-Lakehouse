@@ -337,13 +337,33 @@ pub async fn start(
 
 // ── callback ───────────────────────────────────────────────────────────────
 
-/// The provider's redirect. `error` and `error_description` are never read:
-/// the presence of `error` is all the handler uses.
+/// The provider's redirect. `error_description` is never read; `error` is used
+/// for its presence and, mapped to a closed list ([`declined_code`]), for the
+/// log (`SRC-62`).
 #[derive(Debug, Deserialize)]
 pub struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
+}
+
+/// The `error` of a declined sign-in as the log names it (`SRC-62`): one of the
+/// codes RFC 6749 section 4.1.2.1 lists, else `other`. The request's own text is
+/// never returned.
+fn declined_code(error: &str) -> &'static str {
+    const CODES: [&str; 7] = [
+        "invalid_request",
+        "unauthorized_client",
+        "access_denied",
+        "unsupported_response_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+    ];
+    CODES
+        .into_iter()
+        .find(|code| *code == error)
+        .unwrap_or("other")
 }
 
 /// Why a callback ended without signing in. Each one renders as a fixed
@@ -518,7 +538,15 @@ async fn finish_sign_in(
     }
     let code = match (&query.error, query.code.as_deref()) {
         (None, Some(code)) if !code.is_empty() && code.len() <= MAX_CODE_LEN => code,
-        _ => return Err(Refusal::ProviderDeclined),
+        (error, _) => {
+            if let Some(error) = error {
+                tracing::warn!(
+                    error = declined_code(error),
+                    "the provider declined the sign-in"
+                );
+            }
+            return Err(Refusal::ProviderDeclined);
+        }
     };
 
     let info = connectors::get_connector_dial_info(pool, &pending.connector_id)
