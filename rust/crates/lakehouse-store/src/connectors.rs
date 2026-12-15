@@ -1696,7 +1696,9 @@ pub async fn record_test_result(
     let mut tx = pool.begin().await?;
     let sql = "UPDATE connector SET last_test_at = CASE WHEN $2 THEN now() ELSE last_test_at END, \
                health = CASE WHEN $2 THEN (CASE WHEN $3 THEN 'healthy' ELSE 'unhealthy' END) ELSE \
-               health END WHERE id = $1 RETURNING last_test_at";
+               health END, \
+               capture_marked_unhealthy = CASE WHEN $2 THEN FALSE ELSE capture_marked_unhealthy END \
+               WHERE id = $1 RETURNING last_test_at";
     let row: Option<(Option<OffsetDateTime>,)> = sqlx::query_as(sql)
         .bind(id)
         .bind(supported)
@@ -1821,7 +1823,11 @@ const RECORD_RUN_SQL: &str = "UPDATE connector SET \
                    WHEN $2 THEN 'healthy' \
                    WHEN last_run_success_at > $3 THEN health \
                    WHEN failure_streak + 1 >= $4 THEN 'unhealthy' \
-                   ELSE 'degraded' END \
+                   ELSE 'degraded' END, \
+                 capture_marked_unhealthy = CASE \
+                   WHEN $2 AND last_run_failure_at > $3 THEN capture_marked_unhealthy \
+                   WHEN NOT $2 AND last_run_success_at > $3 THEN capture_marked_unhealthy \
+                   ELSE FALSE END \
                WHERE id = $1 \
                RETURNING health, failure_streak, \
                  CASE WHEN $2 THEN last_run_failure_at IS NULL OR last_run_failure_at <= $3 \
@@ -2103,7 +2109,7 @@ pub async fn resume_connector(pool: &PgPool, id: &str) -> Result<ResumeOutcome, 
     };
     sqlx::query(
         "UPDATE connector SET paused_reason = NULL, paused_at = NULL, failure_streak = 0, \
-           health = 'unknown' \
+           health = 'unknown', capture_marked_unhealthy = FALSE, capture_resumed_at = now() \
          WHERE id = $1 AND paused_reason = $2",
     )
     .bind(id)
@@ -2711,7 +2717,8 @@ pub async fn update_connector(
     {
         // Before the main UPDATE, so its RETURNING row already shows it.
         sqlx::query(
-            "UPDATE connector SET paused_reason = NULL, paused_at = NULL \
+            "UPDATE connector SET paused_reason = NULL, paused_at = NULL, \
+               capture_resumed_at = now() \
              WHERE id = $1 AND paused_reason = $2",
         )
         .bind(id)

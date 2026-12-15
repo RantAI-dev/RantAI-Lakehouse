@@ -128,6 +128,104 @@ pub async fn list_tables(
     Ok(rows)
 }
 
+/// Turn a connector `unhealthy` because its capture failed (`SRC-54`; migration
+/// `0171`), and remember that the capture did it. A connector that is
+/// `unhealthy` already is left alone, so what made it so is not claimed by the
+/// capture. Idempotent.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failure.
+pub async fn mark_capture_unhealthy(pool: &PgPool, connector_id: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE connector SET health = 'unhealthy', capture_marked_unhealthy = TRUE \
+         WHERE id = $1 AND health <> 'unhealthy'",
+    )
+    .bind(connector_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Put a connector back to `healthy` once its capture runs again, only if
+/// [`mark_capture_unhealthy`] is what made it `unhealthy` and nothing has set
+/// its health since.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failure.
+pub async fn clear_capture_unhealthy(pool: &PgPool, connector_id: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE connector SET health = 'healthy', capture_marked_unhealthy = FALSE \
+         WHERE id = $1 AND capture_marked_unhealthy",
+    )
+    .bind(connector_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A capture's signs of life (`SRC-53`; migration `0172` -- read its header).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromRow)]
+pub struct CaptureHeartbeat {
+    /// The newest heartbeat read for the connector.
+    pub newest: Option<OffsetDateTime>,
+    /// When a heartbeat was last read.
+    pub last_read: Option<OffsetDateTime>,
+    /// When a pause of the connector last ended.
+    pub last_resume: Option<OffsetDateTime>,
+}
+
+/// Read a connector's signs of life.
+///
+/// # Errors
+///
+/// [`StoreError::NotFound`] for an unknown connector, [`StoreError::Database`]
+/// otherwise.
+pub async fn get_heartbeat(
+    pool: &PgPool,
+    connector_id: &str,
+) -> Result<CaptureHeartbeat, StoreError> {
+    let row: Option<CaptureHeartbeat> = sqlx::query_as(
+        "SELECT capture_heartbeat_at AS newest, capture_heartbeat_read_at AS last_read, \
+           capture_resumed_at AS last_resume FROM connector WHERE id = $1",
+    )
+    .bind(connector_id)
+    .fetch_optional(pool)
+    .await?;
+    row.ok_or(StoreError::NotFound)
+}
+
+/// Store the heartbeat the orchestrator read at `at`. The heartbeat never moves
+/// backwards.
+///
+/// # Errors
+///
+/// [`StoreError::NotFound`] for an unknown connector, [`StoreError::Database`]
+/// otherwise.
+pub async fn record_heartbeat(
+    pool: &PgPool,
+    connector_id: &str,
+    heartbeat_at: OffsetDateTime,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    let done = sqlx::query(
+        "UPDATE connector SET \
+           capture_heartbeat_at = GREATEST(capture_heartbeat_at, $2), \
+           capture_heartbeat_read_at = $3 \
+         WHERE id = $1",
+    )
+    .bind(connector_id)
+    .bind(heartbeat_at)
+    .bind(at)
+    .execute(pool)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
 /// A connector's lag limit and whether its alert is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
 pub struct LagLimit {

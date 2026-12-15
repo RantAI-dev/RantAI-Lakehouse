@@ -22,6 +22,7 @@ import type {
   OAuthStatus,
   ProbeHistoryResponse,
   PauseConnectorResponse,
+  RestartCaptureResponse,
   ResumeConnectorResponse,
   RotateConnectorSecretRequest,
   RotateConnectorSecretResponse,
@@ -195,6 +196,13 @@ export const postgresConnectorService: ConnectorService = {
   pauseConnector(connectorId, signal) {
     return postJson<PauseConnectorResponse>(
       `/api/connectors/${encodeURIComponent(connectorId)}/pause`,
+      undefined,
+      signal
+    );
+  },
+  restartCapture(connectorId, signal) {
+    return postJson<RestartCaptureResponse>(
+      `/api/connectors/${encodeURIComponent(connectorId)}/change-capture/restart`,
       undefined,
       signal
     );
