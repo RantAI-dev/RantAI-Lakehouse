@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock } from "bun:test"
 import { ConnectorOAuthPanel, oauthSignIn, signOutWarning } from "./connector-oauth-panel"
 
@@ -21,14 +21,16 @@ type Setup = {
   signedIn?: boolean
   callbackUrl?: string | null
   revocationConfigured?: boolean
+  signedInAt?: string | null
   /** The newest run, and its attempts' error classes. */
-  newestRun?: { status: string; errorClasses: (string | null)[] } | null
+  newestRun?: { status: string; errorClasses: (string | null)[]; endedAt?: string } | null
   signOut?: { revocation: string; message: string }
 }
 
 function stub(setup: Setup = {}) {
   const calls: Call[] = []
   let signedIn = setup.signedIn ?? false
+  let signedInAt = setup.signedInAt ?? null
   global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     const method = init?.method ?? "GET"
@@ -47,6 +49,7 @@ function stub(setup: Setup = {}) {
     if (url.endsWith("/oauth")) {
       return json({
         signedIn,
+        signedInAt,
         callbackUrl: setup.callbackUrl === undefined ? "https://console.test/api/connectors/oauth/callback" : setup.callbackUrl,
         revocationConfigured: setup.revocationConfigured ?? true,
       })
@@ -55,7 +58,7 @@ function stub(setup: Setup = {}) {
       const run = setup.newestRun
       return json({
         runs: run
-          ? [{ runId: "run-1", trigger: "schedule", table: null, status: run.status, startedAt: "2026-10-15T01:00:00.000Z" }]
+          ? [{ runId: "run-1", trigger: "schedule", table: null, status: run.status, startedAt: "2026-10-15T01:00:00.000Z", endedAt: run.endedAt ?? "2026-10-15T01:05:00.000Z" }]
           : [],
       })
     }
@@ -68,7 +71,7 @@ function stub(setup: Setup = {}) {
     }
     return json({ error: "unexpected" }, 500)
   }) as unknown as typeof fetch
-  return { calls, setSignedIn: (v: boolean) => (signedIn = v) }
+  return { calls, setSignedIn: (v: boolean) => (signedIn = v), setSignedInAt: (v: string) => (signedInAt = v) }
 }
 
 describe("ConnectorOAuthPanel (SRC-12 part C)", () => {
@@ -114,6 +117,96 @@ describe("ConnectorOAuthPanel (SRC-12 part C)", () => {
     await waitFor(() => expect(onChanged).toHaveBeenCalled())
     expect(screen.queryByText(/Waiting for the provider/)).toBeNull()
     expect(screen.getByRole("button", { name: "Sign in again" })).toBeDefined()
+  })
+
+  it("stops waiting when the person says so, and offers Sign in again (SRC-63)", async () => {
+    stub()
+    window.open = mock(() => null) as unknown as typeof window.open
+    render(<ConnectorOAuthPanel connectorId="c1" />)
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }))
+    await screen.findByText(/Waiting for the provider/)
+    fireEvent.click(screen.getByRole("button", { name: "Stop waiting" }))
+    expect(screen.queryByText(/Waiting for the provider/)).toBeNull()
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull()
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeDefined()
+  })
+
+  /** Press "Check again" and let its requests answer. */
+  async function checkAgain(calls: Call[]) {
+    const asked = calls.length
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }))
+    await waitFor(() => expect(calls.length).toBeGreaterThan(asked))
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 100))
+    })
+  }
+
+  it("waits for a new sign-in on a connector already signed in, and takes the replaced token as it (SRC-63)", async () => {
+    const { calls, setSignedInAt } = stub({ signedIn: true, signedInAt: "2026-10-15T00:00:00.000Z" })
+    window.open = mock(() => null) as unknown as typeof window.open
+    const onChanged = mock()
+    render(<ConnectorOAuthPanel connectorId="c1" onChanged={onChanged} />)
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }))
+    await screen.findByText(/Waiting for the provider/)
+    // The same sign-in as before: still waiting.
+    await checkAgain(calls)
+    expect(screen.getByText(/Waiting for the provider/)).toBeDefined()
+    expect(onChanged).not.toHaveBeenCalled()
+
+    setSignedInAt("2026-10-15T02:00:00.000Z")
+    await checkAgain(calls)
+    expect(onChanged).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeDefined()
+    expect(screen.queryByText(/Waiting for the provider/) === null).toBe(true)
+  })
+
+  it("hides the refused mark of a run that ended before the last sign-in (SRC-63)", async () => {
+    const { calls, setSignedInAt } = stub({
+      signedIn: true,
+      signedInAt: "2026-10-15T00:00:00.000Z",
+      newestRun: { status: "failed", errorClasses: ["sign_in_refused"], endedAt: "2026-10-15T01:05:00.000Z" },
+    })
+    window.open = mock(() => null) as unknown as typeof window.open
+    render(<ConnectorOAuthPanel connectorId="c1" />)
+    expect(await screen.findByText("The provider refused the last run")).toBeDefined()
+    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }))
+    await screen.findByText(/Waiting for the provider/)
+    // Not signed in again yet: the mark stays.
+    await checkAgain(calls)
+    expect(screen.getByText("The provider refused the last run")).toBeDefined()
+
+    setSignedInAt("2026-10-15T02:00:00.000Z")
+    await checkAgain(calls)
+    expect(screen.getByText("Signed in")).toBeDefined()
+    expect(screen.queryByText("The provider refused the last run") === null).toBe(true)
+  })
+
+  it("keeps the panel on screen while a poll is unanswered (SRC-63)", async () => {
+    stub({ signedIn: true, signedInAt: "2026-10-15T00:00:00.000Z" })
+    window.open = mock(() => null) as unknown as typeof window.open
+    render(<ConnectorOAuthPanel connectorId="c1" />)
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }))
+    const stopWaiting = await screen.findByRole("button", { name: "Stop waiting" })
+
+    // From here the status answers only when the test lets it.
+    const answer = global.fetch
+    const held: (() => void)[] = []
+    global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/oauth")) await new Promise<void>((resolve) => held.push(resolve))
+      return answer(input, init)
+    }) as unknown as typeof fetch
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }))
+    await waitFor(() => expect(held.length).toBeGreaterThan(0))
+    // The same button, not a new one after a skeleton.
+    expect(stopWaiting.isConnected).toBe(true)
+    expect(screen.getByText("Signed in")).toBeDefined()
+    expect(screen.getByText(/Waiting for the provider/)).toBeDefined()
+
+    await act(async () => {
+      held.forEach((release) => release())
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    expect(stopWaiting.isConnected).toBe(true)
   })
 
   it("refuses to start a sign-in when the operator has not set the callback address", async () => {

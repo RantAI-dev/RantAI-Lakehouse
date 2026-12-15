@@ -512,6 +512,24 @@ def _resolve_object_secrets(connector: dict, adapter_name: str, dial: dict) -> d
     return dict(zip(fields, values))
 
 
+def _rotating_sign_in(dial: Any) -> bool:
+    """Whether the connector signs in with a browser sign-in's refresh token,
+    which a provider may replace on every use (`SRC-60`): a `rest` or `saas`
+    dial with `auth.type` `oauth2_authorization_code`."""
+    auth = dial.get("auth") if isinstance(dial, dict) else None
+    return isinstance(auth, dict) and auth.get("type") == saas_vendors.OAUTH_AUTH_TYPE
+
+
+def _sign_in_options(connector: dict, dial: dict) -> dict[str, Any]:
+    """The extra `build_source` argument of a rotating sign-in: how to read the
+    stored refresh token again after a refused refresh (`SRC-60`). Empty for
+    every other connector, whose call is unchanged."""
+    if not _rotating_sign_in(dial):
+        return {}
+    ref = connector.get("secretRefSecondary")
+    return {"reread_refresh_token": lambda: secret_resolver.resolve_secret_ref(ref)}
+
+
 def _register_in_catalog(connector_id: str, obj: dict) -> None:
     """Put a table that just loaded into the console catalog
     (`connector_catalog.py`). The load itself already succeeded and is
@@ -1024,7 +1042,9 @@ def _run_one_object(
             # resolves and pins every host itself (link rule, AD3), so `resolved`
             # stays None and nothing is wrapped here. A vendor that describes
             # its fields is observed BEFORE the load through `gate` (AD7).
-            saas_result = adapter.build_source(dial, secrets, [obj], connector_id=connector_id, gate=gate)
+            saas_result = adapter.build_source(
+                dial, secrets, [obj], connector_id=connector_id, gate=gate, **_sign_in_options(connector, dial)
+            )
             if saas_result is None:
                 _record(rows=None, status="waiting", error=_WAITING_MESSAGE)
                 return None
@@ -1033,7 +1053,9 @@ def _run_one_object(
         elif adapter_name == "rest":
             # SRC-12 part C: the connector's id lets a REST load report a refresh
             # token the provider rotated (`adapters/rest.py`, OAUTH).
-            result = adapter.build_source(dial, secrets, [obj], connector_id=connector_id)
+            result = adapter.build_source(
+                dial, secrets, [obj], connector_id=connector_id, **_sign_in_options(connector, dial)
+            )
             source, resolved = result.source, result.resolved
         else:
             result = adapter.build_source(dial, secrets, [obj])
@@ -1822,8 +1844,21 @@ def ingest_job() -> None:
     run_ingest().map(lambda payload: ingest_source_object(payload)).collect()
 
 
-def _ingest_run_config(connector_id: str) -> dict[str, Any]:
-    return {"ops": {"run_ingest": {"config": {"connector_id": connector_id}}}}
+def _ingest_run_config(connector_id: str, dial: Any = None) -> dict[str, Any]:
+    """The run config of one `ingest_job` launch.
+
+    `SRC-60` (QA `SF-F2`): the tables of a rotating sign-in
+    (`_rotating_sign_in`) are read one at a time. Each mapped step refreshes the
+    stored token on its first request, so two at once send the same token and
+    the provider refuses the second. `max_concurrent: 1` on this run's
+    multiprocess executor bounds this run's steps only; other runs and other
+    connectors keep their parallel steps. `lakehouse-api` builds the same
+    config for "Run now" (`routes/connectors.rs::ingest_run_config`): keep the
+    two in step."""
+    run_config: dict[str, Any] = {"ops": {"run_ingest": {"config": {"connector_id": connector_id}}}}
+    if _rotating_sign_in(dial):
+        run_config["execution"] = {"config": {"multiprocess": {"max_concurrent": 1}}}
+    return run_config
 
 
 # How far back a gap in evaluations (the daemon down, the API unreachable)
@@ -1902,7 +1937,7 @@ def due_run_requests(
         run_requests.append(
             RunRequest(
                 run_key=f"{connector_id}@{until.isoformat()}",
-                run_config=_ingest_run_config(connector_id),
+                run_config=_ingest_run_config(connector_id, connector.get("dial")),
                 tags={"lakehouse/connector_id": connector_id, "lakehouse/trigger": "schedule"},
             )
         )

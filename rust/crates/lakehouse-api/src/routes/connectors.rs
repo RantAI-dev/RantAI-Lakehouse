@@ -39,7 +39,9 @@ use lakehouse_store::connector_probe_result::{self, ConnectorProbeResult};
 use lakehouse_store::connector_run;
 use lakehouse_store::connector_type::{self, ConnectorType};
 use lakehouse_store::connectors::{self, ConnectorDetail, ConnectorDialInfo, CreateConnectorInput};
-use lakehouse_store::ingest_spec::{Dial, IngestSpecError, RestAuth, SqlDriver};
+use lakehouse_store::ingest_spec::{
+    Dial, IngestSpecError, RestAuth, SERVICENOW_TABLE_RULE, SqlDriver,
+};
 use lakehouse_store::schema_change::{self, SchemaChangePolicy};
 use lakehouse_store::uploads;
 use serde::{Deserialize, Serialize};
@@ -3742,6 +3744,24 @@ async fn fill_kafka_source_objects(
     Ok(())
 }
 
+/// The table names a person types by hand, checked for shape at save: an
+/// Oracle change-capture connector's as `SCHEMA.TABLE` in Oracle's spelling
+/// (`SRC-4` slice 6, S10-c), and a `ServiceNow` table's by the loader's rule
+/// (`SRC-64`, QA `SN-F3`).
+///
+/// # Errors
+///
+/// 400 for an Oracle table, 422 with [`SERVICENOW_TABLE_RULE`] for a
+/// `ServiceNow` one; both are fixed texts.
+fn check_typed_table_names(dial: &Dial, source_objects: &Value) -> Result<(), ApiError> {
+    lakehouse_store::ingest_spec::validate_oracle_change_capture_tables(dial, source_objects)
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?; // SEC-11 allowlisted: InvalidOracleTable is fixed text
+    if !lakehouse_store::ingest_spec::servicenow_table_names_are_valid(dial, source_objects) {
+        return Err(ApiError::Unprocessable(SERVICENOW_TABLE_RULE.to_owned()));
+    }
+    Ok(())
+}
+
 /// The save behind [`ingest_spec_put`]; see its doc for the order of the answers.
 async fn save_ingest_spec(
     state: &AppState,
@@ -3777,13 +3797,7 @@ async fn save_ingest_spec(
     // needs the typed `Dial` itself to extract a host for
     // `check_dial_ssrf`, which `set_ingest_spec` never returns.
     let dial = Dial::parse(&body.adapter, &body.dial).map_err(|err| dial_refusal(&err))?;
-    // `SRC-4` slice 6 (S10-c): an Oracle change-capture connector's tables are
-    // typed by hand, so each is checked as SCHEMA.TABLE in Oracle's spelling.
-    lakehouse_store::ingest_spec::validate_oracle_change_capture_tables(
-        &dial,
-        &body.source_objects,
-    )
-    .map_err(|err| ApiError::BadRequest(err.to_string()))?; // SEC-11 allowlisted: InvalidOracleTable is fixed text
+    check_typed_table_names(&dial, &body.source_objects)?;
     // `SRC-11` decisions D9 to D11: columns left out of a load. A malformed
     // list is a 400; a source that cannot list its columns, and a key or
     // cursor column, are well-formed requests the product refuses: 422, with
@@ -4258,6 +4272,24 @@ async fn stop_overdue_run(
     Ok(())
 }
 
+/// The run config of one `ingest_job` launch.
+///
+/// `SRC-60` (QA `SF-F2`): the tables of a connector signed in through the
+/// browser (`OAuth2` authorization code) are read one at a time. Each mapped
+/// step refreshes the stored token on its first request, so two at once send
+/// the same token and a provider that rotates it refuses the second.
+/// `max_concurrent: 1` bounds this run's steps only. The schedule sensor builds
+/// the same config (`ingest_factory.py::_ingest_run_config`): keep the two in
+/// step.
+fn ingest_run_config(op_config: &Value, dial: &Value) -> Value {
+    let mut run_config = json!({"ops": {"run_ingest": {"config": op_config}}});
+    let auth_type = dial.pointer("/auth/type").and_then(Value::as_str);
+    if auth_type == Some(lakehouse_store::saas_vendors::OAUTH_AUTH_TYPE) {
+        run_config["execution"] = json!({"config": {"multiprocess": {"max_concurrent": 1}}});
+    }
+    run_config
+}
+
 /// The run itself; see [`ingest_run_request`] for the order of the answers.
 /// `principal` is the caller, for the audit event of a run of one table.
 async fn launch_ingest(
@@ -4342,7 +4374,7 @@ async fn launch_ingest(
         op_config["object"] = json!(object);
         op_config["action"] = json!(action.as_str());
     }
-    let run_config = json!({"ops": {"run_ingest": {"config": op_config}}});
+    let run_config = ingest_run_config(&op_config, &spec.dial);
     // The stop is the last thing before the launch, so every answer above is
     // free of side effects (`review round 1, R3`).
     let now = time::OffsetDateTime::now_utc();
@@ -4663,6 +4695,30 @@ mod tests {
             end_time: (status == "SUCCESS").then_some(started + 42.0),
             creation_time: Some(started),
             run_config: json!({ "ops": { "run_ingest": { "config": { "connector_id": connector } } } }),
+        }
+    }
+
+    /// `SRC-60` (QA `SF-F2`): only a browser sign-in's run is launched with one
+    /// step at a time; every other connector keeps its parallel steps.
+    #[test]
+    fn only_a_browser_sign_in_run_is_launched_with_one_step_at_a_time() {
+        let op_config = json!({"connector_id": "conn-a"});
+        let parallel = json!({"ops": {"run_ingest": {"config": {"connector_id": "conn-a"}}}});
+        let serial = ingest_run_config(
+            &op_config,
+            &json!({"auth": {"type": "oauth2_authorization_code"}}),
+        );
+        assert_eq!(serial["ops"], parallel["ops"]);
+        assert_eq!(
+            serial["execution"],
+            json!({"config": {"multiprocess": {"max_concurrent": 1}}})
+        );
+        for dial in [
+            json!({"auth": {"type": "integration"}}),
+            json!({"auth": {"type": "oauth2_client_credentials"}}),
+            json!({"driver": "postgres"}),
+        ] {
+            assert_eq!(ingest_run_config(&op_config, &dial), parallel, "{dial}");
         }
     }
 

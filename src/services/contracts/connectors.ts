@@ -316,6 +316,11 @@ export type CredentialSettings = {
 export type OAuthStatus = {
   /** Whether the connector holds a refresh token it can read. */
   signedIn: boolean
+  /**
+   * When a person last signed the connector in (RFC 3339), or `null` when none is recorded. A token a run
+   * rotates does not move it (`SRC-63`).
+   */
+  signedInAt: string | null
   /** The address to enter in the provider's app settings; `null` when the operator has not set it. */
   callbackUrl: string | null
   /** Whether the dial names a revocation address, so signing out can tell the provider. */

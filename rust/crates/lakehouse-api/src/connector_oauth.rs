@@ -21,9 +21,11 @@
 //!   `redirect::Policy::none()`; a redirect is a failure here, because it
 //!   would be a second target nobody checked.
 //! - **The provider's words are never kept.** A failure is one of
-//!   [`TokenFailure`]'s fixed texts. The answer's body is read only to find
-//!   `access_token` and `refresh_token`; an `error` or `error_description` is
-//!   not read, logged or stored (decision 12, principle 4).
+//!   [`TokenFailure`]'s fixed texts. A token is read from `access_token` and
+//!   `refresh_token`; of a refusal only the `error` code is read, into the
+//!   closed set [`RefusalCode`] (`SRC-62`), and only that name is logged.
+//!   Neither the answer's text nor `error_description` is read, logged or
+//!   stored (decision 12, principle 4).
 //! - **Tokens live in [`SecretValue`]s** (no `Serialize`, no `Debug` leak) and
 //!   in the request's memory only: an access token is never stored, and the
 //!   refresh token is handed to the caller, who seals it
@@ -52,6 +54,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most bytes of a token answer read. A real answer is a few hundred
 /// bytes; the cap keeps a hostile address from streaming without end.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// The most of a refusal's body that is read to find its `error` code
+/// (`SRC-62`). A longer one is not parsed.
+const MAX_REFUSAL_BYTES: usize = 2 * 1024;
 /// The longest token accepted from a provider. The store accepts 16 KiB.
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
@@ -64,6 +70,55 @@ pub struct OAuthSettings {
     pub allow_http: bool,
 }
 
+/// The `error` of a refused token request (RFC 6749 section 5.2), as far as
+/// this product tells them apart (`SRC-62`, QA `SN-F1`). A closed set, so no
+/// byte of the provider's answer can reach a message or a log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCode {
+    /// The client id or secret was not accepted.
+    InvalidClient,
+    /// A scope the app asked for was not accepted.
+    InvalidScope,
+    /// The code or refresh token is wrong, expired or revoked.
+    InvalidGrant,
+    /// The app may not use this grant.
+    UnauthorizedClient,
+    /// Any other code, or an answer with no code that can be read.
+    Other,
+}
+
+impl RefusalCode {
+    /// The code of a refusal's JSON body; [`Self::Other`] for anything else.
+    fn from_body(body: &[u8]) -> Self {
+        #[derive(Deserialize)]
+        struct RefusalBody {
+            error: String,
+        }
+        match serde_json::from_slice::<RefusalBody>(body) {
+            Ok(RefusalBody { error }) => match error.as_str() {
+                "invalid_client" => Self::InvalidClient,
+                "invalid_scope" => Self::InvalidScope,
+                "invalid_grant" => Self::InvalidGrant,
+                "unauthorized_client" => Self::UnauthorizedClient,
+                _ => Self::Other,
+            },
+            Err(_) => Self::Other,
+        }
+    }
+
+    /// The name written to the log.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidScope => "invalid_scope",
+            Self::InvalidGrant => "invalid_grant",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Why a token or revocation request did not succeed. Every variant renders as
 /// a fixed text ([`TokenFailure::message`]); none carries anything the
 /// provider said.
@@ -74,8 +129,9 @@ pub enum TokenFailure {
     /// address check's own fixed sentence.
     Address(String),
     /// The provider answered 400, 401 or 403: the credential (the refresh
-    /// token, the code, the client secret) is no longer accepted.
-    Refused,
+    /// token, the code, the client secret) is no longer accepted. The code
+    /// says which of them, when the provider said (`SRC-62`).
+    Refused(RefusalCode),
     /// The provider could not be reached, timed out, redirected, answered
     /// with another status, or did not answer with a token.
     Unavailable,
@@ -87,7 +143,16 @@ impl TokenFailure {
     pub fn message(&self) -> String {
         match self {
             Self::Address(text) => text.clone(),
-            Self::Refused => {
+            // `SRC-62` (QA `SN-F1`): signing in again cannot help when it is
+            // the app's own settings that were refused.
+            Self::Refused(
+                RefusalCode::InvalidClient
+                | RefusalCode::UnauthorizedClient
+                | RefusalCode::InvalidScope,
+            ) => "The provider refused this app's credentials. Check the client ID, the client \
+                  secret and the scopes, then sign in again."
+                .to_owned(),
+            Self::Refused(RefusalCode::InvalidGrant | RefusalCode::Other) => {
                 "the provider refused the sign-in: the connector needs to sign in again".to_owned()
             }
             Self::Unavailable => {
@@ -222,14 +287,14 @@ async fn client_for(
         .map_err(|_| TokenFailure::Address(ADDRESS_REFUSED.to_owned()))
 }
 
-/// Read at most [`MAX_ANSWER_BYTES`] of the answer; `None` when it is longer
-/// or cannot be read.
-async fn read_capped(mut response: reqwest::Response) -> Option<Vec<u8>> {
+/// Read at most `limit` bytes of the answer; `None` when it is longer or
+/// cannot be read.
+async fn read_capped(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+                if body.len() + chunk.len() > limit {
                     return None;
                 }
                 body.extend_from_slice(&chunk);
@@ -391,7 +456,17 @@ async fn post_fields(
         return Err(TokenFailure::Unavailable);
     }
     if matches!(status.as_u16(), 400 | 401 | 403) {
-        return Err(TokenFailure::Refused);
+        let read = tokio::time::timeout(REQUEST_TIMEOUT, read_capped(response, MAX_REFUSAL_BYTES));
+        let code = match read.await {
+            Ok(Some(body)) => RefusalCode::from_body(&body),
+            _ => RefusalCode::Other,
+        };
+        tracing::warn!(
+            status = status.as_u16(),
+            code = code.as_str(),
+            "OAuth request was refused"
+        );
+        return Err(TokenFailure::Refused(code));
     }
     if !status.is_success() {
         tracing::warn!(
@@ -480,7 +555,7 @@ async fn token_request_inner(
     settings: OAuthSettings,
 ) -> Result<Tokens, TokenFailure> {
     let response = post_fields(url, form, basic, json, internal_hosts, settings).await?;
-    let Some(bytes) = read_capped(response).await else {
+    let Some(bytes) = read_capped(response, MAX_ANSWER_BYTES).await else {
         tracing::warn!("OAuth token answer was too long or could not be read");
         return Err(TokenFailure::Unavailable);
     };
@@ -787,9 +862,74 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err, TokenFailure::Refused);
+        assert_eq!(err, TokenFailure::Refused(RefusalCode::InvalidGrant));
         let text = format!("{err:?} {}", err.message());
         assert!(!text.contains("PROVIDER-WORDS") && !text.contains("user@example.com"));
+    }
+
+    /// `SRC-62` (QA `SN-F1`): the refusal's `error` is read into the closed set
+    /// and chooses the message; nothing else of the answer is kept.
+    #[tokio::test]
+    async fn each_refusal_code_is_read_into_the_closed_set_and_chooses_the_message() {
+        let too_long = format!(
+            r#"{{"error":"invalid_client","error_description":"{}"}}"#,
+            "x".repeat(MAX_REFUSAL_BYTES)
+        );
+        let cases = [
+            (
+                401,
+                r#"{"error":"invalid_client","error_description":"PROVIDER-WORDS"}"#,
+                RefusalCode::InvalidClient,
+            ),
+            (
+                400,
+                r#"{"error":"unauthorized_client"}"#,
+                RefusalCode::UnauthorizedClient,
+            ),
+            (
+                400,
+                r#"{"error":"invalid_scope"}"#,
+                RefusalCode::InvalidScope,
+            ),
+            (
+                400,
+                r#"{"error":"invalid_grant"}"#,
+                RefusalCode::InvalidGrant,
+            ),
+            (403, r#"{"error":"PROVIDER-WORDS"}"#, RefusalCode::Other),
+            (400, r#"{"error":7}"#, RefusalCode::Other),
+            (401, "PROVIDER-WORDS", RefusalCode::Other),
+            (401, too_long.as_str(), RefusalCode::Other),
+        ];
+        for (status, body, code) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .mount(&server)
+                .await;
+            let err = token_request(
+                &format!("{}/token", server.uri()),
+                &[],
+                &InternalHosts::ALL,
+                HTTP,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, TokenFailure::Refused(code), "{body}");
+            let app_refused = matches!(
+                code,
+                RefusalCode::InvalidClient
+                    | RefusalCode::UnauthorizedClient
+                    | RefusalCode::InvalidScope
+            );
+            assert_eq!(
+                err.message().contains("refused this app's credentials"),
+                app_refused,
+                "{body}"
+            );
+            assert!(err.message().contains("sign in again"), "{body}");
+            assert!(!format!("{err:?} {}", err.message()).contains("PROVIDER-WORDS"));
+        }
     }
 
     #[tokio::test]
