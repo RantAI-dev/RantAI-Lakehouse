@@ -297,6 +297,83 @@ the editable field, so a wrong column there still fails at the run. Closing
 that means sending `cursor` with each listed object (`discover.py`, then the
 console). **Decide:** in this pull request or a new item.
 
+### Second handoff (2026-12-15, after the planner's answers)
+
+Developer. Nothing is pushed. `SRC-61` and the rest of `SRC-63` are built;
+`SRC-66` is a backlog row.
+
+#### Commits
+
+- `793d98fb9` SRC-60 docs(plan): the planner's answers to the handoff
+- `6bf8d50bf` SRC-61 fix(ingest): merge rows that bring a new column
+- `94c81a120` SRC-63 fix(oauth): wait for a new sign-in, not for a first one
+- `d73532bca` SRC-66 docs: the per-object cursor follow-up, and what SRC-61 and SRC-63 do now
+- this entry
+
+#### `SRC-61`
+
+`adapters/iceberg_stream.py`, `_snapshot_new_columns`, in front of dlt's
+`merge_iceberg_table`. The empty snapshot carries the load's author, as the
+load's other writes do. The classifier is unchanged.
+
+The new tests with the call to the fix taken out
+(`python -m pytest dispar_orchestrate/test_sink_dedup_modes.py -k
+"new_column or stuck or extra_snapshot or left_out_nor"`): **3 failed, 1
+passed**. Failed with `ValueError: Target schema's field names are not
+matching the table's field names`:
+`test_incremental_dedup_merges_rows_that_bring_a_new_column`,
+`test_a_table_left_stuck_by_an_earlier_failed_merge_loads_on_the_next_run`,
+`test_a_merge_adds_neither_a_left_out_nor_a_held_column`. Passed, as it
+should either way: `test_a_merge_that_brings_no_new_column_writes_no_extra_snapshot`.
+With the fix the file has 42 passed.
+
+The left-out and held columns are tested through `keep_only`, which is what
+the factory hands the load for both; the test does not go through the API's
+schema decision.
+
+#### `SRC-63`: two choices for the reviewer
+
+- "Newer than the moment Sign in was pressed" is judged as "different from
+  the `signedInAt` the panel had when Sign in was pressed". Both times are
+  then the server's; a browser clock a few minutes ahead would otherwise keep
+  the panel waiting.
+- When the time cannot be written after the token is stored, the sign-in
+  still succeeds and a warning is logged. Sign-out does not clear the column.
+
+#### `SRC-64`
+
+The save path answers 422 as decided; nothing was awkward. No change.
+
+#### Commands run, on `d73532bca`
+
+| Command | Result |
+| --- | --- |
+| `cd dagster && python -m pytest dispar_orchestrate -q -p no:cacheprovider -W ignore` | 2980 passed, 1 skipped |
+| `bun run test` | 5786 pass, 1 skip, 0 fail |
+| `bun run typecheck` | clean |
+| `bun run lint` | 0 errors, 14 warnings |
+| `cd rust && cargo fmt --check` | clean |
+| `python3 ops/lint/check_intra_package_imports.py` | OK |
+| `python3 ops/lint/check_bare_iceberg_count.py` | OK |
+
+#### Not verified
+
+- **No Rust was compiled, linted or tested**, and migration `0173` was never
+  applied to a database. CI is the verdict.
+- `docker compose` checks: not run (compose is not touched).
+- Nothing was tried against a real vendor, staging, Lakekeeper or in a
+  browser. The `SRC-61` tests use a local Iceberg catalog.
+- Migration `0173` assumes PR #850 (`0171`, `0172`) as described; that PR was
+  not read.
+
+#### Seen, not changed
+
+While it waits, the sign-in panel replaces itself with a loading skeleton at
+every poll (2 seconds): `useService` gets `reloadKey` among its `deps`, so
+`keepDataOnReload` does not apply. It was so before, and "Stop waiting" now
+sits in that panel. **Decide** whether to fix it here (call `reload()`
+instead).
+
 ## Review
 
 (planner)
