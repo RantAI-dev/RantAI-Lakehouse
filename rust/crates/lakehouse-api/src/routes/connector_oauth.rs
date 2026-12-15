@@ -191,6 +191,9 @@ fn require_user(principal: &Principal) -> Result<String, ApiError> {
 pub struct StatusResponse {
     /// Whether the connector holds a refresh token it can read.
     signed_in: bool,
+    /// When a person last signed it in (RFC 3339), or `null` when none is
+    /// recorded. A run that rotates the token does not move it (`SRC-63`).
+    signed_in_at: Option<String>,
     /// The address to enter in the provider's app settings; `null` when the
     /// operator has not set it (then Sign in is refused too).
     callback_url: Option<String>,
@@ -213,8 +216,10 @@ pub async fn status(
 ) -> ApiResult<ApiJson<StatusResponse>> {
     let info = dial_info_of(&state, &id).await?;
     let app = app_of(&info).ok_or_else(|| ApiError::Conflict(NOT_AN_OAUTH_CONNECTOR.to_owned()))?;
+    let signed_in_at = store_oauth::signed_in_at(pool(&state)?, &id).await?;
     Ok(ApiJson(StatusResponse {
         signed_in: refresh_token_of(&state, &info).await.is_some(),
+        signed_in_at,
         callback_url: state.config.connector_oauth_redirect_uri.clone(),
         revocation_configured: app.revocation_url.is_some(),
     }))
@@ -587,6 +592,16 @@ async fn finish_sign_in(
     )
     .await
     .map_err(|_| Refusal::Store)?;
+    // `SRC-63` (QA `SN-F2`): the time the connector page waits for, written here
+    // only. The token is already stored, so a failure here does not make the
+    // sign-in a failed one; the page then does not see it as new.
+    if let Err(err) = store_oauth::mark_signed_in(pool, &pending.connector_id).await {
+        tracing::warn!(
+            connector_id = %pending.connector_id,
+            error = %err,
+            "could not record the time of a sign-in"
+        );
+    }
     Ok(pending.connector_id)
 }
 

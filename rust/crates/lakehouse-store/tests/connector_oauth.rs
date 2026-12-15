@@ -6,7 +6,7 @@
 use lakehouse_test_support as _;
 
 use lakehouse_store::StoreError;
-use lakehouse_store::connector_oauth::{Pending, begin, consume};
+use lakehouse_store::connector_oauth::{Pending, begin, consume, mark_signed_in, signed_in_at};
 use lakehouse_store::connectors::{
     CreateConnectorInput, CredentialKind, CredentialSource, CredentialSpec, create_connector,
     delete_connector,
@@ -133,4 +133,25 @@ async fn an_unknown_connector_and_a_bad_value_are_refused(pool: PgPool) {
         begin(&pool, &hash(1), &id, "u1", "short").await,
         Err(StoreError::Validation(_))
     ));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sign_in_time_is_absent_until_one_is_marked_and_moves_with_the_next(pool: PgPool) {
+    let id = connector(&pool, "oauth signed in").await;
+    assert_eq!(signed_in_at(&pool, &id).await.unwrap(), None);
+    mark_signed_in(&pool, &id).await.unwrap();
+    let first = signed_in_at(&pool, &id).await.unwrap().expect("a time");
+    assert!(first.ends_with('Z'), "{first}");
+    // An earlier time, so the next mark is later whatever the clock's grain.
+    sqlx::query(
+        "UPDATE connector SET oauth_signed_in_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let older = signed_in_at(&pool, &id).await.unwrap().expect("a time");
+    mark_signed_in(&pool, &id).await.unwrap();
+    assert!(signed_in_at(&pool, &id).await.unwrap().expect("a time") > older);
+    assert_eq!(signed_in_at(&pool, "nobody").await.unwrap(), None);
 }

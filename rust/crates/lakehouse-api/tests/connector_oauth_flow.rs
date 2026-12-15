@@ -515,6 +515,45 @@ async fn a_good_callback_stores_the_refresh_token_sealed_and_nothing_else() {
     assert!(!text.contains("refresh-1") && !text.contains(&state) && !text.contains("CODE-1"));
 }
 
+/// `SRC-63` (QA `SN-F2`): the status says when a person last signed in, so the
+/// page can tell a new sign-in from the one the connector already had. A token
+/// rotated by a run does not move it.
+#[tokio::test]
+async fn the_status_says_when_a_person_last_signed_in_and_a_rotation_does_not_move_it() {
+    let fx = fixture().await;
+    save_client_secret(&fx).await;
+    let (_, before) = send(&fx, "GET", &url_of("oauth"), None).await;
+    assert_eq!(before["signedInAt"], Value::Null, "{before}");
+
+    sign_in(&fx).await;
+    let (_, signed) = send(&fx, "GET", &url_of("oauth"), None).await;
+    let first = signed["signedInAt"].as_str().expect("a time").to_owned();
+
+    let bearer = ingest_service_bearer(&fx.app.pool).await;
+    let (status, text) = report(
+        &fx.app,
+        &bearer,
+        ID,
+        json!({ "refreshToken": "rotated-by-run" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, rotated) = send(&fx, "GET", &url_of("oauth"), None).await;
+    assert_eq!(rotated["signedInAt"], first.as_str(), "{rotated}");
+
+    sqlx::query(
+        "UPDATE connector SET oauth_signed_in_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(ID)
+    .execute(&fx.app.pool)
+    .await
+    .unwrap();
+    sign_in(&fx).await;
+    let (_, again) = send(&fx, "GET", &url_of("oauth"), None).await;
+    let second = again["signedInAt"].as_str().expect("a time");
+    assert!(second >= first.as_str(), "{second} is before {first}");
+}
+
 #[tokio::test]
 async fn an_unknown_or_missing_state_is_refused_and_calls_the_provider_for_nothing() {
     let fx = fixture().await;

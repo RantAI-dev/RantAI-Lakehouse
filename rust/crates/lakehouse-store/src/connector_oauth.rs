@@ -13,6 +13,8 @@
 //! - the expiry is the database's clock: 10 minutes after [`begin`];
 //! - the PKCE verifier is returned to the callback and nowhere else.
 
+use time::OffsetDateTime;
+
 use crate::{PgPool, StoreError};
 
 /// How long a sign-in may take, in seconds (10 minutes; `SRC-12` decision 6).
@@ -117,4 +119,34 @@ pub async fn consume(pool: &PgPool, state_hash: &str) -> Result<Option<Pending>,
             })
         }),
     )
+}
+
+/// Record that a person has just signed this connector in (`SRC-63`; column
+/// `oauth_signed_in_at`, migration `0173`). The sign-in callback is the only
+/// caller: a token rotated by a run is not a sign-in.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] when the statement fails.
+pub async fn mark_signed_in(pool: &PgPool, connector_id: &str) -> Result<(), StoreError> {
+    sqlx::query("UPDATE connector SET oauth_signed_in_at = now() WHERE id = $1")
+        .bind(connector_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// When this connector was last signed in, as an RFC 3339 time, or `None`
+/// for one with no sign-in recorded (and for an unknown connector).
+///
+/// # Errors
+///
+/// [`StoreError::Database`] when the query fails.
+pub async fn signed_in_at(pool: &PgPool, connector_id: &str) -> Result<Option<String>, StoreError> {
+    let at: Option<Option<OffsetDateTime>> =
+        sqlx::query_scalar("SELECT oauth_signed_in_at FROM connector WHERE id = $1")
+            .bind(connector_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(at.flatten().map(crate::overview::iso_millis))
 }
