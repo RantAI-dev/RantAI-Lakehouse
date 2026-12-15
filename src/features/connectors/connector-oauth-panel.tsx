@@ -48,7 +48,7 @@ export function signOutWarning(revocationConfigured: boolean): string {
  * can say "sign in again" (`SRC-12` decision 7), else `null`. One request for
  * the run list and, when the newest run failed, one for its log.
  */
-function useSignInRefused(connectorId: string, reloadKey: number): ConnectorRun | null {
+function useSignInRefused(connectorId: string): { run: ConnectorRun | null; reload: () => void } {
   const refused = useService(
     async (signal) => {
       const runs = await connectorService.listConnectorRuns(connectorId, signal)
@@ -57,10 +57,10 @@ function useSignInRefused(connectorId: string, reloadKey: number): ConnectorRun 
       const log = await connectorService.getConnectorRunLog(connectorId, newest.runId, signal)
       return log.attempts.some((attempt) => attempt.errorClass === "sign_in_refused") ? newest : null
     },
-    [connectorId, reloadKey],
+    [connectorId],
     { keepDataOnReload: true }
   )
-  return refused.status === "success" ? refused.data : null
+  return { run: refused.status === "success" ? refused.data : null, reload: refused.reload }
 }
 
 /**
@@ -93,11 +93,12 @@ export function ConnectorOAuthPanel({
   /** Told whether the connector is signed in (`null` while unknown), so the page need not ask a second time (`SRC-50`). */
   onSignedIn?: (signedIn: boolean | null) => void
 }) {
-  const [reloadKey, setReloadKey] = React.useState(0)
-  const status = useService((s) => connectorService.getOAuthStatus(connectorId, s), [connectorId, reloadKey], {
+  // Asked again with `reload()`, never through `deps`: a changed dep counts as new data and would swap
+  // the panel for a skeleton at every poll (`SRC-63`).
+  const status = useService((s) => connectorService.getOAuthStatus(connectorId, s), [connectorId], {
     keepDataOnReload: true,
   })
-  const refusedRun = useSignInRefused(connectorId, reloadKey)
+  const { run: refusedRun, reload: reloadRefused } = useSignInRefused(connectorId)
   const start = useServiceAction((signal) => connectorService.startOAuth(connectorId, signal))
   const signOut = useServiceAction((signal) => connectorService.signOutOAuth(connectorId, signal))
   const [waiting, setWaiting] = React.useState(false)
@@ -110,7 +111,11 @@ export function ConnectorOAuthPanel({
   const signedIn = status.status === "success" ? status.data.signedIn : null
   const signedInAt = status.status === "success" ? (status.data.signedInAt ?? null) : null
   const refused = refusedRun !== null && endedSinceSignIn(refusedRun, signedInAt)
-  const refresh = React.useCallback(() => setReloadKey((k) => k + 1), [])
+  const { reload: reloadStatus } = status
+  const refresh = React.useCallback(() => {
+    reloadStatus()
+    reloadRefused()
+  }, [reloadStatus, reloadRefused])
   React.useEffect(() => {
     onSignedIn?.(signedIn)
   }, [signedIn, onSignedIn])

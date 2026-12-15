@@ -131,7 +131,7 @@ describe("ConnectorOAuthPanel (SRC-12 part C)", () => {
     expect(screen.getByRole("button", { name: "Sign in" })).toBeDefined()
   })
 
-  /** Press "Check again" and let its requests answer: each poll shows a skeleton until they do. */
+  /** Press "Check again" and let its requests answer. */
   async function checkAgain(calls: Call[]) {
     const asked = calls.length
     fireEvent.click(screen.getByRole("button", { name: "Check again" }))
@@ -179,6 +179,34 @@ describe("ConnectorOAuthPanel (SRC-12 part C)", () => {
     await checkAgain(calls)
     expect(screen.getByText("Signed in")).toBeDefined()
     expect(screen.queryByText("The provider refused the last run") === null).toBe(true)
+  })
+
+  it("keeps the panel on screen while a poll is unanswered (SRC-63)", async () => {
+    stub({ signedIn: true, signedInAt: "2026-10-15T00:00:00.000Z" })
+    window.open = mock(() => null) as unknown as typeof window.open
+    render(<ConnectorOAuthPanel connectorId="c1" />)
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }))
+    const stopWaiting = await screen.findByRole("button", { name: "Stop waiting" })
+
+    // From here the status answers only when the test lets it.
+    const answer = global.fetch
+    const held: (() => void)[] = []
+    global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/oauth")) await new Promise<void>((resolve) => held.push(resolve))
+      return answer(input, init)
+    }) as unknown as typeof fetch
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }))
+    await waitFor(() => expect(held.length).toBeGreaterThan(0))
+    // The same button, not a new one after a skeleton.
+    expect(stopWaiting.isConnected).toBe(true)
+    expect(screen.getByText("Signed in")).toBeDefined()
+    expect(screen.getByText(/Waiting for the provider/)).toBeDefined()
+
+    await act(async () => {
+      held.forEach((release) => release())
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    expect(stopWaiting.isConnected).toBe(true)
   })
 
   it("refuses to start a sign-in when the operator has not set the callback address", async () => {
