@@ -383,4 +383,99 @@ output. Mark everything CI will verify as *not verified*, with the reason
 
 ## Handoff
 
+### Handoff (developer, 2026-12-16)
+
+Branch `fix/group-c-qa-findings`, base `5ad4fe826`. Eleven tasks, the plan's
+order, one commit each (task 11 is this entry and the feature pages).
+
+**Commits**
+
+1. `cd1ee7a34` DATA-73 fix(api): a narrowed caller keeps a namespace their grants name when its count times out
+2. `eb97903f2` GOV-27 fix(api): hide row counts and size from a caller behind a row filter
+3. `98fa95f98` QS-17 fix(query): record a stopped run once, with the time to Stop
+4. `b02d30a53` QS-19 feat(query): accept bronze.<table> on both engines
+5. `0582efdd4` SRC-49 fix(connectors): test a REST connector's endpoint with its key; one TLS class
+6. `40d37fcba` SRC-49 fix(discover): a 401 or 403 in discovery is sign_in_refused; add tls_failed
+7. `995b48c86` DATA-73, GOV-27, DATA-72 feat(console): withheld counts, empty namespace list, Bronze row count
+8. `60ff4d9f7` UX-11 feat(console): show that the catalog is re-sorting while old rows stay
+9. `52540e174` QS-18 feat(console): open a saved row, keep tab runs, name saved tabs, show tab overflow
+10. `7be4393f2` SRC-49 feat(console): keep waiting for a run's health up to 10 minutes; add tls_failed
+11. docs: this entry and the feature pages under `docs/core/features/` (see the last commit)
+
+**Commands run, with results**
+
+- Rust, after each of commits 1 to 5: `cd rust && cargo fmt --check`, exit 0
+  (`cargo fmt` was used first on lines I wrote that rustfmt moved).
+- Python, commit 6: `python3 -m py_compile` on `discover.py` and
+  `test_discover.py`, exit 0. Nothing else (see not verified).
+- TypeScript, after commits 7 to 10: `bun run typecheck` exit 0 and
+  `bun run lint` 0 errors, 14 warnings, all in files these commits do not
+  touch (the same 14 on each run).
+- Touched test files, run with `bun test <file>`:
+  - commit 7: `time-travel-controls.test.tsx` and `asset-detail-page.test.tsx`, 32 pass, 0 fail;
+  - commit 8: `catalog-page.test.tsx`, 25 pass, 0 fail;
+  - commit 9: `src/features/queries` (30 files), 505 pass, 0 fail; `query-draft.test.ts` with
+    `save-query-page.test.tsx`, 55 pass, 0 fail;
+  - commit 10: `use-run-count-wait.test.tsx` with `connector-detail-page.test.tsx`, 55 pass, 0 fail.
+- Environment: the worktree has no `node_modules`, so one is symlinked from a
+  sibling checkout whose `package.json` matches (gitignored, never staged).
+
+**Not verified (builds and tests run in CI)**
+
+- Every Rust change: nothing was compiled, linted with clippy or tested. This
+  includes the new tests in `lakehouse_tenant_scope.rs`, `query_run_limits.rs`,
+  `explain_rewrite.rs`, `query_tenant_scope.rs`, the `sample_masking` module of
+  `routes/catalog.rs`, the `bronze_short_names` unit tests, the `connector_probe.rs`
+  and `connector_listing.rs` tests, and migration `0174`.
+- The Python change: `pytest dispar_orchestrate/test_discover.py` was not run.
+  `python` is not on the PATH and `python3` has no `pytest` or `dagster`.
+- The full `bun run test` suite and `bun run build`. Only the touched files ran.
+- `docker compose` was not touched.
+
+**Where I interpreted the plan, or it did not match the code**
+
+- **Plan gap, `SRC-49` (3).** The plan names three places for `tls_failed`.
+  There is a fourth: the database CHECK `connector_discovery_class_check`.
+  Without it a `tls_failed` row cannot be stored. I added migration
+  `rust/migrations/0174_connector_discovery_tls_failed_class.sql` (drop and
+  re-add the check with the new word). The number may clash with another
+  branch; renumber on merge. `outcome_of_orchestrator_test` also needed an
+  exhaustive arm for the new variant.
+- **`GOV-27` helper.** The plan says `obligations_for_async`. That reads policies once
+  per asset, which is costly on a list, so I added
+  `PolicyEngineObligations::row_filtered_tables_async`, one read per request, with the same
+  match rule (a non-blank row filter for a role the caller holds). A failed lookup
+  withholds every count (fail closed). The body adds `countsWithheld: "row_filter"`
+  so the console can say why.
+- **`QS-17`.** `run_engine_detached` became a non-spawning `run_engine_and_record` inside a
+  spawned `run_statement_task`, so the rewrite and the engine call are both recorded
+  once. `#[allow(clippy::too_many_lines)]` is on `run_statement_task` with a reason. No test
+  with a slow rewrite exists: the stop is simulated by marking the run stopped before the
+  request starts.
+- **`QS-19`.** The rewrite covers a table in `FROM` or `JOIN` (`TableFactor::Table`). A name in
+  `DESCRIBE` or `SHOW COLUMNS` is not rewritten. The mask and row-filter equivalence is
+  tested as key equivalence only.
+- **`SRC-49` (1).** The REST probe calls the first endpoint's path with no page
+  parameter; a source that needs one may answer differently from a real load.
+- **`QS-18` (c).** The save page has no Default field (the Default field is in the Studio's
+  parameter menu). The prefill is made in `saveParameters`, the data the Studio hands the
+  save page, so what is saved carries the value; the Studio's own Default field stays
+  editable and still wins. The existing test that asserted "no values on open" now asserts the
+  defaults, as decision 6 (c) says. Loading SQL from the Saved list (`loadSql`) is not
+  changed.
+- **`QS-18` (d).** A tab with a statement still pending or running is not held. The store is
+  keyed by the owner's draft key. Test files that mount the Studio now call `forgetAllRuns()`
+  in `afterEach`, because the store is module memory shared by every test in the process.
+- **`SRC-49` (4).** `useRunCountWait` now returns `{ onRunEnded, lateNote }`. A hidden tab skips
+  its reads and the time still counts toward the 10 minutes. The note is shown on the Ingest
+  tab; no page-level test waits 3 minutes, the hook's tests scale the times down.
+- **`UX-11`.** The busy state is on a wrapper div around the table (`aria-busy`, dimmed, a
+  spinner row "Updating results…"), not inside `DataTable`. The inner JSX was not
+  re-indented, to keep the diff small.
+- **Docs.** Edited only pages the changes made false or incomplete: `query-studio-editor.md`,
+  `saved-queries.md`, `query-history.md`, `asset-page-depth.md`, `time-travel.md`,
+  `connection-tests-internal-addresses.md`, `table-discovery-every-source.md`,
+  `connector-operations.md`. `BACKLOG.md` is untouched.
+
+
 ## Review

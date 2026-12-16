@@ -41,6 +41,7 @@ choices below are the planner's, where the spec leaves room.
   others are not tried.
 - The REST and S3 tests do not use a system proxy: a proxy would resolve the
   name itself and defeat the pin.
+- The REST test calls the first endpoint the connector declares, with its credential, through the same pinned dial; a 401 or 403 says the source refused the credential. A connector with no declared endpoint is tested against its base URL only, and the result says so (`SRC-49`).
 - The orchestrator's own dials are a separate guard with its own settings
   and are not changed here.
 - TLS and what a server is sent are `SEC-14`.

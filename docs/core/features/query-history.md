@@ -63,6 +63,7 @@ recorded the same way; the chat's `run_sql` is not recorded, as today.
 ## Limits to tell a customer
 
 - History shows your own runs only. An administrator's view of everyone's runs is not built yet.
+- A run stopped with Stop is recorded once, as Stopped, with the time from the start to the Stop, not the time the engine took to give up. A run stopped before its statement reached the engine is recorded and never sent (`QS-17`).
 - A statement the Trino engine rejects shows "The engine could not run this statement." plus a reference id, whatever the cause: the Trino client does not keep the error name, so History cannot tell a missing table from a syntax error.
 - A failed Trino run recorded before the classification keeps its old message, which can hold the engine's first line. Failed ClickHouse runs from before it show the same default sentence, not their cause. Both age out of the 14-day window.
 - History covers 14 days. Runs from before this release have no table list, so the table filter misses them.

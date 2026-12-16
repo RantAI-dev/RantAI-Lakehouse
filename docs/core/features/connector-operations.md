@@ -87,6 +87,7 @@ others are beyond the spec. The planner's recommendation is the Default.
 
 ## Limits to tell a customer
 
+- A connector's health follows a run only when the orchestrator reports the run, which is not instant. The connector page reads it again every 10 seconds for 3 minutes after a run ends, then every 30 seconds up to 10 minutes while the page is open, and from the 3-minute mark says "Health updates when the orchestrator reports the run." The 10 minutes is a proposed bound, not a measured one (`SRC-49`).
 - Retries cover a source that is briefly unreachable. A table that fails
   for 21 minutes fails its run.
 - The log is the product's account of the run. It does not show the
