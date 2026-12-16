@@ -502,6 +502,16 @@ Commands run:
 
 Not verified (builds and tests run in CI): all Rust compilation, clippy and the new tests.
 
+### Handoff round 2 (developer)
+
+`R2-1` fixed in one commit (hash in `git log`: "SRC-49 fix(test): the OAuth flow mock answers the declared endpoint"):
+`tests/connector_oauth_flow.rs` now mounts the access-token check on both `GET /api` and `GET /api/items`;
+no assertion changed. I searched the Rust tests for other fixtures with declared endpoints: the rest
+(`connector_discovery_routes.rs`, `routes/connectors.rs` `candidate_dial_info`, `ingest_spec.rs`,
+`connector_listing.rs`, and the second dial in `connector_oauth_flow.rs`) are never dialled against a mock.
+
+Commands: `cd rust && cargo fmt --check`, exit 0. Not verified (builds and tests run in CI): the test itself.
+
 ## Review
 
 ### Round 1 (planner, 2026-12-16, head `869c84fde`)
