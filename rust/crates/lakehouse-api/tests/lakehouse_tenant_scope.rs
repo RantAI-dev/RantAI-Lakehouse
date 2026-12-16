@@ -1272,6 +1272,121 @@ async fn the_namespace_count_holds_only_the_tables_the_caller_may_read() {
     assert_eq!(table_count(&body, "bronze"), json!(3), "{body}");
 }
 
+/// Narrow every role `user` holds to exactly `grants`, as `GOV-7` D4 sets a
+/// role's table access up: the role reads only the named tables.
+async fn narrow_user_to(pool: &PgPool, user: Uuid, grants: &[(&str, &str)]) {
+    let roles: Vec<Uuid> =
+        sqlx::query_scalar("SELECT role_id FROM app_user_role WHERE user_id = $1")
+            .bind(user)
+            .fetch_all(pool)
+            .await
+            .expect("the person's roles");
+    assert!(!roles.is_empty(), "the person must hold a role to narrow");
+    for role in roles {
+        sqlx::query("UPDATE role SET read_scope = 'listed' WHERE id = $1")
+            .bind(role)
+            .execute(pool)
+            .await
+            .expect("narrow the role");
+        sqlx::query("DELETE FROM role_read_grant WHERE role_id = $1")
+            .bind(role)
+            .execute(pool)
+            .await
+            .expect("clear the grants");
+        for (schema, table) in grants {
+            sqlx::query(
+                "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, $2, $3)",
+            )
+            .bind(role)
+            .bind(schema)
+            .bind(table)
+            .execute(pool)
+            .await
+            .expect("grant the table");
+        }
+    }
+}
+
+/// The names in a `namespaces` body, in order.
+fn namespace_names(body: &Value) -> Vec<String> {
+    body["namespaces"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of namespaces: {body}"))
+        .iter()
+        .map(|ns| ns["name"].as_str().expect("a namespace name").to_owned())
+        .collect()
+}
+
+/// `DATA-73`: a catalog with two namespaces whose table listings both take
+/// longer than the two-second budget.
+async fn mount_two_slow_namespaces(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/config"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"defaults":{},"overrides":{}}"#),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "namespaces": [["bronze"], ["silver"]] })),
+        )
+        .mount(server)
+        .await;
+    for namespace in ["bronze", "silver"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/namespaces/{namespace}/tables")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "identifiers": [] }))
+                    .set_delay(std::time::Duration::from_secs(3)),
+            )
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_narrowed_caller_keeps_a_namespace_their_grants_name_when_its_count_times_out() {
+    // DATA-73 (LH-DATA-58-03): the count of a large namespace did not finish
+    // in the budget, and the narrowed caller's list lost it.
+    let catalog = MockServer::start().await;
+    mount_two_slow_namespaces(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_empty_clickhouse(&ch).await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    let (user, cookie) = principal_in_tenant(&pool, "catalog:read", CATALOG_TENANT).await;
+    narrow_user_to(&pool, user, &[("bronze", GROUP_TABLE)]).await;
+
+    let (status, body) = get(&router, "/api/lakehouse/namespaces", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // `bronze` is named by a grant, its count did not finish: kept, unknown.
+    // `silver` is named by none, and its count did not finish either: absent.
+    assert_eq!(namespace_names(&body), vec!["bronze".to_owned()], "{body}");
+    assert_eq!(table_count(&body, "bronze"), Value::Null, "{body}");
+}
+
+#[tokio::test]
+async fn a_narrowed_caller_loses_a_namespace_their_grants_name_when_its_count_finishes_at_zero() {
+    // DATA-73: a finished count of 0 proves the namespace holds nothing the
+    // caller may read, so it stays out (fail closed).
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    mount_namespaces(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_empty_clickhouse(&ch).await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let (user, cookie) = principal_in_tenant(&pool, "catalog:read", CATALOG_TENANT).await;
+    narrow_user_to(&pool, user, &[("bronze", "a_table_that_does_not_exist")]).await;
+
+    let (status, body) = get(&router, "/api/lakehouse/namespaces", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(namespace_names(&body), Vec::<String>::new(), "{body}");
+}
+
 #[tokio::test]
 async fn the_lineage_tool_leaves_out_the_column_mappings_of_another_tenants_upload_table() {
     let catalog = MockServer::start().await;

@@ -169,3 +169,133 @@ async fn a_run_whose_connection_is_dropped_after_a_stop_is_recorded_as_stopped()
     }
     assert_eq!(status.as_deref(), Some("stopped"));
 }
+
+/// The `ClickHouse` mock of the `QS-17` tests: it answers the column lookup
+/// at once and every other statement after `engine_delay`, which stands in for
+/// a query that runs until it is killed.
+async fn clickhouse_that_answers_after(engine_delay: std::time::Duration) -> MockServer {
+    let ch = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.columns"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [
+                {"name": "name", "type": "String"}, {"name": "type", "type": "String"},
+                {"name": "default_kind", "type": "String"}, {"name": "default_expression", "type": "String"},
+            ],
+            "data": [{"name": "n", "type": "UInt8", "default_kind": "", "default_expression": ""}],
+            "rows": 1,
+        })))
+        .mount(&ch)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(engine_delay)
+                .set_body_json(json!({
+                    "meta": [{"name": "n", "type": "UInt8"}], "data": [{"n": 1}], "rows": 1,
+                })),
+        )
+        .mount(&ch)
+        .await;
+    ch
+}
+
+/// The app over `ch`, the seeded caller's id and their session cookie.
+async fn app_and_caller(ch: &MockServer) -> (axum::Router, sqlx::PgPool, uuid::Uuid, String) {
+    let mut env = std::collections::HashMap::new();
+    env.insert("CH_URL".to_owned(), ch.uri());
+    env.insert(
+        "CATALOG_TENANT_ID".to_owned(),
+        "11111111-1111-4111-8111-000000000001".to_owned(),
+    );
+    let TestApp { router, pool } = spin_up_with_env(&env).await;
+    let email = "fajar@meridian.example";
+    let user: uuid::Uuid = sqlx::query_scalar(
+        "SELECT ur.user_id FROM app_user_role ur \
+         JOIN app_user u ON u.id = ur.user_id WHERE u.email = $1 LIMIT 1",
+    )
+    .bind(email)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_seeded_user(&pool, email).await;
+    (router, pool, user, cookie)
+}
+
+fn run_request(cookie: &str, run: uuid::Uuid) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/query/run")
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .header("x-run-id", run.to_string())
+        .body(Body::from(json!({ "sql": "SELECT 1 AS n" }).to_string()))
+        .unwrap()
+}
+
+/// `QS-17` (`LH-UX-9-03`): a Stop that lands before the engine call (the
+/// limits read or the policy rewrite still running, which the console's abort
+/// used to cut short) leaves exactly one History row, `stopped`, and the
+/// statement is never sent to the engine. Here the run is marked stopped
+/// before the request starts, the earliest a Stop can land.
+#[tokio::test]
+async fn a_run_stopped_before_the_engine_call_is_recorded_once_and_never_sent() {
+    let ch = clickhouse_that_answers_after(std::time::Duration::ZERO).await;
+    let (router, pool, user, cookie) = app_and_caller(&ch).await;
+    let run = uuid::Uuid::new_v4();
+    lakehouse_api::query_limits::mark_stopped(user, run);
+
+    let resp = router.oneshot(run_request(&cookie, run)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM query_history WHERE owner_id = $1")
+            .bind(user)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec!["stopped".to_owned()], "one row, stopped");
+    let sent = ch.received_requests().await.unwrap();
+    assert!(
+        sent.iter()
+            .all(|r| !r.url.query_pairs().any(|(k, _)| k == "query_id")),
+        "a stopped run must not reach the engine"
+    );
+}
+
+/// `QS-17` (`LH-UX-9-03`): the row of a stopped run says how long the run
+/// lasted until the Stop, not until the engine ended the query. The engine
+/// answers after 3 s here; the Stop comes at about 0.8 s.
+#[tokio::test]
+async fn a_stopped_runs_recorded_duration_is_the_time_to_stop() {
+    let ch = clickhouse_that_answers_after(std::time::Duration::from_secs(3)).await;
+    let (router, pool, user, cookie) = app_and_caller(&ch).await;
+    let run = uuid::Uuid::new_v4();
+
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        router.oneshot(run_request(&cookie, run)),
+    )
+    .await;
+    assert!(dropped.is_err(), "the engine had not answered yet");
+    lakehouse_api::query_limits::mark_stopped(user, run);
+
+    let mut row: Option<(String, i64)> = None;
+    for _ in 0..80 {
+        row = sqlx::query_as("SELECT status, duration_ms FROM query_history WHERE owner_id = $1")
+            .bind(user)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+        if row.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (status, duration_ms) = row.expect("the stopped run has a History row");
+    assert_eq!(status, "stopped");
+    assert!(
+        duration_ms < 2_000,
+        "the time to Stop (about 800 ms), not the engine's 3 s: {duration_ms}"
+    );
+}

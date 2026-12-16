@@ -39,7 +39,7 @@ import { ConnectorOverview } from "./connector-overview"
 import { ConnectorProbeHistoryPanel } from "./connector-probe-history-panel"
 import { ConnectorSchemaChangesPanel } from "./connector-schema-changes-panel"
 import { ConnectorSetupChecks } from "./connector-setup-checks"
-import { useRunCountWait } from "./use-run-count-wait"
+import { RUN_COUNT_LATE_NOTE, useRunCountWait } from "./use-run-count-wait"
 import { DIRECTION_LABEL } from "./connectors-columns"
 import { usesNoCredential } from "./connector-form-parts"
 
@@ -232,7 +232,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
     keepDataOnReload: true,
   })
   // `SRC-46` D2: read the detail again after a run ends, until the run is counted (see the hook).
-  const onRunEnded = useRunCountWait(state.data, state.reload)
+  const { onRunEnded, lateNote } = useRunCountWait(state.data, state.reload)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const urlTab = parseTab(searchParams.get("tab"))
   const [tab, setTab] = useState<ConnectorTab>(urlTab)
@@ -466,6 +466,12 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
             </div>
           </TabsContent>
           <TabsContent value="ingest" keepMounted>
+            {/* SRC-49 (4): from the 3-minute mark the badge is late for a known reason. */}
+            {lateNote ? (
+              <p role="status" className="mb-3 text-sm text-muted-foreground">
+                {RUN_COUNT_LATE_NOTE}
+              </p>
+            ) : null}
             <ConnectorIngestPanel
               connectorId={id}
               connectorName={c.name}

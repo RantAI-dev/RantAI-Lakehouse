@@ -175,6 +175,39 @@ export function paramInputs(
 }
 
 /**
+ * The value each definition starts with when a saved query is opened (`QS-18`
+ * (c), `LH-QS-1-08`): its default, for the definitions that have one. A
+ * definition without a default has no value, so the field is empty and a run
+ * asks for it, as before.
+ */
+export function defaultValues(
+  definitions: readonly QueryParamDef[]
+): Record<string, QueryParamValue> {
+  const values: Record<string, QueryParamValue> = {}
+  for (const def of definitions) {
+    if (def.default !== undefined) values[def.name] = def.default
+  }
+  return values
+}
+
+/**
+ * The definitions a save keeps (`QS-18` (c)): a definition with no default
+ * takes the value the tab holds for it, when that value fits its type, so
+ * saving a query that has been run with a value does not drop the value. A
+ * default the person set is never replaced by the current value.
+ */
+export function withValuesAsDefaults(
+  definitions: readonly QueryParamDef[],
+  values: Readonly<Record<string, QueryParamValue>>
+): QueryParamDef[] {
+  return definitions.map((def) => {
+    if (def.default !== undefined || !Object.hasOwn(values, def.name)) return def
+    const value = values[def.name]
+    return valueFitsType(def.type, value) ? { ...def, default: value } : def
+  })
+}
+
+/**
  * The first name in `definitions` (parameter order) that has nothing to run
  * with, or `null` when every name has a value. The estimate panel quotes it
  * as `{{name}}`, the spelling of the server's run sentence (QS-5-AC14). The

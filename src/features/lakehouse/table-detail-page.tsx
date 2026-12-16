@@ -7,6 +7,7 @@ import { ArrowLeft } from "lucide-react"
 import { PageHeader } from "@/components/patterns/page-header"
 import { EmptyState, ErrorState, LoadingSkeleton } from "@/components/patterns/page-states"
 import { SectionCard } from "@/components/patterns/section-card"
+import { WithheldCount } from "@/components/patterns/withheld-count"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -109,6 +110,8 @@ export function LakehouseTableDetailPage() {
   }
   const detail = detailState.data
   const snapshots = snapshotsNewestFirst(detail.snapshots)
+  // GOV-27: the API left the record count and the size out for this caller.
+  const withheld = detail.countsWithheld === "row_filter"
   const smallFileCount = detail.stats.smallFileCount
   const smallFileThreshold = detail.stats.smallFileThresholdBytes
   const smallFilesLabel =
@@ -231,11 +234,11 @@ export function LakehouseTableDetailPage() {
           </div>
           <div>
             <dt className="text-xs text-muted-foreground">Records</dt>
-            <dd>{fmtMeasured(detail.stats.recordCount)}</dd>
+            <dd>{withheld ? <WithheldCount /> : fmtMeasured(detail.stats.recordCount)}</dd>
           </div>
           <div>
             <dt className="text-xs text-muted-foreground">Size</dt>
-            <dd>{fmtMeasured(detail.stats.totalBytes, formatBytes)}</dd>
+            <dd>{withheld ? <WithheldCount /> : fmtMeasured(detail.stats.totalBytes, formatBytes)}</dd>
           </div>
           <div>
             <dt className="text-xs text-muted-foreground">Snapshots</dt>

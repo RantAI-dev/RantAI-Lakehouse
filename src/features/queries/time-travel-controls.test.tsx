@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { lakehouseService } from "@/services"
+import { ServiceError } from "@/services/errors"
 import type { LakehouseTableDetail } from "@/services/contracts/lakehouse"
 import { IcebergTimeTravelControls } from "./time-travel-controls"
 
@@ -121,5 +122,30 @@ describe("IcebergTimeTravelControls in the Time travel dialog", () => {
     expect(await screen.findByRole("alert")).toBeTruthy()
     expect(screen.getByRole("alert").textContent).toContain("does not read bronze.orders")
     expect(onApply).not.toHaveBeenCalled()
+  })
+  // DATA-73 (QA LH-DATA-58-03): a role that may read only chosen tables got an
+  // empty menu behind "Choose a namespace", with nothing said.
+  it("says so when there is no namespace the caller can read", async () => {
+    spyOn(lakehouseService, "listNamespaces").mockResolvedValue([] as never)
+    const onApply = mock<(next: string, pinned: unknown) => void>(() => {})
+    render(<IcebergTimeTravelControls sql={SQL} engine="clickhouse" onApply={onApply} />)
+
+    const trigger = (await screen.findByText("Choose a namespace")).closest("button") as HTMLElement
+    await waitFor(() => expect(lakehouseService.listNamespaces).toHaveBeenCalled())
+    fireEvent.mouseDown(trigger, { button: 0 })
+    fireEvent.mouseUp(trigger, { button: 0 })
+    fireEvent.click(trigger)
+    expect(await screen.findByText("No namespace you can read")).toBeTruthy()
+  })
+
+  it("shows the failure, not an empty menu, when the namespaces cannot be read", async () => {
+    spyOn(lakehouseService, "listNamespaces").mockRejectedValue(
+      new ServiceError("unavailable", "The catalog is unavailable.", 503)
+    )
+    const onApply = mock<(next: string, pinned: unknown) => void>(() => {})
+    render(<IcebergTimeTravelControls sql={SQL} engine="clickhouse" onApply={onApply} />)
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("The catalog is unavailable.")
   })
 })

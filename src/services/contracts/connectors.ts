@@ -873,6 +873,7 @@ export type DiscoveryState = "running" | "done" | "failed"
  */
 export type DiscoveryErrorClass =
   | "unreachable"
+  | "tls_failed"
   | "sign_in_refused"
   | "address_refused"
   | "no_permission"

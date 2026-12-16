@@ -10,6 +10,7 @@ import { clearActiveTenantId, readActiveTenantId, writeActiveTenantId } from "@/
 // SHOULD-FIX 1). A browser-storage concern of the session, not a dashboard
 // read, so it is imported from its module rather than through `@/services`.
 import { forgetRow, setRowOwner } from "@/features/dashboards/dashboards-row";
+import { forgetAllRuns } from "@/features/queries/studio-run-store";
 
 /**
  * Route prefixes reachable without a session. Kept in sync with
@@ -219,6 +220,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // same reason and at the same moment.
     forgetRow();
     setRowOwner(null);
+    // QS-18 (d): the Studio's results can hold governed rows and are kept in
+    // memory for the session only; they go at the same moment.
+    forgetAllRuns();
     const result = await authClient.logout();
     setStoredActiveTenantId(null);
     setUser(null);

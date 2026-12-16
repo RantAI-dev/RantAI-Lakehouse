@@ -354,6 +354,7 @@ pub(crate) fn outcome_of_orchestrator_test(
                 }
                 ErrorClass::SignInRefused => "authentication failed",
                 ErrorClass::AddressRefused => "address not allowed by this installation",
+                ErrorClass::TlsFailed => "TLS error",
                 ErrorClass::NoPermission => "permission denied",
                 ErrorClass::TooManyObjects | ErrorClass::NotSupported => {
                     "the connector has no saved connection settings to test"
@@ -870,12 +871,33 @@ async fn probe_rest_with(
             lakehouse_store::ingest_spec::REST_API_KEY_HEADER_REFUSED
         ));
     }
-    let client = match pinned_http_client(&dial.base_url, host, port, &approved) {
+    // `SRC-49` (1) (QA `TC-1712`): the load and the preview call the declared
+    // endpoints (`adapters/rest.py` joins `baseUrl + path`), so the test calls
+    // the first one with the credential; the base URL alone answers for a wrong
+    // key too. The URL goes through the same pinned client and host check the
+    // base URL does (`pinned_http_client`), so a path that would name another
+    // host is refused. With no declared endpoint only the base URL can be
+    // called, and the message on success says so.
+    let endpoint_url = dial
+        .endpoints
+        .first()
+        .map(|endpoint| format!("{}{}", dial.base_url, endpoint.path));
+    let target_url = endpoint_url.as_deref().unwrap_or(&dial.base_url);
+    let client = match pinned_http_client(target_url, host, port, &approved) {
         Ok(client) => client,
+        // `PR #859 review S3`: when the base URL alone is fine, it is the
+        // declared endpoint's path that changed the host or added a user name,
+        // and the message must say so instead of blaming the base URL.
+        Err(_) if endpoint_url.is_some() && url_names_target(&dial.base_url, host, port) => {
+            return Outcome::misconfigured(
+                "connector is misconfigured: the first declared endpoint's path must be a plain \
+                 path on the base URL (starting with /), not another host or a user name",
+            );
+        }
         Err(message) => return Outcome::misconfigured(message),
     };
 
-    let request = client.get(&dial.base_url);
+    let request = client.get(target_url);
     let mut rotated: Option<SecretValue> = None;
     let request = match &dial.auth {
         RestAuth::ApiKey { header } => {
@@ -1035,7 +1057,22 @@ async fn probe_rest_with(
         ),
         Ok(Ok(response)) if response.status().is_success() => Outcome::success(
             elapsed,
-            "Connected via REST and received a successful response.",
+            if endpoint_url.is_some() {
+                "Connected via REST: the first declared endpoint answered with a successful \
+                 response."
+            } else {
+                "Connected via REST and received a successful response. Only the base URL was \
+                 checked: this connector declares no endpoint."
+            },
+        ),
+        // `SRC-49` (1): a 401/403 is the source refusing the credential, in
+        // words, the way the preview says it (`SIGN_IN_REFUSED`).
+        Ok(Ok(response)) if matches!(response.status().as_u16(), 401 | 403) => Outcome::failure(
+            elapsed,
+            format!(
+                "REST request rejected: the source refused the connector's credential (HTTP {})",
+                response.status().as_u16()
+            ),
         ),
         Ok(Ok(response)) => Outcome::failure(
             elapsed,
@@ -3396,6 +3433,192 @@ mod tests {
         assert!(
             !outcome.message.contains("secret upstream detail"),
             "the response body must never be echoed: {}",
+            outcome.message
+        );
+    }
+
+    /// `SRC-49` (1) (`TC-1712`): a declared endpoint is the one called, with
+    /// the credential, and a wrong key on it fails the test where the base URL
+    /// alone would have passed.
+    #[tokio::test]
+    async fn probe_rest_calls_the_first_declared_endpoint_with_the_key() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/orders"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer good-key",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/orders"))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        // The base URL answers anything: it is not the call that decides.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let dial = RestDial {
+            base_url: server.uri(),
+            auth: RestAuth::Bearer,
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![lakehouse_store::ingest_spec::RestEndpoint {
+                path: "/orders".to_owned(),
+                records_path: None,
+            }],
+        };
+        let mut good = std::collections::HashMap::new();
+        good.insert("REST_TEST_TOKEN".to_owned(), "good-key".to_owned());
+        let outcome = probe_rest(
+            &dial,
+            "env:REST_TEST_TOKEN",
+            None,
+            &EnvSecretResolver::with_map(good),
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(outcome.ok, "{}", outcome.message);
+        assert!(outcome.message.contains("first declared endpoint"));
+
+        // A wrong key is refused by the endpoint, and the test says so.
+        let mut wrong = std::collections::HashMap::new();
+        wrong.insert("REST_TEST_TOKEN".to_owned(), "wrong-key".to_owned());
+        let outcome = probe_rest(
+            &dial,
+            "env:REST_TEST_TOKEN",
+            None,
+            &EnvSecretResolver::with_map(wrong),
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(outcome.supported);
+        assert!(
+            outcome
+                .message
+                .contains("refused the connector's credential")
+        );
+        assert!(outcome.message.contains("401"));
+    }
+
+    /// `SRC-49` (1): with no declared endpoint the base URL is called, and the
+    /// success message says that only the base URL was checked.
+    #[tokio::test]
+    async fn probe_rest_with_no_endpoint_calls_the_base_url_and_says_so() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let dial = RestDial {
+            base_url: server.uri(),
+            auth: RestAuth::Bearer,
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![],
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert("REST_TEST_TOKEN".to_owned(), "irrelevant".to_owned());
+        let outcome = probe_rest(
+            &dial,
+            "env:REST_TEST_TOKEN",
+            None,
+            &EnvSecretResolver::with_map(map),
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(outcome.ok, "{}", outcome.message);
+        assert!(outcome.message.contains("Only the base URL was checked"));
+    }
+
+    /// `SRC-49` (1), `PR #859 review S3`: an endpoint path that would name
+    /// another host is refused, and the message names the endpoint, not the
+    /// base URL. Nothing is called.
+    #[tokio::test]
+    async fn probe_rest_names_the_endpoint_when_its_path_changes_the_host() {
+        let server = wiremock::MockServer::start().await;
+        let dial = RestDial {
+            base_url: server.uri(),
+            auth: RestAuth::Bearer,
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![lakehouse_store::ingest_spec::RestEndpoint {
+                path: "@other.example/x".to_owned(),
+                records_path: None,
+            }],
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert("REST_TEST_TOKEN".to_owned(), "irrelevant".to_owned());
+        let outcome = probe_rest(
+            &dial,
+            "env:REST_TEST_TOKEN",
+            None,
+            &EnvSecretResolver::with_map(map),
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(
+            outcome.message.contains("declared endpoint"),
+            "{}",
+            outcome.message
+        );
+        assert!(!outcome.message.contains("baseUrl"), "{}", outcome.message);
+        assert!(
+            !outcome.message.contains("other.example"),
+            "{}",
+            outcome.message
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    /// `SRC-49` (1): a redirect from a declared endpoint still fails, and is
+    /// not followed.
+    #[tokio::test]
+    async fn probe_rest_still_fails_on_a_redirect_from_a_declared_endpoint() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/orders"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302).insert_header("location", "http://elsewhere/"),
+            )
+            .mount(&server)
+            .await;
+        let dial = RestDial {
+            base_url: server.uri(),
+            auth: RestAuth::Bearer,
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![lakehouse_store::ingest_spec::RestEndpoint {
+                path: "/orders".to_owned(),
+                records_path: None,
+            }],
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert("REST_TEST_TOKEN".to_owned(), "irrelevant".to_owned());
+        let outcome = probe_rest(
+            &dial,
+            "env:REST_TEST_TOKEN",
+            None,
+            &EnvSecretResolver::with_map(map),
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("redirect"), "{}", outcome.message);
+        assert!(
+            !outcome.message.contains("elsewhere"),
+            "{}",
             outcome.message
         );
     }

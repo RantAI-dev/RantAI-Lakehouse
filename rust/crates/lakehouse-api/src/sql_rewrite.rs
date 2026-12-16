@@ -827,6 +827,131 @@ pub(crate) fn short_key_of(table: &str) -> String {
     }
 }
 
+/// The catalog name `Trino` reads Iceberg tables under (`iceberg.bronze.<t>`).
+const TRINO_ICEBERG_CATALOG: &str = "iceberg";
+
+/// Rewrites `bronze.<t>` to the engine's own Iceberg name (`QS-19`).
+struct BronzeShortNames<'a> {
+    engine: Engine,
+    /// `ICEBERG_QUERY_DB`, the `ClickHouse` database that exposes the Iceberg
+    /// catalog; `None` when the deployment has none.
+    iceberg_db: Option<&'a str>,
+    rewrote: bool,
+}
+
+impl sqlparser::ast::VisitorMut for BronzeShortNames<'_> {
+    type Break = Infallible;
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Infallible> {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        else {
+            return ControlFlow::Continue(());
+        };
+        let [
+            ObjectNamePart::Identifier(schema),
+            ObjectNamePart::Identifier(table),
+        ] = name.0.as_slice()
+        else {
+            return ControlFlow::Continue(());
+        };
+        if !schema.value.eq_ignore_ascii_case("bronze") {
+            return ControlFlow::Continue(());
+        }
+        let table = table.clone();
+        let parts = match self.engine {
+            Engine::Trino => vec![
+                SqlIdent::new(TRINO_ICEBERG_CATALOG),
+                SqlIdent::new("bronze"),
+                table,
+            ],
+            Engine::ClickHouse => {
+                let Some(db) = self.iceberg_db else {
+                    return ControlFlow::Continue(());
+                };
+                // `ClickHouse` exposes an Iceberg table as one identifier
+                // named `namespace.table` inside the catalog database.
+                vec![
+                    SqlIdent::new(db),
+                    SqlIdent::with_quote('`', format!("bronze.{}", table.value)),
+                ]
+            }
+        };
+        name.0 = parts.into_iter().map(ObjectNamePart::Identifier).collect();
+        self.rewrote = true;
+        ControlFlow::Continue(())
+    }
+}
+
+/// `QS-19` (`LH-UX-9-04`): the Catalog calls a Bronze table `bronze.<t>`, a
+/// name neither engine runs (`Trino` has no session catalog; `ClickHouse` has
+/// no database `bronze`). A two-part table reference whose schema is `bronze`
+/// (any case, quoted or not) becomes the engine's own Iceberg name:
+/// `iceberg.bronze.<t>` on `Trino`, ``<ICEBERG_QUERY_DB>.`bronze.<t>` `` on
+/// `ClickHouse`.
+///
+/// It goes through the parsed statement, never a string replace, and runs
+/// BEFORE the tenant gate and the policy rewrite so both see the name they
+/// see for the full spelling: [`canonicalize`] gives `bronze.<t>` for all
+/// three. Only `bronze` is rewritten; a CTE or an alias named `bronze` is a
+/// single part or a column qualifier, never a two-part `FROM` name.
+///
+/// `None` means the statement is unchanged: it does not parse (the policy
+/// rewrite refuses it later with its own answer), it names no such table, or
+/// the engine is `ClickHouse` and `iceberg_db` is not configured (no name to
+/// rewrite to, so the engine's own refusal stands).
+#[must_use]
+pub fn expand_bronze_short_names(
+    sql: &str,
+    engine: Engine,
+    iceberg_db: Option<&str>,
+) -> Option<String> {
+    match engine {
+        Engine::Trino => expand_bronze_with(sql, &TrinoDialect::default(), engine, iceberg_db),
+        Engine::ClickHouse => expand_bronze_with(
+            sql,
+            &sqlparser::dialect::ClickHouseDialect {},
+            engine,
+            iceberg_db,
+        ),
+    }
+}
+
+fn expand_bronze_with(
+    sql: &str,
+    dialect: &dyn Dialect,
+    engine: Engine,
+    iceberg_db: Option<&str>,
+) -> Option<String> {
+    let mut statements = Parser::parse_sql(dialect, sql).ok()?;
+    let mut visitor = BronzeShortNames {
+        engine,
+        iceberg_db,
+        rewrote: false,
+    };
+    for stmt in &mut statements {
+        let _: ControlFlow<Infallible> = sqlparser::ast::VisitMut::visit(stmt, &mut visitor);
+    }
+    if !visitor.rewrote {
+        return None;
+    }
+    // The statement is printed again, so a literal is re-encoded as the
+    // policy rewrite does (see `ReEncodeLiterals`).
+    if dialect.supports_string_literal_backslash_escape() {
+        for stmt in &mut statements {
+            let _ = sqlparser::ast::VisitMut::visit(stmt, &mut ReEncodeLiterals);
+        }
+    }
+    Some(
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 /// `DATA-15` F2: the literal-free form of a query and the identifiers it
 /// uses, which the asset page's usage figures are built from.
 #[cfg(test)]
@@ -877,6 +1002,133 @@ mod usage_forms {
         let mut used: Vec<String> = used.into_iter().collect();
         used.sort();
         assert_eq!(used, vec!["amount", "id", "status"]);
+    }
+}
+
+#[cfg(test)]
+mod bronze_short_names {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use sqlparser::dialect::ClickHouseDialect;
+
+    use super::{Engine, TrinoDialect, expand_bronze_short_names, referenced_table_keys};
+
+    fn trino(sql: &str) -> Option<String> {
+        expand_bronze_short_names(sql, Engine::Trino, None)
+    }
+
+    fn clickhouse(sql: &str) -> Option<String> {
+        expand_bronze_short_names(sql, Engine::ClickHouse, Some("icecat_api"))
+    }
+
+    /// `QS-19`: the Catalog's name runs on `Trino` as `iceberg.bronze.<t>`.
+    #[test]
+    fn a_short_bronze_name_becomes_the_trino_iceberg_name() {
+        let out = trino("select * from bronze.t").unwrap();
+        assert_eq!(out, "SELECT * FROM iceberg.bronze.t");
+    }
+
+    /// `QS-19`: and on `ClickHouse` as the catalog database's one identifier.
+    #[test]
+    fn a_short_bronze_name_becomes_the_clickhouse_iceberg_name() {
+        let out = clickhouse("select * from bronze.t").unwrap();
+        assert_eq!(out, "SELECT * FROM icecat_api.`bronze.t`");
+    }
+
+    #[test]
+    fn the_schema_is_matched_in_any_case_and_quoted_or_not() {
+        assert_eq!(
+            trino("SELECT * FROM BRONZE.t").unwrap(),
+            "SELECT * FROM iceberg.bronze.t"
+        );
+        assert_eq!(
+            trino("SELECT * FROM \"bronze\".\"t\"").unwrap(),
+            "SELECT * FROM iceberg.bronze.\"t\""
+        );
+        assert_eq!(
+            clickhouse("SELECT * FROM BRONZE.t").unwrap(),
+            "SELECT * FROM icecat_api.`bronze.t`"
+        );
+        assert_eq!(
+            clickhouse("SELECT * FROM `bronze`.`t`").unwrap(),
+            "SELECT * FROM icecat_api.`bronze.t`"
+        );
+    }
+
+    /// A reference in a join, a subquery or a CTE body is reached too, and
+    /// its alias is kept.
+    #[test]
+    fn a_short_name_in_a_join_a_subquery_and_a_cte_is_rewritten_with_its_alias() {
+        let out = trino(
+            "WITH c AS (SELECT id FROM bronze.a) \
+             SELECT * FROM c JOIN bronze.b AS b ON c.id = b.id \
+             WHERE b.id IN (SELECT id FROM bronze.d)",
+        )
+        .unwrap();
+        assert!(out.contains("FROM iceberg.bronze.a"), "{out}");
+        assert!(out.contains("JOIN iceberg.bronze.b AS b"), "{out}");
+        assert!(out.contains("FROM iceberg.bronze.d"), "{out}");
+    }
+
+    #[test]
+    fn silver_a_full_name_and_a_cte_named_bronze_are_not_rewritten() {
+        for sql in [
+            "SELECT * FROM silver.t",
+            "SELECT * FROM iceberg.bronze.t",
+            "SELECT * FROM icecat_api.`bronze.t`",
+            "SELECT * FROM `bronze.t`",
+            "WITH bronze AS (SELECT 1 AS t) SELECT t FROM bronze",
+            "SELECT bronze.t FROM x AS bronze",
+        ] {
+            assert_eq!(trino(sql), None, "trino: {sql}");
+            assert_eq!(clickhouse(sql), None, "clickhouse: {sql}");
+        }
+    }
+
+    /// With no `ICEBERG_QUERY_DB` there is no `ClickHouse` name to rewrite to,
+    /// and a statement that does not parse is left to the policy rewrite.
+    #[test]
+    fn nothing_is_rewritten_without_a_clickhouse_catalog_database_or_a_parse() {
+        assert_eq!(
+            expand_bronze_short_names("SELECT * FROM bronze.t", Engine::ClickHouse, None),
+            None
+        );
+        assert_eq!(trino("orders, please"), None);
+    }
+
+    /// The gate and the policies bind on the same key for the short name,
+    /// the full Trino name and the `ClickHouse` name.
+    #[test]
+    fn the_rewritten_name_binds_the_same_policy_key_as_every_spelling() {
+        let short = |sql: &str| {
+            referenced_table_keys(sql, &ClickHouseDialect {})
+                .unwrap()
+                .into_iter()
+                .map(|k| k.short)
+                .collect::<Vec<_>>()
+        };
+        let before = short("SELECT * FROM bronze.t");
+        assert_eq!(before, vec!["bronze.t".to_owned()]);
+        assert_eq!(
+            short(&clickhouse("SELECT * FROM bronze.t").unwrap()),
+            before
+        );
+        let trino_keys = referenced_table_keys(
+            &trino("SELECT * FROM bronze.t").unwrap(),
+            &TrinoDialect::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|k| k.short)
+        .collect::<Vec<_>>();
+        assert_eq!(trino_keys, before);
+    }
+
+    /// A backslash literal survives the second print.
+    #[test]
+    fn a_literal_with_a_backslash_survives_the_rewrite() {
+        let out = clickhouse("SELECT * FROM bronze.t WHERE c = 'a\\\\b'").unwrap();
+        assert!(out.contains("'a\\\\b'"), "{out}");
     }
 }
 

@@ -26,9 +26,12 @@ import { assetService, lakehouseService, queryService } from "@/services"
 import { ServiceError } from "@/services/errors"
 import { queryDraftKey } from "@/lib/query-draft"
 import { QueryStudioPage } from "./query-studio-page"
+import { forgetAllRuns } from "./studio-run-store"
 
 afterEach(() => {
   cleanup()
+  // QS-18 (d): runs are held in module memory across a trip away.
+  forgetAllRuns()
   mock.restore()
   window.localStorage.clear()
 })

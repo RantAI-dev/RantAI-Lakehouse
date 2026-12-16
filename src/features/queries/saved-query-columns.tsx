@@ -145,7 +145,10 @@ export function getSavedQueryColumns(
       cell: ({ row }) => {
         const query = row.original
         return (
-          <div className="flex justify-end">
+          // QS-18 (a): the row opens the query on click. React events bubble
+          // through the menu's portal too, so this one stop keeps the trigger
+          // and every menu item from also opening the row.
+          <div className="flex justify-end" onClick={(event) => event.stopPropagation()}>
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={

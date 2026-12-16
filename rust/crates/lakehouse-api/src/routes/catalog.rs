@@ -324,6 +324,10 @@ pub async fn list(
                 if let Err(err) = retain_in_reach(&state, reach, &mut assets).await {
                     return ApiRejection(err).into_response();
                 }
+                // `GOV-27`: before the limit and the count, as the filters are.
+                RowFilterGuard::for_principal(&state, &principal)
+                    .await
+                    .apply(&mut assets);
                 let mut body = json!({
                     "assets": assets,
                     "namespaces": build_namespaces(&assets),
@@ -367,6 +371,10 @@ pub async fn list(
             if let Err(err) = retain_in_reach(&state, reach, &mut assets).await {
                 return ApiRejection(err).into_response();
             }
+            // `GOV-27`: a row-filtered caller gets no row count or size.
+            RowFilterGuard::for_principal(&state, &principal)
+                .await
+                .apply(&mut assets);
             if let Some(limit) = limit {
                 let total = assets.len();
                 assets.truncate(limit);
@@ -687,6 +695,11 @@ pub async fn query(
     retain_visible(&table_access_for(&state, &principal).await?, &mut filtered);
     // `SEC-20` (plan 95): the same, for the reach over upload tables.
     retain_in_callers_reach(&state, &principal, &headers, &mut filtered).await?;
+    // `GOV-27`: withheld before the sort and the filters, so a row-filtered
+    // caller cannot recover a count by sorting or filtering on `rows`.
+    RowFilterGuard::for_principal(&state, &principal)
+        .await
+        .apply(&mut filtered);
     order_results(&mut filtered, term.is_some(), &sort);
     // `DATA-41` D6: with no filters the rows are not copied at all.
     catalog_query::apply_filters(&mut filtered, &filters, join);
@@ -2081,6 +2094,15 @@ pub async fn detail(
     // another person's facts by a later change inside a builder.
     if !admission.shows_related() {
         hide_related_tables(&mut body);
+    }
+    // `GOV-27` (LH-UX-8-03): rows and size are physical counts, so a caller
+    // behind a row filter on this table would learn how many rows are hidden.
+    let key = asset_table_key(&body).map(str::to_owned);
+    if RowFilterGuard::for_principal(&state, &principal)
+        .await
+        .withholds(key.as_deref())
+    {
+        withhold_counts(&mut body);
     }
     Ok((StatusCode::OK, ApiJson(body)).into_response())
 }
@@ -3698,6 +3720,86 @@ pub(crate) fn asset_visible(access: &crate::table_access::TableAccess, asset: &V
         return true;
     }
     asset_table_key(asset).is_some_and(|key| access.allows_key(key))
+}
+
+/// `GOV-27`: which tables carry a row filter for one caller, read once.
+///
+/// A row count or a size is a physical count of the table. For a caller
+/// behind a row filter it says how many rows are hidden from them, so the
+/// API withholds it ([`withhold_counts`]) instead of labelling it. A lookup
+/// that failed withholds all counts (fail closed); the error is logged under
+/// a reference and never reaches the response. (`PR #859 review B1`: the R11
+/// lint reads a count followed by an opening parenthesis in prose as a bare
+/// Iceberg count, so this comment avoids that spelling.)
+pub(crate) struct RowFilterGuard {
+    tables: HashSet<String>,
+    lookup_failed: bool,
+}
+
+impl RowFilterGuard {
+    /// Reads the caller's row-filtered tables from the ready policies.
+    pub(crate) async fn for_principal(state: &AppState, principal: &Principal) -> Self {
+        let obligations = crate::policy_engine::PolicyEngineObligations::from_state(state);
+        match obligations
+            .row_filtered_tables_async(&principal.role_names)
+            .await
+        {
+            Ok(tables) => Self {
+                tables,
+                lookup_failed: false,
+            },
+            Err(err) => {
+                // Principle 4: the raw error goes to the log under a
+                // reference id; the caller only sees the counts withheld.
+                let _ = upstream_error::report(
+                    &upstream_error::STORE,
+                    upstream_error::Class::Failed,
+                    &err,
+                );
+                Self {
+                    tables: HashSet::new(),
+                    lookup_failed: true,
+                }
+            }
+        }
+    }
+
+    /// Whether counts for the table named `key` are withheld from this
+    /// caller. An asset that names no table is withheld only when the
+    /// lookup failed: no policy can name it.
+    pub(crate) fn withholds(&self, key: Option<&str>) -> bool {
+        // `PR #859 review B2`: the set holds two-part keys (see
+        // `row_filtered_tables_async`), so the asset's key is reduced the same
+        // way before the comparison.
+        self.lookup_failed
+            || key.is_some_and(|key| {
+                self.tables
+                    .contains(&crate::sql_rewrite::short_key_of(&key.to_ascii_lowercase()))
+            })
+    }
+
+    /// [`withhold_counts`] on every asset of `assets` this guard covers.
+    pub(crate) fn apply(&self, assets: &mut [Value]) {
+        if !self.lookup_failed && self.tables.is_empty() {
+            return;
+        }
+        for asset in assets {
+            if self.withholds(asset_table_key(asset)) {
+                withhold_counts(asset);
+            }
+        }
+    }
+}
+
+/// `GOV-27`: replaces an asset's `rows` and `sizeBytes` with `null` and says
+/// why in `countsWithheld`, so the console shows "hidden" and not a
+/// fabricated zero.
+pub(crate) fn withhold_counts(asset: &mut Value) {
+    if let Some(o) = asset.as_object_mut() {
+        o.insert("rows".to_owned(), Value::Null);
+        o.insert("sizeBytes".to_owned(), Value::Null);
+        o.insert("countsWithheld".to_owned(), json!("row_filter"));
+    }
 }
 
 /// `GOV-7` D6: drop every asset of `assets` the principal's roles hide, in
@@ -7679,24 +7781,40 @@ mod tests {
             server: &MockServer,
             principal: Principal,
         ) -> (StatusCode, Value) {
-            lakehouse_store::governance::create_policy(
+            detail_with_conditions(
                 pool,
-                &CreatePolicyInput {
-                    name: "catalog-sample-masking-test".to_owned(),
-                    kind: "Row filter".to_owned(),
-                    subjects: "Analyst".to_owned(),
-                    resources: "serving.mart_x".to_owned(),
-                    effect: "Permit with obligation".to_owned(),
-                    conditions: Some(
-                        r#"{"roles":["Analyst"],"table":"serving.mart_x","mask":["email"]}"#
-                            .to_owned(),
-                    ),
-                    activate: true,
-                    owner: None,
-                },
+                server,
+                principal,
+                Some(r#"{"roles":["Analyst"],"table":"serving.mart_x","mask":["email"]}"#),
             )
             .await
-            .expect("seeding the governing policy must succeed");
+        }
+
+        /// [`detail_as`] with the governing policy's `conditions` given, or
+        /// with no policy at all for `None`.
+        async fn detail_with_conditions(
+            pool: &lakehouse_store::PgPool,
+            server: &MockServer,
+            principal: Principal,
+            conditions: Option<&str>,
+        ) -> (StatusCode, Value) {
+            if let Some(conditions) = conditions {
+                lakehouse_store::governance::create_policy(
+                    pool,
+                    &CreatePolicyInput {
+                        name: "catalog-sample-masking-test".to_owned(),
+                        kind: "Row filter".to_owned(),
+                        subjects: "Analyst".to_owned(),
+                        resources: "serving.mart_x".to_owned(),
+                        effect: "Permit with obligation".to_owned(),
+                        conditions: Some(conditions.to_owned()),
+                        activate: true,
+                        owner: None,
+                    },
+                )
+                .await
+                .expect("seeding the governing policy must succeed");
+            }
 
             mock_clickhouse(server).await;
             let mut env = HashMap::new();
@@ -7714,6 +7832,148 @@ mod tests {
             .await
             .expect("detail answers");
             response_json(resp).await
+        }
+
+        /// `GOV-27` (LH-UX-8-03): a caller behind a row filter on the table
+        /// gets no row count and no size, and the body says why.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_row_filtered_caller_gets_no_row_count_or_size(pool: lakehouse_store::PgPool) {
+            let server = MockServer::start().await;
+            let (status, body) = detail_with_conditions(
+                &pool,
+                &server,
+                analyst("catalog:read, query:read"),
+                Some(r#"{"roles":["Analyst"],"table":"serving.mart_x","rowFilter":"id <= 4"}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["rows"], Value::Null, "{body}");
+            assert_eq!(body["sizeBytes"], Value::Null, "{body}");
+            assert_eq!(body["countsWithheld"], json!("row_filter"), "{body}");
+        }
+
+        /// `GOV-27`: a mask alone is not a row filter, and a caller with no
+        /// policy sees what they saw before.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_caller_with_no_row_filter_keeps_the_row_count(pool: lakehouse_store::PgPool) {
+            let server = MockServer::start().await;
+            let (status, body) = detail_with_conditions(
+                &pool,
+                &server,
+                analyst("catalog:read, query:read"),
+                Some(r#"{"roles":["Analyst"],"table":"serving.mart_x","mask":["email"]}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body["rows"].is_number(), "{body}");
+            assert!(body.get("countsWithheld").is_none(), "{body}");
+        }
+
+        /// `GOV-27`: a lookup that failed withholds every count (fail
+        /// closed); one that found no row filter on the table leaves them.
+        #[test]
+        fn the_guard_withholds_on_a_failed_lookup_and_only_for_its_tables() {
+            let covers = |key: &str| RowFilterGuard {
+                tables: HashSet::from([key.to_owned()]),
+                lookup_failed: false,
+            };
+            let mut assets = vec![
+                json!({ "id": "serving.mart_x", "rows": 9, "sizeBytes": 10 }),
+                json!({ "id": "serving.mart_y", "rows": 7, "sizeBytes": 8 }),
+            ];
+            covers("serving.mart_x").apply(&mut assets);
+            assert_eq!(assets[0]["rows"], Value::Null);
+            assert_eq!(assets[0]["sizeBytes"], Value::Null);
+            assert_eq!(assets[0]["countsWithheld"], json!("row_filter"));
+            assert_eq!(assets[1]["rows"], json!(7));
+            assert!(assets[1].get("countsWithheld").is_none());
+
+            let failed = RowFilterGuard {
+                tables: HashSet::new(),
+                lookup_failed: true,
+            };
+            failed.apply(&mut assets);
+            assert_eq!(assets[1]["rows"], Value::Null);
+            assert_eq!(assets[1]["countsWithheld"], json!("row_filter"));
+        }
+
+        /// `GOV-27`, `PR #859 review B2`: a row filter authored on a
+        /// three-part name still withholds the counts of the two-part asset.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_three_part_row_filter_policy_withholds_the_asset_counts(
+            pool: lakehouse_store::PgPool,
+        ) {
+            let server = MockServer::start().await;
+            let (status, body) = detail_with_conditions(
+                &pool,
+                &server,
+                analyst("catalog:read, query:read"),
+                Some(
+                    r#"{"roles":["Analyst"],"table":"iceberg.serving.mart_x","rowFilter":"id <= 4"}"#,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["rows"], Value::Null, "{body}");
+            assert_eq!(body["countsWithheld"], json!("row_filter"), "{body}");
+        }
+
+        /// `PR #859 review B2`: the set the policy read returns holds the
+        /// two-part key of a three-part policy on `iceberg.bronze.<t>`, and a
+        /// two-part policy as it was, so both match a Bronze asset and
+        /// `table_detail`'s `{ns}.{table}` key (which use the same guard).
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn the_row_filtered_set_holds_two_part_keys_for_three_part_policies(
+            pool: lakehouse_store::PgPool,
+        ) {
+            for (name, table) in [
+                ("three-part", "Iceberg.Bronze.Orders"),
+                ("two-part", "bronze.invoices"),
+            ] {
+                lakehouse_store::governance::create_policy(
+                    &pool,
+                    &CreatePolicyInput {
+                        name: format!("gov27-{name}"),
+                        kind: "Row filter".to_owned(),
+                        subjects: "Analyst".to_owned(),
+                        resources: table.to_owned(),
+                        effect: "Permit with obligation".to_owned(),
+                        conditions: Some(format!(
+                            r#"{{"roles":["Analyst"],"table":"{table}","rowFilter":"id <= 4"}}"#
+                        )),
+                        activate: true,
+                        owner: None,
+                    },
+                )
+                .await
+                .expect("seeding the policy must succeed");
+            }
+            let server = MockServer::start().await;
+            let mut env = HashMap::new();
+            env.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
+            env.insert("CH_URL".to_owned(), server.uri());
+            env.insert("CATALOG_TENANT_ID".to_owned(), TENANT_A.to_owned());
+            let state = AppState::new(Config::from_map(&env).expect("a valid test Config"));
+
+            let tables = crate::policy_engine::PolicyEngineObligations::from_state(&state)
+                .row_filtered_tables_async(&["Analyst".to_owned()])
+                .await
+                .expect("the policy read answers");
+            assert!(tables.contains("bronze.orders"), "{tables:?}");
+            assert!(tables.contains("bronze.invoices"), "{tables:?}");
+
+            // The guard compares the asset key (any case, any catalog prefix)
+            // with those keys: a Bronze asset's key and `table_detail`'s
+            // `{ns}.{table}` are both covered.
+            let guard = RowFilterGuard {
+                tables,
+                lookup_failed: false,
+            };
+            assert!(guard.withholds(Some("bronze.orders")));
+            assert!(guard.withholds(Some("Bronze.Invoices")));
+            assert!(guard.withholds(Some("iceberg.bronze.orders")));
+            assert!(!guard.withholds(Some("bronze.other")));
+            assert!(!guard.withholds(None));
         }
 
         /// The larger sample goes through the same rewrite as the five rows

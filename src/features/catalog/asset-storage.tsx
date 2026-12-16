@@ -6,6 +6,7 @@ import { MetadataList } from "@/components/patterns/metadata-list"
 import { EmptyState, ErrorState } from "@/components/patterns/page-states"
 import { SectionCard } from "@/components/patterns/section-card"
 import { Pill } from "@/components/patterns/status-badge"
+import { WithheldCount } from "@/components/patterns/withheld-count"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useService, type ServiceState } from "@/hooks/use-service"
@@ -17,7 +18,7 @@ import {
   msToIso,
   snapshotRelativeTime,
 } from "@/lib/lakehouse-view"
-import { fmtMeasured } from "@/lib/measured"
+import { COUNTS_WITHHELD_HINT, fmtMeasured } from "@/lib/measured"
 import { cn } from "@/lib/utils"
 import { lakehouseService } from "@/services"
 import type { AssetDetail } from "@/services/contracts/assets"
@@ -257,6 +258,7 @@ export function AssetStorage({
   const avgFile =
     fileCount !== null && totalBytes !== null && fileCount > 0 ? totalBytes / fileCount : null
   const partitions = partitionLabel(d)
+  const withheld = d.countsWithheld === "row_filter"
   const points = volumePoints(d.snapshots)
   const latest = d.snapshots.reduce<LakehouseSnapshot | null>(
     (acc, s) => (acc === null || s.timestampMs > acc.timestampMs ? s : acc),
@@ -275,9 +277,13 @@ export function AssetStorage({
           density="compact"
           columns={2}
           items={[
-            { label: "Size", value: fmtMeasured(totalBytes, formatBytes) },
+            {
+              label: "Size",
+              // GOV-27: withheld from a caller behind a row filter.
+              value: withheld ? <WithheldCount /> : fmtMeasured(totalBytes, formatBytes),
+            },
             { label: "Data files", value: fmtMeasured(fileCount, formatNumber) },
-            { label: "Avg file size", value: fmtMeasured(avgFile, formatBytes) },
+            { label: "Avg file size", value: withheld ? <WithheldCount /> : fmtMeasured(avgFile, formatBytes) },
             { label: "Snapshots", value: formatNumber(d.stats.snapshotCount) },
             {
               label: "Last load",
@@ -314,7 +320,10 @@ export function AssetStorage({
 
       <SectionCard size="sm" title="Row count over snapshots">
         {points.length === 0 ? (
-          <EmptyState title="No snapshot reported a row count" className="py-4" />
+          <EmptyState
+            title={withheld ? COUNTS_WITHHELD_HINT : "No snapshot reported a row count"}
+            className="py-4"
+          />
         ) : (
           <VolumeTrend points={points} />
         )}

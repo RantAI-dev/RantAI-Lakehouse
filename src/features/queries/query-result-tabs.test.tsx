@@ -9,9 +9,12 @@ import { ServiceError } from "@/services/errors"
 import { QueryResultTabs } from "./query-result-tabs"
 import { queryDraftKey } from "@/lib/query-draft"
 import { useQueryStudio } from "./use-query-studio"
+import { forgetAllRuns } from "./studio-run-store"
 
 afterEach(() => {
   cleanup()
+  // QS-18 (d): runs are held in module memory across a trip away.
+  forgetAllRuns()
   mock.restore()
   window.localStorage.clear()
 })

@@ -68,6 +68,7 @@ saves into the person's personal space. No new tool: organising and sharing are 
 ## Limits to tell a customer
 
 - A shared query shows its SQL to everyone it is shared with; sharing at view level does not hide the SQL.
+- A click on a row of the Saved list opens the query in Query Studio, the same as ⋯, Open in Studio; the ⋯ menu itself does not open the row (`QS-18`).
 - A query saved into a folder that is already shared is shared with the same people, because a folder's grant covers what is inside it. The save sheet and the move dialog name who the chosen folder is shared with before the user confirms, so the choice is an informed one.
 - Sharing a folder needs manage on the folder and on every sub-folder and query under it, trashed ones included. Otherwise the share is refused with 403 and "Only someone who manages everything in this folder can share it."
 - A `PUT` that only removes rules is refused too when the folder holds a query the caller does not manage, so the

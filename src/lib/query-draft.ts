@@ -272,12 +272,14 @@ export function dropLegacyDraft(): void {
  * editor's button as it was, and nothing else changes.
  *
  * `key` is the owner's draft key: the tab belongs to the person who saved.
+ * `title` is the saved query's title; the tab takes it as its name (`QS-18`).
  */
 export function rememberSavedTab(
   key: string,
   tabId: string,
   savedId: string,
-  level: string | undefined
+  level: string | undefined,
+  title?: string
 ): void {
   const stored = readTabs(key)
   if (!stored) return
@@ -285,7 +287,14 @@ export function rememberSavedTab(
     ...stored,
     tabs: stored.tabs.map((tab) =>
       tab.id === tabId
-        ? { ...tab, savedId, ...(typeof level === "string" ? { level } : {}) }
+        ? {
+            ...tab,
+            savedId,
+            ...(typeof level === "string" ? { level } : {}),
+            // QS-18 (b): once saved, the tab carries the saved title, so the
+            // bar and the Saved list name the query the same way.
+            ...(typeof title === "string" && title.trim() ? { name: title.trim() } : {}),
+          }
         : tab
     ),
   })

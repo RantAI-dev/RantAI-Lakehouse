@@ -33,9 +33,12 @@ import { queryDraftKey } from "@/lib/query-draft"
 import { SQL_FORMAT_SETTINGS_KEY } from "@/lib/sql-format-settings"
 import { QueryStudioPage } from "./query-studio-page"
 import { readSaveQueryDraft, readSaveSourceDraft } from "./save-draft"
+import { forgetAllRuns } from "./studio-run-store"
 
 afterEach(() => {
   cleanup()
+  // QS-18 (d): runs are held in module memory across a trip away.
+  forgetAllRuns()
   mock.restore()
   window.localStorage.clear()
   window.sessionStorage.clear()

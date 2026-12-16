@@ -1431,3 +1431,27 @@ async fn a_service_identity_run_records_no_tenant() {
     );
     assert_eq!(tenant_id, None, "a service identity belongs to no tenant");
 }
+
+/// `QS-19`: the short Bronze name is rewritten to the engine's Iceberg name
+/// BEFORE the tenant gate, and the gate reads the same table key for it, so
+/// another tenant's upload is refused with the same bytes and nothing is asked
+/// of the engine.
+#[tokio::test]
+async fn another_tenants_upload_table_by_its_short_name_is_refused_with_the_iceberg_catalog_configured()
+ {
+    let ch = MockServer::start().await;
+    mount_engine(&ch).await;
+    let mut overrides = HashMap::new();
+    overrides.insert("CH_URL".to_owned(), ch.uri());
+    overrides.insert("CATALOG_TENANT_ID".to_owned(), OWNER_TENANT.to_owned());
+    overrides.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+    let TestApp { router, pool } = spin_up_with_env(&overrides).await;
+    claim_the_owned_table(&pool).await;
+    let cookie = session_cookie_for_seeded_user(&pool, "sari@meridian.example").await;
+
+    let (status, body) = post_sql(&router, &cookie, "/api/query/run", OWNED_STATEMENT).await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], REFUSAL, "{body}");
+    assert_eq!(engine_requests(&ch).await, 0, "nothing may be asked");
+}
