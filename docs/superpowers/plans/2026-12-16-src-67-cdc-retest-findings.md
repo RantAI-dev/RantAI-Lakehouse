@@ -218,6 +218,8 @@ read the flag with `sqlx::query_scalar` and infer `bool` from the function's ret
 connector `conn-pg-lakehouse` is used for the store tests (as existing tests do) and the history
 assertion only checks the newest row, not the count.
 
+Fix round 1: BLOCKER 1 fixed; the two original assertions (`history.len() == 1`, `history[0].ok`) are back in `supported_probe_writes_exactly_one_history_row`. My task-1 edit had hit that test by mistake (a replace that matched two places). `cargo fmt --check` clean; nothing else run.
+
 ## Review
 
 ### Round 1 (planner, 2026-12-16, head `515e9d37d`)

@@ -1509,10 +1509,8 @@ async fn supported_probe_writes_exactly_one_history_row(pool: PgPool) -> sqlx::R
         .unwrap();
 
     let history = list_probe_results(&pool, &created.id, 50).await.unwrap();
-    assert!(
-        history.first().is_some_and(|row| row.ok),
-        "the passing test's history row must be the newest"
-    );
+    assert_eq!(history.len(), 1);
+    assert!(history[0].ok);
     assert_eq!(history[0].latency_ms, Some(37));
     assert_eq!(history[0].message, "ok, real dial");
     assert_eq!(
