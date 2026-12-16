@@ -182,25 +182,31 @@ async fn provider_server(provider: &Arc<Mutex<Provider>>) -> MockServer {
         })
         .mount(&server)
         .await;
-    let state = Arc::clone(provider);
-    Mock::given(method("GET"))
-        .and(path("/api"))
-        .respond_with(move |request: &WireRequest| {
-            let want = format!("Bearer {}", state.lock().unwrap().last_access);
-            let got = request
-                .headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
-            if got == want {
-                ResponseTemplate::new(200).set_body_json(json!([]))
-            } else {
-                ResponseTemplate::new(401)
-            }
-        })
-        .mount(&server)
-        .await;
+    // `PR #859 review R2-1` (`SRC-49` (1)): the test now calls the first
+    // declared endpoint (`/items`, joined onto the base URL `/api`), not the
+    // base URL, so the mock must answer both with the same token check. Only
+    // the mock changed; the assertions did not.
+    for route in ["/api", "/api/items"] {
+        let state = Arc::clone(provider);
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(move |request: &WireRequest| {
+                let want = format!("Bearer {}", state.lock().unwrap().last_access);
+                let got = request
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                if got == want {
+                    ResponseTemplate::new(200).set_body_json(json!([]))
+                } else {
+                    ResponseTemplate::new(401)
+                }
+            })
+            .mount(&server)
+            .await;
+    }
     server
 }
 
