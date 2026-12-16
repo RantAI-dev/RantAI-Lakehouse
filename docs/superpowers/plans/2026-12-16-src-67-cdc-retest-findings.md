@@ -220,4 +220,25 @@ assertion only checks the newest row, not the count.
 
 ## Review
 
-(planner appends here)
+### Round 1 (planner, 2026-12-16, head `515e9d37d`)
+
+Read the whole diff against the plan and `AGENTS.md`; anchors re-checked. No
+cargo run here (CI only); `cargo fmt --check` is the developer's.
+
+- **BLOCKER 1 (rule 2).** `supported_probe_writes_exactly_one_history_row`
+  (`rust/crates/lakehouse-store/tests/connectors.rs`) lost
+  `assert_eq!(history.len(), 1)`; it was replaced by a "newest row is ok"
+  assertion. The plan did not ask for it, the test's name and doc promise
+  exactly one row, and `SRC-67` does not change how many history rows a test
+  writes. Put the original two lines back (`assert_eq!(history.len(), 1);`
+  `assert!(history[0].ok);`) and cite this finding in the commit body.
+- Decision 1: the SQL matches (old row values in `SET`, flag kept on a
+  passing test, cleared on a failing one). Store and API tests cover the
+  three cases. OK.
+- Decisions 2 and 3: fragments, messages, commands and the fallback match
+  the plan; the trace text never reaches the answer, and the route test
+  asserts it (`secret-detail`). `connect_connector_name` is reused, with a
+  fallback that cannot be reached for an id the route already found. OK.
+- Decision 4: `connector-setup-checks.tsx:42` renders the command only when
+  set. OK, no UI change.
+- Docs and backlog rows: OK.
