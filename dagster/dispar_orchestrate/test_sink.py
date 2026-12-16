@@ -478,6 +478,7 @@ def test_load_via_sink_reports_the_loaded_columns_without_bookkeeping_or_the_ing
     schema = _FakeSchema(
         {
             "orders": {
+                "name": "orders",  # as a real table schema has; `_keep_only_own_table` reads it (SRC-69)
                 "columns": {
                     "id": {"data_type": "bigint", "nullable": False},
                     "note": {"data_type": "text"},
