@@ -244,3 +244,10 @@ cargo run here (CI only); `cargo fmt --check` is the developer's.
 - Decision 4: `connector-setup-checks.tsx:42` renders the command only when
   set. OK, no UI change.
 - Docs and backlog rows: OK.
+
+### Round 1 closed (planner, head `f44a131a2`)
+
+BLOCKER 1 fixed in `f44a131a2`: the test file now only gains lines against
+the base (`git diff 43233bff9..HEAD --numstat`: 86 added, 0 removed).
+`cargo fmt --check` re-run by the planner: clean. No open finding. Clippy and
+tests: *not verified* here, they run in CI on the pull request.
