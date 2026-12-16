@@ -135,3 +135,33 @@ After merge and deploy:
 2. Let qa_p3's 02:00 run pass and confirm `northwind_customers` still has them.
 3. Retest QA `LH-SRC-10-51`: two connectors with a same-named source table, both
    replace, and run each in turn; neither table empties.
+
+## Handoff
+
+Developer, 2026-12-16. Branch `fix/src-69-run-empties-other-table`, one PR slice.
+
+Commits (plan order):
+- `47e81d156` task 1, reproduction only: `test_sink_src_69_other_tables.py::test_src_69_a_replace_of_one_bronze_table_never_empties_another_tables_with_the_same_resource_name`.
+- `3847b12d3` tasks 2 and 3: `sink._keep_only_own_table`, its two call sites, and `test_sink_keep_only_own_table.py` (four tests).
+
+Call sites of `_keep_only_own_table`: `sink.py::load_via_sink` (before `_drop_left_out_columns` and
+`pipeline.run`) and `history.py::ensure_columns` (before its `pipeline.run`, lazy import because `sink`
+imports `history`). `clear_table`, `empty_table` and the `_forget_*` helpers run no data resource, so
+they have none.
+
+Reproduction reasoning (read in `dlt` 1.30.0, not run): `t_one` then `t_two` are loaded, each by its own
+pipeline, both from a `sql_database` resource named `items`, so the newest stored schema `sql_database`
+is `t_two`'s and holds only `t_two`. `DLT_DATA_DIR` is then pointed at an empty directory (a recreated
+container) and `t_one` is replaced again: `_sync_destination` restores the state of `bronze_ingest_t_one`,
+finds it changed, and downloads the schema by name (`_get_stored_schema_by_hash_or_newest`), which is
+`t_two`'s; `Extract._handle_empty_tables` then truncates `t_two`, a seen-data table of resource `items`
+with no items in this run.
+
+Ran: `python3 -m py_compile` on the files touched, nothing else. **Not verified**: every test (the
+new loader test must be red on `47e81d156` and green on `3847b12d3`; the unit tests; the existing
+suite, whose stand-in pipelines hold `schemas: dict = {}` and so pass through the helper unchanged),
+`ops/lint/check_intra_package_imports.py`. No cargo, pytest or build run, per the owner rule.
+
+Open points for the reviewer: `_forget_table_state` and `_forget_cursors` (pipeline_drop) store the
+schema as restored, before the helper cleans it, on the `clear_table`/refresh path; no data is
+truncated by that, but a mixed schema can be written once more there.
