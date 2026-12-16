@@ -1772,9 +1772,9 @@ mod tests {
             Some("GRANT LOGMINING TO \"<login>\" CONTAINER=ALL;")
         );
         // ORA-01031 alone is any refused statement: it explains nothing.
-        assert!(
-            oracle_trace_checks("ORA-01031: insufficient privileges", Some("c##capture"))
-                .is_empty()
+        assert_eq!(
+            oracle_trace_checks("ORA-01031: insufficient privileges", Some("c##capture")).len(),
+            0
         );
     }
 
