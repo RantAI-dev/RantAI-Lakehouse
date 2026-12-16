@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import Link from "next/link"
+import { useRouter } from "next/navigation"
 import { Trash2Icon } from "lucide-react"
 import { DataTable } from "@/components/data-table/data-table"
 import { DataTableAdvancedToolbar } from "@/components/data-table/data-table-advanced-toolbar"
@@ -67,6 +68,7 @@ function SavedQueryDrawerContent({ query }: { readonly query: SavedQuery }) {
 export function SavedQueriesPage() {
   // The move dialogs leave the signed-in person out of "Shared with".
   const { user } = useAuth()
+  const router = useRouter()
   // The search is the server's to apply (P9): the console may not see every
   // row the server would send, so it asks for the text and shows the answer
   // as it comes (C1).
@@ -270,7 +272,14 @@ export function SavedQueriesPage() {
                 exportName="Saved queries"
               />
               <div className="rounded-md border">
-                <DataTable table={table} />
+                {/* QS-18 (a): a click on a row opens it in the Studio, the
+                    same address as ⋯ → Open in Studio. */}
+                <DataTable
+                  table={table}
+                  onRowClick={(query) =>
+                    router.push(`/query-studio?saved=${encodeURIComponent(query.id)}`)
+                  }
+                />
               </div>
             </div>
           ) : null}

@@ -23,11 +23,13 @@ import {
 } from "@/lib/query-draft"
 import {
   activeParameters,
+  defaultValues,
   fieldsNamedBy,
   firstMissingValueName,
   paramInputs,
   reconcileDefinitions,
   replaceDefinition,
+  withValuesAsDefaults,
 } from "@/lib/query-param-names"
 import {
   tablesInStatement,
@@ -57,6 +59,7 @@ import {
   createSqlCompletionSource,
   sqlCompletionExtension,
 } from "./sql-completion-source"
+import { forgetTabRuns, heldRuns, holdRuns } from "./studio-run-store"
 import { useQueryDownload } from "./use-query-download"
 
 /**
@@ -320,11 +323,38 @@ export function useQueryStudio(draftKey: string | null) {
   const [activeTabId, setActiveTabId] = React.useState(FIRST_TAB_ID)
   // What every statement of every run did. It belongs to the tab that ran
   // it and stays in memory: it is not stored, so a reload starts with no
-  // rows.
-  const [runs, setRuns] = React.useState<Record<string, StatementRun[]>>({})
+  // rows. QS-18 (d): leaving the Studio for Saved, History or Save unmounts
+  // this hook, so the runs are also held in `studio-run-store` (memory only,
+  // by owner) and read back here when the Studio mounts again.
+  const [runs, setRuns] = React.useState<Record<string, StatementRun[]>>(
+    () => heldRuns<StatementRun>(draftKey).runs
+  )
   // Which of a tab's results is open. It is kept per tab, so a tab that is
   // left and come back to shows the result it showed.
-  const [runIndex, setRunIndex] = React.useState<Record<string, number>>({})
+  const [runIndex, setRunIndex] = React.useState<Record<string, number>>(
+    () => heldRuns<StatementRun>(draftKey).runIndex
+  )
+  // The session may answer after this hook mounted (the owner key latches
+  // late): the held runs are then read once, and only into an empty state.
+  const restoredRunsRef = React.useRef(draftKey !== null)
+  React.useEffect(() => {
+    if (ownKey === null || restoredRunsRef.current) return
+    restoredRunsRef.current = true
+    const back = heldRuns<StatementRun>(ownKey)
+    setRuns((current) => (Object.keys(current).length === 0 ? back.runs : current))
+    setRunIndex((current) => (Object.keys(current).length === 0 ? back.runIndex : current))
+  }, [ownKey])
+  // A tab with a statement still pending or running has no result to show
+  // after a trip away, so only tabs whose statements all finished are kept.
+  React.useEffect(() => {
+    const settled: Record<string, StatementRun[]> = {}
+    for (const [tabId, list] of Object.entries(runs)) {
+      if (list.every((run) => run.status !== "pending" && run.status !== "running")) {
+        settled[tabId] = list
+      }
+    }
+    holdRuns(ownKey, settled, runIndex)
+  }, [ownKey, runs, runIndex])
   // Whether a batch of requests is in flight.
   const [running, setRunning] = React.useState(false)
 
@@ -988,9 +1018,15 @@ export function useQueryStudio(draftKey: string | null) {
   // What a save of that statement keeps: the definitions of the names it
   // uses. A save is checked against the SQL it holds, so a name only another
   // statement uses, or one that left the SQL, would be refused.
+  // QS-18 (c): a name with a value and no default is saved with the value as
+  // its default; a default the person set always wins.
   const saveParameters = React.useMemo(
-    () => activeParameters(targetStatement?.text ?? "", parameterDefinitions),
-    [targetStatement, parameterDefinitions]
+    () =>
+      withValuesAsDefaults(
+        activeParameters(targetStatement?.text ?? "", parameterDefinitions),
+        parameterValues
+      ),
+    [targetStatement, parameterDefinitions, parameterValues]
   )
 
   // ── Estimate ─────────────────────────────────────────────────────────
@@ -1133,7 +1169,8 @@ export function useQueryStudio(draftKey: string | null) {
       }
       // The closed tab's rows go with it: a tab that never ran shows
       // nothing, and the empty tab that is left behind is not the tab that
-      // ran.
+      // ran. QS-18 (d): they go from the held copy too.
+      forgetTabRuns(id)
       setRuns((previous) => {
         if (!(id in previous)) return previous
         const next = { ...previous }
@@ -1559,9 +1596,9 @@ export function useQueryStudio(draftKey: string | null) {
         name,
         sql: linkedSaved.sql,
         engine: "clickhouse",
-        // Its definitions, and no values: each field starts at its default.
+        // Its definitions, and each default as the field's value (QS-18 (c)).
         parameters: linkedSaved.parameters,
-        values: {},
+        values: defaultValues(linkedSaved.parameters),
         savedId: linkedSaved.id,
         level: linkedSaved.level,
       }
@@ -1681,7 +1718,9 @@ export function useQueryStudio(draftKey: string | null) {
     invalidParameters,
     /**
      * The definitions a save of the statement in `targetStatement` carries:
-     * the ones its SQL uses, defaults included, and never a current value.
+     * the ones its SQL uses, defaults included; a name with a value and no
+     * default carries the value as its default (QS-18 (c)). A default the
+     * person set is never replaced by a value.
      */
     saveParameters,
     tabs,

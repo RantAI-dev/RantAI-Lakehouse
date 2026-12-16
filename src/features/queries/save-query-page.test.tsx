@@ -294,6 +294,8 @@ describe("the save query page has no draft", () => {
     const tab = readTabs(queryDraftKey("u1", null))?.tabs[0]
     expect(tab?.savedId).toBe("q2")
     expect(tab?.level).toBe("edit")
+    // QS-18 (b), LH-QS-1-08: the tab is called what the query is saved as.
+    expect(tab?.name).toBe(SAVED.title)
     // The statement itself is untouched: the editor keeps its text.
     expect(tab?.sql).toBe("SELECT 1")
   })
