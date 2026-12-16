@@ -461,8 +461,16 @@ def test_a_cursor_is_only_attached_to_a_resource_that_takes_one_itself(monkeypat
 
 
 class _FakeSchema:
+    """What `load_via_sink` reads of a schema: `tables`, and what `_keep_only_own_table`
+    (`SRC-69`) reads: a real `naming` and a `drop_tables` that removes from `tables`."""
+
     def __init__(self, tables: dict) -> None:
         self.tables = tables
+        self.naming = sink_module.dlt.Schema("fake").naming
+
+    def drop_tables(self, names) -> None:
+        for name in names:
+            self.tables.pop(name, None)
 
 
 def test_load_via_sink_reports_the_loaded_columns_without_bookkeeping_or_the_ingested_at_stamp(monkeypatch) -> None:

@@ -165,3 +165,5 @@ suite, whose stand-in pipelines hold `schemas: dict = {}` and so pass through th
 Open points for the reviewer: `_forget_table_state` and `_forget_cursors` (pipeline_drop) store the
 schema as restored, before the helper cleans it, on the `clear_table`/refresh path; no data is
 truncated by that, but a mixed schema can be written once more there.
+
+CI fix: `test_sink.py::_FakeSchema` (the only fake schema in the tests) now carries a real `naming` and a `drop_tables`, which `_keep_only_own_table` reads; the helper is unchanged. Not verified locally.
