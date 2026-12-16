@@ -158,6 +158,7 @@ from typing import Any, Protocol
 
 import dlt
 import pyarrow as pa
+from dlt.common.schema import utils as dlt_schema_utils
 from dlt.common.utils import uniq_id_base64
 from dlt.destinations import filesystem
 from dlt.destinations.adapters import iceberg_adapter, iceberg_partition
@@ -670,6 +671,49 @@ def _forget_table_state(pipeline: Any) -> None:
                 remembered.setdefault(schema_name, []).append(resource_name)
     for schema_name, resources in sorted(remembered.items()):
         pipeline_drop(pipeline, resources=sorted(resources), schema_name=schema_name, state_only=True)()
+
+
+def _keep_only_own_table(pipeline: Any, bronze_table_name: str) -> list[str]:
+    """`SRC-69` (QA `LH-SRC-10-51`): a Bronze pipeline holds no data table but its own.
+    Removes, in memory, every table that is not `bronze_table_name` (or one nested under
+    it) and not one of `dlt`'s own (`_dlt_*`) from every schema the pipeline holds; returns
+    the sorted names removed, empty when the schemas were clean.
+
+    Why: all Bronze pipelines share the dataset `bronze` and so its `_dlt_version` folder,
+    and every SQL connector's source has the same schema name. Restoring a schema from the
+    bucket (`sync_destination`) takes the newest stored one OF THAT NAME, whichever pipeline
+    wrote it (`_get_stored_schema_by_hash_or_newest`, `dlt` 1.30.0), so a pipeline can come
+    back holding another connector's table. A `replace` run then writes an empty items file
+    for every table of the schema that records the running resource's name and got no data
+    (`Extract._handle_empty_tables`), and the other connector's table is emptied. Both
+    connectors read a source object of the same name, as the QA runs did (`qa_orders`).
+
+    Nothing is removed from Iceberg or the catalog; this edits only what the pipeline
+    believes it owns, and the run then stores the cleaned schema, so a mixed schema stops
+    spreading. Called after the last `sync_destination` and before the run (the sync is
+    what brings the foreign table in). A removal is logged by name, to the log only: it
+    means a schema was mixed.
+
+    The own table is matched by its name and by its normalised name, and its nested tables
+    (`parent` chain) are kept with it."""
+    removed: list[str] = []
+    # `.values()` as `history.refuse_history_rows` reads them: the live schemas, edited in place.
+    for schema in list(pipeline.schemas.values()):
+        own = {bronze_table_name, schema.naming.normalize_table_identifier(bronze_table_name)}
+        kept = {name for name in own if name in schema.tables}
+        for name in list(kept):
+            kept.update(table["name"] for table in dlt_schema_utils.get_nested_tables(schema.tables, name))
+        foreign = sorted(name for name in schema.tables if name not in kept and not name.startswith("_dlt_"))
+        if foreign:
+            schema.drop_tables(foreign)
+            removed.extend(foreign)
+    if removed:
+        logger.warning(
+            "SRC-69: the pipeline of %r held other tables, removed from what it believes it owns: %s",
+            bronze_table_name,
+            ", ".join(sorted(set(removed))),
+        )
+    return sorted(removed)
 
 
 def _bronze_pipeline(bronze_table_name: str, config: SinkConfig) -> Any:
@@ -1322,6 +1366,10 @@ def load_via_sink(
         # re-reads and re-merges the last row.
         write_disposition = "replace"
     try:
+        # SRC-69 (QA LH-SRC-10-51): after the last `sync_destination` above, which is what can
+        # bring another connector's table into this pipeline's schema, and before the run
+        # that would truncate it; see `_keep_only_own_table`.
+        _keep_only_own_table(pipeline, bronze_table_name)
         # SRC-48 (decision 10): before the run, so the replace below finds neither the stored
         # column nor the Iceberg one; a failure here fails the load, with the column kept.
         _drop_left_out_columns(pipeline, bronze_table_name, plan, drop_columns)
