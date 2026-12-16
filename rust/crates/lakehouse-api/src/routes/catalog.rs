@@ -3768,7 +3768,14 @@ impl RowFilterGuard {
     /// caller. An asset that names no table is withheld only when the
     /// lookup failed: no policy can name it.
     pub(crate) fn withholds(&self, key: Option<&str>) -> bool {
-        self.lookup_failed || key.is_some_and(|key| self.tables.contains(&key.to_ascii_lowercase()))
+        // `PR #859 review B2`: the set holds two-part keys (see
+        // `row_filtered_tables_async`), so the asset's key is reduced the same
+        // way before the comparison.
+        self.lookup_failed
+            || key.is_some_and(|key| {
+                self.tables
+                    .contains(&crate::sql_rewrite::short_key_of(&key.to_ascii_lowercase()))
+            })
     }
 
     /// [`withhold_counts`] on every asset of `assets` this guard covers.
@@ -7888,6 +7895,85 @@ mod tests {
             failed.apply(&mut assets);
             assert_eq!(assets[1]["rows"], Value::Null);
             assert_eq!(assets[1]["countsWithheld"], json!("row_filter"));
+        }
+
+        /// `GOV-27`, `PR #859 review B2`: a row filter authored on a
+        /// three-part name still withholds the counts of the two-part asset.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn a_three_part_row_filter_policy_withholds_the_asset_counts(
+            pool: lakehouse_store::PgPool,
+        ) {
+            let server = MockServer::start().await;
+            let (status, body) = detail_with_conditions(
+                &pool,
+                &server,
+                analyst("catalog:read, query:read"),
+                Some(
+                    r#"{"roles":["Analyst"],"table":"iceberg.serving.mart_x","rowFilter":"id <= 4"}"#,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["rows"], Value::Null, "{body}");
+            assert_eq!(body["countsWithheld"], json!("row_filter"), "{body}");
+        }
+
+        /// `PR #859 review B2`: the set the policy read returns holds the
+        /// two-part key of a three-part policy on `iceberg.bronze.<t>`, and a
+        /// two-part policy as it was, so both match a Bronze asset and
+        /// `table_detail`'s `{ns}.{table}` key (which use the same guard).
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn the_row_filtered_set_holds_two_part_keys_for_three_part_policies(
+            pool: lakehouse_store::PgPool,
+        ) {
+            for (name, table) in [
+                ("three-part", "Iceberg.Bronze.Orders"),
+                ("two-part", "bronze.invoices"),
+            ] {
+                lakehouse_store::governance::create_policy(
+                    &pool,
+                    &CreatePolicyInput {
+                        name: format!("gov27-{name}"),
+                        kind: "Row filter".to_owned(),
+                        subjects: "Analyst".to_owned(),
+                        resources: table.to_owned(),
+                        effect: "Permit with obligation".to_owned(),
+                        conditions: Some(format!(
+                            r#"{{"roles":["Analyst"],"table":"{table}","rowFilter":"id <= 4"}}"#
+                        )),
+                        activate: true,
+                        owner: None,
+                    },
+                )
+                .await
+                .expect("seeding the policy must succeed");
+            }
+            let server = MockServer::start().await;
+            let mut env = HashMap::new();
+            env.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
+            env.insert("CH_URL".to_owned(), server.uri());
+            env.insert("CATALOG_TENANT_ID".to_owned(), TENANT_A.to_owned());
+            let state = AppState::new(Config::from_map(&env).expect("a valid test Config"));
+
+            let tables = crate::policy_engine::PolicyEngineObligations::from_state(&state)
+                .row_filtered_tables_async(&["Analyst".to_owned()])
+                .await
+                .expect("the policy read answers");
+            assert!(tables.contains("bronze.orders"), "{tables:?}");
+            assert!(tables.contains("bronze.invoices"), "{tables:?}");
+
+            // The guard compares the asset key (any case, any catalog prefix)
+            // with those keys: a Bronze asset's key and `table_detail`'s
+            // `{ns}.{table}` are both covered.
+            let guard = RowFilterGuard {
+                tables,
+                lookup_failed: false,
+            };
+            assert!(guard.withholds(Some("bronze.orders")));
+            assert!(guard.withholds(Some("Bronze.Invoices")));
+            assert!(guard.withholds(Some("iceberg.bronze.orders")));
+            assert!(!guard.withholds(Some("bronze.other")));
+            assert!(!guard.withholds(None));
         }
 
         /// The larger sample goes through the same rewrite as the five rows

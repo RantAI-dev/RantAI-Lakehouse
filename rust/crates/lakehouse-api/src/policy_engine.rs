@@ -984,7 +984,7 @@ impl<'a> PolicyEngineObligations<'a> {
             .any(|c| c.roles.iter().any(|r| roles.contains(r))))
     }
 
-    /// `GOV-27`: the tables (lowercased, as the policies name them) on which
+    /// `GOV-27`: the tables (lowercased, reduced to their last two segments) on which
     /// a `status = 'ready'` policy puts a row filter on a principal holding
     /// `roles`. One policy read for any number of tables, so a catalog list
     /// can ask once. It applies the same match as [`Self::obligations_for_async`]
@@ -1009,7 +1009,11 @@ impl<'a> PolicyEngineObligations<'a> {
                         .as_deref()
                         .is_some_and(|f| !f.trim().is_empty())
             })
-            .map(|c| c.table.to_ascii_lowercase())
+            // `PR #859 review B2`: a policy may be authored on a three-part
+            // name (`iceberg.bronze.x`, `BI-44` slice 2), while an asset's
+            // key is two-part. Keeping the last two segments makes a
+            // three-part policy match on any catalog, the fail-closed reading.
+            .map(|c| crate::sql_rewrite::short_key_of(&c.table.to_ascii_lowercase()))
             .collect())
     }
 
