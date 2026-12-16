@@ -414,3 +414,27 @@ Out of scope: the column picker's "TLS error" on staging; any change to D3;
 CI only: `dagster-unit-tests` and `dagster-loader-tests` on the PR. No cargo,
 pytest or other build on this machine (owner rule). The handoff names the CI
 run and its counts.
+
+### Handoff (round 4)
+
+Developer, 2026-12-16, branch `fix/src-48-retry-keeps-column`.
+
+Commits (plan order):
+
+1. `10acff045` `SRC-48 test(ingest): a retry after the schema commit still drops the column dlt remembers`
+   (task 1: `test_src_48_a_retry_after_the_schema_commit_still_drops_the_column_dlt_remembers` in
+   `test_sink_drop_columns_modes.py`; test only, expected red on the unchanged `sink.py`).
+2. `2d5c8f62a` `SRC-48 fix(ingest): a retry drops the left-out column from the stored dlt schema too`
+   (tasks 2 and 3: `_drop_left_out_columns` cleans the stored `dlt` schema and Iceberg
+   independently and returns the sorted union; docstring D3 paragraph corrected; unit test
+   `test_src_48_a_name_only_the_stored_dlt_schema_has_is_removed_from_it_without_a_schema_commit`
+   in `test_typed_load.py`).
+
+Also changed beyond the plan's wording: the "key, cursor or system column is not dropped"
+warning now also fires when the protected name is only in the stored `dlt` schema.
+
+What was run: `python3 -m py_compile` on the three touched Python files, nothing else.
+
+*Not verified* locally: no pytest, no loader run (owner rule). The new tests and the existing
+`test_typed_load.py` tests that call the function directly are verified by CI only
+(`dagster-unit-tests`, `dagster-loader-tests`); the planner reads the CI run and counts.
