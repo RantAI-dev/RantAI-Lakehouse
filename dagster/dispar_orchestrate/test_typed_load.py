@@ -599,3 +599,22 @@ def test_src_48_a_name_the_table_does_not_have_changes_nothing_and_makes_no_sche
     assert sink_module._drop_left_out_columns(pipeline, "t", plan, ["nope"]) == []
     table.refresh()
     assert (table.metadata.current_schema_id, len(table.metadata.schemas), len(table.metadata.snapshots)) == before
+
+
+@loader
+def test_src_48_a_name_only_the_stored_dlt_schema_has_is_removed_from_it_without_a_schema_commit(local_catalog, tmp_path, monkeypatch):
+    """`SRC-48 round 4 (QA TC-1706 retest 2026-12-16)`: the state a failed attempt 1 leaves,
+    the column gone from Iceberg and still in the stored `dlt` schema. The name is removed
+    from the stored schema and returned, and Iceberg is not committed to again."""
+    pipeline, _, _ = _left_out_load(monkeypatch, str(tmp_path))
+    table = sink_module.history.open_table(pipeline, "t", sync=False)
+    with table.update_schema() as update:
+        update.delete_column("c")
+    table.refresh()
+    before = (table.metadata.current_schema_id, len(table.metadata.schemas), len(table.metadata.snapshots))
+    assert "c" in pipeline.default_schema.tables["t"]["columns"], "the setup: `dlt` still remembers it"
+    plan = sink_module.LoadPlan(mode="replace")
+    assert sink_module._drop_left_out_columns(pipeline, "t", plan, ["c"]) == ["c"]
+    assert "c" not in pipeline.default_schema.tables["t"]["columns"]
+    table.refresh()
+    assert (table.metadata.current_schema_id, len(table.metadata.schemas), len(table.metadata.snapshots)) == before
