@@ -331,3 +331,86 @@ No BLOCKER, no SHOULD-FIX.
   the merge is the verification; nothing was run on this machine.
 - After merge and deploy, QA `TC-1706` is retested on staging: untick a
   column of a replaced table, load, and read the table's schema back.
+
+## Round 4: staging retest finding (planner, 2026-12-16, base `origin/main` `f59f4223b`)
+
+### What QA saw
+
+QA `TC-1706`, staging build `f59f4223` (#621 merged). Connector alfamei POS, table
+`public.kasir` (Replace all rows); `shift` left out through `PUT .../ingest-spec`.
+The column picker could not read the source's columns on staging (the API's own
+connection test answers "TLS error" for this source); that is an environment
+problem and not part of this round.
+
+- Run `484e66b1` (refresh, removing rows): attempt 1 failed ("the source did not
+  answer in time"); attempt 2 loaded 8 rows, log "1 columns left out of this load".
+  Afterwards `shift` was **still in the table**, now as the last column, null in
+  all 8 rows.
+- Run `ddda0cf0` (the next scheduled run, attempt 1 succeeded): `shift` gone from
+  the table schema. The fix works when the first attempt succeeds.
+
+### Cause (verified against `adapters/sink.py` at `f59f4223b`)
+
+`_drop_left_out_columns` decides what to drop from the Iceberg schema alone
+(`held`), and only then removes the same names from the stored `dlt` schema.
+Attempt 1 committed the Iceberg drop and then failed; its removal from the stored
+`dlt` schema was never saved, because the run failed before `dlt` saved its schema.
+Attempt 2 found no `shift` in Iceberg, so `dropped` was empty and the function
+returned before touching the stored schema. `dlt` still had `shift` in its schema,
+so it added the column back and wrote nulls into it.
+
+The docstring's statement of the D3 window ("a load that fails after the schema
+commit leaves the old rows without the column until the next run") is therefore
+wrong as written: the next run (or the next attempt) brought the column back.
+
+### Decision (D3 stands, the gap is closed)
+
+- D3's two-commit window stays as the owner signed it.
+- The two stores are cleaned **independently**.
+  - From the stored `dlt` schema, every name in `drop_columns` that schema holds,
+    minus the protected names (system, key, cursor), is removed, whether or not
+    Iceberg still has it.
+  - From Iceberg, the names Iceberg holds, as now, with one schema commit, and no
+    commit when there are none.
+- The guards stay the same: only `replace` and `replace_dedup` plans, nothing when
+  `drop_columns` is empty, and a key, cursor or system name is never dropped.
+  The existing early return when the Iceberg table does not exist also stays.
+- The return value is the sorted union of the names removed from either store.
+
+### Tasks (developer)
+
+1. **Test first, proving the gap.**
+   - Add a test in `dagster/dispar_orchestrate/test_sink_drop_columns_modes.py`, in
+     the same harness, with a full-sentence name, e.g.
+     `test_src_48_a_retry_after_the_schema_commit_still_drops_the_column_dlt_remembers`.
+   - Setup:
+     1. Load a table of `a, b, c` through `load_via_sink` with a `replace` plan.
+     2. Delete `c` from the Iceberg table directly (`update_schema().delete_column`),
+        leaving the stored `dlt` schema with `c`. This is the state a failed
+        attempt 1 leaves.
+     3. Run `load_via_sink` again, `replace`, a source without `c`,
+        `drop_columns=["c"]`.
+   - Assert: the Iceberg schema has no `c`; the stored `dlt` schema has no `c`; the
+     rows' `a` and `b` are right.
+   - Show the test failing on the unchanged `sink.py` (CI run or the run on the
+     branch commit that adds only the test). Do not run it on this machine.
+2. **Fix `_drop_left_out_columns`** as decided above. Cite
+   `SRC-48 round 4 (QA TC-1706 retest 2026-12-16)` at the fix site.
+   - Correct the docstring's D3 paragraph: on a failed load after the schema
+     commit, the old rows stay without the column, and the retry or the next
+     run removes it from the stored `dlt` schema too, so it does not come back.
+3. **Check the unit tests that call the function directly**
+   (`test_typed_load.py` around lines 488–600).
+   - They must still hold: a name neither store has returns `[]` and makes no
+     commit.
+   - Add one unit test there: a name only the stored `dlt` schema has is removed
+     from it, returns that name, and makes no Iceberg schema commit.
+
+Out of scope: the column picker's "TLS error" on staging; any change to D3;
+`BACKLOG.md` (the planner updates it after merge).
+
+### Verification
+
+CI only: `dagster-unit-tests` and `dagster-loader-tests` on the PR. No cargo,
+pytest or other build on this machine (owner rule). The handoff names the CI
+run and its counts.
