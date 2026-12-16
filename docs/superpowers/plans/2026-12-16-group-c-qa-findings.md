@@ -478,6 +478,30 @@ order, one commit each (task 11 is this entry and the feature pages).
   `connector-operations.md`. `BACKLOG.md` is untouched.
 
 
+### Handoff round 1 (developer)
+
+Fixes for "Round 1" of the review, one commit per finding:
+
+1. `2469599f1` GOV-27 fix(api): reword a comment the R11 lint read as a bare Iceberg count (`PR #859 review B1`)
+2. `ad45e5e9f` GOV-27 fix(api): a three-part row-filter policy withholds the asset's counts (`PR #859 review B2`).
+   `row_filtered_tables_async` stores `sql_rewrite::short_key_of` of the lowercased table, and
+   `RowFilterGuard::withholds` reduces the asset key the same way. Tests added in `routes/catalog.rs`:
+   a three-part policy on the asset detail, and the policy read returning `bronze.orders` for
+   `Iceberg.Bronze.Orders` and `bronze.invoices` for a two-part policy, with the guard matching
+   Bronze keys in any case. `table_detail` uses the same guard with its `{ns}.{table}` key; I did
+   not add a separate `table_detail` route test (it needs a Lakekeeper mock), so that path is
+   covered by the guard test only.
+3. (next commit) SRC-49 fix(connectors): the REST test names the refused endpoint, not the base URL
+   (`PR #859 review S3`), test `probe_rest_names_the_endpoint_when_its_path_changes_the_host`
+   with the path `@other.example/x`.
+
+Commands run:
+- `python3 ops/lint/check_bare_iceberg_count.py` -> "R11 guard: no bare count() against a Bronze Iceberg table found." (before: failed at `catalog.rs:3730`)
+- `python3 ops/lint/check_intra_package_imports.py` -> "OK: all intra-package dispar_orchestrate imports resolve"
+- `cd rust && cargo fmt --check` -> exit 0 after each commit
+
+Not verified (builds and tests run in CI): all Rust compilation, clippy and the new tests.
+
 ## Review
 
 ### Round 1 (planner, 2026-12-16, head `869c84fde`)
