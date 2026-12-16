@@ -18,6 +18,7 @@ import { DropdownMenuItem } from "@rantai/design-system/ui/dropdown-menu"
 import { EmptyState, ErrorState } from "@/components/patterns/page-states"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Spinner } from "@/components/ui/spinner"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useDataTable } from "@/hooks/use-data-table"
 import { useInfiniteTableQuery } from "@/hooks/use-infinite-table-query"
@@ -145,6 +146,7 @@ export function CatalogPage() {
     hasNextPage,
     isFetchingNextPage,
     isLoading,
+    isPlaceholderData,
     error,
     refetch,
     supported,
@@ -332,6 +334,11 @@ export function CatalogPage() {
     },
   })
 
+  // UX-11 (LH-UX-8-02): a new sort or filter keeps the old rows on screen as
+  // placeholder data until the answer arrives. Without a sign the table looks
+  // frozen, or looks like the sort did nothing. Next-page loads are not this.
+  const replacing = isPlaceholderData && !isFetchingNextPage
+
   const infiniteState = useMemo(
     () => ({
       onLoadMore: () => {
@@ -453,6 +460,20 @@ export function CatalogPage() {
             ) : rows.length === 0 ? (
               <CatalogNoRows />
             ) : (
+              <div
+                aria-busy={replacing}
+                data-testid="catalog-results"
+                className={replacing ? "opacity-60 transition-opacity" : "transition-opacity"}
+              >
+                {replacing ? (
+                  <div
+                    role="status"
+                    className="text-muted-foreground flex items-center gap-2 pb-2 text-sm"
+                  >
+                    <Spinner />
+                    <span>Updating results…</span>
+                  </div>
+                ) : null}
               <DataTable
                 table={table}
                 groupSummaries={groupSummaries}
@@ -476,6 +497,7 @@ export function CatalogPage() {
                   </>
                 )}
               />
+              </div>
             )}
           </>
         )}
