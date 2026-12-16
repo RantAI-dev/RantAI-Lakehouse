@@ -133,12 +133,32 @@ def test_the_closed_class_list_is_the_one_the_api_accepts() -> None:
         "unreachable",
         "sign_in_refused",
         "address_refused",
+        "tls_failed",
         "no_permission",
         "timeout",
         "too_many_objects",
         "not_supported",
         "failed",
     }
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_rest_endpoint_that_answers_unauthorized_or_forbidden_is_sign_in_refused(status: int) -> None:
+    import requests
+
+    response = requests.Response()
+    response.status_code = status
+    error = requests.HTTPError(f"{status} Client Error", response=response)
+    assert discover.classify_discovery(error) == discover.SIGN_IN_REFUSED
+
+
+def test_a_rest_endpoint_that_answers_not_found_stays_an_unnamed_failure() -> None:
+    import requests
+
+    response = requests.Response()
+    response.status_code = 404
+    error = requests.HTTPError("404 Client Error", response=response)
+    assert discover.classify_discovery(error) == discover.FAILED
 
 
 # --- the request ---------------------------------------------------------------------
