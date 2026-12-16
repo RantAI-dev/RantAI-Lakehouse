@@ -406,6 +406,22 @@ async fn rewrite_sql_for_principal_inner(
                 ApiError::Unprocessable(crate::policy_engine::refusal_message(&err).to_owned())
             })?,
     };
+    // QS-19 (LH-UX-9-04): the Catalog's name for a Bronze table,
+    // `bronze.<t>`, is written as the engine's own Iceberg name BEFORE the
+    // tenant gate and the policy rewrite, so both see the name they see for
+    // the full spelling (`canonicalize` gives `bronze.<t>` for all of them).
+    // History keeps the SQL as the person wrote it (the caller records its own
+    // `statement`, not this text).
+    let sql = crate::sql_rewrite::expand_bronze_short_names(
+        &sql,
+        engine_kind,
+        state
+            .config
+            .iceberg_query_db
+            .as_ref()
+            .map(lakehouse_core::ident::Ident::as_str),
+    )
+    .unwrap_or(sql);
     let placeholders = crate::sql_rewrite::PlaceholderValues {
         principal_id: Some(principal.id.uuid().to_string()),
         principal_tenant_ids: principal

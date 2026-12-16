@@ -257,3 +257,38 @@ async fn a_statement_the_rewrite_refuses_is_refused_by_the_assistant_and_never_e
         "nothing may be explained"
     );
 }
+
+/// `QS-19` (`LH-UX-9-04`): the Catalog's name for a Bronze table,
+/// `bronze.<t>`, is written as the catalog database's identifier before the
+/// run route's guards, so the engine is asked for a table it has. The
+/// statement is explained as the rewrite wrote it.
+#[tokio::test]
+async fn a_short_bronze_name_is_sent_to_clickhouse_as_the_iceberg_catalog_name() {
+    let ch = MockServer::start().await;
+    mount(&ch).await;
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert("CH_URL".to_owned(), ch.uri());
+    overrides.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+    overrides.insert(
+        "CATALOG_TENANT_ID".to_owned(),
+        "11111111-1111-4111-8111-000000000001".to_owned(),
+    );
+    let TestApp { router, pool } = spin_up_with_env(&overrides).await;
+    let cookie = session_cookie_for_seeded_user(&pool, "rina@meridian.example").await;
+
+    let (status, body) = post(
+        &router,
+        "/api/query/estimate",
+        &cookie,
+        json!({ "sql": "SELECT email FROM bronze.orders" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent = explained(&ch, "EXPLAIN ESTIMATE").await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("FROM icecat_api.`bronze.orders`"),
+        "{}",
+        sent[0]
+    );
+}
