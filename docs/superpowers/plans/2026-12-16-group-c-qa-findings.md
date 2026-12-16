@@ -553,3 +553,22 @@ remote branch).
 
 Re-run after the fixes: `cargo fmt --check`, the R11 and intra-package
 lints, `bun run typecheck` and `bun run lint` if TS is touched.
+
+### Round 2 (planner, 2026-12-16, head `ffa99e375`, PR marked ready so the heavy jobs ran)
+
+Round 1 findings 1–3 are fixed. CI on `ffa99e375`: every job is green except
+`Rust · test 1/6`. Its one failure in 1,575 tests is
+`connector_oauth_flow::the_test_refreshes_and_keeps_a_refresh_token_the_provider_rotated`
+(`tests/connector_oauth_flow.rs:759`), with the message "REST request
+rejected: HTTP 404".
+
+1. **BLOCKER: the OAuth fixture mocks only the base URL.** The fixture
+   declares `endpoints: [{ "path": "/items" }]` on `baseUrl` `<mock>/api`
+   (`:219-222`), but mounts only `GET /api` (`:186-187`). Test connection
+   now calls the first declared endpoint (decision 8 (1)), so it gets a 404.
+   The code is right; the test's mock predates the decision. Move (or add)
+   the mock to `GET /api/items`, keeping the access-token check it has. Do
+   not change the assertions. Grep the other test files for REST fixtures
+   whose mock does not answer their declared endpoint (rule 6). Cite
+   `PR #859 review R2-1` in the commit body and say why the test changed
+   (rule 2).
