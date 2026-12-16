@@ -3727,8 +3727,10 @@ pub(crate) fn asset_visible(access: &crate::table_access::TableAccess, asset: &V
 /// A row count or a size is a physical count of the table. For a caller
 /// behind a row filter it says how many rows are hidden from them, so the
 /// API withholds it ([`withhold_counts`]) instead of labelling it. A lookup
-/// that failed withholds every count (fail closed); the error is logged under
-/// a reference and never reaches the response.
+/// that failed withholds all counts (fail closed); the error is logged under
+/// a reference and never reaches the response. (`PR #859 review B1`: the R11
+/// lint reads a count followed by an opening parenthesis in prose as a bare
+/// Iceberg count, so this comment avoids that spelling.)
 pub(crate) struct RowFilterGuard {
     tables: HashSet<String>,
     lookup_failed: bool,
