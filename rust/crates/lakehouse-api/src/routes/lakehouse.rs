@@ -823,6 +823,10 @@ pub async fn table_detail(
     crate::routes::catalog::ensure_key_readable_with(&access, &format!("{ns}.{table}"))?;
     let namespace = NamespaceIdent::from_strs([ns.as_str()])
         .map_err(|_| ApiError::BadRequest("ns is invalid".to_owned()))?;
+    // `GOV-27`: whether this caller is behind a row filter on the table.
+    let counts_withheld = crate::routes::catalog::RowFilterGuard::for_principal(&state, &principal)
+        .await
+        .withholds(Some(&format!("{ns}.{table}")));
     let ident = TableIdent::new(namespace, table);
 
     let detail = lakehouse_catalog::call(&state, {
@@ -846,10 +850,36 @@ pub async fn table_detail(
     // small files and `compactionAvailable: false` are both measured facts,
     // not an inference from whether `TRINO_URL` happens to be set.
     let probes = health::cached_probe_all(&state).await;
-    Ok(ApiJson(table_detail_body(
-        &detail,
-        health::trino_compaction_available(&probes),
-    )))
+    let mut body = table_detail_body(&detail, health::trino_compaction_available(&probes));
+    if counts_withheld {
+        withhold_table_counts(&mut body);
+    }
+    Ok(ApiJson(body))
+}
+
+/// `GOV-27`: the row counts and the size of a table are physical, so for a
+/// caller behind a row filter they say how many rows are hidden. Nulls
+/// `stats.recordCount`, `stats.totalBytes` and each snapshot's
+/// `addedRecords`, `deletedRecords` and `totalRecords`, and marks the body
+/// `countsWithheld: "row_filter"`. File and snapshot counts stay: they are not
+/// counts of rows.
+fn withhold_table_counts(body: &mut Value) {
+    if let Some(stats) = body.get_mut("stats").and_then(Value::as_object_mut) {
+        stats.insert("recordCount".to_owned(), Value::Null);
+        stats.insert("totalBytes".to_owned(), Value::Null);
+    }
+    if let Some(snapshots) = body.get_mut("snapshots").and_then(Value::as_array_mut) {
+        for snapshot in snapshots {
+            if let Some(summary) = snapshot.get_mut("summary").and_then(Value::as_object_mut) {
+                for field in ["addedRecords", "deletedRecords", "totalRecords"] {
+                    summary.insert(field.to_owned(), Value::Null);
+                }
+            }
+        }
+    }
+    if let Some(o) = body.as_object_mut() {
+        o.insert("countsWithheld".to_owned(), json!("row_filter"));
+    }
 }
 
 /// Builds `GET /api/lakehouse/compaction-status`'s body from already-read
@@ -1526,6 +1556,35 @@ mod tests {
         assert_eq!(body["stats"]["snapshotCount"], json!(1));
         assert_eq!(body["stats"]["metadataLogCount"], json!(1));
         assert_eq!(body["compactionAvailable"], json!(false));
+    }
+
+    /// `GOV-27`: a row-filtered caller gets no row count, no size and no
+    /// per-snapshot record count, and the body says why.
+    #[test]
+    fn withholding_table_counts_nulls_every_row_count_and_the_size() {
+        let mut body = json!({
+            "snapshots": [{
+                "id": "1",
+                "summary": {
+                    "addedRecords": 100,
+                    "deletedRecords": 4,
+                    "totalRecords": 96,
+                    "totalDataFiles": 2,
+                },
+            }],
+            "stats": { "fileCount": 2, "recordCount": 96, "totalBytes": 1024 },
+        });
+
+        withhold_table_counts(&mut body);
+
+        assert_eq!(body["stats"]["recordCount"], Value::Null);
+        assert_eq!(body["stats"]["totalBytes"], Value::Null);
+        assert_eq!(body["stats"]["fileCount"], json!(2));
+        for field in ["addedRecords", "deletedRecords", "totalRecords"] {
+            assert_eq!(body["snapshots"][0]["summary"][field], Value::Null);
+        }
+        assert_eq!(body["snapshots"][0]["summary"]["totalDataFiles"], json!(2));
+        assert_eq!(body["countsWithheld"], json!("row_filter"));
     }
 
     /// OPS-21: a measured count reaches the response as a number, and the
