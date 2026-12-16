@@ -824,10 +824,26 @@ fn oracle_privileges(facts: &OracleSetupFacts, user: &str) -> SetupCheck {
 const TRACE_ARCHIVELOG: &str = "LOG_MODE=ARCHIVELOG and restart the connector";
 const TRACE_SUPPLEMENTAL: &str = "Supplemental logging not properly configured";
 
-/// The setup checks a failed Oracle connector's `trace` explains: `missing` for each of the two
-/// settings above whose message it carries. Empty for any other trace. Pure.
+/// Two more `Oracle` traces (`SRC-68`, QA retest `LH-SRC-4-12`, staging, 2026-12-16), each seen
+/// in the `Kafka Connect` log of a failed capture that the two messages above did not explain:
+///
+/// - `LOGMINING` revoked: `java.sql.SQLSyntaxErrorException: ORA-01031: insufficient privileges`
+///   with `ORA-06512: at "SYS.DBMS_LOGMNR"`, raised from `sys.dbms_logmnr.start_logmnr` ("Got
+///   exception when starting mining session"). Both fragments are required, because `ORA-01031`
+///   alone is any refused statement.
+/// - A table the capture's dictionary could not resolve: "Failed to resolve a table for object id
+///   N in the UPDATE event with SCN ... table was dropped and purged, or ... data dictionary
+///   predates a schema change". `Restart capture` did not clear it in QA; deleting and recreating
+///   the connector (a new snapshot) did.
+const TRACE_ORACLE_REFUSED: &str = "ORA-01031";
+const TRACE_ORACLE_LOGMNR: &str = "DBMS_LOGMNR";
+const TRACE_ORACLE_UNRESOLVED_TABLE: &str = "Failed to resolve a table for object id";
+
+/// The setup checks a failed Oracle connector's `trace` explains: `missing` for each of the
+/// settings above whose message it carries. `user` is the dial's login, for the `LOGMINING`
+/// grant (`"<login>"` when the dial has none). Empty for any other trace. Pure.
 #[must_use]
-pub fn oracle_trace_checks(trace: &str) -> Vec<SetupCheck> {
+pub fn oracle_trace_checks(trace: &str, user: Option<&str>) -> Vec<SetupCheck> {
     let mut checks = Vec::new();
     if trace.contains(TRACE_ARCHIVELOG) {
         checks.push(oracle_archivelog(&OracleSetupFacts {
@@ -841,7 +857,42 @@ pub fn oracle_trace_checks(trace: &str) -> Vec<SetupCheck> {
             ..OracleSetupFacts::default()
         }));
     }
+    if trace.contains(TRACE_ORACLE_REFUSED) && trace.contains(TRACE_ORACLE_LOGMNR) {
+        checks.push(missing(
+            "LogMiner privileges",
+            "Oracle refused to start LogMiner for this login (insufficient privileges). Grant \
+             LOGMINING, then Restart capture; Test lists every privilege the login lacks.",
+            format!(
+                "GRANT LOGMINING TO {} CONTAINER=ALL;",
+                user.map_or_else(|| "\"<login>\"".to_owned(), oracle_ident)
+            ),
+        ));
+    }
+    if trace.contains(TRACE_ORACLE_UNRESOLVED_TABLE) {
+        checks.push(missing_without_command(
+            "Capture dictionary",
+            "The capture read a change to a table it cannot identify: the table was dropped and \
+             recreated, or changed before the capture's dictionary was taken. Restart capture \
+             does not clear this. Delete and recreate the connector to start from a new snapshot.",
+        ));
+    }
     checks
+}
+
+/// The one check a failed capture shows when its trace explained nothing, or could not be read
+/// (`SRC-68`): so a failure never answers with no next step. `unchecked`, not `missing`, because
+/// no setting is known to be missing; no command. `connect_name` is the API's own connector name
+/// (`lakehouse-<id>`), never upstream text. Pure.
+#[must_use]
+pub fn unexplained_failure(connect_name: &str) -> SetupCheck {
+    unchecked(
+        "Capture failure",
+        &format!(
+            "Kafka Connect reports that the capture failed with an error this version does not \
+             explain. Run Test to check the source's setup, then Restart capture. The error is in \
+             the Kafka Connect log of connector {connect_name}."
+        ),
+    )
 }
 
 // ── Failed captures, every driver (`SRC-52`) ───────────────────────────────
@@ -871,12 +922,12 @@ const TRACE_UNREACHABLE: [&str; 4] = [
 ];
 
 /// The setup checks a failed capture's `trace` explains, for every driver: `missing` for each
-/// fixed fragment above whose message it carries, plus the two Oracle ones
+/// fixed fragment above whose message it carries, plus the `Oracle` ones
 /// ([`oracle_trace_checks`]). `user` is the dial's login, for the command of a check that names
 /// the account; `None` leaves a placeholder. Empty for a trace that matches nothing. Pure.
 #[must_use]
 pub fn trace_checks(trace: &str, user: Option<&str>) -> Vec<SetupCheck> {
-    let mut checks = oracle_trace_checks(trace);
+    let mut checks = oracle_trace_checks(trace, user);
     let mysql_account = user.map_or_else(
         || "<account>".to_owned(),
         |u| format!("{}@'%'", mysql_string(u)),
@@ -1680,25 +1731,79 @@ mod tests {
             The Oracle server is not configured to use a archive log LOG_MODE, which is required for this \
             connector to work properly. Change the Oracle configuration to use a LOG_MODE=ARCHIVELOG and \
             restart the connector.";
-        let checks = oracle_trace_checks(archive);
+        let checks = oracle_trace_checks(archive, None);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].setting, "ARCHIVELOG");
         assert_eq!(checks[0].status, SetupStatus::Missing);
         let supplemental = "io.debezium.DebeziumException: Supplemental logging not properly configured. \
             Use: ALTER DATABASE ADD SUPPLEMENTAL LOG DATA";
-        let checks = oracle_trace_checks(supplemental);
+        let checks = oracle_trace_checks(supplemental, None);
         assert_eq!(checks.len(), 1);
         assert_eq!(
             checks[0].command.as_deref(),
             Some("ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;")
         );
-        let both = oracle_trace_checks(&format!("{archive}\n{supplemental}"));
+        let both = oracle_trace_checks(&format!("{archive}\n{supplemental}"), None);
         assert_eq!(both.len(), 2);
         // Anything else explains nothing, and none of its text is carried.
         assert_eq!(
-            oracle_trace_checks("ORA-01017: invalid username/password SECRET_USER").len(),
+            oracle_trace_checks("ORA-01017: invalid username/password SECRET_USER", None).len(),
             0
         );
+    }
+
+    /// `SRC-68`: the `LOGMINING` refusal needs both `ORA-01031` and `DBMS_LOGMNR`.
+    #[test]
+    fn oracle_a_refused_logminer_start_names_the_logmining_grant() {
+        let trace = "java.sql.SQLSyntaxErrorException: ORA-01031: insufficient privileges\n\
+            ORA-06512: at \"SYS.DBMS_LOGMNR\", line 68\nORA-06512: at line 1";
+        let checks = oracle_trace_checks(trace, Some("c##capture"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "LogMiner privileges");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("GRANT LOGMINING TO \"C##CAPTURE\" CONTAINER=ALL;")
+        );
+        assert!(!checks[0].message.contains("ORA-"));
+        let anonymous = oracle_trace_checks(trace, None);
+        assert_eq!(
+            anonymous[0].command.as_deref(),
+            Some("GRANT LOGMINING TO \"<login>\" CONTAINER=ALL;")
+        );
+        // ORA-01031 alone is any refused statement: it explains nothing.
+        assert_eq!(
+            oracle_trace_checks("ORA-01031: insufficient privileges", Some("c##capture")).len(),
+            0
+        );
+    }
+
+    /// `SRC-68`: a change to a table the dictionary cannot resolve says what to do.
+    #[test]
+    fn oracle_an_unresolvable_table_says_to_recreate_the_connector() {
+        let trace = "io.debezium.DebeziumException: Failed to resolve a table for object id \
+            12345 in the UPDATE event with SCN 100";
+        let checks = oracle_trace_checks(trace, Some("c##capture"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "Capture dictionary");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(checks[0].command, None);
+        assert!(
+            checks[0]
+                .message
+                .contains("Delete and recreate the connector")
+        );
+        assert!(!checks[0].message.contains("12345"));
+    }
+
+    /// `SRC-68`: the fallback names the connector and carries no command.
+    #[test]
+    fn an_unexplained_failure_names_the_connector_and_has_no_command() {
+        let check = unexplained_failure("lakehouse-conn-7");
+        assert_eq!(check.setting, "Capture failure");
+        assert_eq!(check.status, SetupStatus::Unchecked);
+        assert_eq!(check.command, None);
+        assert!(check.message.contains("connector lakehouse-conn-7."));
     }
 
     #[test]

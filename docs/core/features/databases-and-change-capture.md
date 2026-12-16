@@ -209,14 +209,22 @@ promise it keeps better than it says:
 
 ### Failed captures (`SRC-52` to `SRC-56`)
 
-- **A failed capture says why only for known messages** (`SRC-52`). The API matches the error Kafka Connect
-  holds against fixed fragments and shows fixed setup checks; the error itself is never shown. An error it
-  does not know gives no checks.
+- **A failed capture says why for known messages, and always says something** (`SRC-52`, `SRC-68`). The API
+  matches the error Kafka Connect holds against fixed fragments and shows fixed setup checks; the error itself
+  is never shown. An error it does not know, or one that cannot be read, shows one "Capture failure" check
+  (not checked, no command): Kafka Connect reports a failure this version does not explain, run Test, then
+  Restart capture, and the error is in the Kafka Connect log of connector `lakehouse-<id>`. The Oracle
+  fragments are: `ARCHIVELOG` off, minimal supplemental logging off, a refused LogMiner start (`ORA-01031`
+  from `DBMS_LOGMNR`, shown as the `LOGMINING` grant), and a table the capture's dictionary cannot resolve
+  ("Capture dictionary": Restart capture does not clear it, delete and recreate the connector to start from a
+  new snapshot).
 - **Restart** (`SRC-55`). A failed capture has a Restart button for users who can manage connectors, and
   saving the connector restarts a failed capture. Kafka Connect does not try a failed task again by itself.
 - **The badge follows the capture** (`SRC-54`), with the orchestrator's next report (within about 30
   seconds): a failed capture makes the connector "unhealthy"; a running one puts back "healthy" only if the
-  capture is what changed it, so a failed connection test or load stays.
+  capture is what changed it, so a failed connection test or load stays. A connection test that passes does
+  not take back an "unhealthy" the capture set (`SRC-67`): the login can connect while the capture is failed.
+  A failing test takes over the badge.
 - **SQL Server needs `SELECT` on the `cdc` schema** (`SRC-56`). Without it the capture runs and no row
   arrives; the connection test now reports it. Other permissions are not checked by this.
 - **Saving can take up to about a minute** when the source does not answer: Kafka Connect dials it inside
@@ -298,8 +306,9 @@ What `Oracle CDC` needs and what it does not do. Proven by the `g4-oracle` gate 
   cannot resume where it stopped.
 - **All-column logging.** Without `ALTER TABLE ... ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` Debezium 3.7.0
   only logs a warning and keeps running: an update then reaches Bronze with its unchanged columns missing, and a
-  delete carries the key only. A *failed* connector can say why only for the two settings Debezium throws for
-  (`ARCHIVELOG` off, minimal supplemental logging off) and for a source it could not reach (`SRC-52`); the table
+  delete carries the key only. A *failed* connector can say why for the two settings Debezium throws for
+  (`ARCHIVELOG` off, minimal supplemental logging off), for a refused LogMiner start (`LOGMINING` revoked), for a
+  table the dictionary cannot resolve, and for a source it could not reach (`SRC-52`, `SRC-68`); the table-logging
   case is visible in the test, not in a failure.
 - **The documented grants.** The connector's login is a common user (`c##...`) with Debezium's documented
   LogMiner grants, no `DBA`: `CREATE SESSION`, `SET CONTAINER`, `LOGMINING`, `SELECT ANY TRANSACTION`,

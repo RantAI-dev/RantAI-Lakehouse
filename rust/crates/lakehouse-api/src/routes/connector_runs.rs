@@ -470,9 +470,8 @@ pub struct ChangeCaptureResponse {
     /// capture says `running` (`SRC-53`). Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     silent_since: Option<String>,
-    /// Setup checks a failed connector's trace explains (`SRC-4` Amendment 11, S11-d): for an
-    /// Oracle connector that failed because `ARCHIVELOG` or minimal supplemental logging is off.
-    /// Absent otherwise.
+    /// Setup checks a failed connector's trace explains (`SRC-4` Amendment 11, S11-d), or, when it
+    /// explains nothing, the one `Capture failure` check (`SRC-68`). Absent when not failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_checks: Option<Vec<connectors::SetupCheck>>,
 }
@@ -537,11 +536,19 @@ pub async fn change_capture(
     );
     let setup_checks = if failed {
         let user = capture_user(&state, &id).await;
-        let checks = crate::cdc_lifecycle::failure_trace(&state, &id)
+        let mut checks = crate::cdc_lifecycle::failure_trace(&state, &id)
             .await
             .map(|trace| crate::cdc_setup_check::trace_checks(&trace, user.as_deref()))
             .unwrap_or_default();
-        (!checks.is_empty()).then_some(checks)
+        // SRC-68: a failed capture always says something. When no fragment matched, or the
+        // trace could not be read, the one fallback check names the connector (the API's own
+        // name, not upstream text) and sends the person to Test and the Kafka Connect log.
+        if checks.is_empty() {
+            let name = lakehouse_store::cdc::connect_connector_name(&id)
+                .unwrap_or_else(|_| format!("lakehouse-{id}"));
+            checks.push(crate::cdc_setup_check::unexplained_failure(&name));
+        }
+        Some(checks)
     } else {
         None
     };
@@ -1691,6 +1698,85 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(audited, 1, "only the accepted restart is on the trail");
+    }
+
+    /// `SRC-68`: a failed capture always says something. An unknown trace gives the one
+    /// `Capture failure` check naming the connector, a running one gives no checks, and a known
+    /// trace gives only its own check, with no fallback added.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_capture_always_shows_a_reason_or_the_capture_failure_check(
+        pool: sqlx::PgPool,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let me_tenant = harness(&pool).await.tenant;
+        let me = user(&[me_tenant]);
+        let server = MockServer::start().await;
+        let h = harness_with(&pool, &[("KAFKA_CONNECT_URL", server.uri().as_str())]).await;
+        let id = connector(&h, "runs failure fallback").await;
+        make_cdc(&pool, &id).await;
+        let uri = format!("/api/connectors/{id}/change-capture");
+        let status_path = format!("/connectors/lakehouse-{id}/status");
+        // Reset between cases: a second mock for the same path would not replace the first.
+        let kafka_connect_says = |task: serde_json::Value| {
+            let server = &server;
+            let status_path = status_path.clone();
+            async move {
+                server.reset().await;
+                Mock::given(method("GET"))
+                    .and(path(status_path))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "connector": {"state": "RUNNING"},
+                        "tasks": [task],
+                    })))
+                    .mount(server)
+                    .await;
+            }
+        };
+
+        kafka_connect_says(serde_json::json!({
+            "state": "FAILED",
+            "trace": "java.lang.NullPointerException: secret-detail at Foo.bar"
+        }))
+        .await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        assert_eq!(answer["state"], "failed", "{answer}");
+        let checks = answer["setupChecks"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{answer}");
+        assert_eq!(checks[0]["setting"], "Capture failure");
+        assert_eq!(checks[0]["status"], "unchecked");
+        assert!(checks[0].get("command").is_none());
+        assert!(
+            checks[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("connector lakehouse-{id}."))
+        );
+        assert!(!answer.to_string().contains("secret-detail"));
+
+        kafka_connect_says(serde_json::json!({ "state": "FAILED" })).await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        assert_eq!(
+            answer["setupChecks"][0]["setting"], "Capture failure",
+            "a trace that could not be read still gets the fallback: {answer}"
+        );
+
+        kafka_connect_says(serde_json::json!({ "state": "RUNNING" })).await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        assert_eq!(answer["state"], "running", "{answer}");
+        assert!(answer.get("setupChecks").is_none(), "{answer}");
+
+        kafka_connect_says(serde_json::json!({
+            "state": "FAILED",
+            "trace": "User does not have the 'LOCK TABLES' privilege required to obtain a \
+                consistent snapshot"
+        }))
+        .await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        let checks = answer["setupChecks"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{answer}");
+        assert_eq!(checks[0]["setting"], "snapshot privileges");
     }
 
     /// `SRC-55`: a save over a capture `Kafka Connect` reports failed restarts what failed,
