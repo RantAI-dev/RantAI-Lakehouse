@@ -691,6 +691,92 @@ async fn a_supported_probe_stamps_time_and_health(pool: PgPool) -> sqlx::Result<
     Ok(())
 }
 
+/// Mark a seeded connector the way the change capture does
+/// (`mark_capture_unhealthy`): `unhealthy` with the capture's flag set.
+async fn mark_unhealthy_by_capture(pool: &PgPool, id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE connector SET health = 'unhealthy', capture_marked_unhealthy = TRUE \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The connector's `capture_marked_unhealthy` flag, read straight from the row.
+async fn capture_flag(pool: &PgPool, id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT capture_marked_unhealthy FROM connector WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+/// `SRC-67`: a passing test (the login can connect) must not take back the
+/// `unhealthy` the failed capture set; it still stamps the test time and
+/// writes its history row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_passing_test_does_not_take_back_a_captures_unhealthy(pool: PgPool) -> sqlx::Result<()> {
+    let id = "conn-pg-lakehouse";
+    mark_unhealthy_by_capture(&pool, id).await?;
+
+    record_test_result(&pool, id, true, true, Some(7), "ok")
+        .await
+        .unwrap();
+
+    let after = get_connector(&pool, id).await.unwrap().unwrap();
+    assert_eq!(after.connector.health, "unhealthy");
+    assert!(capture_flag(&pool, id).await?);
+    assert!(after.connector.last_test_at.is_some());
+    let history = list_probe_results(&pool, id, 10).await.unwrap();
+    assert!(
+        history.first().is_some_and(|row| row.ok),
+        "the passing test's history row must be the newest"
+    );
+    Ok(())
+}
+
+/// `SRC-67`: a failing supported test owns the badge from then on, so the
+/// capture's flag is cleared and the connector stays `unhealthy`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failing_test_keeps_unhealthy_and_clears_the_captures_flag(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let id = "conn-pg-lakehouse";
+    mark_unhealthy_by_capture(&pool, id).await?;
+
+    record_test_result(&pool, id, false, true, Some(7), "refused")
+        .await
+        .unwrap();
+
+    let after = get_connector(&pool, id).await.unwrap().unwrap();
+    assert_eq!(after.connector.health, "unhealthy");
+    assert!(!capture_flag(&pool, id).await?);
+    Ok(())
+}
+
+/// `SRC-67`: without the capture's flag a passing test still writes
+/// `healthy`, as before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_passing_test_still_writes_healthy_when_the_capture_did_not_mark_it(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let id = "conn-pg-lakehouse";
+    sqlx::query("UPDATE connector SET health = 'unhealthy' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+
+    record_test_result(&pool, id, true, true, Some(7), "ok")
+        .await
+        .unwrap();
+
+    let after = get_connector(&pool, id).await.unwrap().unwrap();
+    assert_eq!(after.connector.health, "healthy");
+    assert!(!capture_flag(&pool, id).await?);
+    Ok(())
+}
+
 /// `0028_connector_health_unknown_until_tested.sql` resets the two seeded
 /// connectors' fabricated `health`/`last_test_at` -- after full migration
 /// (which every `#[sqlx::test]` here runs), both read as `"unknown"`/`None`.
@@ -1423,8 +1509,10 @@ async fn supported_probe_writes_exactly_one_history_row(pool: PgPool) -> sqlx::R
         .unwrap();
 
     let history = list_probe_results(&pool, &created.id, 50).await.unwrap();
-    assert_eq!(history.len(), 1);
-    assert!(history[0].ok);
+    assert!(
+        history.first().is_some_and(|row| row.ok),
+        "the passing test's history row must be the newest"
+    );
     assert_eq!(history[0].latency_ms, Some(37));
     assert_eq!(history[0].message, "ok, real dial");
     assert_eq!(

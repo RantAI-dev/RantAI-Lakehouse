@@ -1671,6 +1671,18 @@ pub(crate) async fn append_source_objects_in(
 /// the newest `connector_probe_result` row can never disagree about when
 /// the last supported probe ran.
 ///
+/// `SRC-67`: a passing supported test does not take back a capture's
+/// `unhealthy`. When the change capture marked the connector unhealthy
+/// (`capture_marked_unhealthy`, migration `0171`), a passing test still
+/// stamps `last_test_at` and writes its history row, but leaves `health` and
+/// the flag as they are: the login can connect while the capture is failed,
+/// and only the capture's own report (`clear_capture_unhealthy`) puts
+/// `healthy` back. A FAILING supported test still writes `unhealthy` and
+/// clears the flag (the test now owns the badge), and a passing test on a
+/// connector the capture did not mark writes `healthy` as before. This
+/// supersedes the `0171` header sentence that any other writer of `health`
+/// clears the flag, for a passing test.
+///
 /// `message` is stored exactly as given. `connector_probe`'s module doc
 /// comment ("Error messages never echo upstream data") guarantees every
 /// value this function is ever called with is one of a small set of fixed
@@ -1694,10 +1706,15 @@ pub async fn record_test_result(
     message: &str,
 ) -> Result<ConnectorTestResult, StoreError> {
     let mut tx = pool.begin().await?;
+    // SRC-67: a passing test leaves a capture's `unhealthy` (and its flag) alone;
+    // `SET` expressions read the row's old values, so `capture_marked_unhealthy`
+    // here is the flag as it was before this statement.
     let sql = "UPDATE connector SET last_test_at = CASE WHEN $2 THEN now() ELSE last_test_at END, \
-               health = CASE WHEN $2 THEN (CASE WHEN $3 THEN 'healthy' ELSE 'unhealthy' END) ELSE \
-               health END, \
-               capture_marked_unhealthy = CASE WHEN $2 THEN FALSE ELSE capture_marked_unhealthy END \
+               health = CASE WHEN $2 THEN (CASE WHEN $3 THEN \
+               (CASE WHEN capture_marked_unhealthy THEN health ELSE 'healthy' END) \
+               ELSE 'unhealthy' END) ELSE health END, \
+               capture_marked_unhealthy = CASE WHEN $2 AND NOT $3 THEN FALSE \
+               ELSE capture_marked_unhealthy END \
                WHERE id = $1 RETURNING last_test_at";
     let row: Option<(Option<OffsetDateTime>,)> = sqlx::query_as(sql)
         .bind(id)
