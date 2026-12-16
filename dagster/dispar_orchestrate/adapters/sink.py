@@ -886,24 +886,30 @@ def _drop_left_out_columns(
     carried a null in it (measured with `dlt` 1.30.0: both the stored `dlt` schema and the
     Iceberg table keep it).
 
-    What is dropped: the names in `drop_columns` (Bronze names) that the table has, minus
-    the system columns, the plan's key and the plan's cursor (fail closed: the picker locks
-    the key and the cursor already, and a name of those in the list is skipped and logged by
-    name, to the log only). Only for a plan that replaces on every load (`replace`,
-    `replace_dedup`): the other modes keep their rows and so keep the column. Removed from
-    the stored `dlt` schema of the table (so `dlt` does not write the column as nulls
-    again) and from the Iceberg table with one `pyiceberg` schema commit. The table is
-    never dropped or purged (`DATA-18`). A schema commit makes no snapshot, so it carries
-    no author; the replace that follows records it on its own snapshot.
+    What is dropped: the names in `drop_columns` (Bronze names), minus the system columns,
+    the plan's key and the plan's cursor (fail closed: the picker locks the key and the
+    cursor already, and a name of those in the list is skipped and logged by name, to the
+    log only). Only for a plan that replaces on every load (`replace`, `replace_dedup`): the
+    other modes keep their rows and so keep the column. The two stores are cleaned
+    independently (`SRC-48 round 4 (QA TC-1706 retest 2026-12-16)`): from the stored `dlt`
+    schema of the table every such name it holds (so `dlt` does not write the column as
+    nulls again), and from the Iceberg table every such name it holds, with one `pyiceberg`
+    schema commit. The table is never dropped or purged (`DATA-18`). A schema commit makes
+    no snapshot, so it carries no author; the replace that follows records it on its own
+    snapshot.
 
     Not one commit with the rows: a load that fails after the schema commit leaves the old
-    rows without the column until the next run. That is accepted (the person asked for the
-    column to be left out, and the next successful run replaces the rows). Ticking the
-    column again needs nothing here: the next replace reads it and `dlt` adds it back.
-    That two-commit window (the schema commit lands before the rows) is plan decision
-    `D3`, owner-signed 2026-11-21: on a replace table the source is the truth.
+    rows without the column. That is accepted (the person asked for the column to be left
+    out, and the next successful run replaces the rows). The failed attempt never saved
+    the removal from the stored `dlt` schema, so the retry or the next run finds the column
+    in `dlt`'s schema but no longer in Iceberg and removes it from the stored schema too;
+    deciding from the Iceberg schema alone let `dlt` add the column back, null in every
+    row. Ticking the column again needs nothing here: the next replace reads it and `dlt`
+    adds it back. That two-commit window (the schema commit lands before the rows) is plan
+    decision `D3`, owner-signed 2026-11-21: on a replace table the source is the truth.
 
-    Returns the names dropped, empty when nothing was (then no commit is made).
+    Returns the sorted names removed from either store, empty when nothing was (then no
+    commit is made).
 
     # Errors
 
@@ -914,21 +920,25 @@ def _drop_left_out_columns(
     table = history.open_table(pipeline, bronze_table_name, sync=False)
     if table is None:
         return []
+    stored = pipeline.default_schema.tables.get(bronze_table_name, {}).get("columns", {})
     held = {field.name for field in table.schema().fields}
     protected = {*SYSTEM_COLUMNS, *plan.key, *([plan.cursor] if plan.cursor else [])}
-    refused = sorted(name for name in drop_columns if name in protected and name in held)
+    refused = sorted(name for name in drop_columns if name in protected and (name in held or name in stored))
     if refused:
         logger.warning("SRC-48: a key, cursor or system column is not dropped: %s", ", ".join(refused))
-    dropped = sorted(name for name in drop_columns if name in held and name not in protected)
-    if not dropped:
-        return []
-    stored = pipeline.default_schema.tables.get(bronze_table_name, {}).get("columns", {})
-    for name in dropped:
+    # SRC-48 round 4 (QA TC-1706 retest 2026-12-16): each store is asked on its own. A failed
+    # attempt 1 commits the Iceberg drop but never saves the stored `dlt` schema, so on the
+    # retry `held` no longer has the name while `stored` still does; deciding from `held`
+    # alone returned here and let `dlt` add the column back as nulls.
+    from_stored = sorted(name for name in drop_columns if name in stored and name not in protected)
+    from_iceberg = sorted(name for name in drop_columns if name in held and name not in protected)
+    for name in from_stored:
         stored.pop(name, None)
-    with table.update_schema() as update:
-        for name in dropped:
-            update.delete_column(name)
-    return dropped
+    if from_iceberg:
+        with table.update_schema() as update:
+            for name in from_iceberg:
+                update.delete_column(name)
+    return sorted({*from_stored, *from_iceberg})
 
 
 def _items_of(source: Any) -> Iterable[Any]:

@@ -101,3 +101,28 @@ def test_src_48_a_history_load_through_the_sink_keeps_the_left_out_column_in_bot
     assert "c" in _dlt_columns(lab, "h"), "the stored `dlt` schema keeps it too"
     closed = [row for row in lab.rows("h") if row["b"] == "x"]
     assert closed and closed[0]["c"] == 1.5, "the closed version keeps its value: no data is lost"
+
+
+def test_src_48_a_retry_after_the_schema_commit_still_drops_the_column_dlt_remembers(lab: Lab) -> None:
+    """`SRC-48 round 4 (QA TC-1706 retest 2026-12-16)`: attempt 1 of a replace committed the
+    Iceberg drop and then failed before `dlt` saved its schema, so attempt 2 finds the
+    column gone from Iceberg but still in the stored `dlt` schema. The retry must drop it
+    from the stored schema too; else `dlt` adds it back and writes nulls in every row.
+
+    The state attempt 1 leaves is made by hand: the column is deleted from the Iceberg
+    table directly, and the stored `dlt` schema is left as it was."""
+    plan = LoadPlan(mode="replace")
+    load_via_sink([{"a": 1, "b": "x", "c": 1.5}, {"a": 2, "b": "y", "c": 2.5}], "r", lab.config, plan)
+    with lab.pipeline("r").destination_client() as client:  # type: ignore[attr-defined]
+        iceberg_table = client.load_open_table("iceberg", "r")
+    with iceberg_table.update_schema() as update:
+        update.delete_column("c")
+    assert "c" not in _iceberg_names(lab, "r"), "the setup: Iceberg has lost the column"
+    assert "c" in _dlt_columns(lab, "r"), "the setup: the stored `dlt` schema still has it"
+
+    result = load_via_sink([{"a": 3, "b": "z"}, {"a": 4, "b": "w"}], "r", lab.config, plan, drop_columns=["c"])
+
+    assert (result.rows, result.has_failed_jobs) == (2, False)
+    assert "c" not in _iceberg_names(lab, "r"), "the retry does not bring the column back into the table"
+    assert "c" not in _dlt_columns(lab, "r"), "the stored `dlt` schema forgot it"
+    assert sorted((row["a"], row["b"]) for row in lab.rows("r")) == [(3, "z"), (4, "w")]
