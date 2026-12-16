@@ -885,6 +885,15 @@ async fn probe_rest_with(
     let target_url = endpoint_url.as_deref().unwrap_or(&dial.base_url);
     let client = match pinned_http_client(target_url, host, port, &approved) {
         Ok(client) => client,
+        // `PR #859 review S3`: when the base URL alone is fine, it is the
+        // declared endpoint's path that changed the host or added a user name,
+        // and the message must say so instead of blaming the base URL.
+        Err(_) if endpoint_url.is_some() && url_names_target(&dial.base_url, host, port) => {
+            return Outcome::misconfigured(
+                "connector is misconfigured: the first declared endpoint's path must be a plain \
+                 path on the base URL (starting with /), not another host or a user name",
+            );
+        }
         Err(message) => return Outcome::misconfigured(message),
     };
 
@@ -3526,6 +3535,52 @@ mod tests {
         .await;
         assert!(outcome.ok, "{}", outcome.message);
         assert!(outcome.message.contains("Only the base URL was checked"));
+    }
+
+    /// `SRC-49` (1), `PR #859 review S3`: an endpoint path that would name
+    /// another host is refused, and the message names the endpoint, not the
+    /// base URL. Nothing is called.
+    #[tokio::test]
+    async fn probe_rest_names_the_endpoint_when_its_path_changes_the_host() {
+        let server = wiremock::MockServer::start().await;
+        let dial = RestDial {
+            base_url: server.uri(),
+            auth: RestAuth::Bearer,
+            pagination: lakehouse_store::ingest_spec::RestPagination::None,
+            endpoints: vec![lakehouse_store::ingest_spec::RestEndpoint {
+                path: "@other.example/x".to_owned(),
+                records_path: None,
+            }],
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert("REST_TEST_TOKEN".to_owned(), "irrelevant".to_owned());
+        let outcome = probe_rest(
+            &dial,
+            "env:REST_TEST_TOKEN",
+            None,
+            &EnvSecretResolver::with_map(map),
+            &InternalHosts::ALL,
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert!(
+            outcome.message.contains("declared endpoint"),
+            "{}",
+            outcome.message
+        );
+        assert!(!outcome.message.contains("baseUrl"), "{}", outcome.message);
+        assert!(
+            !outcome.message.contains("other.example"),
+            "{}",
+            outcome.message
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
     }
 
     /// `SRC-49` (1): a redirect from a declared endpoint still fails, and is
