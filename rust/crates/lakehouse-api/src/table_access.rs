@@ -101,6 +101,21 @@ impl TableAccess {
         })
     }
 
+    /// Whether the grants name `schema` at all: a whole-schema grant, or at
+    /// least one `(schema, table)` pair. `DATA-73`: the namespace list uses
+    /// it to keep a namespace whose table count did not finish. A schema no
+    /// grant names is `false`, whatever its contents (fail closed).
+    #[must_use]
+    pub fn names_schema(&self, schema: &str) -> bool {
+        let Self::Listed(tables, schemas) = self else {
+            return true;
+        };
+        schemas.iter().any(|s| s.eq_ignore_ascii_case(schema))
+            || tables
+                .iter()
+                .any(|(granted_schema, _)| granted_schema.eq_ignore_ascii_case(schema))
+    }
+
     /// [`Self::allows`] over one canonical `"schema.table"` key, as the
     /// rewrite and the lists hold them.
     #[must_use]
