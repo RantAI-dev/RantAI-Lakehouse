@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { useService, useServiceAction } from "@/hooks/use-service"
 import { connectorService } from "@/services"
 import { saasVendorById } from "@/lib/connectors/saas-vendors"
-import type { OAuthSignOut } from "@/services/contracts/connectors"
+import type { ConnectorRun, OAuthSignOut } from "@/services/contracts/connectors"
 
 /**
  * Whether a connector's ingest spec says it signs in with OAuth authorization
@@ -44,23 +44,31 @@ export function signOutWarning(revocationConfigured: boolean): string {
 }
 
 /**
- * Whether the newest run of the connector was refused by the provider, so the
- * panel can say "sign in again" (`SRC-12` decision 7). One request for the run
- * list and, when the newest run failed, one for its log.
+ * The newest run of the connector when the provider refused it, so the panel
+ * can say "sign in again" (`SRC-12` decision 7), else `null`. One request for
+ * the run list and, when the newest run failed, one for its log.
  */
-function useSignInRefused(connectorId: string, reloadKey: number): boolean {
+function useSignInRefused(connectorId: string): { run: ConnectorRun | null; reload: () => void } {
   const refused = useService(
     async (signal) => {
       const runs = await connectorService.listConnectorRuns(connectorId, signal)
       const newest = runs.runs[0]
-      if (!newest || newest.status !== "failed") return false
+      if (!newest || newest.status !== "failed") return null
       const log = await connectorService.getConnectorRunLog(connectorId, newest.runId, signal)
-      return log.attempts.some((attempt) => attempt.errorClass === "sign_in_refused")
+      return log.attempts.some((attempt) => attempt.errorClass === "sign_in_refused") ? newest : null
     },
-    [connectorId, reloadKey],
+    [connectorId],
     { keepDataOnReload: true }
   )
-  return refused.status === "success" && refused.data
+  return { run: refused.status === "success" ? refused.data : null, reload: refused.reload }
+}
+
+/**
+ * Whether a refused run still says something about the sign-in the connector has now (`SRC-63`, QA `SN-F2`):
+ * one that ended before the last sign-in was refused with the token that sign-in replaced.
+ */
+function endedSinceSignIn(run: ConnectorRun, signedInAt: string | null): boolean {
+  return signedInAt === null || run.endedAt === null || Date.parse(run.endedAt) > Date.parse(signedInAt)
 }
 
 /**
@@ -85,27 +93,37 @@ export function ConnectorOAuthPanel({
   /** Told whether the connector is signed in (`null` while unknown), so the page need not ask a second time (`SRC-50`). */
   onSignedIn?: (signedIn: boolean | null) => void
 }) {
-  const [reloadKey, setReloadKey] = React.useState(0)
-  const status = useService((s) => connectorService.getOAuthStatus(connectorId, s), [connectorId, reloadKey], {
+  // Asked again with `reload()`, never through `deps`: a changed dep counts as new data and would swap
+  // the panel for a skeleton at every poll (`SRC-63`).
+  const status = useService((s) => connectorService.getOAuthStatus(connectorId, s), [connectorId], {
     keepDataOnReload: true,
   })
-  const refused = useSignInRefused(connectorId, reloadKey)
+  const { run: refusedRun, reload: reloadRefused } = useSignInRefused(connectorId)
   const start = useServiceAction((signal) => connectorService.startOAuth(connectorId, signal))
   const signOut = useServiceAction((signal) => connectorService.signOutOAuth(connectorId, signal))
   const [waiting, setWaiting] = React.useState(false)
   const [signedOut, setSignedOut] = React.useState<OAuthSignOut | null>(null)
   const [confirmingSignOut, setConfirmingSignOut] = React.useState(false)
   const wasSignedIn = React.useRef<boolean | null>(null)
+  // `SRC-63`: the sign-in the connector had when Sign in was pressed, by the server's clock.
+  const signedInAtWhenPressed = React.useRef<string | null>(null)
 
   const signedIn = status.status === "success" ? status.data.signedIn : null
-  const refresh = React.useCallback(() => setReloadKey((k) => k + 1), [])
+  const signedInAt = status.status === "success" ? (status.data.signedInAt ?? null) : null
+  const refused = refusedRun !== null && endedSinceSignIn(refusedRun, signedInAt)
+  const { reload: reloadStatus } = status
+  const refresh = React.useCallback(() => {
+    reloadStatus()
+    reloadRefused()
+  }, [reloadStatus, reloadRefused])
   React.useEffect(() => {
     onSignedIn?.(signedIn)
   }, [signedIn, onSignedIn])
 
-  // While the person is at the provider: ask every few seconds; stop when the
-  // connector is signed in that did not have a token before, or after the
-  // sign-in's own ten minutes.
+  // While the person is at the provider: ask every few seconds; stop when a
+  // sign-in is stored that was not there when Sign in was pressed (`SRC-63`: a
+  // connector that was already signed in shows it only by the time), or after
+  // the sign-in's own ten minutes.
   React.useEffect(() => {
     if (!waiting) return
     const timer = window.setInterval(refresh, POLL_MS)
@@ -117,12 +135,14 @@ export function ConnectorOAuthPanel({
   }, [waiting, refresh])
   React.useEffect(() => {
     if (signedIn === null) return
-    if (waiting && wasSignedIn.current === false && signedIn) {
+    const first = wasSignedIn.current === false && signedIn
+    const again = signedInAt !== null && signedInAt !== signedInAtWhenPressed.current
+    if (waiting && (first || again)) {
       setWaiting(false)
       onChanged?.()
     }
     wasSignedIn.current = signedIn
-  }, [signedIn, waiting, onChanged])
+  }, [signedIn, signedInAt, waiting, onChanged])
   // Back from the provider's window: ask at once.
   React.useEffect(() => {
     const onFocus = () => refresh()
@@ -132,6 +152,7 @@ export function ConnectorOAuthPanel({
 
   async function handleSignIn() {
     setSignedOut(null)
+    signedInAtWhenPressed.current = signedInAt
     const started = await start.run()
     if (!started) return
     // No opener, no referrer: the provider's page cannot reach this window.
@@ -199,9 +220,15 @@ export function ConnectorOAuthPanel({
             {start.status === "pending" ? "Opening…" : signedIn ? "Sign in again" : "Sign in"}
           </Button>
           {waiting ? (
-            <Button size="sm" variant="outline" onClick={refresh}>
-              Check again
-            </Button>
+            <>
+              <Button size="sm" variant="outline" onClick={refresh}>
+                Check again
+              </Button>
+              {/* `SRC-63` (QA `SN-F2`): a provider such as ServiceNow does not come back after Deny. */}
+              <Button size="sm" variant="ghost" onClick={() => setWaiting(false)}>
+                Stop waiting
+              </Button>
+            </>
           ) : null}
           {signedIn ? (
             <Button size="sm" variant="ghost" onClick={() => setConfirmingSignOut(true)}>

@@ -32,6 +32,14 @@ the time-travel picker offered the half-loaded table to whoever picked one of th
 upgrade changes the job, the marker is not produced, the load goes back to the old path, and
 `test_load_memory.py` fails: the memory test is the guard of this module.
 
+# A merge that brings a new column (`SRC-61`, QA `SF-F3`)
+
+A merge stays `dlt`'s own, with one step before it. `install()` wraps
+`merge_iceberg_table`: when the rows to merge have a column the table's CURRENT SNAPSHOT
+does not, the schema and one empty snapshot are committed first
+(`_snapshot_new_columns`). Without it every `incremental_dedup` run after a source gained
+a column failed, until someone replaced the table.
+
 # Who the commit is recorded as (`DATA-52`)
 
 `dlt` calls this write from its own load threads, with no argument of ours to hand it the
@@ -223,6 +231,47 @@ def _write(table: Any, data: Any, write_disposition: str, original: Any) -> None
         )
 
 
+def _snapshot_new_columns(table: Any, data: Any) -> None:
+    """Before a merge: make the current snapshot carry every column `data` brings.
+
+    `dlt` already adds the columns to the table's schema (`load_open_table` before the job
+    merges, and `merge_iceberg_table` itself, `dlt/common/libs/pyiceberg.py:101-103` of
+    1.30.0), and that is not enough. `pyiceberg` 0.12.0 `Transaction.upsert` reads the
+    matched rows with a scan of the branch (`pyiceberg/table/__init__.py:938-939`,
+    `use_ref`), and a scan of a snapshot projects THAT SNAPSHOT's schema
+    (`pyiceberg/table/__init__.py:2190-2199`). A schema change makes no snapshot, so the
+    matched rows lack the new column and `get_rows_to_update`
+    (`pyiceberg/table/upsert_util.py:92`, `source_table.cast(target_table.schema)`) raises
+    `ValueError: Target schema's field names are not matching the table's field names`.
+
+    One empty snapshot carries the new schema and changes no row. It is written only when
+    a column is missing, so a merge whose columns the snapshot has leaves the history as
+    it was. A table an earlier run left in that state (schema evolved, no snapshot) is
+    repaired by the same step on its next run. Only columns the load brings are added:
+    one the person left out, or one held by "Ask first", is not in `data`.
+
+    # Errors
+
+    Whatever `pyiceberg` raises; nothing is committed then."""
+    snapshot = table.current_snapshot()
+    if snapshot is None or snapshot.schema_id is None:
+        return  # No snapshot, or none that names a schema: a scan reads the table's own.
+    read_back = {field.name for field in table.schemas()[snapshot.schema_id].fields}
+    if set(data.schema.names) <= read_back:
+        return
+    from dlt.common.libs.pyiceberg import ensure_iceberg_compatible_arrow_schema
+
+    with table.transaction() as transaction:
+        with transaction.update_schema() as update:
+            update.union_by_name(ensure_iceberg_compatible_arrow_schema(data.schema))
+        iceberg_snapshot.write_one_snapshot(
+            table,
+            transaction,
+            iter(()),
+            snapshot_properties=_snapshot_properties.get(table.name()[-1]),
+        )
+
+
 _installed = False
 
 
@@ -235,9 +284,14 @@ def install() -> None:
     from dlt.destinations.impl.filesystem import filesystem as dlt_filesystem
 
     original = dlt_pyiceberg.write_iceberg_table
+    original_merge = dlt_pyiceberg.merge_iceberg_table
 
     def write_iceberg_table(table: Any, data: Any, write_disposition: Any) -> None:
         _write(table, data, write_disposition, original)
+
+    def merge_iceberg_table(table: Any, data: Any, schema: Any, load_table_name: str) -> None:
+        _snapshot_new_columns(table, data)
+        original_merge(table=table, data=data, schema=schema, load_table_name=load_table_name)
 
     class StreamingIcebergJob(dlt_filesystem.IcebergLoadFilesystemJob):
         @property
@@ -249,5 +303,6 @@ def install() -> None:
             return _StreamedDataset(dataset)
 
     dlt_pyiceberg.write_iceberg_table = write_iceberg_table
+    dlt_pyiceberg.merge_iceberg_table = merge_iceberg_table
     dlt_filesystem.IcebergLoadFilesystemJob = StreamingIcebergJob
     _installed = True

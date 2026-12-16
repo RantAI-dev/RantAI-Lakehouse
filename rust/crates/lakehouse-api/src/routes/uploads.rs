@@ -2442,14 +2442,22 @@ async fn parquet_preview(
         // The first row group is over the bound: the columns and no rows.
         None => parquet_header(&info),
     };
-    let cut = cut_text || info.rows > u64::try_from(PARQUET_PREVIEW_ROWS).unwrap_or(u64::MAX);
     let overrides = Overrides {
         encoding: Some(Encoding::Utf8),
         delimiter: Some(','),
         header_row: Some(0),
     };
-    let preview = upload_parse::preview(&csv, cut, overrides, PREVIEW_ROWS);
-    let rows = upload_parse::sample_records(&csv, cut, preview.using, columns::SAMPLE_ROWS);
+    // `DATA-75`: the parser is told only whether the TEXT ends
+    // mid-record, because that is what makes it drop the last record. It
+    // used to be told "the file holds more rows than shown" too; for a file
+    // whose first row group is over the bound the text is the header alone,
+    // and the parser then dropped the header ("This file has no columns"),
+    // and it dropped one good row from every complete text of a file over
+    // 2,000 rows. The second fact goes to `truncated` below instead.
+    let mut preview = upload_parse::preview(&csv, cut_text, overrides, PREVIEW_ROWS);
+    let shown = u64::try_from(preview.rows.len()).unwrap_or(u64::MAX);
+    preview.truncated = preview.truncated || info.rows > shown;
+    let rows = upload_parse::sample_records(&csv, cut_text, preview.using, columns::SAMPLE_ROWS);
     // A Parquet file's own types are the starting types (decision 10).
     let declared = info
         .columns

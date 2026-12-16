@@ -1063,7 +1063,7 @@ async fn probe_rest_with(
 fn token_failure_outcome(failure: &TokenFailure, elapsed: Duration) -> Outcome {
     match failure {
         TokenFailure::Address(message) => Outcome::misconfigured(message.clone()),
-        TokenFailure::Refused | TokenFailure::Unavailable => Outcome::failure(
+        TokenFailure::Refused(_) | TokenFailure::Unavailable => Outcome::failure(
             elapsed,
             format!("OAuth token request failed: {}", failure.message()),
         ),

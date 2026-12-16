@@ -25,6 +25,7 @@ import { useService, useServiceAction } from "@/hooks/use-service"
 import { backfillTriggerMessage } from "@/lib/connectors/backfill-message"
 import { ingestModeFor } from "@/lib/connectors/ingest-mode"
 import { specWithTopic } from "@/lib/connectors/kafka-topic"
+import { SAAS_VENDOR_CURSORS, saasTableNameProblem } from "@/lib/connectors/saas-tables"
 import { formatDateTime, formatDuration, formatRelativeTime, formatTimeUntil, parseTimestamp } from "@/lib/format"
 import { notifySuccess, withNotify } from "@/lib/notify"
 import { cn } from "@/lib/utils"
@@ -487,9 +488,14 @@ function IngestEditor({
   const cron = cronChoice === "custom" ? customCron.trim() : cronChoice
 
   const [manualName, setManualName] = React.useState("")
+  const vendor = adapter === "saas" && typeof spec.dial.vendor === "string" ? spec.dial.vendor : ""
   // `SRC-4` Amendment 10 (S10-c): an Oracle change-capture connector lists nothing; each table is typed as
   // SCHEMA.TABLE, in the upper case Oracle stores it in, and is not checked against the source until capture starts.
   const oracleByHand = isCdc && spec.dial.driver === "oracle"
+  // `SRC-65` (QA `SN-F4`): where the vendor reads every object by one column, that column is each
+  // table's cursor, whatever an earlier save held; `saved` keeps what is stored, so a wrong one can be saved over.
+  const vendorCursor = SAAS_VENDOR_CURSORS[vendor]
+  const tables = vendorCursor ? selection.map((s) => ({ ...s, incrementalKey: vendorCursor })) : selection
   const save = useServiceAction(
     withNotify({ success: "Tables and schedule saved", error: "Could not save tables" }, (signal) =>
       connectorService.setIngestSpec(
@@ -498,7 +504,7 @@ function IngestEditor({
           adapter,
           ingestMode: spec.ingestMode ?? ingestModeFor(adapter),
           dial: keepsDialObjects ? { ...spec.dial, objects: reports } : spec.dial,
-          sourceObjects: toSourceObjects(selection, !isCdc),
+          sourceObjects: toSourceObjects(tables, !isCdc),
           ...(cron && !isCdc ? { scheduleCron: cron } : {}),
         },
         signal
@@ -513,14 +519,21 @@ function IngestEditor({
       selection.filter((_, j) => j !== i).map((o) => o.target)
     )
   )
-  const modeProblems = selection.map((s) => loadModeProblem({ ...s, adapter }))
+  const modeProblems = tables.map((s) => loadModeProblem({ ...s, adapter }))
+  // `SRC-64`: a ServiceNow name the API would refuse, saved before the check or typed now.
+  const nameProblems = tables.map((s) => saasTableNameProblem(vendor, s.name))
+  const manualProblem = manualName.trim() ? saasTableNameProblem(vendor, manualName.trim()) : null
   const scheduleProblem = !isCdc && cronChoice === "custom" ? cronProblem(customCron) : null
   const dirty =
-    JSON.stringify(toSourceObjects(selection, !isCdc)) !== JSON.stringify(toSourceObjects(saved, !isCdc)) ||
+    JSON.stringify(toSourceObjects(tables, !isCdc)) !== JSON.stringify(toSourceObjects(saved, !isCdc)) ||
     (!isCdc && cron !== savedCron) ||
     (keepsDialObjects && JSON.stringify(reports) !== JSON.stringify(savedReports))
   const canSave =
-    dirty && problems.every((p) => p === null) && modeProblems.every((p) => p === null) && scheduleProblem === null
+    dirty &&
+    problems.every((p) => p === null) &&
+    modeProblems.every((p) => p === null) &&
+    nameProblems.every((p) => p === null) &&
+    scheduleProblem === null
 
   // The columns of the tables read through the preview route, to pick a cursor column from (SRC-13 D6).
   const columnsOf = new Map<string, string[]>()
@@ -617,7 +630,7 @@ function IngestEditor({
     const typed = manualName.trim()
     // Oracle stores unquoted names in upper case and the API requires that spelling (S10-c).
     const name = oracleByHand ? typed.toUpperCase() : typed
-    if (!name || selectedNames.has(name)) return
+    if (!name || selectedNames.has(name) || saasTableNameProblem(vendor, name)) return
     setSelection((current) => [...current, newTable(name)])
     setManualName("")
   }
@@ -679,7 +692,7 @@ function IngestEditor({
             <p className="text-xs text-muted-foreground">{NO_COLUMN_CHOICE_NOTE}</p>
           ) : null}
           <ul className="divide-y divide-border rounded-md border border-border">
-            {selection.map((s, i) => (
+            {tables.map((s, i) => (
               <li key={s.name} className="space-y-1.5 px-3 py-2">
                 <div className="flex items-center gap-2">
                   <span className={cn("min-w-0 flex-1 truncate text-xs", labels[s.name] ? "" : "font-mono")} title={s.name}>
@@ -726,6 +739,7 @@ function IngestEditor({
                   />
                 </div>
                 {problems[i] ? <p className="text-xs text-destructive">{problems[i]}</p> : null}
+                {nameProblems[i] ? <p className="text-xs text-destructive">{nameProblems[i]}</p> : null}
                 <LoadModeFields
                   selected={s}
                   modes={loadModesFor(adapter)}
@@ -734,6 +748,7 @@ function IngestEditor({
                   detectedKey={keysOf.get(s.name) ?? null}
                   problem={modeProblems[i]}
                   changeCapture={isCdc}
+                  fixedCursor={vendorCursor !== undefined}
                   onChange={(patch) => change(s.name, patch)}
                 />
                 {columnChoice ? (
@@ -811,11 +826,22 @@ function IngestEditor({
               className="h-8 font-mono text-xs"
               autoComplete="off"
             />
-            <Button type="button" size="sm" variant="outline" disabled={!manualName.trim()} onClick={addManual}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!manualName.trim() || manualProblem !== null}
+              onClick={addManual}
+            >
               <PlusIcon data-icon="inline-start" />
               Add
             </Button>
           </div>
+          {manualProblem ? (
+            <p className="text-xs text-destructive" role="alert">
+              {manualProblem}
+            </p>
+          ) : null}
           <p className="text-xs text-muted-foreground">
             {oracleByHand
               ? ORACLE_BY_HAND_NOTE
@@ -1034,6 +1060,7 @@ function LoadModeFields({
   detectedKey,
   problem,
   changeCapture,
+  fixedCursor,
   onChange,
 }: {
   selected: Selected
@@ -1046,6 +1073,8 @@ function LoadModeFields({
   problem: string | null
   /** `SRC-4`: a change-capture table reads no cursor column and has its own words for the two modes. */
   changeCapture: boolean
+  /** `SRC-65`: the vendor reads by one column; it is shown and cannot be changed. */
+  fixedCursor: boolean
   onChange: (patch: Partial<Selected>) => void
 }) {
   const cursor = selected.incrementalKey ?? ""
@@ -1071,9 +1100,17 @@ function LoadModeFields({
         {!changeCapture && (selected.loadMode === "incremental" || selected.loadMode === "incremental_dedup") ? (
           <>
             <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-              by {needsCursor ? <RequiredMarker /> : null}
+              by {needsCursor && !fixedCursor ? <RequiredMarker /> : null}
             </span>
-            {columns && columns.length > 0 ? (
+            {fixedCursor ? (
+              <Input
+                aria-label={`New-row column for ${selected.name}`}
+                value={cursor}
+                readOnly
+                title="This business app is read by this column only."
+                className="h-7 min-w-0 flex-1 bg-muted/40 font-mono text-xs"
+              />
+            ) : columns && columns.length > 0 ? (
               <SelectField
                 aria-label={`New-row column for ${selected.name}`}
                 size="sm"
@@ -1408,7 +1445,7 @@ const ERROR_CLASS_LABEL: Record<string, string> = {
   unreachable: "The source could not be reached",
   timeout: "The source took too long to answer",
   source_busy: "The source was busy",
-  api_unreachable: "The product's own API could not be reached",
+  api_unreachable: "One of the product's own services could not be reached",
   sign_in_refused: "The source refused the sign-in",
   address_refused: "The address was refused",
   unsupported: "The source type or load mode is not supported",
@@ -1564,6 +1601,14 @@ function IngestRuns({
 }) {
   const { list, runs, activeRun, awaitingLaunch, launchedRunId, watching, limitMs, refreshRuns } = state
   const runNow = useServiceAction((signal, id: string) => connectorService.runIngest(id, signal))
+  // `SRC-65`: a refusal such as "a run for this connector is already running" is about the run being
+  // watched; once that run ends the sentence is no longer true, so it goes.
+  const resetRunNow = runNow.reset
+  const wasWatching = React.useRef(watching)
+  React.useEffect(() => {
+    if (wasWatching.current && !watching) resetRunNow()
+    wasWatching.current = watching
+  }, [watching, resetRunNow])
 
   const runNowButton = (
     <Button

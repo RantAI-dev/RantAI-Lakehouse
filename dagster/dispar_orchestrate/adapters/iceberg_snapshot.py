@@ -120,13 +120,15 @@ def write_one_snapshot(
 
     `snapshot_properties` are the summary entries the ONE snapshot carries (`DATA-15` F5's
     `rantai.author` is the one the console reads). They are what the load carried before:
-    ONE set, on the ONE snapshot. Review round 1 R6: the only callers are
+    ONE set, on the ONE snapshot. Review round 1 R6: the callers are
     `sink.py::_replace_changing_types` and `iceberg_stream.py`'s streamed write of a
     `replace` or an `append`, and both carry the `author` of their `SinkConfig`
-    (`DATA-52`). The other paths record the author through their own calls: the history
-    mode through `history.write_versions`, emptying a table through
-    `iceberg_table.delete`. A merge load is `dlt`'s own write, does not come through here,
-    and records none. Without an author the properties are the empty set.
+    (`DATA-52`); `iceberg_stream.py::_snapshot_new_columns` writes one with no rows before
+    a merge that brings a new column (`SRC-61`), with the same author. The other paths
+    record the author through their own calls: the history mode through
+    `history.write_versions`, emptying a table through `iceberg_table.delete`. A merge's
+    own rows are `dlt`'s write, do not come through here, and record none. Without an
+    author the properties are the empty set.
 
     # Errors
 

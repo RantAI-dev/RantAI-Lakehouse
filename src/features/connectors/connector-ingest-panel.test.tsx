@@ -1841,3 +1841,86 @@ describe("the Runs card says the status follows the orchestrator's report (LH-SR
     expect(screen.queryByText(SENTENCE)).toBeNull()
   })
 })
+
+describe("ConnectorIngestPanel business-app tables (SRC-64, SRC-65)", () => {
+  const serviceNow = (sourceObjects: WireSourceObject[] = []): typeof SPEC => ({
+    ...SPEC,
+    adapter: "saas",
+    dial: { vendor: "servicenow", account: "acme", auth: { type: "integration" } } as unknown as typeof SPEC.dial,
+    sourceObjects,
+  })
+  const save = () => screen.getByRole("button", { name: /^Save/ }) as HTMLButtonElement
+
+  it("says the ServiceNow name rule and does not add a name the API would refuse", async () => {
+    stubFetch(serviceNow())
+    render(<ConnectorIngestPanel connectorId="conn-snow" connectorName="acme" />)
+    const input = await screen.findByLabelText("Add by name")
+    const add = () => screen.getByRole("button", { name: "Add" }) as HTMLButtonElement
+
+    fireEvent.change(input, { target: { value: "incident; drop" } })
+    expect(screen.getByText(/A ServiceNow table name starts with a lowercase letter/)).toBeDefined()
+    expect(add().disabled).toBe(true)
+    fireEvent.keyDown(input, { key: "Enter" })
+    expect(screen.queryByLabelText("Bronze table for incident; drop")).toBeNull()
+
+    fireEvent.change(input, { target: { value: "u_asset" } })
+    expect(screen.queryByText(/A ServiceNow table name starts with/)).toBeNull()
+    fireEvent.click(add())
+    expect(screen.getByLabelText("Bronze table for u_asset")).toBeDefined()
+  })
+
+  it("shows the vendor's cursor read-only and saves it over a stored column the vendor cannot filter by", async () => {
+    const calls = stubFetch(
+      serviceNow([
+        { name: "incident", target: "acme_incident", loadMode: "incremental_dedup", incrementalKey: "no_such", primaryKey: ["sys_id"] },
+      ])
+    )
+    render(<ConnectorIngestPanel connectorId="conn-snow" connectorName="acme" />)
+    const cursor = (await screen.findByLabelText("New-row column for incident")) as HTMLInputElement
+    expect(cursor.value).toBe("sys_updated_on")
+    expect(cursor.readOnly).toBe(true)
+    // The stored column differs, so there is something to save.
+    expect(save().disabled).toBe(false)
+    fireEvent.click(save())
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+    const sent = calls.find((c) => c.method === "PUT")!.body as { sourceObjects: SourceObject[] }
+    expect(sent.sourceObjects[0]!.incrementalKey).toBe("sys_updated_on")
+  })
+
+  it("leaves a vendor that names the cursor per object to the person", async () => {
+    stubFetch({
+      ...serviceNow([{ name: "tickets", target: "acme_tickets", loadMode: "incremental_dedup", incrementalKey: "updated_at", primaryKey: ["id"] }]),
+      dial: { vendor: "zendesk", account: "acme", auth: { type: "integration" } } as unknown as typeof SPEC.dial,
+    })
+    render(<ConnectorIngestPanel connectorId="conn-zd" connectorName="acme" />)
+    const cursor = (await screen.findByLabelText("New-row column for tickets")) as HTMLInputElement
+    expect(cursor.value).toBe("updated_at")
+    expect(cursor.readOnly).toBe(false)
+  })
+
+  it("drops Run now's already-running refusal once that run has ended (SRC-65)", async () => {
+    const refusal = "a run for this connector is already running (run 7bd3a0c4); wait for it to finish before starting another"
+    const running = () =>
+      record({ runId: "run-live-00001", status: "running", attempts: 1, startedAt: new Date().toISOString(), endedAt: null, durationSeconds: null, endReason: null })
+    const history: { runs: unknown[] } = { runs: [] }
+    // Run now needs a saved table.
+    const spec = { ...SPEC, sourceObjects: [{ name: "public.orders", target: "northwind_orders", loadMode: "replace" }] }
+    stubFetch(spec, history, {
+      onRun: () => {
+        // The other run is in the record by the time the panel reads it again.
+        history.runs = [running()]
+        return json({ error: refusal }, 409)
+      },
+    })
+    render(<ConnectorIngestPanel connectorId="conn-northwind" connectorName="northwind" layout="page" />)
+    const runNow = () => screen.getByRole("button", { name: "Run now" }) as HTMLButtonElement
+    await waitFor(() => expect(runNow().disabled).toBe(false))
+    fireEvent.click(runNow())
+    expect(await screen.findByText(refusal)).toBeDefined()
+    await screen.findByText(/Run run-live is running/)
+
+    history.runs = [record({ runId: "run-live-00001", status: "succeeded", endedAt: new Date().toISOString() })]
+    // A boolean, so a poll that has not passed yet does not print the whole DOM.
+    await waitFor(() => expect(screen.queryByText(refusal) === null).toBe(true), { timeout: 8000 })
+  }, 20000)
+})

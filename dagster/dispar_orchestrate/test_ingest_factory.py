@@ -24,7 +24,7 @@ from dispar_orchestrate.adapters.kafka import BatchResult
 from dispar_orchestrate.adapters.sink import SinkResult
 from datetime import datetime, timedelta, timezone
 
-from dagster import DagsterInstance, build_sensor_context
+from dagster import DagsterInstance, build_sensor_context, validate_run_config
 
 from dispar_orchestrate.ingest_factory import (
     IngestFactoryConfig,
@@ -144,6 +144,72 @@ def test_due_run_requests_launch_the_one_static_job_per_due_connector() -> None:
     # the same window twice never launches twice.
     assert requests_[0].run_key == "conn-a@2026-09-30T02:00:00+00:00"
     assert requests_[0].tags["lakehouse/trigger"] == "schedule"
+
+
+def _with_auth(connector_id: str, adapter: str, auth_type: str) -> dict:
+    return {**_due(connector_id, adapter), "dial": {"auth": {"type": auth_type}}}
+
+
+def test_the_run_of_a_rotating_sign_in_reads_its_tables_one_at_a_time() -> None:
+    # SRC-60 (QA SF-F2): parallel steps would each refresh the same stored token.
+    import dispar_orchestrate.ingest_factory as f
+
+    requests_, _ = due_run_requests(
+        [
+            _with_auth("conn-saas", "saas", "oauth2_authorization_code"),
+            _with_auth("conn-rest", "rest", "oauth2_authorization_code"),
+            _with_auth("conn-integration", "saas", "integration"),
+            _with_auth("conn-cc", "rest", "oauth2_client_credentials"),
+            _due("conn-sql"),
+        ],
+        UNTIL,
+        set(),
+    )
+    serial = {"config": {"multiprocess": {"max_concurrent": 1}}}
+    executions = {r.tags["lakehouse/connector_id"]: r.run_config.get("execution") for r in requests_}
+    assert executions == {
+        "conn-saas": serial,
+        "conn-rest": serial,
+        "conn-integration": None,
+        "conn-cc": None,
+        "conn-sql": None,
+    }
+    for request in requests_:
+        # Dagster accepts it for this job: a config it refused would raise here.
+        validate_run_config(f.ingest_job, request.run_config)
+
+
+@pytest.mark.parametrize("auth_type", ["oauth2_authorization_code", "bearer"])
+def test_only_a_rotating_sign_in_is_given_a_way_to_read_the_stored_token_again(monkeypatch, auth_type) -> None:
+    import dispar_orchestrate.ingest_factory as f
+
+    stored = {"file:/run/secrets/client": "client-secret", "file:/run/secrets/token": "refresh-1"}
+    seen: dict = {}
+
+    class _Stop(Exception):
+        pass
+
+    def build_source(dial, secrets, objs, **kwargs):
+        seen.update(kwargs)
+        raise _Stop()
+
+    monkeypatch.setattr(f, "record_ingest_run", lambda **kw: None)
+    monkeypatch.setattr(f.secret_resolver, "resolve_secret_ref", stored.__getitem__)
+    monkeypatch.setattr(f.rest_adapter, "build_source", build_source)
+    connector = {
+        "id": "conn-a",
+        "adapter": "rest",
+        "dial": {"baseUrl": "https://api.example.com", "auth": {"type": auth_type}},
+        "secretRef": "file:/run/secrets/client",
+        "secretRefSecondary": "file:/run/secrets/token",
+    }
+    with pytest.raises(_Stop):
+        f._run_one_object(connector, {"name": "/items", "target": "items"})
+    if auth_type == "bearer":
+        assert set(seen) == {"connector_id"}
+        return
+    stored["file:/run/secrets/token"] = "refresh-2"  # stored by another session's report
+    assert seen["reread_refresh_token"]() == "refresh-2", "read when asked, not when the run started"
 
 
 def test_window_start_continues_from_the_cursor_within_the_catch_up_limit() -> None:
@@ -762,17 +828,48 @@ def test_run_ingest_never_calls_run_one_object_for_a_stream_mode_connector(monke
 
 
 class _FakeStreamConsumer:
-    """The minimal surface `run_kafka_stream_batch` calls on a
-    caller-supplied consumer: `.commit(...)`. `close()` is intentionally
-    NOT exercised here -- a caller-supplied consumer is the CALLER's to
-    close (see `run_kafka_stream_batch`'s own docstring), so this fake
-    records a commit call is enough to prove the code path."""
+    """The surface `run_kafka_stream_batch` calls on a consumer: `.commit(...)`,
+    and (SRC-58, the resume step) `partitions_for_topic`, `committed`,
+    `subscribe` and the private cluster metadata the broker check and the topic
+    ID read. `close()` is intentionally NOT exercised for a caller-supplied
+    consumer: it is the CALLER's to close (see `run_kafka_stream_batch`'s own
+    docstring).
 
-    def __init__(self):
+    By default the topic has no partitions, so the resume step finds nothing
+    to do and reads no store. `committed` maps partition -> the group's offset
+    at the (fake) broker; a partition missing from it has lost its offset."""
+
+    def __init__(self, *, partitions=(), committed=None, topic_id=None, **_kwargs):
+        import types
+
         self.commits = []
+        self.events = []
+        self.subscribed = []
+        self.closed = False
+        self._partitions = set(partitions)
+        self._committed = dict(committed or {})
+        self._client = types.SimpleNamespace(
+            cluster=types.SimpleNamespace(brokers=lambda: [], topic_id=lambda _topic: topic_id)
+        )
+
+    def partitions_for_topic(self, topic):
+        self.events.append("partitions")
+        return set(self._partitions)
+
+    def committed(self, partition):
+        self.events.append("committed")
+        return self._committed.get(partition.partition)
+
+    def subscribe(self, topics):
+        self.events.append("subscribe")
+        self.subscribed.append(topics)
 
     def commit(self, offsets):
+        self.events.append("commit")
         self.commits.append(offsets)
+
+    def close(self):
+        self.closed = True
 
 
 def test_stream_dispatch_commits_offset_only_after_a_successful_sink_write(monkeypatch) -> None:
@@ -867,12 +964,6 @@ def test_the_stream_consumer_reads_a_new_group_from_the_start_of_the_topic(monke
         def __init__(self, **kwargs):
             super().__init__()
             built.append(kwargs)
-
-        def subscribe(self, topics):
-            pass
-
-        def close(self):
-            pass
 
     monkeypatch.setattr(f, "KafkaConsumer", _Consumer)
     monkeypatch.setattr(f, "consume_one_batch", lambda *a, **k: BatchResult(rows=[], offsets_to_commit={}))
@@ -1590,7 +1681,7 @@ def _wire_mysql(monkeypatch, *, loads: list, builds: list, table=None):
 
     monkeypatch.setitem(f._ADAPTERS, "sql", _Adapter())
 
-    def fake_load(source, target, sink_config, plan):
+    def fake_load(source, target, sink_config, plan, **kwargs):
         loads.append(target)
         return f.sink_adapter.SinkResult(rows=5, has_failed_jobs=False, load_info_str="")
 
@@ -2372,3 +2463,214 @@ def test_a_run_where_one_table_waits_and_another_loads_ends_without_raising_from
         if e.event_type_value == "ASSET_MATERIALIZATION"
     ]
     assert materialized == ["bronze/items"]
+
+
+# ── SRC-58: a group that lost its offset at the broker is resumed ─────────
+#
+# QA `LH-SRC-6-43`: a connector was put back after a failure, the broker had
+# dropped the group's offsets, and the next run loaded the whole topic again
+# (130 rows became 260). The platform's own record (`bronze_meta.ingest_offset`)
+# now gives the position back, before the subscribe.
+
+
+class _Store:
+    """The ClickHouse side of the resume step: `from_env` gives a marker
+    target, and `last_committed_offset` answers from `records` (partition ->
+    offset) and remembers how it was asked."""
+
+    def __init__(self, monkeypatch, records=None, *, error=None):
+        import dispar_orchestrate.ingest_factory as f
+
+        self.asked: list = []
+        self.records = records or {}
+        self.error = error
+
+        class _Target:
+            @staticmethod
+            def from_env():
+                return "target"
+
+        def reader(target, connector_id, topic, partition, *, group_id, topic_id=""):
+            self.asked.append({"partition": partition, "group_id": group_id, "topic_id": topic_id})
+            if self.error is not None:
+                raise self.error
+            return self.records.get(partition)
+
+        monkeypatch.setattr(f, "ClickHouseTarget", _Target)
+        monkeypatch.setattr(f, "last_committed_offset", reader)
+
+
+def _resume_run(monkeypatch, consumer, *, batch_rows=(), spec_extra=None, owned=False):
+    """Run one micro-batch with a stubbed read and sink; returns what was recorded."""
+    import dispar_orchestrate.ingest_factory as f
+
+    recorded: list = []
+    offsets: list = []
+    consumed: list = []
+
+    def consume(*_a, **_k):
+        consumed.append(True)
+        consumer.events.append("consume")
+        return BatchResult(rows=list(batch_rows), offsets_to_commit={0: 7} if batch_rows else {})
+
+    monkeypatch.setattr(f, "consume_one_batch", consume)
+    monkeypatch.setattr(f, "load_via_sink", lambda *a, **k: SinkResult(rows=1, has_failed_jobs=False, load_info_str="ok"))
+    monkeypatch.setattr(f, "record_ingest_offset", lambda *a, **k: offsets.append((a, k)))
+    monkeypatch.setattr(f, "record_ingest_run", lambda **kw: recorded.append(kw))
+    monkeypatch.setattr(f, "_register_in_catalog", lambda *a, **k: None)
+    monkeypatch.setattr(f, "_observe_after_load", lambda *a, **k: None)
+    spec = {"topic": "orders", "groupId": "grp-a", "bootstrapServers": ["broker:9092"], "auth": {"type": "none"}}
+    spec.update(spec_extra or {})
+    if owned:
+        monkeypatch.setattr(f, "KafkaConsumer", lambda **_kw: consumer)
+    return f, recorded, offsets, consumed, spec
+
+
+def _run(f, spec, consumer, *, owned=False):
+    return f.run_kafka_stream_batch(
+        connector_id="conn-k",
+        spec=spec,
+        secrets={},
+        source_objects=[{"name": "orders", "target": "kafka_orders"}],
+        consumer=None if owned else consumer,
+    )
+
+
+def test_a_group_that_lost_its_offset_is_resumed_at_the_recorded_offset_plus_one_before_it_subscribes(monkeypatch) -> None:
+    from kafka import TopicPartition
+    from kafka.structs import OffsetAndMetadata
+
+    store = _Store(monkeypatch, {0: 41})
+    consumer = _FakeStreamConsumer(partitions={0}, committed={}, topic_id="tid-1")
+    f, _recorded, _offsets, _consumed, spec = _resume_run(monkeypatch, consumer, owned=True)
+    _run(f, spec, consumer, owned=True)
+    # `committed_offset` is the last offset LOADED, so the group's next one is +1.
+    assert consumer.commits == [{TopicPartition("orders", 0): OffsetAndMetadata(42)}]
+    # The commit is made while unsubscribed (no rebalance listener), then the run subscribes and reads.
+    assert consumer.events.index("commit") < consumer.events.index("subscribe") < consumer.events.index("consume")
+    assert store.asked == [{"partition": 0, "group_id": "grp-a", "topic_id": "tid-1"}]
+    assert consumer.closed is True
+
+
+def test_a_group_the_broker_still_knows_is_untouched_and_the_record_is_not_read(monkeypatch) -> None:
+    import dispar_orchestrate.ingest_factory as f
+
+    def never(*_a, **_k):
+        raise AssertionError("the record must not be read while the broker has the group's offsets")
+
+    class _NoStore:
+        from_env = staticmethod(never)
+
+    monkeypatch.setattr(f, "ClickHouseTarget", _NoStore)
+    monkeypatch.setattr(f, "last_committed_offset", never)
+    consumer = _FakeStreamConsumer(partitions={0, 1}, committed={0: 10, 1: 3})
+    f, _recorded, _offsets, consumed, spec = _resume_run(monkeypatch, consumer)
+    _run(f, spec, consumer)
+    assert consumer.commits == []
+    assert consumed == [True]
+
+
+def test_a_first_run_starts_at_the_beginning_and_commits_nothing(monkeypatch) -> None:
+    store = _Store(monkeypatch, {})
+    consumer = _FakeStreamConsumer(partitions={0}, committed={})
+    f, _recorded, _offsets, consumed, spec = _resume_run(monkeypatch, consumer, owned=True)
+    _run(f, spec, consumer, owned=True)
+    assert consumer.commits == []  # `auto_offset_reset="earliest"` reads it from the start
+    assert store.asked == [{"partition": 0, "group_id": "grp-a", "topic_id": ""}]
+    assert consumed == [True]
+
+
+def test_only_the_partition_that_lost_its_offset_is_set(monkeypatch) -> None:
+    from kafka import TopicPartition
+    from kafka.structs import OffsetAndMetadata
+
+    store = _Store(monkeypatch, {0: 99, 1: 20, 2: 5})
+    consumer = _FakeStreamConsumer(partitions={0, 1, 2}, committed={0: 100, 2: 6})
+    f, _recorded, _offsets, _consumed, spec = _resume_run(monkeypatch, consumer)
+    _run(f, spec, consumer)
+    assert [a["partition"] for a in store.asked] == [1]
+    assert consumer.commits == [{TopicPartition("orders", 1): OffsetAndMetadata(21)}]
+
+
+def test_the_record_is_asked_for_this_group_and_this_topic_id(monkeypatch) -> None:
+    # The match itself (another group, another topic ID, unknown IDs) is `last_committed_offset`'s
+    # and is tested in test_bronze_catalog.py; here the run must pass what it has.
+    store = _Store(monkeypatch, {})
+    consumer = _FakeStreamConsumer(partitions={0}, committed={}, topic_id="tid-9")
+    f, _recorded, _offsets, _consumed, spec = _resume_run(monkeypatch, consumer, spec_extra={"groupId": "other-group"})
+    _run(f, spec, consumer)
+    assert store.asked == [{"partition": 0, "group_id": "other-group", "topic_id": "tid-9"}]
+
+
+def test_a_store_that_does_not_answer_fails_the_run_with_a_retried_class_and_loads_nothing(monkeypatch) -> None:
+    from dispar_orchestrate import ingest_errors
+
+    _Store(monkeypatch, error=requests.ConnectionError("clickhouse.internal:8123 refused"))
+    consumer = _FakeStreamConsumer(partitions={0}, committed={})
+    f, recorded, _offsets, consumed, spec = _resume_run(monkeypatch, consumer, batch_rows=[{"id": 1}], owned=True)
+    monkeypatch.setattr(f, "load_via_sink", lambda *a, **k: pytest.fail("nothing may be loaded"))
+    with pytest.raises(ingest_errors.StoreUnreachable) as raised:
+        _run(f, spec, consumer, owned=True)
+    verdict = ingest_errors.classify(raised.value)
+    assert verdict.error_class == ingest_errors.API_UNREACHABLE and verdict.retried
+    assert "clickhouse" not in str(raised.value)  # a fixed message: no upstream text
+    assert consumed == [] and consumer.commits == [] and consumer.subscribed == []
+    assert [r["status"] for r in recorded] == ["failed"]  # once
+    assert consumer.closed is True
+
+
+def test_a_store_server_error_is_also_the_store_not_answering_but_a_refused_query_is_not(monkeypatch) -> None:
+    from dispar_orchestrate import ingest_errors
+
+    def http_error(status):
+        response = requests.Response()
+        response.status_code = status
+        return requests.HTTPError("x", response=response)
+
+    for error, expected in ((http_error(503), ingest_errors.StoreUnreachable), (requests.Timeout("t"), ingest_errors.StoreUnreachable), (http_error(400), requests.HTTPError)):
+        _Store(monkeypatch, error=error)
+        consumer = _FakeStreamConsumer(partitions={0}, committed={})
+        f, _recorded, _offsets, _consumed, spec = _resume_run(monkeypatch, consumer)
+        with pytest.raises(expected) as raised:
+            _run(f, spec, consumer)
+        if expected is requests.HTTPError:
+            assert not isinstance(raised.value, ingest_errors.StoreUnreachable)
+
+
+def test_a_refused_broker_in_the_resume_step_is_recorded_rejected_once(monkeypatch) -> None:
+    import dispar_orchestrate.ingest_factory as f
+
+    consumer = _FakeStreamConsumer(partitions={0}, committed={})
+    f, recorded, _offsets, consumed, spec = _resume_run(monkeypatch, consumer)
+    monkeypatch.setattr(f, "check_brokers", lambda *_a, **_k: (_ for _ in ()).throw(f.ssrf_guard.SsrfBlocked("broker refused")))
+    with pytest.raises(f.ssrf_guard.SsrfBlocked):
+        _run(f, spec, consumer)
+    assert [r["status"] for r in recorded] == ["rejected"]
+    assert consumed == []
+
+
+def test_a_commit_the_broker_refuses_fails_the_run_and_is_not_swallowed(monkeypatch) -> None:
+    # A group with live members refuses a commit made without a generation.
+    from kafka.errors import CommitFailedError
+
+    _Store(monkeypatch, {0: 41})
+
+    class _Refusing(_FakeStreamConsumer):
+        def commit(self, offsets):
+            raise CommitFailedError("group has live members")
+
+    consumer = _Refusing(partitions={0}, committed={})
+    f, recorded, _offsets, consumed, spec = _resume_run(monkeypatch, consumer)
+    with pytest.raises(CommitFailedError):
+        _run(f, spec, consumer)
+    assert [r["status"] for r in recorded] == ["failed"]
+    assert consumed == []
+
+
+def test_a_batch_records_its_group_and_topic_id_with_the_offset(monkeypatch) -> None:
+    consumer = _FakeStreamConsumer(partitions=(), topic_id="tid-3")
+    f, _recorded, offsets, _consumed, spec = _resume_run(monkeypatch, consumer, batch_rows=[{"id": 1}])
+    _run(f, spec, consumer)
+    [(args, kwargs)] = offsets
+    assert args == ("conn-k", "orders", 0, 7)
+    assert kwargs == {"group_id": "grp-a", "topic_id": "tid-3"}

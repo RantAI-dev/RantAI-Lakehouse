@@ -2038,6 +2038,55 @@ pub fn validate_oracle_change_capture_tables(
     Ok(())
 }
 
+/// The shape of a `ServiceNow` table name, said to a person who typed another.
+/// Fixed text: it repeats nothing the request sent.
+pub const SERVICENOW_TABLE_RULE: &str = "A ServiceNow table name starts with a lowercase letter \
+     and holds only lowercase letters, digits and '_', at most 80 characters.";
+
+/// `^[a-z][a-z0-9_]{0,79}$`, the rule the loader applies before it puts the
+/// name in a request path (`_TABLE_NAME` in
+/// `dagster/dispar_orchestrate/saas/vendors/servicenow.py`).
+fn is_servicenow_table_name(name: &str) -> bool {
+    name.len() <= 80
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Whether every table a `ServiceNow` save names has the shape of one
+/// (`SRC-64`, QA `SN-F3` and `SN-N5`): both the objects typed under "Add by
+/// name", which arrive in `sourceObjects`, and `dial.objects`, which the
+/// loader also reads. `true` for every other source. Whether the table exists
+/// is not checked: that needs a discovery run.
+///
+/// Checked at save and not in [`Dial::parse`], so a connector already stored
+/// with another name can still be read, and corrected.
+#[must_use]
+pub fn servicenow_table_names_are_valid(dial: &Dial, source_objects: &serde_json::Value) -> bool {
+    let Dial::Saas(saas) = dial else {
+        return true;
+    };
+    if saas.vendor != "servicenow" {
+        return true;
+    }
+    let typed = source_objects
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|object| {
+            object
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        });
+    saas.objects
+        .iter()
+        .map(String::as_str)
+        .chain(typed)
+        .all(is_servicenow_table_name)
+}
+
 /// Why an ingest mode cannot go with an adapter (`SRC-44`, QA `LH-SRC-6-41`).
 ///
 /// The text is fixed and never echoes the request, so it is safe to show.
@@ -5238,6 +5287,51 @@ mod saas_dial_tests {
 
     fn integration() -> serde_json::Value {
         serde_json::json!({"type": "integration"})
+    }
+
+    #[test]
+    fn a_servicenow_table_name_is_held_to_the_loaders_shape() {
+        let parsed = |vendor: &str, objects: &[&str]| {
+            let mut value = dial(vendor, "acme", &oauth());
+            value["objects"] = serde_json::json!(objects);
+            Dial::parse("saas", &value).unwrap()
+        };
+        let named = |name: &str| serde_json::json!([{"name": "incident"}, {"name": name}]);
+        let longest = format!("a{}", "b".repeat(79));
+        let too_long = format!("a{}", "b".repeat(80));
+        let servicenow = parsed("servicenow", &[]);
+        for good in ["incident", "u_asset_2", "a", longest.as_str()] {
+            assert!(
+                servicenow_table_names_are_valid(&servicenow, &named(good)),
+                "{good}"
+            );
+        }
+        for bad in [
+            "incident; drop",
+            "../sys_user",
+            "Incident",
+            "_incident",
+            "1incident",
+            "sys-user",
+            "incident\n",
+            "",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !servicenow_table_names_are_valid(&servicenow, &named(bad)),
+                "{bad:?}"
+            );
+        }
+        // A name in `dial.objects` is read by the loader too.
+        assert!(!servicenow_table_names_are_valid(
+            &parsed("servicenow", &["a/b"]),
+            &serde_json::json!([])
+        ));
+        // Another vendor's object names have their own shapes.
+        assert!(servicenow_table_names_are_valid(
+            &parsed("zendesk", &[]),
+            &named("Ticket Fields")
+        ));
     }
 
     #[test]

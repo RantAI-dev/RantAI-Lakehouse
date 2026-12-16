@@ -64,7 +64,8 @@ class MsSqlSource(cdc_gate.Source):
     now = "SYSDATETIME()"
     needs_schema_history = True
     expected_settings = (
-        "CDC on the database", "CDC on table dbo.orders", "CDC on table dbo.orders_history", "SQL Server Agent",
+        "CDC on the database", "CDC on table dbo.orders", "CDC on table dbo.orders_history",
+        "Read access to the cdc schema", "SQL Server Agent",
     )
 
     def __init__(self) -> None:

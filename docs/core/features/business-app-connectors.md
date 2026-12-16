@@ -245,6 +245,48 @@ As built in #216; every point is from documentation and mock vendors, none was t
 - Workday and NetSuite stay "not supported" until tested on a real account.
 - SharePoint and Confluence files and attachments are not loaded.
 
+## Findings of the acceptance tests (`SRC-60` to `SRC-65`)
+
+From the `SRC-3` tests on staging (2026-12-03 to 2026-12-11; Salesforce,
+HubSpot, ServiceNow). Plan:
+`docs/superpowers/plans/2026-12-15-src-60-business-app-connector-findings.md`.
+Proven by tests on mocks only; the staging retest is not run.
+
+What changes:
+
+- **Several tables, browser sign-in** (`SRC-60`): a run of a connector that
+  signed in through the browser reads its tables one at a time, because the
+  vendor may replace the refresh token at each use. Such a run takes longer
+  than before. A run launched by hand in Dagster's own console does not get
+  this setting; a refused refresh there reads the stored token once more.
+- **A new column, "Add only new rows, one per key"** (`SRC-61`): the run
+  adds the column and merges; a table an earlier failed run left behind loads
+  on its next run. The table's history gets one extra version with no row
+  changes each time a column is added this way.
+- **A refused client secret** (`SRC-62`): signing in and testing the
+  connection say to check the client ID, the client secret and the scopes,
+  not to sign in again.
+- **Waiting for the provider** (`SRC-63`): the panel stops waiting when the
+  new sign-in is stored, also on a connector that was already signed in, and
+  "The provider refused the last run" goes for a run that ended before it. A
+  "Stop waiting" button covers a provider that does not come back after Deny.
+- **ServiceNow table names** (`SRC-64`): a name must start with a lowercase
+  letter and hold only lowercase letters, digits and `_`, at most 80
+  characters; the form and the API refuse any other at save.
+- **The new-row column** (`SRC-65`): for Salesforce, ServiceNow, Dynamics
+  365, Confluence, SharePoint and NetSuite the form sets the vendor's column
+  and does not let it be changed. A table saved with another column shows the
+  vendor's and can be saved again.
+- A "a run for this connector is already running" message goes when that run
+  ends.
+
+Still limits:
+
+- HubSpot, Zendesk and Google Analytics name the new-row column per object;
+  the console is not told it, so a wrong column still fails at the run
+  (`SRC-66`).
+- Whether a typed ServiceNow table exists is not checked at save.
+
 ## Acceptance checklist
 
 Run on a real deployment. The rows that need a real vendor account (decision 11)
