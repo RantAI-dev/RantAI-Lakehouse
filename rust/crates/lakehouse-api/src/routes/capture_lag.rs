@@ -977,6 +977,24 @@ mod tests {
         kafka_connect_says("RUNNING").await;
         report().await;
         assert_eq!(health().await, "unhealthy");
+
+        // SRC-67: a connection test that passed (the login can still connect) does not
+        // take back a failed capture's `unhealthy`; the capture's own report does.
+        sqlx::query("UPDATE connector SET health = 'healthy' WHERE id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        kafka_connect_says("FAILED").await;
+        report().await;
+        assert_eq!(health().await, "unhealthy");
+        connectors::record_test_result(&pool, &id, true, true, Some(5), "ok")
+            .await
+            .unwrap();
+        assert_eq!(health().await, "unhealthy");
+        kafka_connect_says("RUNNING").await;
+        report().await;
+        assert_eq!(health().await, "healthy");
     }
 
     /// `SRC-53`: a stale heartbeat makes an empty topic read behind, with
