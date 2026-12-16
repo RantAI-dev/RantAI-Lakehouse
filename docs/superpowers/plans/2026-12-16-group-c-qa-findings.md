@@ -582,3 +582,19 @@ rejected: HTTP 404".
    whose mock does not answer their declared endpoint (rule 6). Cite
    `PR #859 review R2-1` in the commit body and say why the test changed
    (rule 2).
+
+### Round 2 closed (planner, head `b00b5ef02`)
+
+`R2-1` is fixed in `455cce665`: the mock answers `/api` and `/api/items`
+with the same token check, and no assertion changed. The other REST fixtures
+with declared endpoints never dial a mock. CI on `b00b5ef02` (the PR is not
+a draft, so the heavy jobs ran): 50 checks pass, 1 skipped, 0 failing. That
+includes `Rust · build`, `clippy`, `MSRV`, `test 1/6`–`6/6`, the G1–G10 and
+SRC gates, both Dagster jobs and the frontend job. No `BLOCKER` is open.
+
+Left for after the merge (reviewer):
+- `BACKLOG.md`: set Status, PR #859 and the Shipped date for the eight items
+  once PR #858 is merged.
+- Deploy to staging.
+- Retest the eight cases.
+- Lark: write only the cases that are Pass.
