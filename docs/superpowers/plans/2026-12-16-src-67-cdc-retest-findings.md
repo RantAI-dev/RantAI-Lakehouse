@@ -181,7 +181,42 @@ run in CI".
 
 ## Handoff
 
-(developer appends here)
+### Handoff (developer, 2026-12-16)
+
+Commits on `fix/src-67-cdc-retest-findings`, one per task:
+
+1. `04d0d4dfa` SRC-67 fix(store): `record_test_result` keeps `health` and `capture_marked_unhealthy`
+   on a passing supported test when the flag is set (one statement, no migration); three tests in
+   `lakehouse-store/tests/connectors.rs`.
+2. `50e855184` SRC-67 fix(api): `the_connectors_health_follows_its_capture` extended (passing test
+   leaves `unhealthy`, a `RUNNING` report puts `healthy` back).
+3. `c331363f9` SRC-68 fix(api): `LogMiner privileges` and `Capture dictionary` fragments,
+   `unexplained_failure`, unit tests.
+4. `abbf1cd6b` SRC-68 fix(api): `change_capture` answers the fallback; route test
+   `a_failed_capture_always_shows_a_reason_or_the_capture_failure_check`.
+5. this commit: docs (feature page, `BACKLOG.md` rows and Started rows) and this handoff.
+
+Decision 2, where the Oracle checks live: in `oracle_trace_checks`, which gained the
+`user: Option<&str>` parameter (its only caller is `trace_checks`, which passes its own `user`), so
+Oracle stays in one place. Existing tests of `oracle_trace_checks` pass `None`.
+
+Decision 4: `connector-setup-checks.tsx` renders the command box only when `check.command` is set
+(`:42`), so an `unchecked` check with no command needs no UI change. TypeScript was not touched.
+
+Commands run (all in `/home/hv/lakehouse-cdc-fixes2/rust`):
+
+- `cargo fmt --check` after each task: clean (no output) on commits 1 to 4, after running `cargo fmt`
+  once on the lines I wrote where it asked for a change.
+
+Not verified, reason "builds and tests run in CI" (product owner, 2026-12-14): `cargo clippy`,
+`cargo test` for `lakehouse-store` and `lakehouse-api`, the new and changed tests, `bun` checks (not
+needed, no TypeScript touched), the compose and Python lines (not touched).
+
+Doubts about compiling: the new route test builds its status mock with a closure that borrows
+`server` and a cloned path (modelled on `kafka_connect_says` in `capture_lag.rs`); the store tests
+read the flag with `sqlx::query_scalar` and infer `bool` from the function's return type; the seeded
+connector `conn-pg-lakehouse` is used for the store tests (as existing tests do) and the history
+assertion only checks the newest row, not the count.
 
 ## Review
 
