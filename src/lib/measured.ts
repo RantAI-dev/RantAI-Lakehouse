@@ -14,3 +14,14 @@ export type Measured = number | null
 export function fmtMeasured(v: Measured, f: (n: number) => string = String): string {
   return v === null ? "—" : f(v)
 }
+
+/**
+ * `GOV-27`: what a row count or a size says when the API withheld it because
+ * a row filter applies to the caller (`countsWithheld: "row_filter"`). A
+ * count taken before the filter would tell the caller how many rows are
+ * hidden from them, so the API sends `null` and this is the reason.
+ */
+export const COUNTS_WITHHELD_HINT = "Hidden: a row filter applies to you"
+
+/** Why a count is withheld. One word for now; the API may add more. */
+export type CountsWithheld = "row_filter"

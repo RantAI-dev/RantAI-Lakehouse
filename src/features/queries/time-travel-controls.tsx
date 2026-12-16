@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useService } from "@/hooks/use-service"
 import { formatDateTime } from "@/lib/format"
 import { msToIso, snapshotsNewestFirst } from "@/lib/lakehouse-view"
+import { buildErrorDescription } from "@/lib/notify-message"
 import { pinSnapshot, snapshotRetentionText } from "@/lib/snapshot-picker"
 import { lakehouseService } from "@/services"
 
@@ -115,8 +116,21 @@ export function IcebergTimeTravelControls({
                   </SelectItem>
                 ))
               : null}
+            {/* DATA-73 (QA LH-DATA-58-03): an empty list says so, instead of
+                an empty menu that reads as a broken picker. */}
+            {namespacesState.status === "success" && namespacesState.data.length === 0 ? (
+              <p role="status" className="px-2 py-1.5 text-sm text-muted-foreground">
+                No namespace you can read
+              </p>
+            ) : null}
           </SelectContent>
         </Select>
+        {/* A lookup that failed is the API's message, not an empty menu. */}
+        {namespacesState.status === "error" ? (
+          <p role="alert" className="text-xs text-destructive">
+            {buildErrorDescription(namespacesState.error) ?? "The namespaces could not be loaded."}
+          </p>
+        ) : null}
       </div>
       <div className="grid gap-1.5">
         <Label htmlFor={`${id}-table`}>Table</Label>
