@@ -479,3 +479,53 @@ order, one commit each (task 11 is this entry and the feature pages).
 
 
 ## Review
+
+### Round 1 (planner, 2026-12-16, head `869c84fde`)
+
+CI on the pushed head: `Repo lints` red, so every Rust build/clippy/test
+job was skipped; `Rust · fmt`, `cargo audit`, `cargo deny`, gitleaks and
+dependency review green; the frontend job still running at the time of
+writing. Rust has therefore not compiled anywhere yet.
+
+Read and accepted: `DATA-73` (`names_schema` keeps only granted schemas, a
+finished 0 still drops), `QS-17` (whole statement in the detached task, a
+pre-stopped run skips the engine, duration to Stop), `QS-19` (AST rewrite of
+two-part `bronze.*` before the tenant gate and the policy rewrite; History
+keeps the written SQL), `SRC-49` (1) (the endpoint URL still goes through
+`pinned_http_client`, whose `url_names_target` refuses a path that changes
+the host or adds userinfo), the in-memory run store (cleared on sign-out
+and tab close, keyed by owner), migration `0174` (no number clash on any
+remote branch).
+
+1. **BLOCKER: the R11 guard fails on a comment.**
+   `ops/lint/check_bare_iceberg_count.py` reads "withholds every count
+   (fail closed)" at `rust/crates/lakehouse-api/src/routes/catalog.rs:3730`
+   as a bare `count(` near the Bronze marker of `bronze_table_key`. That is
+   the `Repo lints` failure, and it is what skips the Rust jobs. Reword the
+   comment so `count` is not followed by `(`. Do not change the guard
+   (rule 2). Check it with
+   `python3 ops/lint/check_bare_iceberg_count.py`.
+2. **BLOCKER: `GOV-27` misses a three-part policy.**
+   `row_filtered_tables_async` (`policy_engine.rs:984`) keeps
+   `c.table.to_ascii_lowercase()` as written, and `RowFilterGuard::withholds`
+   compares it with the asset's two-part key (`bronze.x`, `serving.mart_x`)
+   or `table_detail`'s `{ns}.{table}`. A row filter authored on
+   `iceberg.bronze.x` (three-part policies are allowed, `BI-44` slice 2,
+   `policy_engine.rs:472`) therefore never matches, and that caller still
+   sees the counts: the leak `GOV-27` closes stays open for those policies.
+   Fix: store each policy's two-part key (`sql_rewrite::short_key_of`,
+   lowercased) in the set, and compare against the asset key lowercased
+   and reduced the same way. Withholding for a three-part policy on any
+   catalog is the fail-closed reading. Cite `PR #859 review B2` at the fix.
+   Add tests:
+   - a three-part row-filter policy on `iceberg.bronze.<t>` withholds the
+     Bronze asset's counts and `table_detail`'s;
+   - a two-part policy still does, as now.
+3. **SHOULD-FIX: the REST probe's misconfiguration message.** When the
+   declared endpoint makes `pinned_http_client` refuse the URL, the message
+   still says the `baseUrl` is wrong (`connector_probe.rs:1142`). Say which
+   one was refused: the endpoint path or the base URL. Add a test with an
+   endpoint path such as `@other.example/x`, which also proves the refusal.
+
+Re-run after the fixes: `cargo fmt --check`, the R11 and intra-package
+lints, `bun run typecheck` and `bun run lint` if TS is touched.
