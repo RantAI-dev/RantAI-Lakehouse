@@ -91,7 +91,30 @@ allowed. TypeScript checks run locally with `bun`.
 
 ## Handoff
 
-(developer appends here)
+### Slice 1 (developer)
+
+Commits:
+
+- `b5d74f53a` GOV-28 fix(api): the tables list withholds row counts for a row-filtered caller
+- `df511e594` UX-12 fix(console): the list footer makes no End of list claim while the list is replaced
+- Task 2 has no commit (see decision 3). Task 4 is this entry.
+
+Commands run:
+
+- `cd rust && cargo fmt --check -p lakehouse-api`: clean (after `cargo fmt -p lakehouse-api`, which changed only my hunk in `lakehouse.rs`).
+- `bun install --frozen-lockfile`: 717 packages installed.
+- `bun run typecheck`: no errors.
+- `bun run lint`: 0 errors, 14 warnings, none in a file I touched (not checked file by file; `bunx` is absent here).
+- `bun test src/components/data-table/data-table-infinite-footer.test.tsx src/features/catalog/catalog-page.test.tsx`: 27 pass, 0 fail.
+
+Not verified: all Rust. No `cargo check`, `clippy` or `test` was run (owner rule, no Rust builds on this VM), so the new tests `tables_body_withholds_counts_for_a_row_filtered_table_only` and `tables_body_leaves_an_unloaded_table_unchanged_when_nothing_is_withheld`, and the three updated `tables_body(..., |_| false)` call sites, have not been compiled. CI must verify. The full `bun run test` was not run, only the two touched files.
+
+Design notes: `tables_body` takes `withholds: impl Fn(&str) -> bool` over `"{namespace}.{name}"`; the handler builds one `RowFilterGuard` per request and passes `|key| guard.withholds(Some(key))`. A withheld row that never loaded still gets `countsWithheld: "row_filter"` (its numbers were already null). The nulling lives in `withhold_row_counts`, next to `withhold_table_counts`.
+
+Decision 3 finding: no console code reads `recordCount` or `totalBytes` from `GET /api/lakehouse/tables`. The only callers of `lakehouseService.listTables` are `system-status-sections.tsx` (table name and link only), `time-travel-controls.tsx` and `pipeline-editor-panes.tsx` (names), and `lib/system-status.ts` (identity). The `recordCount`/`totalBytes` readers (`table-detail-page.tsx`, `asset-storage.tsx`, `asset-overview.tsx`) read the detail's `stats`, which `GOV-27` already handles. So task 2 changed no screen and no contract (`LakehouseTableSummary` has no `countsWithheld` field).
+
+Mismatch with the plan: none.
+
 
 ## Review
 
