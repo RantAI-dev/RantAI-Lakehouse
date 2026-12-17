@@ -21,6 +21,7 @@ import { layerDot } from "./catalog-layers"
 import { FreshnessIndicator } from "@/components/patterns/freshness-indicator"
 import { HelpHint } from "@/components/patterns/help-hint"
 import { CertificationBadge, Pill, TierBadge } from "@/components/patterns/status-badge"
+import { WithheldCount } from "@/components/patterns/withheld-count"
 import { formatBytes } from "@/lib/format"
 import { governedPairLabels } from "./governed-tags"
 import { matchedOnLabel } from "@/lib/palette-search"
@@ -334,7 +335,12 @@ export function getDataExplorerColumns({
       header: ({ column }) => <DataTableColumnHeader column={column} label="Size" />,
       cell: ({ row }) => (
         <span className="tabular-nums text-muted-foreground">
-          {formatBytes(row.original.sizeBytes)}
+          {row.original.countsWithheld === "row_filter" ? (
+            // GOV-27: a size taken before the caller's row filter is withheld.
+            <WithheldCount />
+          ) : (
+            formatBytes(row.original.sizeBytes)
+          )}
         </span>
       ),
       enableColumnFilter: true,

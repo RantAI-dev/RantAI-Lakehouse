@@ -1,6 +1,6 @@
 /**
  * Shared view of the outside-reader count for a published Gold mart
- * (DATA-5 D10). The Gold Exports table and the open-format card show
+ * (DATA-5 D10). The publish overview and the open-format card show
  * the same three honest states, so the states and the per-tool line
  * live here, once, instead of being written twice in two components.
  *
@@ -54,7 +54,7 @@ export function consumerState(data: GoldConsumers): ConsumerState {
 }
 
 /**
- * One tool's line, in the shape the Gold Exports tooltip and the
+ * One tool's line, in the shape the publish overview's tooltip and the
  * open-format card both use: `name: N reads, last <relative time>`.
  * The relative time is what an admin acts on — a tool that read the
  * table three months ago is not the same as one that read it an hour
@@ -67,7 +67,7 @@ export function consumerLine(consumer: GoldConsumer, now = Date.now()): string {
   )}`
 }
 
-/** The tooltip of the Gold Exports cell: one line per tool. */
+/** The tooltip of the publish overview's cell: one line per tool. */
 export function consumerTooltip(readers: GoldConsumer[], now = Date.now()): string {
   return readers.map((reader) => consumerLine(reader, now)).join("\n")
 }

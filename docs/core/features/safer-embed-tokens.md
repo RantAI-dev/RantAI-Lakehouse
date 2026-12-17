@@ -4,7 +4,7 @@
 | --- | --- |
 | Module | Dashboards (embedding) |
 | Backlog | `SEC-12` |
-| Status | Decisions signed 2026-10-10 |
+| Status | Released (accepted 2026-12-13) |
 | Plan | `docs/superpowers/plans/2026-10-10-sec-12-safer-embed-tokens.md` |
 
 ## Problem
@@ -68,25 +68,25 @@ Share > Embed (`features/embedding.md`, Asking the assistant).
 
 | # | Do this | Expect | Result |
 | --- | --- | --- | --- |
-| 1 | `SEC-12-AC1`: open an embed with a token that has no `exp`, then one with no `iat`, then one living 25 hours | Each refused with the fixed message; no data | |
-| 2 | Open an embed with a valid one-hour token | Renders | |
-| 3 | `SEC-12-AC2`: press "Withdraw all embed tokens" in the Share dialog, reload the embed with the same token | Refused within a minute; a token signed afterwards works | |
-| 4 | Withdraw one token that carries a `jti` by pasting it | That token is refused; another token for the same dashboard still works | |
-| 5 | Paste a token without a `jti` to withdraw it | Told it has no id and can only be withdrawn with all the others | |
-| 6 | `SEC-12-AC3`: frame the embed page from a site not on the dashboard's list | The frame is blank (blocked by the browser) | |
-| 7 | Add that site to the list and reload | Renders | |
-| 8 | Unset `EMBED_SECRET` and restart (operator) | The API starts; the Share dialog says signed embedding is not configured; the embed endpoint answers with the fixed "not configured" message | |
-| 9 | `SEC-12-AC4`: as a role without `dashboard:write`, try to withdraw tokens or edit the allowed sites | Refused with the usual permission message | |
-| 10 | Open a public link (`/public/dashboard/…`) | Unchanged | |
+| 1 | `SEC-12-AC1`: open an embed with a token that has no `exp`, then one with no `iat`, then one living 25 hours | Each refused with the fixed message; no data | Pass 2026-11-20 (`LH-SEC-12-01`) |
+| 2 | Open an embed with a valid one-hour token | Renders | Pass 2026-11-07 (`LH-SEC-12-02`) |
+| 3 | `SEC-12-AC2`: press "Withdraw all embed tokens" in the Share dialog, reload the embed with the same token | Refused within a minute; a token signed afterwards works | Pass 2026-11-07 (`LH-SEC-12-04`) |
+| 4 | Withdraw one token that carries a `jti` by pasting it | That token is refused; another token for the same dashboard still works | Pass 2026-11-07 (`LH-SEC-12-05`) |
+| 5 | Paste a token without a `jti` to withdraw it | Told it has no id and can only be withdrawn with all the others | Pass 2026-11-20 (`LH-SEC-12-06`) |
+| 6 | `SEC-12-AC3`: frame the embed page from a site not on the dashboard's list | The frame is blank (blocked by the browser) | Pass 2026-12-11 (`LH-SEC-12-07`) |
+| 7 | Add that site to the list and reload | Renders | Pass 2026-12-11 (`LH-SEC-12-07`) |
+| 8 | Unset `EMBED_SECRET` and restart (operator) | The API starts; the Share dialog says signed embedding is not configured; the embed endpoint answers with the fixed "not configured" message | Pass 2026-11-20 (`LH-SEC-12-09`) |
+| 9 | `SEC-12-AC4`: as a role without `dashboard:write`, try to withdraw tokens or edit the allowed sites | Refused with the usual permission message | Pass 2026-11-08 (`LH-SEC-12-10`) |
+| 10 | Open a public link (`/public/dashboard/…`) | Unchanged | Pass 2026-11-08 (`LH-SEC-12-11`) |
 
-**Accepted by:** __________ **Date:** ______ **Build:** ______
+**Accepted by:** the product owner **Date:** 2026-12-13 **Build:** staging v0.2.1 (last case run on `dbdf42587`)
 
-Exceptions, each with an owner and a date:
+Exceptions, each with an owner and a date: none.
 
 ## After acceptance
 
-- [ ] `PRODUCT.md` section 2 and 3 updated
-- [ ] `BACKLOG.md` item moved to Done; follow-ups added
+- [x] `PRODUCT.md` section 2 and 3 updated
+- [x] `BACKLOG.md` item moved to Released; follow-ups added
 - [ ] `CHANGELOG.md` entry a customer can read
 
 ## QA-1 decisions (product owner, 2026-11-02)

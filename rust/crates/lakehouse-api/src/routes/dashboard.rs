@@ -467,6 +467,9 @@ async fn get_body(
         && !viewer.sees_board(
             &board,
             board_obj.map_or("", |b| b.owner_id.as_deref().unwrap_or("")),
+            // SEC-96 (QA LH-ADM-18-04): the in-memory check agrees with the
+            // tenant clause the store read used; a foreign board is 404.
+            board_obj.map_or("", |b| b.tenant_id.as_str()),
         )
     {
         return Err(BodyError::NotFound);
@@ -1093,7 +1096,11 @@ pub async fn specs_create(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the statement is checked under the
     // caller's limit, and a limit that ends it is a 422 with the sentence
     // instead of a stored chart.
-    crate::routes::support::insert_chart_checked(&state.clickhouse, &spec)
+    // SEC-96 (QA LH-ADM-18-04): the tile records the caller's tenant. A chart
+    // is read in its own tenant OR through its dashboard's, so a board shared
+    // with another of the caller's tenants still shows it.
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
+    crate::routes::support::insert_chart_checked(&state.clickhouse, &spec, &tenant)
         .await
         .map_err(|failure| {
             crate::routes::support::failure_as_api_error(failure, |err| {
@@ -1391,7 +1398,10 @@ pub async fn specs_update(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): as a create, the statement runs once
     // under the caller's limit first; a limit that ends it is a 422 with the
     // sentence and the old chart stays as it was.
-    crate::routes::support::insert_chart_checked(ch, &spec)
+    // SEC-96 (QA LH-ADM-18-04): the tile records the caller's tenant (see the
+    // create path).
+    let tenant = crate::routes::dashboard_access::first_tenant(&principal);
+    crate::routes::support::insert_chart_checked(ch, &spec, &tenant)
         .await
         .map_err(|failure| {
             crate::routes::support::failure_as_api_error(failure, |err| {
@@ -1552,6 +1562,16 @@ pub async fn boards_list(
     (StatusCode::OK, ApiJson(json!({ "boards": out }))).into_response()
 }
 
+/// `SEC-96`: the tenant a board (or the personal space that holds one) is
+/// written in. Empty when nobody is attached — the AI tool surface creates
+/// boards with no principal, and a row with no tenant is read as the shared
+/// catalog's own rather than guessed into somebody else's.
+fn board_writing_tenant(principal: Option<&Extension<Principal>>) -> String {
+    principal.map_or_else(String::new, |Extension(p)| {
+        crate::routes::dashboard_access::first_tenant(p)
+    })
+}
+
 /// `{name?, description?, duplicate?}` — the `POST /api/dashboard/boards`
 /// body shape.
 #[derive(Debug, Deserialize, Default)]
@@ -1667,6 +1687,9 @@ pub async fn boards_create(
                 }
             })?
     } else {
+        // SEC-96 (QA LH-ADM-18-04): a new dashboard belongs to the tenant that
+        // made it, so it is invisible to every other tenant from its first row.
+        let tenant = board_writing_tenant(principal.as_ref());
         store::create_board_in(
             &state.clickhouse,
             &parsed.name.unwrap_or_default(),
@@ -1674,6 +1697,7 @@ pub async fn boards_create(
             &author,
             &folder_id,
             &folder_owner,
+            &tenant,
         )
         .await
         .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?
@@ -1691,10 +1715,14 @@ pub async fn boards_create(
             // An administrator duplicating somebody else's draft: the copy is the
             // administrator's own draft, not a second one in the other user's
             // space.
+            // SEC-96: the personal space is the tenant's too, so it stays
+            // visible to its owner.
+            let tenant = board_writing_tenant(principal.as_ref());
             let mine = lakehouse_bi::folders::ensure_personal_folder(
                 &state.clickhouse,
                 viewer.id(),
                 &author,
+                &tenant,
             )
             .await
             .map_err(|err| crate::routes::dashboard_folders::classify_ch_error(&err))?;
@@ -2744,6 +2772,13 @@ async fn source_fields_body(ch: &ChClient, viewer: &Viewer, id: &str) -> Result<
 /// rewrite: governance here masks and filters DATA, and the builder needs
 /// the column list to exist at all. (`/values`, which reads data, is
 /// rewritten.)
+///
+/// QA `LH-DATA-1-03` (`DATA-70`): a `View` is not a mart — it stores no rows
+/// of its own, cannot be published, and used to appear in the publish
+/// overview (and the chart builder's picker) as a table with 0 rows. A
+/// `MaterializedView` stays: `catalog::gold_catalog_row` treats only
+/// `engine == "View"` as a view, and a materialized view holds its own
+/// parts, so it is a publishable mart.
 async fn fields_body(
     ch: &ChClient,
     mart: Option<&str>,
@@ -2752,7 +2787,8 @@ async fn fields_body(
         let rows = ch
             .rows(
                 "SELECT name, toString(total_rows) AS total_rows FROM system.tables \
-                 WHERE database='serving' AND name NOT LIKE '%\\_baru' ORDER BY name",
+                 WHERE database='serving' AND name NOT LIKE '%\\_baru' AND engine != 'View' \
+                 ORDER BY name",
                 None,
             )
             .await?;
@@ -10033,6 +10069,79 @@ mod sec58_mart_name_gate {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["pairs"].is_array());
+    }
+}
+
+// QA `LH-DATA-1-03` (`DATA-70`): the mart list used to be every table in
+// `serving`, Views included, so the publish overview listed a view as a
+// mart with 0 rows and offered to publish it. The regression this guards:
+// dropping the engine filter puts the view back in the list.
+#[cfg(test)]
+mod mart_list_views {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use lakehouse_clickhouse::ChClient;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::fields_body;
+
+    /// What `ClickHouse` answers for a mart list: `name` and `total_rows` as
+    /// strings, exactly the shape [`fields_body`] parses.
+    fn marts_body(names: &[&str]) -> Value {
+        json!({
+            "meta": [
+                {"name": "name", "type": "String"},
+                {"name": "total_rows", "type": "String"},
+            ],
+            "data": names
+                .iter()
+                .map(|name| json!({"name": name, "total_rows": "7"}))
+                .collect::<Vec<_>>(),
+            "rows": names.len(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_mart_list_leaves_views_out_and_keeps_a_materialized_view() {
+        let server = MockServer::start().await;
+        // The view-excluding statement is answered with what `ClickHouse`
+        // would return for it. Anything else — the pre-fix statement, which
+        // carried no engine filter — gets the `View` row too, so a regression
+        // fails the assertion below instead of hiding in the mock.
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.tables"))
+            .and(body_string_contains("engine != 'View'"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(marts_body(&["mart_atlas", "mart_mv"])),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("FROM system.tables"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marts_body(&[
+                "mart_atlas",
+                "mart_mv",
+                "replication_slot_health",
+            ])))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let body = fields_body(&ch, None).await.expect("the mart list answers");
+
+        let names: Vec<&str> = body["marts"]
+            .as_array()
+            .expect("marts is an array")
+            .iter()
+            .filter_map(|mart| mart["name"].as_str())
+            .collect();
+        // `replication_slot_health` is a `View` (the Dagster replication view);
+        // `mart_mv` is a `MaterializedView`, which the catalog lists as a mart.
+        assert_eq!(names, ["mart_atlas", "mart_mv"]);
     }
 }
 

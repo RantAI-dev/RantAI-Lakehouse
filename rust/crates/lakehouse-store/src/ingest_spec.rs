@@ -1519,9 +1519,62 @@ fn validate_rest_dial_post_parse(adapter: &str, dial: &RestDial) -> Result<(), I
                 ));
             }
         }
-        RestAuth::ApiKey { .. } | RestAuth::Bearer | RestAuth::Basic => {}
+        RestAuth::ApiKey { header } => {
+            // QA `LH-SEC-15-02` (`SEC-99`): an empty or non-token header name
+            // used to be stored and then failed at request-build time, which
+            // the API reported as "connection failed" with no connection made.
+            // Refuse it where every other dial field is refused, so the save
+            // answers 400 naming the field.
+            if !is_http_header_name(header) {
+                return Err(refuse(REST_API_KEY_HEADER_REFUSED));
+            }
+        }
+        RestAuth::Bearer | RestAuth::Basic => {}
     }
     Ok(())
+}
+
+/// The sentence a `rest` dial's `api_key` header name is refused with, at
+/// save time (`validate_rest_dial_post_parse`) and again in the connection
+/// test for a row stored before this check existed
+/// (`connector_probe::probe_rest_with`). One constant so the two agree.
+pub const REST_API_KEY_HEADER_REFUSED: &str = "auth.header must be a non-empty HTTP header \
+     name: 1 to 256 letters, digits or !#$%&'*+-.^_`|~";
+
+/// The longest HTTP header name this product accepts. The HTTP grammar has
+/// no limit; this is the same "short field" bound the OAuth fields use, and
+/// a header name longer than it is not a real header.
+const MAX_HTTP_HEADER_NAME_LEN: usize = 256;
+
+/// Whether `value` is an RFC 9110 `token`, the shape an HTTP field name must
+/// have (`http::HeaderName`'s own rule), in 1 to 256 bytes.
+///
+/// A token is letters, digits and ``!#$%&'*+-.^_`|~``; no space, colon,
+/// quote or non-ASCII byte. `reqwest`/`http` would reject anything else only
+/// when the request is built, which is why the dial refuses it first.
+#[must_use]
+pub fn is_http_header_name(value: &str) -> bool {
+    (1..=MAX_HTTP_HEADER_NAME_LEN).contains(&value.len())
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 /// The most objects a `saas` dial may name.
@@ -1983,6 +2036,55 @@ pub fn validate_oracle_change_capture_tables(
         }
     }
     Ok(())
+}
+
+/// The shape of a `ServiceNow` table name, said to a person who typed another.
+/// Fixed text: it repeats nothing the request sent.
+pub const SERVICENOW_TABLE_RULE: &str = "A ServiceNow table name starts with a lowercase letter \
+     and holds only lowercase letters, digits and '_', at most 80 characters.";
+
+/// `^[a-z][a-z0-9_]{0,79}$`, the rule the loader applies before it puts the
+/// name in a request path (`_TABLE_NAME` in
+/// `dagster/dispar_orchestrate/saas/vendors/servicenow.py`).
+fn is_servicenow_table_name(name: &str) -> bool {
+    name.len() <= 80
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Whether every table a `ServiceNow` save names has the shape of one
+/// (`SRC-64`, QA `SN-F3` and `SN-N5`): both the objects typed under "Add by
+/// name", which arrive in `sourceObjects`, and `dial.objects`, which the
+/// loader also reads. `true` for every other source. Whether the table exists
+/// is not checked: that needs a discovery run.
+///
+/// Checked at save and not in [`Dial::parse`], so a connector already stored
+/// with another name can still be read, and corrected.
+#[must_use]
+pub fn servicenow_table_names_are_valid(dial: &Dial, source_objects: &serde_json::Value) -> bool {
+    let Dial::Saas(saas) = dial else {
+        return true;
+    };
+    if saas.vendor != "servicenow" {
+        return true;
+    }
+    let typed = source_objects
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|object| {
+            object
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        });
+    saas.objects
+        .iter()
+        .map(String::as_str)
+        .chain(typed)
+        .all(is_servicenow_table_name)
 }
 
 /// Why an ingest mode cannot go with an adapter (`SRC-44`, QA `LH-SRC-6-41`).
@@ -2503,15 +2605,26 @@ pub struct InvalidHostname {
 /// delimiter-separated text format (an ODBC connection string, a DSN)
 /// without further quoting: RFC 1123 labels (letters/digits/hyphens, no
 /// leading/trailing hyphen, 1-63 chars each) separated by `.`, total
-/// length <= 253, and — the property THIS rule exists for — no `;`, no
-/// `{`/`}`, no control character, since those are exactly the characters
-/// an ODBC/DSN-shaped consumer treats specially.
+/// length <= 253, an IPv4 or IPv6 literal, and — the property THIS rule
+/// exists for — no `;`, no `{`/`}`, no control character, since those are
+/// exactly the characters an ODBC/DSN-shaped consumer treats specially.
+///
+/// *QA `LH-SEC-15-07` (`SEC-99`).* IP literals used to be rejected here, so
+/// `::1` and `fe80::1` were refused as "not a valid hostname" before the
+/// SSRF check ever saw them, and the IPv6 half of that block was never
+/// exercised through the product. The shape rule is about the characters a
+/// DSN treats specially, and an IPv6 address has none of them, so an
+/// address literal is accepted; whether it is INTERNAL is
+/// `connector_probe::resolve_checked`'s decision, not this rule's.
+/// Bracketed IPv6 (`[::1]`) is URL syntax, not a host field: it is refused
+/// here and stripped by `connector_probe::parse_endpoint_host_port` on the
+/// URL path.
 ///
 /// This is the one canonical hostname rule this workstream cites, so that
 /// no interpolation site has to invent its own: `SqlDial`/`CdcDial`'s
 /// `host` is checked here, at `dial`-construction time, in Rust; the same
-/// rule is ported verbatim to Python by the Dagster `sql` adapter's own
-/// hostname check (`dagster/dispar_orchestrate/adapters/sql.py`), which
+/// rule is ported to Python by the Dagster `sql` adapter's own hostname
+/// check (`dagster/dispar_orchestrate/adapters/sql.py`), which
 /// interpolates `host` into an ODBC connection string for `mssql`.
 ///
 /// # Errors
@@ -2519,6 +2632,11 @@ pub struct InvalidHostname {
 /// Returns [`InvalidHostname`] if `host` does not match the shape
 /// described above.
 pub fn validate_hostname(field: &'static str, host: &str) -> Result<(), InvalidHostname> {
+    // An address literal is never interpolation-shaped: it is digits, hex
+    // digits, `.` and `:`, none of which a DSN consumer treats specially.
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
     let labels: Vec<&str> = host.split('.').collect();
     let ok = !host.is_empty()
         && host.len() <= 253
@@ -3534,6 +3652,77 @@ mod tests {
     #[test]
     fn validate_hostname_rejects_an_empty_host() {
         assert!(validate_hostname("host", "").is_err());
+    }
+
+    /// QA `LH-SEC-15-07` (`SEC-99`): an address literal passes this shape
+    /// rule and is then the SSRF check's decision. Before the fix every IPv6
+    /// form here was refused as "not a valid hostname", so the IPv6 half of
+    /// `is_blocked_ip` was never reached through the product.
+    #[test]
+    fn validate_hostname_accepts_ip_literals_and_leaves_the_internal_check_to_the_guard() {
+        for host in [
+            "127.0.0.1",              // IPv4 loopback
+            "10.1.2.3",               // RFC1918
+            "::1",                    // IPv6 loopback
+            "fe80::1",                // IPv6 link-local
+            "fc00::1",                // IPv6 unique-local
+            "::ffff:127.0.0.1",       // IPv4-mapped IPv6
+            "::ffff:169.254.169.254", // IPv4-mapped cloud metadata
+            "2001:db8::1",            // public IPv6 literal (documentation range)
+            "2130706433",             // 127.0.0.1 in decimal: a hostname-shaped label
+        ] {
+            assert!(
+                validate_hostname("host", host).is_ok(),
+                "{host} must pass the shape rule"
+            );
+        }
+        // Brackets are URL syntax, not a host field's: the URL splitter strips
+        // them before the host reaches this rule.
+        assert!(validate_hostname("host", "[::1]").is_err());
+        // The interpolation-shaped refusals still hold for a name.
+        assert!(validate_hostname("host", "db.internal;x=1").is_err());
+    }
+
+    /// QA `LH-SEC-15-02` (`SEC-99`): an empty or non-token `api_key` header
+    /// name is refused at save time with a 400 whose sentence names the
+    /// field, instead of being stored and failing later as "connection
+    /// failed" with no connection made.
+    #[test]
+    fn a_rest_api_key_header_name_must_be_an_http_token() {
+        let dial = |header: &str| {
+            serde_json::json!({
+                "baseUrl": "https://api.example.com",
+                "auth": { "type": "api_key", "header": header },
+                "pagination": { "type": "none" },
+                "endpoints": [{ "path": "/v1/items" }]
+            })
+        };
+        for header in [
+            "X-API-Key",
+            "authorization",
+            "x.api-key_1",
+            "!#$%&'*+-.^_`|~",
+        ] {
+            assert!(
+                Dial::parse("rest", &dial(header)).is_ok(),
+                "{header:?} is an HTTP token and must be accepted"
+            );
+        }
+        for header in [
+            "",
+            " ",
+            "bad header",
+            "X-API-Key:",
+            "X-API-Key\r\n",
+            "héader",
+        ] {
+            let err = Dial::parse("rest", &dial(header))
+                .expect_err("a non-token header name must be refused at save time");
+            assert!(
+                err.to_string().contains(REST_API_KEY_HEADER_REFUSED),
+                "{header:?}: {err}"
+            );
+        }
     }
 
     // ── Tier 2 adapter shapes ───────────────────────────────────────────
@@ -5098,6 +5287,51 @@ mod saas_dial_tests {
 
     fn integration() -> serde_json::Value {
         serde_json::json!({"type": "integration"})
+    }
+
+    #[test]
+    fn a_servicenow_table_name_is_held_to_the_loaders_shape() {
+        let parsed = |vendor: &str, objects: &[&str]| {
+            let mut value = dial(vendor, "acme", &oauth());
+            value["objects"] = serde_json::json!(objects);
+            Dial::parse("saas", &value).unwrap()
+        };
+        let named = |name: &str| serde_json::json!([{"name": "incident"}, {"name": name}]);
+        let longest = format!("a{}", "b".repeat(79));
+        let too_long = format!("a{}", "b".repeat(80));
+        let servicenow = parsed("servicenow", &[]);
+        for good in ["incident", "u_asset_2", "a", longest.as_str()] {
+            assert!(
+                servicenow_table_names_are_valid(&servicenow, &named(good)),
+                "{good}"
+            );
+        }
+        for bad in [
+            "incident; drop",
+            "../sys_user",
+            "Incident",
+            "_incident",
+            "1incident",
+            "sys-user",
+            "incident\n",
+            "",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !servicenow_table_names_are_valid(&servicenow, &named(bad)),
+                "{bad:?}"
+            );
+        }
+        // A name in `dial.objects` is read by the loader too.
+        assert!(!servicenow_table_names_are_valid(
+            &parsed("servicenow", &["a/b"]),
+            &serde_json::json!([])
+        ));
+        // Another vendor's object names have their own shapes.
+        assert!(servicenow_table_names_are_valid(
+            &parsed("zendesk", &[]),
+            &named("Ticket Fields")
+        ));
     }
 
     #[test]

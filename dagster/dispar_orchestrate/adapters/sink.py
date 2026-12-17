@@ -151,13 +151,14 @@ import json
 import logging
 import os
 import warnings
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
 import dlt
 import pyarrow as pa
+from dlt.common.schema import utils as dlt_schema_utils
 from dlt.common.utils import uniq_id_base64
 from dlt.destinations import filesystem
 from dlt.destinations.adapters import iceberg_adapter, iceberg_partition
@@ -672,6 +673,49 @@ def _forget_table_state(pipeline: Any) -> None:
         pipeline_drop(pipeline, resources=sorted(resources), schema_name=schema_name, state_only=True)()
 
 
+def _keep_only_own_table(pipeline: Any, bronze_table_name: str) -> list[str]:
+    """`SRC-69` (QA `LH-SRC-10-51`): a Bronze pipeline holds no data table but its own.
+    Removes, in memory, every table that is not `bronze_table_name` (or one nested under
+    it) and not one of `dlt`'s own (`_dlt_*`) from every schema the pipeline holds; returns
+    the sorted names removed, empty when the schemas were clean.
+
+    Why: all Bronze pipelines share the dataset `bronze` and so its `_dlt_version` folder,
+    and every SQL connector's source has the same schema name. Restoring a schema from the
+    bucket (`sync_destination`) takes the newest stored one OF THAT NAME, whichever pipeline
+    wrote it (`_get_stored_schema_by_hash_or_newest`, `dlt` 1.30.0), so a pipeline can come
+    back holding another connector's table. A `replace` run then writes an empty items file
+    for every table of the schema that records the running resource's name and got no data
+    (`Extract._handle_empty_tables`), and the other connector's table is emptied. Both
+    connectors read a source object of the same name, as the QA runs did (`qa_orders`).
+
+    Nothing is removed from Iceberg or the catalog; this edits only what the pipeline
+    believes it owns, and the run then stores the cleaned schema, so a mixed schema stops
+    spreading. Called after the last `sync_destination` and before the run (the sync is
+    what brings the foreign table in). A removal is logged by name, to the log only: it
+    means a schema was mixed.
+
+    The own table is matched by its name and by its normalised name, and its nested tables
+    (`parent` chain) are kept with it."""
+    removed: list[str] = []
+    # `.values()` as `history.refuse_history_rows` reads them: the live schemas, edited in place.
+    for schema in list(pipeline.schemas.values()):
+        own = {bronze_table_name, schema.naming.normalize_table_identifier(bronze_table_name)}
+        kept = {name for name in own if name in schema.tables}
+        for name in list(kept):
+            kept.update(table["name"] for table in dlt_schema_utils.get_nested_tables(schema.tables, name))
+        foreign = sorted(name for name in schema.tables if name not in kept and not name.startswith("_dlt_"))
+        if foreign:
+            schema.drop_tables(foreign)
+            removed.extend(foreign)
+    if removed:
+        logger.warning(
+            "SRC-69: the pipeline of %r held other tables, removed from what it believes it owns: %s",
+            bronze_table_name,
+            ", ".join(sorted(set(removed))),
+        )
+    return sorted(removed)
+
+
 def _bronze_pipeline(bronze_table_name: str, config: SinkConfig) -> Any:
     """The `dlt` pipeline that owns one Bronze table: its S3 destination and, via
     its name, its state (cursor, marker). Shared by `load_via_sink` and `clear_table`
@@ -866,6 +910,79 @@ def _retype_in(transaction: Any, table: Any, changed: list[str], column_types: M
                 update.move_first(name)
             else:
                 update.move_after(name, order[position - 1])
+
+
+def bronze_column_names(names: Iterable[str]) -> list[str]:
+    """The Bronze spelling of source column names (`SRC-48`): `dlt`'s own naming convention
+    applied the way the pipeline's schema applies it when it writes a column, so a name the
+    person ticked off (`Shift`) meets the column the table holds (`shift`). A name is not
+    checked against the table here; `_drop_left_out_columns` keeps only those it has."""
+    naming = dlt.Schema("bronze").naming
+    return [naming.normalize_identifier(name) for name in names]
+
+
+def _drop_left_out_columns(
+    pipeline: Any, bronze_table_name: str, plan: LoadPlan, drop_columns: Collection[str]
+) -> list[str]:
+    """`SRC-48`, `QA TC-1706`, decision 10 of `connector-operations.md`: a table replaced on
+    every load loses the columns the person left out. The load no longer reads them, but a
+    `replace` keeps the table's schema, so without this the column stayed and every row
+    carried a null in it (measured with `dlt` 1.30.0: both the stored `dlt` schema and the
+    Iceberg table keep it).
+
+    What is dropped: the names in `drop_columns` (Bronze names), minus the system columns,
+    the plan's key and the plan's cursor (fail closed: the picker locks the key and the
+    cursor already, and a name of those in the list is skipped and logged by name, to the
+    log only). Only for a plan that replaces on every load (`replace`, `replace_dedup`): the
+    other modes keep their rows and so keep the column. The two stores are cleaned
+    independently (`SRC-48 round 4 (QA TC-1706 retest 2026-12-16)`): from the stored `dlt`
+    schema of the table every such name it holds (so `dlt` does not write the column as
+    nulls again), and from the Iceberg table every such name it holds, with one `pyiceberg`
+    schema commit. The table is never dropped or purged (`DATA-18`). A schema commit makes
+    no snapshot, so it carries no author; the replace that follows records it on its own
+    snapshot.
+
+    Not one commit with the rows: a load that fails after the schema commit leaves the old
+    rows without the column. That is accepted (the person asked for the column to be left
+    out, and the next successful run replaces the rows). The failed attempt never saved
+    the removal from the stored `dlt` schema, so the retry or the next run finds the column
+    in `dlt`'s schema but no longer in Iceberg and removes it from the stored schema too;
+    deciding from the Iceberg schema alone let `dlt` add the column back, null in every
+    row. Ticking the column again needs nothing here: the next replace reads it and `dlt`
+    adds it back. That two-commit window (the schema commit lands before the rows) is plan
+    decision `D3`, owner-signed 2026-11-21: on a replace table the source is the truth.
+
+    Returns the sorted names removed from either store, empty when nothing was (then no
+    commit is made).
+
+    # Errors
+
+    Raises whatever the catalog raises; the load then fails before anything is written and
+    the table keeps its column."""
+    if plan.mode not in ("replace", "replace_dedup") or not drop_columns:
+        return []
+    table = history.open_table(pipeline, bronze_table_name, sync=False)
+    if table is None:
+        return []
+    stored = pipeline.default_schema.tables.get(bronze_table_name, {}).get("columns", {})
+    held = {field.name for field in table.schema().fields}
+    protected = {*SYSTEM_COLUMNS, *plan.key, *([plan.cursor] if plan.cursor else [])}
+    refused = sorted(name for name in drop_columns if name in protected and (name in held or name in stored))
+    if refused:
+        logger.warning("SRC-48: a key, cursor or system column is not dropped: %s", ", ".join(refused))
+    # SRC-48 round 4 (QA TC-1706 retest 2026-12-16): each store is asked on its own. A failed
+    # attempt 1 commits the Iceberg drop but never saves the stored `dlt` schema, so on the
+    # retry `held` no longer has the name while `stored` still does; deciding from `held`
+    # alone returned here and let `dlt` add the column back as nulls.
+    from_stored = sorted(name for name in drop_columns if name in stored and name not in protected)
+    from_iceberg = sorted(name for name in drop_columns if name in held and name not in protected)
+    for name in from_stored:
+        stored.pop(name, None)
+    if from_iceberg:
+        with table.update_schema() as update:
+            for name in from_iceberg:
+                update.delete_column(name)
+    return sorted({*from_stored, *from_iceberg})
 
 
 def _items_of(source: Any) -> Iterable[Any]:
@@ -1088,6 +1205,7 @@ def load_via_sink(
     config: SinkConfig,
     plan: LoadPlan = LoadPlan(),
     column_types: Mapping[str, str] | None = None,
+    drop_columns: Collection[str] = (),
 ) -> SinkResult:
     """Write `source` (an already-configured `dlt` source, e.g. `sql_database(...)`
     with hints/maps already applied by the calling adapter) to Bronze
@@ -1109,6 +1227,11 @@ def load_via_sink(
     `column_types` (name to Iceberg type name, `DATA-18`): when given, a `replace` that
     changes a column's type is written as one `pyiceberg` transaction instead of through
     `dlt` (`_replace_changing_types`); it never drops the table.
+
+    `drop_columns` (Bronze names, `SRC-48`): the columns the person left out. A plan that
+    replaces on every load (`replace`, `replace_dedup`) removes those the table has from it,
+    before the run (`_drop_left_out_columns`: what is kept, and the failure window of
+    two commits); any other mode keeps them. An error of that step fails the load.
     """
     _install_catalog_env(config)
     # PR #186 review BLOCKER 6: dlt's Iceberg job reads the whole load into memory; see
@@ -1243,6 +1366,13 @@ def load_via_sink(
         # re-reads and re-merges the last row.
         write_disposition = "replace"
     try:
+        # SRC-69 (QA LH-SRC-10-51): after the last `sync_destination` above, which is what can
+        # bring another connector's table into this pipeline's schema, and before the run
+        # that would truncate it; see `_keep_only_own_table`.
+        _keep_only_own_table(pipeline, bronze_table_name)
+        # SRC-48 (decision 10): before the run, so the replace below finds neither the stored
+        # column nor the Iceberg one; a failure here fails the load, with the column kept.
+        _drop_left_out_columns(pipeline, bronze_table_name, plan, drop_columns)
         changed: list[str] = []
         retype_table = None
         if column_types is not None and write_disposition == "replace":

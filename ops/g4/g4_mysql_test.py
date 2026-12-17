@@ -56,7 +56,8 @@ class MySqlSource(cdc_gate.Source):
     now = "NOW(6)"
     needs_schema_history = True
     expected_settings = (
-        "binary log", "binlog_format", "binlog_row_image", "replication privileges", "binlog retention",
+        "binary log", "binlog_format", "binlog_row_image", "replication privileges", "snapshot privileges",
+        "binlog retention",
     )
 
     def __init__(self) -> None:
@@ -147,7 +148,7 @@ class MySqlSource(cdc_gate.Source):
             conn.close()
 
     def missing_case(self) -> cdc_gate.MissingCase:
-        """AC3: a second login that can read the tables and replicate, but lacks REPLICATION CLIENT.
+        """AC3: a second login that lacks only REPLICATION CLIENT, so exactly one check is missing.
         The connector selects no table, so nothing is started in Kafka Connect for it."""
         conn = _connect()
         try:
@@ -156,8 +157,9 @@ class MySqlSource(cdc_gate.Source):
                 cur.execute(f"CREATE USER '{NO_REPLICATION_USER}'@'%%' IDENTIFIED BY %s", (self.password,))
                 cur.execute(f"GRANT SELECT ON {DATABASE}.* TO '{NO_REPLICATION_USER}'@'%'")
                 # Slice 4 review SHOULD-FIX 10b: only REPLICATION CLIENT is missing, so the gate
-                # proves each of the two grants is checked.
-                cur.execute(f"GRANT REPLICATION SLAVE ON *.* TO '{NO_REPLICATION_USER}'@'%'")
+                # proves each of the two grants is checked. RELOAD (SRC-52) keeps the snapshot
+                # privilege check ok: without it that check would be missing too.
+                cur.execute(f"GRANT RELOAD, REPLICATION SLAVE ON *.* TO '{NO_REPLICATION_USER}'@'%'")
         finally:
             conn.close()
         dial = {**self.dial(), "user": NO_REPLICATION_USER, "serverId": SERVER_ID + 1}

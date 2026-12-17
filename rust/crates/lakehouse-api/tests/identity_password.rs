@@ -428,6 +428,18 @@ mod identity {
         let temporary = temporary_password(&invited);
         let user_id = invited["id"].as_str().expect("the invite carries an id");
 
+        // QA LH-ADM-11-03 (ADM-20): the console reads the rotation state from
+        // the session route, so it can send the person to the password screen
+        // before any other page mounts. An administrator whose password is
+        // current is the false half of that answer.
+        let (status, me) = get_json(&app, Some(&admin_cookie), "/api/auth/me").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            me["mustChangePassword"],
+            json!(false),
+            "a current password is not a pending rotation: {me}"
+        );
+
         // The invitee signs in.
         let (status, _, set_cookie) = post_json(
             &app,
@@ -438,8 +450,13 @@ mod identity {
         .await;
         assert_eq!(status, StatusCode::OK);
         let session = session_cookie_from(set_cookie);
-        let (status, _) = get_json(&app, Some(&session), "/api/auth/me").await;
+        let (status, me) = get_json(&app, Some(&session), "/api/auth/me").await;
         assert_eq!(status, StatusCode::OK, "the session works before the reset");
+        assert_eq!(
+            me["mustChangePassword"],
+            json!(true),
+            "a temporary password leaves a rotation pending: {me}"
+        );
 
         // The admin resets the password.
         let (status, body, _) = post_json(
@@ -462,7 +479,7 @@ mod identity {
         );
 
         // The new password signs in, and asks for a change of its own.
-        let (status, login, _) = post_json(
+        let (status, login, set_cookie) = post_json(
             &app,
             None,
             "/api/auth/login",
@@ -471,6 +488,19 @@ mod identity {
         .await;
         assert_eq!(status, StatusCode::OK, "{login}");
         assert_eq!(login["mustChangePassword"], json!(true));
+
+        // QA LH-ADM-16-01 (ADM-20): after an administrator's reset, the
+        // temporary password's session carries the same pending rotation, so
+        // the console sends the person to the password screen instead of
+        // letting a protected page read as a permission refusal.
+        let reset_session = session_cookie_from(set_cookie);
+        let (status, me) = get_json(&app, Some(&reset_session), "/api/auth/me").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            me["mustChangePassword"],
+            json!(true),
+            "a reset credential leaves a rotation pending: {me}"
+        );
 
         // The old password no longer works.
         let (status, _, _) = post_json(

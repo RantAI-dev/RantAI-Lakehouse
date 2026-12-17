@@ -80,6 +80,11 @@ pub(crate) fn per_connector_routes(state: &AppState) -> Router<AppState> {
             "/api/connectors/{id}/change-capture",
             axum::routing::get(connector_runs::change_capture),
         )
+        // `SRC-55`: start a failed capture again.
+        .route(
+            "/api/connectors/{id}/change-capture/restart",
+            axum::routing::post(connector_runs::restart_capture),
+        )
         // `SRC-12` part C: signing a REST connector in with `OAuth2`, for a
         // person with `connector:manage` on a connector of their own tenant.
         .route(

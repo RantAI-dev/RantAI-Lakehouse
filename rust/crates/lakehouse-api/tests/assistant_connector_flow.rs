@@ -518,8 +518,8 @@ async fn assistant_host_never_appears_in_a_tool_result() {
     assert_no_host("get_ingest_spec", &spec);
     assert_no_host("refused set_ingest_spec", &refused);
 
-    // The save-time SSRF refusal names the host it refused, so it is the
-    // error text most likely to echo the connector's host.
+    // The save-time SSRF refusal is a fixed sentence that names no host
+    // (`SEC-99`), so this also proves the connector's host never echoes.
     let internal = flow_app(false).await;
     let internal_id = create_pg_connector(&internal, "localhost").await;
     let echoed = call(
@@ -530,8 +530,9 @@ async fn assistant_host_never_appears_in_a_tool_result() {
     )
     .await;
     let error = echoed["error"].as_str().unwrap_or_default();
-    assert!(
-        error.contains("refusing to dial"),
+    assert_eq!(
+        error,
+        lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED,
         "the SSRF refusal did not run: {echoed}"
     );
     assert_no_host("SSRF refusal", &echoed);

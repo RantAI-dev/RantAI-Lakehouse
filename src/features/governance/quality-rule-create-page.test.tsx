@@ -252,6 +252,23 @@ describe("QualityRuleCreatePage (WEB-7 D2/T3)", () => {
     expect(pushed).toEqual(["/governance/data-quality"])
     expect(writes).toEqual([])
   })
+  // QA LH-GOV-7-05 finding 3 (GOV-24): the dimension the check carries is
+  // the field's value, so it is not a starred required input the person must
+  // fill in to save.
+  it("shows the picked check's dimension as the default and is not a required field", async () => {
+    stubApi()
+    renderPage()
+    const dimension = (await screen.findByLabelText("Dimension")) as HTMLInputElement
+    expect(dimension.value).toBe("completeness")
+    expect(dimension.hasAttribute("aria-required")).toBe(false)
+    const label = screen.getByText("Dimension").closest("label")
+    expect(label?.hasAttribute("data-required")).toBe(false)
+    // The default follows the check the person picks.
+    chooseOption(await screen.findByRole("combobox", { name: "Check" }), "Row count is at least…")
+    await waitFor(() =>
+      expect((screen.getByLabelText("Dimension") as HTMLInputElement).value).toBe("volume")
+    )
+  })
 })
 
 describe("QualityRuleCreatePage table and column pickers (WEB-8 D8)", () => {
@@ -273,10 +290,10 @@ describe("QualityRuleCreatePage table and column pickers (WEB-8 D8)", () => {
     // No table yet: the check's column is typed, as it always was.
     expect(screen.getByLabelText("Column")).toHaveProperty("tagName", "INPUT")
     fireEvent.change(screen.getByLabelText("Column"), { target: { value: "typed_by_hand" } })
-    // Customers has no detail in this stub: the field stays free text rather
-    // than offering an empty list.
+    // Customers has no detail in this stub: once the read has answered, the
+    // field is free text with the reason, rather than an empty list.
     await pickTable("silver.customers")
-    expect(screen.getByLabelText("Column")).toHaveProperty("tagName", "INPUT")
+    await waitFor(() => expect(screen.getByLabelText("Column")).toHaveProperty("tagName", "INPUT"))
     expect((screen.getByLabelText("Column") as HTMLInputElement).value).toBe("typed_by_hand")
     // Orders is known: the column is now the table's own list, with the typed
     // value kept and marked (it is not one of them).
@@ -337,6 +354,60 @@ describe("QualityRuleCreatePage table and column pickers (WEB-8 D8)", () => {
     )
     fireEvent.click(column)
     expect(screen.getByRole("option", { name: "old_name (not in this table)" })).toBeTruthy()
+  })
+
+  it("keeps Column a picker while the picked table's columns are read", async () => {
+    // QA LH-WEB-13-01 (WEB-20) finding 3: at 320 px the Column field was free
+    // text for a moment after an Asset was picked (the detail read still in
+    // flight), while the same pick at 768 px showed a picker. The field is a
+    // picker from the moment a table is known.
+    let release: () => void = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) {
+        return json({ id: "u1", name: "Admin", email: null, roles: [], permissions: ["governance:write"], tenants: [] })
+      }
+      if (path.endsWith("/silver.orders")) {
+        await held
+        return json(ORDERS_DETAIL)
+      }
+      if (path.startsWith("/api/catalog")) return json({ assets: CATALOG, namespaces: [] })
+      return json({})
+    }) as unknown as typeof fetch)
+
+    renderPage()
+    await pickTable()
+    expect(screen.getByLabelText("Column")).toHaveProperty("tagName", "BUTTON")
+    expect(screen.queryByRole("textbox", { name: "Column" })).toBeNull()
+    expect(screen.getByRole("combobox", { name: "Column" }).textContent).toContain(
+      "Reading this table's columns…"
+    )
+
+    release()
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Column" }).textContent).toContain("Pick a column")
+    )
+  })
+
+  it("says why a picked table's columns could not be read, and still lets the column be typed", async () => {
+    stubApi()
+    renderPage()
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "email_filled" } })
+    // The stub has no detail for customers: the catalog lists the table but
+    // cannot answer its columns.
+    await pickTable("silver.customers")
+    const column = await waitFor(() => {
+      const field = screen.getByLabelText("Column")
+      if (field.tagName !== "INPUT") throw new Error("the field is still the waiting picker")
+      return field as HTMLInputElement
+    })
+    const note = screen.getByText(/Could not read the columns of silver\.customers/)
+    expect(column.getAttribute("aria-describedby")).toBe(note.id)
+    fireEvent.change(column, { target: { value: "typed_by_hand" } })
+    expect(column.value).toBe("typed_by_hand")
   })
 
   it("is free text when the catalog cannot be read, and says why", async () => {

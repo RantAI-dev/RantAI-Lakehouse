@@ -1272,6 +1272,121 @@ async fn the_namespace_count_holds_only_the_tables_the_caller_may_read() {
     assert_eq!(table_count(&body, "bronze"), json!(3), "{body}");
 }
 
+/// Narrow every role `user` holds to exactly `grants`, as `GOV-7` D4 sets a
+/// role's table access up: the role reads only the named tables.
+async fn narrow_user_to(pool: &PgPool, user: Uuid, grants: &[(&str, &str)]) {
+    let roles: Vec<Uuid> =
+        sqlx::query_scalar("SELECT role_id FROM app_user_role WHERE user_id = $1")
+            .bind(user)
+            .fetch_all(pool)
+            .await
+            .expect("the person's roles");
+    assert!(!roles.is_empty(), "the person must hold a role to narrow");
+    for role in roles {
+        sqlx::query("UPDATE role SET read_scope = 'listed' WHERE id = $1")
+            .bind(role)
+            .execute(pool)
+            .await
+            .expect("narrow the role");
+        sqlx::query("DELETE FROM role_read_grant WHERE role_id = $1")
+            .bind(role)
+            .execute(pool)
+            .await
+            .expect("clear the grants");
+        for (schema, table) in grants {
+            sqlx::query(
+                "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, $2, $3)",
+            )
+            .bind(role)
+            .bind(schema)
+            .bind(table)
+            .execute(pool)
+            .await
+            .expect("grant the table");
+        }
+    }
+}
+
+/// The names in a `namespaces` body, in order.
+fn namespace_names(body: &Value) -> Vec<String> {
+    body["namespaces"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of namespaces: {body}"))
+        .iter()
+        .map(|ns| ns["name"].as_str().expect("a namespace name").to_owned())
+        .collect()
+}
+
+/// `DATA-73`: a catalog with two namespaces whose table listings both take
+/// longer than the two-second budget.
+async fn mount_two_slow_namespaces(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/config"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"defaults":{},"overrides":{}}"#),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "namespaces": [["bronze"], ["silver"]] })),
+        )
+        .mount(server)
+        .await;
+    for namespace in ["bronze", "silver"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/namespaces/{namespace}/tables")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "identifiers": [] }))
+                    .set_delay(std::time::Duration::from_secs(3)),
+            )
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_narrowed_caller_keeps_a_namespace_their_grants_name_when_its_count_times_out() {
+    // DATA-73 (LH-DATA-58-03): the count of a large namespace did not finish
+    // in the budget, and the narrowed caller's list lost it.
+    let catalog = MockServer::start().await;
+    mount_two_slow_namespaces(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_empty_clickhouse(&ch).await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    let (user, cookie) = principal_in_tenant(&pool, "catalog:read", CATALOG_TENANT).await;
+    narrow_user_to(&pool, user, &[("bronze", GROUP_TABLE)]).await;
+
+    let (status, body) = get(&router, "/api/lakehouse/namespaces", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // `bronze` is named by a grant, its count did not finish: kept, unknown.
+    // `silver` is named by none, and its count did not finish either: absent.
+    assert_eq!(namespace_names(&body), vec!["bronze".to_owned()], "{body}");
+    assert_eq!(table_count(&body, "bronze"), Value::Null, "{body}");
+}
+
+#[tokio::test]
+async fn a_narrowed_caller_loses_a_namespace_their_grants_name_when_its_count_finishes_at_zero() {
+    // DATA-73: a finished count of 0 proves the namespace holds nothing the
+    // caller may read, so it stays out (fail closed).
+    let catalog = MockServer::start().await;
+    mount_catalog(&catalog).await;
+    mount_namespaces(&catalog).await;
+    let ch = MockServer::start().await;
+    mount_empty_clickhouse(&ch).await;
+    let TestApp { router, pool } = spin_up_with_catalog(&catalog, &ch).await;
+    claim_the_uploads(&pool).await;
+    let (user, cookie) = principal_in_tenant(&pool, "catalog:read", CATALOG_TENANT).await;
+    narrow_user_to(&pool, user, &[("bronze", "a_table_that_does_not_exist")]).await;
+
+    let (status, body) = get(&router, "/api/lakehouse/namespaces", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(namespace_names(&body), Vec::<String>::new(), "{body}");
+}
+
 #[tokio::test]
 async fn the_lineage_tool_leaves_out_the_column_mappings_of_another_tenants_upload_table() {
     let catalog = MockServer::start().await;
@@ -4520,5 +4635,261 @@ async fn a_saved_term_of_two_words_matches_a_table_only_when_the_query_holds_bot
         listed["result"]["datasets"][0]["matched"],
         json!("your term `tamu asing`"),
         "{listed}"
+    );
+}
+
+// ── SEC-97 / QA ADM-18: the catalog's own tenant still does not read or
+//    change another tenant's upload asset ─────────────────────────────────
+//
+// The catalog belongs to Meridian Group, so its members pass the catalog's
+// own shared-catalog rule. The upload Meridian Retail made is still Retail's:
+// its annotation is not the owner's to read or write, and the lineage page
+// does not name the dataset it was registered under (QA `LH-ADM-18-02`,
+// `LH-ADM-18-03`).
+
+/// What a member of the catalog's tenant needs to write an annotation (and
+/// a certification) as well as to read one.
+const CATALOG_ANNOTATOR: &str = "catalog:read, catalog:write, governance:write";
+
+#[tokio::test]
+async fn the_annotation_of_another_tenants_upload_asset_is_the_unknown_404() {
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+
+    // The owner reads its own upload asset's annotation, as before.
+    let own_uri = format!("/api/catalog/{GROUP_SLUG}/annotation");
+    let (status, own) = get(&router, &own_uri, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+
+    // The answer an id nobody has gets, for both kinds of id: an unknown
+    // slug, and an unknown `serving.` table. PR #830 review 1: the two used
+    // to answer different sentences, which told an asset from a guess.
+    let mut unknown = Vec::new();
+    for id in ["no_such_asset", "serving.no_such_table"] {
+        let (status, body) = get(
+            &router,
+            &format!("/api/catalog/{id}/annotation"),
+            &owner,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+        unknown.push(body);
+    }
+    assert_eq!(
+        unknown[0], unknown[1],
+        "an unknown slug and an unknown table answer the same"
+    );
+
+    // Another tenant's upload asset is the same answer as both, byte for
+    // byte: no owner, tags, description, or that the asset exists at all.
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/annotation");
+    let (status, refused) = get(&router, &uri, &owner, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    for body in &unknown {
+        assert_eq!(&refused, body, "another tenant's asset is no oracle");
+    }
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+}
+
+#[tokio::test]
+async fn writing_the_annotation_of_another_tenants_upload_asset_changes_nothing() {
+    use lakehouse_store::annotation::{AnnotationInput, get_annotation, upsert_annotation};
+
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+    // The other tenant's own note, stored the way its own save would.
+    upsert_annotation(
+        &pool,
+        &AnnotationInput {
+            asset_id: RETAIL_SLUG.to_owned(),
+            owner: None,
+            steward: None,
+            tags: Vec::new(),
+            description: Some("retail's own note".to_owned()),
+        },
+    )
+    .await
+    .expect("seed the other tenant's annotation");
+
+    let hacked = json!({ "description": "HACKED cross-tenant" });
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/annotation");
+    let (status, refused) = send(&router, "PUT", &uri, &owner, None, Some(hacked.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+
+    // An id nobody has answers the same, for both kinds of id, so the
+    // refusal says nothing about which ids exist (PR #830 review 1).
+    let mut unknown = Vec::new();
+    for id in ["no_such_asset", "serving.no_such_table"] {
+        let (status, body) = send(
+            &router,
+            "PUT",
+            &format!("/api/catalog/{id}/annotation"),
+            &owner,
+            None,
+            Some(hacked.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+        unknown.push(body);
+    }
+    assert_eq!(
+        unknown[0], unknown[1],
+        "an unknown slug and an unknown table answer the same"
+    );
+    for body in &unknown {
+        assert_eq!(&refused, body, "another tenant's asset is no oracle");
+    }
+
+    let stored = get_annotation(&pool, RETAIL_SLUG)
+        .await
+        .expect("read the annotation")
+        .expect("the other tenant's row is still there");
+    assert_eq!(
+        stored.description.as_deref(),
+        Some("retail's own note"),
+        "a refused write changed nothing"
+    );
+}
+
+#[tokio::test]
+async fn certifying_another_tenants_upload_asset_is_the_unknown_404_and_changes_nothing() {
+    use lakehouse_store::annotation::{AnnotationInput, get_annotation, upsert_annotation};
+
+    let ch = MockServer::start().await;
+    let TestApp { router, pool } = spin_up_with_registry(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, CATALOG_ANNOTATOR, CATALOG_TENANT).await;
+    upsert_annotation(
+        &pool,
+        &AnnotationInput {
+            asset_id: RETAIL_SLUG.to_owned(),
+            owner: None,
+            steward: None,
+            tags: Vec::new(),
+            description: None,
+        },
+    )
+    .await
+    .expect("seed the other tenant's annotation");
+    let body = json!({ "status": "certified" });
+
+    let uri = format!("/api/catalog/{RETAIL_SLUG}/certification");
+    let (status, refused) = send(&router, "PUT", &uri, &owner, None, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_no_trace_of_the_retail_upload(&uri, &refused);
+
+    let mut unknown = Vec::new();
+    for id in ["no_such_asset", "serving.no_such_table"] {
+        let (status, answered) = send(
+            &router,
+            "PUT",
+            &format!("/api/catalog/{id}/certification"),
+            &owner,
+            None,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {answered}");
+        unknown.push(answered);
+    }
+    assert_eq!(
+        unknown[0], unknown[1],
+        "an unknown slug and an unknown table answer the same"
+    );
+    for answered in &unknown {
+        assert_eq!(&refused, answered, "another tenant's asset is no oracle");
+    }
+
+    let stored = get_annotation(&pool, RETAIL_SLUG)
+        .await
+        .expect("read the annotation")
+        .expect("the other tenant's row is still there");
+    assert_eq!(
+        stored.certification, None,
+        "a refused write changed nothing"
+    );
+}
+
+/// `ClickHouse` whose catalog registry holds both upload datasets, in the
+/// shape `GET /api/governance/lineage` reads it: the other tenant's row names
+/// the table it holds, as a real upload's row does.
+async fn mount_the_lineage_registry(server: &MockServer) {
+    mount_empty_clickhouse(server).await;
+    clickhouse_rows(
+        server,
+        "SELECT slug, title, table_name",
+        vec![
+            registry_row(GROUP_SLUG, "Group orders sheet", "orders", GROUP_TABLE),
+            registry_row(RETAIL_SLUG, "Retail orders sheet", "orders", RETAIL_TABLE),
+        ],
+    )
+    .await;
+}
+
+/// The deployment of the lineage tests: no Lakekeeper, a registry with both
+/// upload datasets, and Meridian Group owning the shared catalog.
+async fn spin_up_for_lineage(ch: &MockServer) -> TestApp {
+    let mut env = HashMap::new();
+    env.insert("CH_URL".to_owned(), ch.uri());
+    env.insert("CATALOG_TENANT_ID".to_owned(), CATALOG_TENANT.to_owned());
+    spin_up_with_env(&env).await
+}
+
+#[tokio::test]
+async fn the_lineage_page_does_not_mention_another_tenants_upload_dataset() {
+    let ch = MockServer::start().await;
+    mount_the_lineage_registry(&ch).await;
+    let TestApp { router, pool } = spin_up_for_lineage(&ch).await;
+    claim_the_uploads(&pool).await;
+    let owner = cookie_in_tenant(&pool, LINEAGE_ROUTE_READER, CATALOG_TENANT).await;
+    let operator = operator_cookie(&pool).await;
+
+    // The owner's own upload dataset is drawn, as before.
+    let (status, own) = get(
+        &router,
+        &format!("/api/governance/lineage?focus={GROUP_SLUG}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert!(
+        node_ids(&own).contains(&format!("dataset:{GROUP_SLUG}")),
+        "{own}"
+    );
+
+    // The other tenant's dataset is not drawn, by its slug or by the table
+    // its registry row names: no dataset node, no Gold node named after the
+    // upload's table, and neither its title nor that table.
+    for focus in [RETAIL_SLUG, &format!("serving.{RETAIL_TABLE}")] {
+        let uri = format!("/api/governance/lineage?focus={focus}");
+        let (status, body) = get(&router, &uri, &owner, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(node_ids(&body), Vec::<String>::new(), "{body}");
+        assert_eq!(body["edges"], json!([]), "{body}");
+        // The note echoes the focus the caller sent; the registry's own title
+        // is what must not come back.
+        assert!(!body.to_string().contains("Retail orders sheet"), "{body}");
+    }
+
+    // An operator reaches everything, so the row is theirs to see: the rule
+    // narrows a caller, it does not delete the record.
+    let (status, all) = get(
+        &router,
+        &format!("/api/governance/lineage?focus={RETAIL_SLUG}"),
+        &operator,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert!(
+        node_ids(&all).contains(&format!("dataset:{RETAIL_SLUG}")),
+        "{all}"
     );
 }

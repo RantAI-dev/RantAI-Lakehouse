@@ -870,3 +870,37 @@ describe("ConnectorCreatePage, Kafka", () => {
     expect((spec?.body as { ingestMode: string }).ingestMode).toBe("stream")
   })
 })
+
+// QA LH-SEC-15-02 (SEC-99): the REST api_key header name is required, and a
+// placeholder is not a value. The wizard holds Next until a real HTTP token
+// is typed, so nothing is saved and then reported as "connection failed".
+describe("the REST api_key header name is required before create", () => {
+  const REST_TYPES = [
+    { name: "REST API", adapter: "rest", supported: true, docsUrl: null, unsupportedReason: null },
+  ]
+
+  it("keeps Next disabled for an empty or invalid header name and enables it once typed", async () => {
+    stubFetch(() => null, REST_TYPES)
+    const page = renderPage()
+    await waitFor(() =>
+      expect(page.getByRole("radio", { name: /REST API/ }).getAttribute("aria-checked")).toBe("true")
+    )
+    fireEvent.change(page.getByLabelText("Name"), { target: { value: "crm" } })
+    fireEvent.click(page.getByRole("button", { name: "Next" }))
+    fireEvent.change(page.getByLabelText("Base URL"), { target: { value: "https://api.example.com" } })
+    fireEvent.change(page.getByLabelText("API key"), { target: { value: "s3cret-key" } })
+
+    const next = () => page.getByRole("button", { name: "Next" }) as HTMLButtonElement
+    // The placeholder "X-API-Key" is an example; the field is empty until typed.
+    expect((page.getByLabelText("Header name") as HTMLInputElement).value).toBe("")
+    expect(next().disabled).toBe(true)
+
+    fireEvent.change(page.getByLabelText("Header name"), { target: { value: "X API Key" } })
+    expect(page.getByText(/not a valid HTTP header name/)).toBeDefined()
+    expect(next().disabled).toBe(true)
+
+    fireEvent.change(page.getByLabelText("Header name"), { target: { value: "X-API-Key" } })
+    expect(page.queryByText(/not a valid HTTP header name/)).toBeNull()
+    expect(next().disabled).toBe(false)
+  })
+})

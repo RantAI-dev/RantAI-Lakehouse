@@ -495,6 +495,9 @@ describe("the zone and column pickers in the pipeline editor", () => {
     expect(document.querySelector("datalist")).toBeNull()
     fireEvent.keyDown(input, { key: "Escape" })
     expect(sent.some((c) => c.path === "/api/catalog")).toBe(true)
+    // Base UI puts the field back to the value it closed on once Escape has
+    // settled; let that land before typing, or the typed name is overwritten.
+    await act(async () => {})
     fireEvent.change(input, { target: { value: "orders_clean" } })
     const list = await screen.findByRole("list", { name: "Columns of this table" })
     expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
@@ -1048,15 +1051,22 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
     ).toBeTruthy()
   })
 
-  // BLD-1 part 1 S3 review R1-S6: each input's columns are read on their own.
-  it("reads one input's columns again only when that input's table changes", async () => {
+  // BLD-1 part 1 S3 review R1-S6, QA LH-WEB-13-01 (WEB-20) finding 2: each
+  // input's columns are read on their own, and a name being typed is read once
+  // it rests instead of once per keystroke — the old read asked the API for
+  // `bronze/stock_ra`, `bronze/stock_r`, … and got a 404 for each one.
+  it("reads one input's columns again only when that input's table changes, once the typing stops", async () => {
     renderEditor(twoSteps())
     const reads = (path: string) => sent.filter((c) => c.method === "GET" && c.path === path).length
     await waitFor(() => expect(reads("/api/lakehouse/tables/bronze/orders_raw")).toBe(1))
     selectRail(/^stock/)
     const table = await screen.findByDisplayValue("stock_raw")
-    for (const typed of ["stock_ra", "stock_r", "stock_raw"]) fireEvent.change(table, { target: { value: typed } })
-    await waitFor(() => expect(reads("/api/lakehouse/tables/bronze/stock_r")).toBe(1))
+    for (const typed of ["stock_ra", "stock_r", "stock_rx"]) fireEvent.change(table, { target: { value: typed } })
+    // The name it stopped on is the one read, and it is read once.
+    await waitFor(() => expect(reads("/api/lakehouse/tables/bronze/stock_rx")).toBe(1))
+    // No read for a name that was only a prefix on the way there.
+    expect(reads("/api/lakehouse/tables/bronze/stock_ra")).toBe(0)
+    expect(reads("/api/lakehouse/tables/bronze/stock_r")).toBe(0)
     expect(reads("/api/lakehouse/tables/bronze/orders_raw")).toBe(1)
   })
 
@@ -1377,7 +1387,9 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Aggregate$/ }))
     await screen.findByText("Step 1 · Aggregate")
     fireEvent.click(screen.getByRole("button", { name: /add a measure/i }))
-    chooseOption(screen.getByRole("combobox", { name: "Column (count may leave it empty)" }), "amount")
+    // The table's columns are read once the typed name rests (WEB-13-01), so
+    // the picker exists a moment after the name is typed.
+    chooseOption(await screen.findByRole("combobox", { name: "Column (count may leave it empty)" }), "amount")
     // J9: the name a person has not typed is `<function>_<column>`.
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("sum_amount")
   })

@@ -433,4 +433,15 @@ describe("ChatComposer Ask/Build toggle (AI-21 follow-up)", () => {
     expect(chooseMode).toHaveBeenCalledWith("build")
     expect(setMode).not.toHaveBeenCalled()
   })
+
+  // QA LH-ADM-13-05 (SEC-95): the Build side stays enabled for a role the
+  // server keeps in Ask (no `assistant:use`), which reads as an offer the
+  // assistant then refuses. It is disabled and says why instead.
+  it("offers Build only when the role has it", () => {
+    const { container } = render(<ChatComposer {...base} canBuild={false} />)
+    const build = within(container).getByRole("button", { name: "Build" })
+    expect(build.hasAttribute("disabled")).toBe(true)
+    expect(build.getAttribute("title")).toContain("isn't available for your role")
+    expect(within(container).getByRole("button", { name: "Ask" }).hasAttribute("disabled")).toBe(false)
+  })
 })

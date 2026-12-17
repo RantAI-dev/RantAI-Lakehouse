@@ -103,9 +103,15 @@ export function connectionReviewItems(adapter: string | null, dial: Record<strin
       const endpoints = Array.isArray(d.endpoints)
         ? (d.endpoints as { path?: unknown }[]).map((e) => text(e.path)).filter(Boolean)
         : []
+      const auth = d.auth as { type?: unknown; header?: unknown } | undefined
       return [
         { label: "Base URL", value: text(d.baseUrl) },
         { label: "Auth", value: REST_AUTH_LABEL[authType(d)] ?? "" },
+        // QA `LH-SEC-15-02` (`SEC-99`): editing only the header name used to
+        // show an empty Review step, because the diff had no item holding it.
+        // The name is configuration; the key itself is the connector's secret
+        // and is never in `dial`, so nothing here can echo it.
+        ...(auth?.type === "api_key" ? [{ label: "API key header", value: text(auth.header) }] : []),
         { label: "Endpoints", value: endpoints.join(", ") },
         { label: "Pagination", value: text((d.pagination as { type?: unknown } | undefined)?.type) || "none" },
       ]

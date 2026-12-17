@@ -10,10 +10,10 @@ mock.module("next/navigation", () => ({
 mock.module("next/image", () => ({ default: () => null }))
 
 import type { ReactNode } from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { AuthProvider, useAuth } from "@/features/auth/auth-provider"
-import { SidebarProvider } from "@/components/ui/sidebar"
+import { SidebarProvider, SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { forgetRow, readRow, rememberRow, setRowOwner } from "@/features/dashboards/dashboards-row"
 import { readLastBoard, rememberLastBoard } from "@/features/dashboards/last-board"
@@ -67,6 +67,57 @@ function renderSidebar(open: boolean, extra?: ReactNode, userId = "u1") {
     </AuthProvider>,
   )
 }
+
+// QA LH-WEB-13-01 (WEB-20) finding 4: below 768 px the menu is a sheet drawn
+// over the page, and picking a page left it there, hiding what was just opened.
+describe("AppSidebar on a phone", () => {
+  const PHONE_WIDTH = 390
+
+  /** The sidebar's phone flag and its open state, which the sheet follows. */
+  function MobileState() {
+    const { isMobile, openMobile } = useSidebar()
+    return <span data-testid="mobile-state">{`${isMobile}/${openMobile}`}</span>
+  }
+
+  it("closes its sheet when a page is picked", async () => {
+    // PR #827 review 1: happy-dom's own viewport setter is used first, not a
+    // redefined `innerWidth`. An earlier file's mobile test may have left an
+    // own `innerWidth` on the window (`sidebar-chats.test.tsx` sets it that
+    // way), which shadows the setter for the rest of the process, so the
+    // width goes on the window only when the viewport did not take it.
+    const happyDOM = (window as unknown as { happyDOM?: { setViewport: (v: { width?: number }) => void } }).happyDOM
+    const width = window.innerWidth
+    happyDOM?.setViewport({ width: PHONE_WIDTH })
+    const viaViewport = window.innerWidth === PHONE_WIDTH
+    if (!viaViewport) Object.defineProperty(window, "innerWidth", { configurable: true, value: PHONE_WIDTH })
+    try {
+      renderSidebar(true, (
+        <>
+          <SidebarTrigger />
+          <MobileState />
+        </>
+      ))
+      // `useIsMobile` reads the width in an effect, so the phone branch is
+      // known one flush after the first render.
+      await waitFor(() => expect(screen.getByTestId("mobile-state").textContent).toBe("true/false"))
+
+      fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }))
+      expect(screen.getByTestId("mobile-state").textContent).toBe("true/true")
+
+      // The sheet is the menu, so one of its rows is a page to open.
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("link", { name: "Catalog" }))
+
+      // It closes with the page it opened. Read from the sidebar's own state,
+      // not by polling the document while the sheet animates out: every poll
+      // rebuilt the accessibility tree of the whole sidebar, which cost this
+      // file gigabytes and crashed Bun 1.3.12 on CI (PR #827 review 1).
+      expect(screen.getByTestId("mobile-state").textContent).toBe("true/false")
+    } finally {
+      if (viaViewport) happyDOM?.setViewport({ width })
+      else Object.defineProperty(window, "innerWidth", { configurable: true, value: width })
+    }
+  })
+})
 
 // Owner 2026-11-14 ("aku kurang suka animasi saat collapse sidebar"): a section is one row in both
 // states, so nothing is swapped as the sidebar moves; its pages fold away instead of disappearing.

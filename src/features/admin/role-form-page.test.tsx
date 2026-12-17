@@ -614,6 +614,29 @@ describe("RoleEditPage: tables this role can read (GOV-7 S2-D8)", () => {
       })
     )
   })
+
+  // QA LH-WEB-13-01 (WEB-20) finding 5 (keyboard, Roles → Only these): with
+  // one bronze table granted the schema was open only because of that grant,
+  // so unticking it collapsed the group mid-press — the row vanished and focus
+  // fell to the body. The group the person is working in now stays open.
+  // The focus *ring* itself is a browser measurement (see the handoff).
+  it("keeps the schema open while the person works in it, even after unticking its last table", async () => {
+    stubApi({
+      access: { scope: "listed", grants: [{ schema: "bronze", table: "orders" }] },
+      assets: [{ id: "bronze.orders" }],
+    })
+    renderPage(<RoleEditPage />)
+
+    const box = await screen.findByRole("checkbox", { name: "bronze.orders" })
+    expect(box.getAttribute("aria-checked")).toBe("true")
+    box.focus()
+    fireEvent.click(box)
+
+    // The row is still on screen, still ticked off, and still has the focus.
+    const after = screen.getByRole("checkbox", { name: "bronze.orders" })
+    expect(after.getAttribute("aria-checked")).toBe("false")
+    expect(document.activeElement).toBe(after)
+  })
 })
 
 // GOV-8 D3: Create role sends the administrator here when the role exists

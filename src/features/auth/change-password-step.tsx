@@ -139,8 +139,14 @@ export function ChangePasswordStep({
         <CardHeader>
           <CardTitle>Set a new password</CardTitle>
           <CardDescription>
+            {/* QA LH-ADM-16-01 (ADM-20): this card is shown for a temporary
+                credential of any origin — an invite, and an administrator's
+                reset of an existing account. It used to say the account "was
+                created with a temporary password", which is false for a reset
+                and misled the person about what happened. The sentence states
+                what is true in both cases and what to do. */}
             {forced
-              ? "Your account was created with a temporary password. Choose a new one to continue."
+              ? "Your account needs a new password before you continue. Choose one now."
               : "Choose a new password for your account."}
           </CardDescription>
         </CardHeader>

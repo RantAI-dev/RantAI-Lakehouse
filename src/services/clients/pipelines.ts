@@ -15,6 +15,8 @@ import type {
   ScheduleTicks,
   ReuploadChainStep,
   UpdatePipelineInput,
+  PipelineVersion,
+  PipelineDefinitionSnapshot,
 } from "../contracts/pipelines";
 import { apiFetch } from "../http";
 import { ServiceError, deniedFor } from "../errors";
@@ -207,6 +209,29 @@ export const dagsterPipelineService: PipelineService = {
     return getJson<{ last: ReuploadChainStep | null }>(
       `/api/pipelines/${encodeURIComponent(id)}/reupload-chain`,
       { signal }
+    );
+  },
+  // BLD-30 (QA LH-BLD-15-04): the definition's version history. Reads through
+  // `getJson` so a 404 (another tenant's id, or an unknown version) keeps the
+  // API's own sentence and the `not_found` code the page shows.
+  listPipelineVersions(id, signal) {
+    return getJson<PipelineVersion[]>(`/api/pipelines/${encodeURIComponent(id)}/versions`, {
+      signal,
+    });
+  },
+  getPipelineVersion(id, version, signal) {
+    return getJson<PipelineDefinitionSnapshot>(
+      `/api/pipelines/${encodeURIComponent(id)}/versions/${version}`,
+      { signal }
+    );
+  },
+  // Through `postJson` like every other mutation: a 400/409/422 keeps the
+  // route's own sentence (the restore re-runs the save-time checks).
+  restorePipelineVersion(id, version, signal) {
+    return postJson<Pipeline>(
+      `/api/pipelines/${encodeURIComponent(id)}/versions/${version}/restore`,
+      undefined,
+      signal
     );
   },
 };

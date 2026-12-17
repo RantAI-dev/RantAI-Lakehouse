@@ -7,6 +7,7 @@ import {
   CalendarClockIcon,
   EllipsisIcon,
   HandIcon,
+  HistoryIcon,
   PauseIcon,
   PencilIcon,
   PlayIcon,
@@ -55,6 +56,7 @@ import { RunInspector } from "./run-inspector"
 import { ReuploadChainNote } from "./reupload-chain-note"
 import { ScheduleHistory } from "./schedule-history"
 import { PipelineFreshnessPanel } from "./pipeline-freshness-panel"
+import { PipelineHistoryDialog } from "./pipeline-history-dialog"
 import { usePipelinesChanged } from "./pipeline-events"
 import { lineageFocusKey } from "./pipeline-zones"
 
@@ -375,6 +377,8 @@ export function PipelineDetailPage() {
   )
   const [pauseOpen, setPauseOpen] = React.useState(false)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
+  // BLD-30 (QA LH-BLD-15-04): the version history and restore dialog.
+  const [historyOpen, setHistoryOpen] = React.useState(false)
   const remove = useServiceAction(
     withNotify({ success: "Pipeline deleted", error: "The pipeline could not be deleted" }, async (signal, id: string) => {
       await pipelineService.deletePipeline(id, signal)
@@ -474,6 +478,12 @@ export function PipelineDetailPage() {
         <DropdownMenuItem onClick={() => router.push(`/pipelines/${encodeURIComponent(p.id)}/edit`)}>
           <PencilIcon />
           Edit definition
+        </DropdownMenuItem>
+        {/* BLD-30 (QA LH-BLD-15-04): the versions the API has always exposed,
+            and the restore that used to be reachable only through it. */}
+        <DropdownMenuItem onClick={() => setHistoryOpen(true)}>
+          <HistoryIcon />
+          History
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" onClick={() => setDeleteOpen(true)}>
@@ -820,6 +830,13 @@ export function PipelineDetailPage() {
           }
         }}
       />
+      {historyOpen ? (
+        <PipelineHistoryDialog
+          pipeline={p}
+          onClose={() => setHistoryOpen(false)}
+          onRestored={state.reload}
+        />
+      ) : null}
     </div>
   )
 }

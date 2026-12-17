@@ -1,7 +1,28 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock } from "bun:test"
 import { SessionsPanel } from "./sessions-page"
 import { formatDateTime } from "@/lib/format"
+
+const TWO_HOURS = 2 * 60 * 60 * 1000
+const TWELVE_AND_A_HALF_HOURS = 12.5 * 60 * 60 * 1000
+
+/**
+ * One `GET /api/auth/sessions` row. `current` is the API's additive flag
+ * (`QA LH-ADM-19-02`, ADM-22): `false` unless a test says otherwise.
+ */
+function session(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "s1",
+    userId: "u1",
+    userName: "Rina Wijaya",
+    createdAt: new Date(Date.now() - TWO_HOURS).toISOString(),
+    expiresAt: new Date(Date.now() + TWELVE_AND_A_HALF_HOURS).toISOString(),
+    createdIp: null,
+    userAgent: null,
+    current: false,
+    ...overrides,
+  }
+}
 
 const originalFetch = global.fetch
 
@@ -66,7 +87,28 @@ function mockSessions(sessionsBody: unknown): void {
 }
 
 describe("SessionsPanel (list + revoke)", () => {
-  it("lists sessions and revokes one on click", async () => {
+  it("asks before revoking, naming the person and the browser", async () => {
+    mockSessions([session({ id: "s1", userAgent: "QA-Browser/1.0" })])
+    render(<SessionsPanel />)
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    fireEvent.click(screen.getByRole("button", { name: /revoke/i }))
+    // QA LH-ADM-19-02 (ADM-22): one click must not end a session — there is
+    // no undo. The confirmation names the person and the device before
+    // anything is sent.
+    expect(fetchCalls.some((c) => c.method === "DELETE")).toBe(false)
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(/Rina Wijaya/)).toBeDefined()
+    expect(within(dialog).getByText(/QA-Browser\/1\.0/)).toBeDefined()
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke session" }))
+    await waitFor(() => {
+      const deleteCall = fetchCalls.find(
+        (c) => c.method === "DELETE" && c.url.endsWith("/api/auth/sessions/s1"),
+      )
+      expect(deleteCall).toBeDefined()
+    })
+  })
+
+  it("lists sessions and revokes the one the confirmation names", async () => {
     mockSessions([
       {
         id: "s1",
@@ -76,17 +118,35 @@ describe("SessionsPanel (list + revoke)", () => {
         expiresAt: "2026-01-02T00:00:00.000Z",
         createdIp: null,
         userAgent: null,
+        current: false,
       },
     ])
     render(<SessionsPanel />)
     await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
     fireEvent.click(screen.getByRole("button", { name: /revoke/i }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke session" }))
     await waitFor(() => {
       const deleteCall = fetchCalls.find(
         (c) => c.method === "DELETE" && c.url.endsWith("/api/auth/sessions/s1"),
       )
       expect(deleteCall).toBeDefined()
     })
+  })
+
+  it("marks the session in use as This session, and only that row", async () => {
+    mockSessions([
+      session({ id: "s1", userName: "Rina Wijaya", current: true }),
+      session({ id: "s2", userName: "Bayu Pratama", current: false }),
+    ])
+    render(<SessionsPanel />)
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    const rows = screen.getAllByRole("row")
+    const mine = rows.find((r) => r.textContent?.includes("Rina Wijaya"))
+    const other = rows.find((r) => r.textContent?.includes("Bayu Pratama"))
+    expect(within(mine!).getByText("This session")).toBeDefined()
+    expect(within(other!).queryByText("This session")).toBeNull()
+    expect(screen.getAllByText("This session")).toHaveLength(1)
   })
 
   it("refreshes the list after a successful revoke so a stale row does not linger", async () => {
@@ -99,6 +159,7 @@ describe("SessionsPanel (list + revoke)", () => {
         expiresAt: "2026-01-02T00:00:00.000Z",
         createdIp: null,
         userAgent: null,
+        current: false,
       },
     ])
     render(<SessionsPanel />)
@@ -107,6 +168,8 @@ describe("SessionsPanel (list + revoke)", () => {
       (c) => c.url.includes("/api/auth/sessions") && c.method === "GET",
     ).length
     fireEvent.click(screen.getByRole("button", { name: /revoke/i }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke session" }))
     await waitFor(() => {
       const callsAfterRevoke = fetchCalls.filter(
         (c) => c.url.includes("/api/auth/sessions") && c.method === "GET",
@@ -133,22 +196,6 @@ describe("SessionsPanel (list + revoke)", () => {
  * session expires, and the browser it was created from.
  */
 describe("SessionsPanel (expiry and browser)", () => {
-  const TWO_HOURS = 2 * 60 * 60 * 1000
-  const TWELVE_AND_A_HALF_HOURS = 12.5 * 60 * 60 * 1000
-
-  function session(overrides: Record<string, unknown>) {
-    return {
-      id: "s1",
-      userId: "u1",
-      userName: "Rina Wijaya",
-      createdAt: new Date(Date.now() - TWO_HOURS).toISOString(),
-      expiresAt: new Date(Date.now() + TWELVE_AND_A_HALF_HOURS).toISOString(),
-      createdIp: null,
-      userAgent: null,
-      ...overrides,
-    }
-  }
-
   it("shows when a session expires as a time and as the time left", async () => {
     const row = session({})
     mockSessions([row])

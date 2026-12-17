@@ -12,7 +12,7 @@
 //! may be unreachable (503, [`classify_rest_error`]), but never "not set
 //! up".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::Extension;
@@ -625,7 +625,9 @@ pub struct NamespacesQuery {
 ///
 /// For a caller whose roles hide no table, the row is kept with `null` in
 /// every case, since it names no table. A caller whose roles do hide tables
-/// loses the row instead.
+/// (`DATA-73`) keeps the row with `null` when their grants name the
+/// namespace and its count did not finish (the first two causes), and loses
+/// it when the count finished at 0 or no grant names the namespace.
 ///
 /// # Errors
 /// 404 if `warehouse` names anything other than the configured warehouse, or
@@ -663,8 +665,8 @@ pub async fn namespaces(
         .map_err(|err| classify_catalog_access_error(err, "namespace"))?;
     // `GOV-7` D6: the count is of the tables this caller may read, and a
     // namespace with none of them is not listed at all — a hidden table does
-    // not appear anywhere. A lookup that failed leaves the caller unable to
-    // prove the namespace holds anything visible, so it goes too.
+    // not appear anywhere. `DATA-73`: a lookup that did not finish does not
+    // drop a namespace the caller's grants name (see below).
     //
     // `SEC-20`: "may read" also means in the caller's tenant's reach, so a
     // claim that cannot be read fails the lookup like a catalog error does.
@@ -685,21 +687,39 @@ pub async fn namespaces(
                     .iter()
                     .filter(|ident| access.allows(&name, ident.name()))
                     .count();
-                (visible > 0).then_some(visible)
+                // `DATA-73`: a finished count of 0 is `Some(0)`, so it can
+                // be told from a lookup that timed out or failed (`None`).
+                Some(visible)
             }
         }
     })
     .await;
-    // A namespace whose tables all failed to load keeps its row with a
-    // `null` count for an unrestricted caller (the honest "could not tell");
-    // for a narrowed one it goes, because nothing proves it holds a visible
-    // table (fail closed).
+    // A namespace whose count finished at 0 holds no table the caller may
+    // read. The body reports only counts above 0, so the zeros leave the map.
+    let finished_empty: HashSet<String> = table_counts
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let table_counts: HashMap<String, usize> = table_counts
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    // `DATA-73`: a namespace whose count did not finish (timeout, catalog
+    // error) keeps its row with a `null` count for an unrestricted caller.
+    // A narrowed caller keeps it too when the caller's own grants name the
+    // schema (the administrator wrote that grant for this role, so the name
+    // leaks nothing) and the count did not prove it empty. A schema no grant
+    // names stays out whatever the count (fail closed).
     let names: Vec<String> = if access.is_all() {
         names
     } else {
         names
             .into_iter()
-            .filter(|name| table_counts.contains_key(name))
+            .filter(|name| {
+                table_counts.contains_key(name)
+                    || (access.names_schema(name) && !finished_empty.contains(name))
+            })
             .collect()
     };
 
@@ -803,6 +823,10 @@ pub async fn table_detail(
     crate::routes::catalog::ensure_key_readable_with(&access, &format!("{ns}.{table}"))?;
     let namespace = NamespaceIdent::from_strs([ns.as_str()])
         .map_err(|_| ApiError::BadRequest("ns is invalid".to_owned()))?;
+    // `GOV-27`: whether this caller is behind a row filter on the table.
+    let counts_withheld = crate::routes::catalog::RowFilterGuard::for_principal(&state, &principal)
+        .await
+        .withholds(Some(&format!("{ns}.{table}")));
     let ident = TableIdent::new(namespace, table);
 
     let detail = lakehouse_catalog::call(&state, {
@@ -826,10 +850,36 @@ pub async fn table_detail(
     // small files and `compactionAvailable: false` are both measured facts,
     // not an inference from whether `TRINO_URL` happens to be set.
     let probes = health::cached_probe_all(&state).await;
-    Ok(ApiJson(table_detail_body(
-        &detail,
-        health::trino_compaction_available(&probes),
-    )))
+    let mut body = table_detail_body(&detail, health::trino_compaction_available(&probes));
+    if counts_withheld {
+        withhold_table_counts(&mut body);
+    }
+    Ok(ApiJson(body))
+}
+
+/// `GOV-27`: the row counts and the size of a table are physical, so for a
+/// caller behind a row filter they say how many rows are hidden. Nulls
+/// `stats.recordCount`, `stats.totalBytes` and each snapshot's
+/// `addedRecords`, `deletedRecords` and `totalRecords`, and marks the body
+/// `countsWithheld: "row_filter"`. File and snapshot counts stay: they are not
+/// counts of rows.
+fn withhold_table_counts(body: &mut Value) {
+    if let Some(stats) = body.get_mut("stats").and_then(Value::as_object_mut) {
+        stats.insert("recordCount".to_owned(), Value::Null);
+        stats.insert("totalBytes".to_owned(), Value::Null);
+    }
+    if let Some(snapshots) = body.get_mut("snapshots").and_then(Value::as_array_mut) {
+        for snapshot in snapshots {
+            if let Some(summary) = snapshot.get_mut("summary").and_then(Value::as_object_mut) {
+                for field in ["addedRecords", "deletedRecords", "totalRecords"] {
+                    summary.insert(field.to_owned(), Value::Null);
+                }
+            }
+        }
+    }
+    if let Some(o) = body.as_object_mut() {
+        o.insert("countsWithheld".to_owned(), json!("row_filter"));
+    }
 }
 
 /// Builds `GET /api/lakehouse/compaction-status`'s body from already-read
@@ -1506,6 +1556,35 @@ mod tests {
         assert_eq!(body["stats"]["snapshotCount"], json!(1));
         assert_eq!(body["stats"]["metadataLogCount"], json!(1));
         assert_eq!(body["compactionAvailable"], json!(false));
+    }
+
+    /// `GOV-27`: a row-filtered caller gets no row count, no size and no
+    /// per-snapshot record count, and the body says why.
+    #[test]
+    fn withholding_table_counts_nulls_every_row_count_and_the_size() {
+        let mut body = json!({
+            "snapshots": [{
+                "id": "1",
+                "summary": {
+                    "addedRecords": 100,
+                    "deletedRecords": 4,
+                    "totalRecords": 96,
+                    "totalDataFiles": 2,
+                },
+            }],
+            "stats": { "fileCount": 2, "recordCount": 96, "totalBytes": 1024 },
+        });
+
+        withhold_table_counts(&mut body);
+
+        assert_eq!(body["stats"]["recordCount"], Value::Null);
+        assert_eq!(body["stats"]["totalBytes"], Value::Null);
+        assert_eq!(body["stats"]["fileCount"], json!(2));
+        for field in ["addedRecords", "deletedRecords", "totalRecords"] {
+            assert_eq!(body["snapshots"][0]["summary"][field], Value::Null);
+        }
+        assert_eq!(body["snapshots"][0]["summary"]["totalDataFiles"], json!(2));
+        assert_eq!(body["countsWithheld"], json!("row_filter"));
     }
 
     /// OPS-21: a measured count reaches the response as a number, and the

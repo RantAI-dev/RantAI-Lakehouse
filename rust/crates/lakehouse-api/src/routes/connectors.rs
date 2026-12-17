@@ -39,7 +39,9 @@ use lakehouse_store::connector_probe_result::{self, ConnectorProbeResult};
 use lakehouse_store::connector_run;
 use lakehouse_store::connector_type::{self, ConnectorType};
 use lakehouse_store::connectors::{self, ConnectorDetail, ConnectorDialInfo, CreateConnectorInput};
-use lakehouse_store::ingest_spec::{Dial, IngestSpecError, RestAuth, SqlDriver};
+use lakehouse_store::ingest_spec::{
+    Dial, IngestSpecError, RestAuth, SERVICENOW_TABLE_RULE, SqlDriver,
+};
 use lakehouse_store::schema_change::{self, SchemaChangePolicy};
 use lakehouse_store::uploads;
 use serde::{Deserialize, Serialize};
@@ -2701,6 +2703,7 @@ async fn deprovision_postgres_connector(
     state: &AppState,
     id: &str,
     dial_info: &ConnectorDialInfo,
+    others: &[(String, connector_deprovision::CaptureNames)],
 ) -> Result<Option<Deprovisioned>, ApiError> {
     match dial_info.adapter.as_deref() {
         Some("cdc") => {
@@ -2772,9 +2775,16 @@ async fn deprovision_postgres_connector(
                 user: cdc.user.clone(),
                 database: cdc.database.clone(),
             };
-            deprovision_with_names(state, id, dial_info, &target, slot_name, publication_name)
-                .await
-                .map(Some)
+            deprovision_with_names(
+                state,
+                id,
+                dial_info,
+                &target,
+                (slot_name, publication_name),
+                others,
+            )
+            .await
+            .map(Some)
         }
         None if dial_info.kind.to_lowercase().contains("postgres") => {
             // A pre-WS3 row: its only record of the target is the legacy
@@ -2814,8 +2824,8 @@ async fn deprovision_postgres_connector(
                 id,
                 dial_info,
                 &target,
-                &format!("{slug}_slot"),
-                &format!("{slug}_pub"),
+                (&format!("{slug}_slot"), &format!("{slug}_pub")),
+                others,
             )
             .await
             .map(Some)
@@ -2850,9 +2860,35 @@ async fn deprovision_with_names(
     id: &str,
     dial_info: &ConnectorDialInfo,
     target: &PgHost,
-    slot_name: &str,
-    publication_name: &str,
+    (slot_name, publication_name): (&str, &str),
+    others: &[(String, connector_deprovision::CaptureNames)],
 ) -> Result<Deprovisioned, ApiError> {
+    // SRC-51 (QA LH-SRC-4, 2026-11-27): never drop a slot or publication that
+    // another registered connector on the same source still names.
+    let own = connector_deprovision::CaptureNames {
+        host: target.host.clone(),
+        port: target.port,
+        database: target.database.clone(),
+        slot: slot_name.to_owned(),
+        publication: publication_name.to_owned(),
+    };
+    let plan = connector_deprovision::plan_drops(&own, others);
+    if let Some(other) = &plan.slot_kept_for {
+        tracing::info!(connector_id = %id, slot = %slot_name, kept_for = %other,
+            "keeping a replication slot another connector still uses");
+    }
+    if let Some(other) = &plan.publication_kept_for {
+        tracing::info!(connector_id = %id, publication = %publication_name, kept_for = %other,
+            "keeping a publication another connector still uses");
+    }
+    if !plan.drop_slot && !plan.drop_publication {
+        // Nothing left to drop: the source is not dialled, so an unreachable
+        // source cannot block this delete either.
+        return Ok(Deprovisioned {
+            publication: connector_deprovision::DropOutcome::Kept,
+            slot: connector_deprovision::DropOutcome::Kept,
+        });
+    }
     // SEC-15: the clean-up dials the host a caller registered, so it gets the
     // same address check as a connection test, BEFORE the credential is
     // resolved, and dials the address the check approved. A refused target
@@ -2885,10 +2921,10 @@ async fn deprovision_with_names(
         password,
         database: target.database.clone(),
     };
-    connector_deprovision::drop_slot_and_publication(
+    connector_deprovision::drop_planned(
         &pg_target,
-        slot_name,
-        publication_name,
+        plan.drop_slot.then_some(slot_name),
+        plan.drop_publication.then_some(publication_name),
         state.config.connector_tls_ca(),
     )
     .await
@@ -2903,6 +2939,43 @@ async fn deprovision_with_names(
             &err,
         ))
     })
+}
+
+/// The slot and publication names every other registered `PostgreSQL`
+/// change-capture connector uses (`SRC-51`).
+///
+/// A dial that parses always holds both names: `Dial::parse` refuses a
+/// `PostgreSQL` change-capture dial without `slotName` or `publicationName`
+/// (`lakehouse-store` `ingest_spec.rs`, `postgres_dial_refusal`), so the two
+/// `?` below never skip one name of a pair. A connector whose dial does not
+/// parse is skipped: it cannot be captured from (the same parse refuses it),
+/// and its own delete reports the data problem.
+async fn other_capture_names(
+    state: &AppState,
+    id: &str,
+) -> Result<Vec<(String, connector_deprovision::CaptureNames)>, ApiError> {
+    let all = connectors::list_ingestible_connectors(pool(state)?).await?;
+    Ok(all
+        .into_iter()
+        .filter(|c| c.id != id && c.adapter == "cdc")
+        .filter_map(|c| {
+            let dial = Dial::parse("cdc", &c.dial).ok()?;
+            let cdc = dial.as_cdc()?;
+            if cdc.driver != SqlDriver::Postgres {
+                return None;
+            }
+            Some((
+                c.id,
+                connector_deprovision::CaptureNames {
+                    host: cdc.host.clone(),
+                    port: cdc.port,
+                    database: cdc.database.clone(),
+                    slot: cdc.slot_name.clone()?,
+                    publication: cdc.publication_name.clone()?,
+                },
+            ))
+        })
+        .collect())
 }
 
 /// Render a [`DeprovisionError`] into text safe to put in a 409/500 body or
@@ -3056,7 +3129,8 @@ pub async fn delete(
         remove_connect_connector(&state, &id, query.force).await?;
     }
 
-    if let Err(err) = deprovision_postgres_connector(&state, &id, &dial_info).await {
+    let others = other_capture_names(&state, &id).await?;
+    if let Err(err) = deprovision_postgres_connector(&state, &id, &dial_info, &others).await {
         if query.force {
             let slug = connector_slug_for_id(&id).ok();
             tracing::error!(
@@ -3293,10 +3367,11 @@ pub struct IngestCredentialBody {
 /// # Errors
 ///
 /// Returns `ApiError::BadRequest` with the fixed message
-/// [`connector_probe::resolve_checked`] produces for `POST .../test` (the
-/// caller's own host, never the address it resolved to: `SEC-15`) if a
-/// checked host resolves to a private/internal address that
-/// `internal_hosts` does not permit, or does not resolve.
+/// [`connector_probe::resolve_checked`] produces for `POST .../test`
+/// ([`connector_probe::INTERNAL_ADDRESS_REFUSED`], which names no address or
+/// setting: `SEC-15`, `SEC-99`) if a checked host resolves to a
+/// private/internal address that `internal_hosts` does not permit, or does
+/// not resolve.
 async fn check_dial_ssrf(
     dial: &Dial,
     internal_hosts: &crate::internal_hosts::InternalHosts,
@@ -3669,6 +3744,24 @@ async fn fill_kafka_source_objects(
     Ok(())
 }
 
+/// The table names a person types by hand, checked for shape at save: an
+/// Oracle change-capture connector's as `SCHEMA.TABLE` in Oracle's spelling
+/// (`SRC-4` slice 6, S10-c), and a `ServiceNow` table's by the loader's rule
+/// (`SRC-64`, QA `SN-F3`).
+///
+/// # Errors
+///
+/// 400 for an Oracle table, 422 with [`SERVICENOW_TABLE_RULE`] for a
+/// `ServiceNow` one; both are fixed texts.
+fn check_typed_table_names(dial: &Dial, source_objects: &Value) -> Result<(), ApiError> {
+    lakehouse_store::ingest_spec::validate_oracle_change_capture_tables(dial, source_objects)
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?; // SEC-11 allowlisted: InvalidOracleTable is fixed text
+    if !lakehouse_store::ingest_spec::servicenow_table_names_are_valid(dial, source_objects) {
+        return Err(ApiError::Unprocessable(SERVICENOW_TABLE_RULE.to_owned()));
+    }
+    Ok(())
+}
+
 /// The save behind [`ingest_spec_put`]; see its doc for the order of the answers.
 async fn save_ingest_spec(
     state: &AppState,
@@ -3704,13 +3797,7 @@ async fn save_ingest_spec(
     // needs the typed `Dial` itself to extract a host for
     // `check_dial_ssrf`, which `set_ingest_spec` never returns.
     let dial = Dial::parse(&body.adapter, &body.dial).map_err(|err| dial_refusal(&err))?;
-    // `SRC-4` slice 6 (S10-c): an Oracle change-capture connector's tables are
-    // typed by hand, so each is checked as SCHEMA.TABLE in Oracle's spelling.
-    lakehouse_store::ingest_spec::validate_oracle_change_capture_tables(
-        &dial,
-        &body.source_objects,
-    )
-    .map_err(|err| ApiError::BadRequest(err.to_string()))?; // SEC-11 allowlisted: InvalidOracleTable is fixed text
+    check_typed_table_names(&dial, &body.source_objects)?;
     // `SRC-11` decisions D9 to D11: columns left out of a load. A malformed
     // list is a 400; a source that cannot list its columns, and a key or
     // cursor column, are well-formed requests the product refuses: 422, with
@@ -4185,6 +4272,24 @@ async fn stop_overdue_run(
     Ok(())
 }
 
+/// The run config of one `ingest_job` launch.
+///
+/// `SRC-60` (QA `SF-F2`): the tables of a connector signed in through the
+/// browser (`OAuth2` authorization code) are read one at a time. Each mapped
+/// step refreshes the stored token on its first request, so two at once send
+/// the same token and a provider that rotates it refuses the second.
+/// `max_concurrent: 1` bounds this run's steps only. The schedule sensor builds
+/// the same config (`ingest_factory.py::_ingest_run_config`): keep the two in
+/// step.
+fn ingest_run_config(op_config: &Value, dial: &Value) -> Value {
+    let mut run_config = json!({"ops": {"run_ingest": {"config": op_config}}});
+    let auth_type = dial.pointer("/auth/type").and_then(Value::as_str);
+    if auth_type == Some(lakehouse_store::saas_vendors::OAUTH_AUTH_TYPE) {
+        run_config["execution"] = json!({"config": {"multiprocess": {"max_concurrent": 1}}});
+    }
+    run_config
+}
+
 /// The run itself; see [`ingest_run_request`] for the order of the answers.
 /// `principal` is the caller, for the audit event of a run of one table.
 async fn launch_ingest(
@@ -4269,7 +4374,7 @@ async fn launch_ingest(
         op_config["object"] = json!(object);
         op_config["action"] = json!(action.as_str());
     }
-    let run_config = json!({"ops": {"run_ingest": {"config": op_config}}});
+    let run_config = ingest_run_config(&op_config, &spec.dial);
     // The stop is the last thing before the launch, so every answer above is
     // free of side effects (`review round 1, R3`).
     let now = time::OffsetDateTime::now_utc();
@@ -4590,6 +4695,30 @@ mod tests {
             end_time: (status == "SUCCESS").then_some(started + 42.0),
             creation_time: Some(started),
             run_config: json!({ "ops": { "run_ingest": { "config": { "connector_id": connector } } } }),
+        }
+    }
+
+    /// `SRC-60` (QA `SF-F2`): only a browser sign-in's run is launched with one
+    /// step at a time; every other connector keeps its parallel steps.
+    #[test]
+    fn only_a_browser_sign_in_run_is_launched_with_one_step_at_a_time() {
+        let op_config = json!({"connector_id": "conn-a"});
+        let parallel = json!({"ops": {"run_ingest": {"config": {"connector_id": "conn-a"}}}});
+        let serial = ingest_run_config(
+            &op_config,
+            &json!({"auth": {"type": "oauth2_authorization_code"}}),
+        );
+        assert_eq!(serial["ops"], parallel["ops"]);
+        assert_eq!(
+            serial["execution"],
+            json!({"config": {"multiprocess": {"max_concurrent": 1}}})
+        );
+        for dial in [
+            json!({"auth": {"type": "integration"}}),
+            json!({"auth": {"type": "oauth2_client_credentials"}}),
+            json!({"driver": "postgres"}),
+        ] {
+            assert_eq!(ingest_run_config(&op_config, &dial), parallel, "{dial}");
         }
     }
 
@@ -5116,7 +5245,7 @@ mod tests {
                 "publicationName": "dial_supplied_pub",
             }),
         );
-        let err = deprovision_postgres_connector(&state, "conn-cdc-dial-wins", &info)
+        let err = deprovision_postgres_connector(&state, "conn-cdc-dial-wins", &info, &[])
             .await
             .expect_err("127.0.0.1:1 refuses every connection");
         let text = err.to_string();
@@ -5160,14 +5289,18 @@ mod tests {
                 "publicationName": "refused_pub",
             }),
         );
-        let err = deprovision_postgres_connector(&state, "conn-cdc-refused", &info)
+        let err = deprovision_postgres_connector(&state, "conn-cdc-refused", &info, &[])
             .await
             .expect_err("a loopback target must be refused");
         let ApiError::Conflict(text) = err else {
             panic!("expected the refusal as a Conflict, got {err:?}");
         };
-        assert!(text.contains("private/internal"), "{text}");
-        assert!(text.contains("\"localhost\""), "{text}");
+        assert!(
+            text.contains(crate::connector_probe::INTERNAL_ADDRESS_REFUSED),
+            "{text}"
+        );
+        // `SEC-99`: the refusal names neither the host nor a resolved address.
+        assert!(!text.contains("localhost"), "{text}");
         for resolved in ["127.0.0.1", "::1"] {
             assert!(!text.contains(resolved), "no resolved address: {text}");
         }
@@ -5193,9 +5326,10 @@ mod tests {
                 "user": "reader",
             }),
         );
-        let result = deprovision_postgres_connector(&state, "conn-sql-never-deprovisioned", &info)
-            .await
-            .expect("a sql-adapter connector must never even attempt a dial");
+        let result =
+            deprovision_postgres_connector(&state, "conn-sql-never-deprovisioned", &info, &[])
+                .await
+                .expect("a sql-adapter connector must never even attempt a dial");
         assert!(result.is_none());
     }
 
@@ -5209,7 +5343,7 @@ mod tests {
      {
         let state = state_with_stub_secret_resolver();
         let info = dial_info("PostgreSQL", None, serde_json::json!({}));
-        let err = deprovision_postgres_connector(&state, "conn-legacy-null-adapter", &info)
+        let err = deprovision_postgres_connector(&state, "conn-legacy-null-adapter", &info, &[])
             .await
             .expect_err("127.0.0.1:1 refuses every connection");
         let text = err.to_string();
@@ -5226,7 +5360,7 @@ mod tests {
     async fn deprovision_is_a_no_op_for_a_null_adapter_non_postgres_connector() {
         let state = state_with_stub_secret_resolver();
         let info = dial_info("Object storage", None, serde_json::json!({}));
-        let result = deprovision_postgres_connector(&state, "conn-s3-warehouse", &info)
+        let result = deprovision_postgres_connector(&state, "conn-s3-warehouse", &info, &[])
             .await
             .expect("a non-Postgres, null-adapter connector must never attempt a dial");
         assert!(result.is_none());

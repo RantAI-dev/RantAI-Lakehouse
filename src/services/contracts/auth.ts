@@ -16,6 +16,12 @@
  * — the API has no trusted source for the client's address, so the page
  * says "Not recorded" rather than showing a wrong one (`ADM-14` D10;
  * `SEC-82` may change this).
+ *
+ * `current` is additive (`QA LH-ADM-19-02`, ADM-22): the route marks the one
+ * row the caller's own cookie belongs to (`routes::auth::SessionView`), so
+ * the Sessions tab can say "This session" instead of letting an admin revoke
+ * their own browser by mistake. It is a boolean by session id — no token and
+ * no token hash is ever on the wire.
  */
 export type Session = {
   id: string;
@@ -25,6 +31,7 @@ export type Session = {
   expiresAt: string;
   createdIp: string | null;
   userAgent: string | null;
+  current: boolean;
 };
 /**
  * `POST /api/auth/logout` (`routes/auth.rs`): where the browser should also

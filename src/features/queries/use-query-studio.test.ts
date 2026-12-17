@@ -7,6 +7,7 @@ import { assetService, lakehouseService, queryService } from "@/services"
 import { ServiceError } from "@/services/errors"
 import type { LakehouseTableDetail } from "@/services/contracts/lakehouse"
 import type { QueryHistoryItem } from "@/services/contracts/queries"
+import { forgetAllRuns } from "./studio-run-store"
 import { RUN_LINK_UNAVAILABLE, useQueryStudio } from "./use-query-studio"
 
 // The explain and fix actions of Query Studio: what Accept, Reject and the
@@ -19,6 +20,8 @@ afterEach(() => {
   // behind would hand it to the next test, which would then open a tab it
   // never asked for.
   window.localStorage.clear()
+  // The runs the Studio holds for a trip away are module memory (QS-18 (d)).
+  forgetAllRuns()
   visit("/query-studio")
 })
 
@@ -1305,6 +1308,24 @@ describe("useQueryStudio parameter requests", () => {
     expect(result.current.saveParameters).toStrictEqual([{ name: "a", type: "text", default: "EU" }])
   })
 
+  // QS-18 (c), LH-QS-1-08: a value the person typed is not lost by a save.
+  it("saves a name's current value as its default when it has none, and keeps a default it has", () => {
+    const { result } = mountParams("SELECT {{a}}, {{b}}, {{c}}")
+    act(() => result.current.setParameterDefinition({ name: "a", type: "text", default: "EU" }))
+    act(() => result.current.setParameterDefinition({ name: "b", type: "number" }))
+    act(() => result.current.setParameterDefinition({ name: "c", type: "text" }))
+    act(() => result.current.setParameterValue("a", "US"))
+    act(() => result.current.setParameterValue("b", 7))
+
+    expect(result.current.saveParameters).toStrictEqual([
+      { name: "a", type: "text", default: "EU" },
+      { name: "b", type: "number", default: 7 },
+      { name: "c", type: "text" },
+    ])
+    // The tab's own definitions are not rewritten by a save's handoff.
+    expect(result.current.tabs[0]?.parameters.find((def) => def.name === "b")?.default).toBeUndefined()
+  })
+
   it("saves nothing for a statement without a placeholder, whatever the tab still holds", () => {
     const { result } = mountParams("SELECT {{a}}")
     act(() => result.current.setParameterDefinition({ name: "a", type: "text", default: "EU" }))
@@ -1313,7 +1334,7 @@ describe("useQueryStudio parameter requests", () => {
     expect(result.current.saveParameters).toEqual([])
   })
 
-  it("opens a saved query with its definitions and no values, so each field starts at its default", async () => {
+  it("opens a saved query with its definitions and each default as the field's value (QS-18 (c))", async () => {
     window.localStorage.clear()
     spyOn(queryService, "estimate").mockResolvedValue(ESTIMATE)
     spyOn(assetService, "listAssets").mockResolvedValue([])
@@ -1336,15 +1357,15 @@ describe("useQueryStudio parameter requests", () => {
     await waitFor(() => expect(hook.result.current.tabs[0]?.savedId).toBe("q1"))
 
     expect(hook.result.current.tabs[0]?.parameters).toEqual(definitions)
-    expect(hook.result.current.tabs[0]?.values).toEqual({})
+    expect(hook.result.current.tabs[0]?.values).toEqual({ region: "EU", tier: "gold" })
     expect(hook.result.current.parameters).toEqual(definitions)
 
-    // A run from that tab gives no value and sends the definitions, defaults in them.
+    // A run from that tab gives each default as the value and sends the definitions.
     const run = spyOn(queryService, "run").mockResolvedValue(RESULT as never)
     await act(async () => {
       await hook.result.current.runQuery()
     })
-    expect(optionsOf(run).parameters).toStrictEqual({})
+    expect(optionsOf(run).parameters).toStrictEqual({ region: "EU", tier: "gold" })
     expect(optionsOf(run).definitions).toStrictEqual(definitions)
   })
 
@@ -1473,5 +1494,68 @@ describe("useQueryStudio draft owner", () => {
       { timeout: 2000 }
     )
     expect(window.localStorage.getItem(THEIRS)).toBeNull()
+  })
+})
+
+// QS-18 (d), LH-UX-9-02: Saved, History and Save are other routes, so the hook
+// unmounts; the runs of each tab must still be there when the Studio returns.
+describe("useQueryStudio runs across a trip away", () => {
+  const KEY = queryDraftKey("u1", null)
+
+  async function runOnce(sql: string) {
+    spyOn(queryService, "run").mockResolvedValue(RESULT as never)
+    const hook = mountWith(sql)
+    await act(async () => {
+      await hook.result.current.runQuery()
+    })
+    return hook
+  }
+
+  it("finds the runs of the tab again after the hook unmounts and mounts", async () => {
+    const first = await runOnce("SELECT 1")
+    const tabId = first.result.current.activeTabId
+    expect(first.result.current.activeRuns[0]?.status).toBe("done")
+    first.unmount()
+
+    const back = renderHook(() => useQueryStudio(KEY))
+    expect(back.result.current.activeTabId).toBe(tabId)
+    await waitFor(() => expect(back.result.current.activeRuns[0]?.status).toBe("done"))
+  })
+
+  it("forgets a tab's runs when the tab closes", async () => {
+    const first = await runOnce("SELECT 1")
+    const tabId = first.result.current.activeTabId
+    act(() => {
+      first.result.current.addTab()
+    })
+    act(() => first.result.current.closeTab(tabId))
+    first.unmount()
+
+    const back = renderHook(() => useQueryStudio(KEY))
+    expect(back.result.current.runs[tabId]).toBeUndefined()
+  })
+
+  it("gives another person's Studio none of them, and none after sign-out", async () => {
+    const first = await runOnce("SELECT 1")
+    const tabId = first.result.current.activeTabId
+    first.unmount()
+
+    const other = renderHook(() => useQueryStudio(queryDraftKey("u2", null)))
+    expect(other.result.current.runs[tabId]).toBeUndefined()
+    other.unmount()
+
+    forgetAllRuns()
+    const again = renderHook(() => useQueryStudio(KEY))
+    expect(again.result.current.runs[tabId]).toBeUndefined()
+  })
+
+  it("keeps the results out of browser storage", async () => {
+    const first = await runOnce("SELECT 1")
+    first.unmount()
+    const stored = JSON.stringify([
+      ...Object.entries(window.localStorage),
+      ...Object.entries(window.sessionStorage),
+    ])
+    expect(stored.includes('"rows"')).toBe(false)
   })
 })

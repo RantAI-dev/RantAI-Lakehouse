@@ -6,7 +6,7 @@ import type {
   Health,
   StorageTier,
 } from "@/lib/status"
-import type { Measured } from "@/lib/measured"
+import type { CountsWithheld, Measured } from "@/lib/measured"
 
 export type AssetType =
   | "table"
@@ -42,6 +42,12 @@ export type Asset = {
   rows: Measured
   // WS1 task 1.9 — not measured until WS2 reads Iceberg manifests.
   sizeBytes: Measured
+  /**
+   * `GOV-27`: `"row_filter"` when the API left `rows` and `sizeBytes` out
+   * (`null`) because a row filter applies to the caller on this table: a
+   * count before the filter says how many rows are hidden. Absent otherwise.
+   */
+  countsWithheld?: CountsWithheld
   columnCount: number
   // WS1 task 1.9 — not measured until WS2 reads Iceberg snapshot timestamps.
   freshnessLagSeconds: Measured

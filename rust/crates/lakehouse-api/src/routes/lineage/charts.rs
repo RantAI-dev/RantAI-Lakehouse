@@ -608,6 +608,7 @@ pub(crate) async fn read(
         mut g,
         tenant,
         shared,
+        ..
     } = super::assemble(state, principal, headers).await?;
     if !shared {
         return Err(ApiError::NotFound(NOT_FOUND.to_owned()));

@@ -697,6 +697,14 @@ did before. A staging deploy must not be blocked by an artifact service — and
 it must not come up with a stale image either, so the fallback builds rather
 than skips.
 
+**What a hand restart runs.** The deploy records the image it actually runs —
+read from the running `lakehouse-api` container, so both paths are covered — as
+`LAKEHOUSE_API_IMAGE` in the staging `.env` (`scripts/record-staging-api-image.sh`).
+That file is what a plain `docker compose up -d` in the checkout reads; without
+the line the restart fell back to the `:local` default and started an image
+older than the schema the deploy had applied (`QA LH-EXTRA-11`, backlog
+`OPS-43`). `docs/OPERATIONS.md` has the restart command.
+
 The build step's budget is 45 minutes (it was 120). The longest build that
 succeeded took 22 minutes (a cold `cargo build --release`); 45 leaves room for
 a cold build and stops a hung one from holding the self-hosted runner for two

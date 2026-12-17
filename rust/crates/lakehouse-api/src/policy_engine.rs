@@ -267,7 +267,7 @@ pub fn enforcement_error_message(err: &EnforcementError) -> String {
 /// A statement a narrowed principal may not read, as [`hidden_read`] finds it
 /// (`GOV-7` D5, `BI-51` plan D19): one table its roles do not include, or a
 /// statement that lists objects and so names no table to answer for.
-enum HiddenRead {
+pub(crate) enum HiddenRead {
     /// `schema.table`, named by the statement, that the roles do not read.
     Table(String),
     /// The statement lists objects (`SHOW TABLES` and the like).
@@ -284,7 +284,11 @@ enum HiddenRead {
 /// `schema.table` names, are refused rather than passed — no per-table answer
 /// exists (D5). An unparseable statement is left to the rewrite's own
 /// `Unparseable`.
-fn hidden_read<D: Dialect>(
+///
+/// `pub(crate)` for the alert save gate (`GOV-24`, QA `LH-GOV-7-03` finding
+/// 1): a rule's statement is refused the same way Query Studio refuses it,
+/// rather than with a second copy of this rule.
+pub(crate) fn hidden_read<D: Dialect>(
     sql: &str,
     dialect: &D,
     access: &crate::table_access::TableAccess,
@@ -298,6 +302,15 @@ fn hidden_read<D: Dialect>(
             .find(|table| !access.allows_key(table))
             .map(HiddenRead::Table),
         Some(sql_rewrite::GateTargets::ListsObjects) => Some(HiddenRead::Listing),
+        // `SEC-98`: a catalog's own metadata and an unknown metadata
+        // suffix are answered with the table refusal — a role that may read
+        // only some tables has no grant that covers either, and the answer
+        // says nothing about which of the two it was beyond the name the
+        // caller wrote.
+        Some(
+            sql_rewrite::GateTargets::CatalogMetadata { table }
+            | sql_rewrite::GateTargets::UnknownMetadata { table },
+        ) => Some(HiddenRead::Table(table)),
         None => None,
     }
 }
@@ -969,6 +982,39 @@ impl<'a> PolicyEngineObligations<'a> {
         Ok(conditions
             .iter()
             .any(|c| c.roles.iter().any(|r| roles.contains(r))))
+    }
+
+    /// `GOV-27`: the tables (lowercased, reduced to their last two segments) on which
+    /// a `status = 'ready'` policy puts a row filter on a principal holding
+    /// `roles`. One policy read for any number of tables, so a catalog list
+    /// can ask once. It applies the same match as [`Self::obligations_for_async`]
+    /// (a table name compared ignoring case, any role in common), and counts a
+    /// row filter only when it is not blank, as that method does.
+    ///
+    /// # Errors
+    /// See [`PolicyEngineError`].
+    pub async fn row_filtered_tables_async(
+        &self,
+        roles: &[String],
+    ) -> Result<std::collections::HashSet<String>, PolicyEngineError> {
+        let Some(pg) = self.pg else {
+            return Ok(std::collections::HashSet::new());
+        };
+        let conditions = load_enforceable_conditions(pg).await?;
+        Ok(conditions
+            .iter()
+            .filter(|c| {
+                c.roles.iter().any(|r| roles.contains(r))
+                    && c.row_filter
+                        .as_deref()
+                        .is_some_and(|f| !f.trim().is_empty())
+            })
+            // `PR #859 review B2`: a policy may be authored on a three-part
+            // name (`iceberg.bronze.x`, `BI-44` slice 2), while an asset's
+            // key is two-part. Keeping the last two segments makes a
+            // three-part policy match on any catalog, the fail-closed reading.
+            .map(|c| crate::sql_rewrite::short_key_of(&c.table.to_ascii_lowercase()))
+            .collect())
     }
 
     /// Fallible variant of [`Self::engine_and_definitions`] (`SEC-90 Opus R1

@@ -1069,6 +1069,12 @@ pub struct PipelineVersionMeta {
     pub changed_by: Option<Uuid>,
     /// `pipeline_definition_version.changed_at`, ISO 8601 milliseconds.
     pub changed_at: String,
+    /// BLD-30 (QA `LH-BLD-15-04` finding 2): for a `restored` row, the
+    /// version whose snapshot was replayed. `None` for every other event
+    /// and for a `restored` row written before migration `0170` — the
+    /// source version of those is not knowable, and inventing one would
+    /// be a fabricated history.
+    pub restored_from_version: Option<i32>,
     /// `pipeline_definition_version.tenant_id` — the live row's
     /// `tenant_id` at the moment the version was stamped, copied into
     /// the version row so the per-version scope check (PR #59 review
@@ -1090,6 +1096,7 @@ struct VersionRow {
     event: String,
     changed_by: Option<Uuid>,
     changed_at: OffsetDateTime,
+    restored_from_version: Option<i32>,
     tenant_id: Option<Uuid>,
 }
 
@@ -1100,6 +1107,7 @@ impl From<VersionRow> for PipelineVersionMeta {
             event: row.event,
             changed_by: row.changed_by,
             changed_at: iso_millis(row.changed_at),
+            restored_from_version: row.restored_from_version,
             tenant_id: row.tenant_id,
         }
     }
@@ -1118,12 +1126,15 @@ impl From<VersionRow> for PipelineVersionMeta {
 /// `event` is one of `"created"`, `"updated"`, `"restored"`,
 /// `"deleted"`; the migration's CHECK constraint is the database-level
 /// guard, this caller's contract. `changed_by` is bound verbatim and
-/// may be `None`. `tenant_id` is the live `pipeline_definition.tenant_id`
-/// at the moment of the write, copied verbatim so a per-version scope
-/// check does not have to re-join `pipeline_definition` (and works for
-/// a deleted pipeline, whose live row is gone). Pass `None` only from
-/// the `baseline` backfill migration itself; every other write path
-/// always has a live row to read from.
+/// may be `None`. `restored_from_version` is the source version of a
+/// `"restored"` row (BLD-30) and `None` for every other event — a
+/// `"restored"` row without one is history from before migration `0170`,
+/// whose source is not knowable. `tenant_id` is the live
+/// `pipeline_definition.tenant_id` at the moment of the write, copied
+/// verbatim so a per-version scope check does not have to re-join
+/// `pipeline_definition` (and works for a deleted pipeline, whose live
+/// row is gone). Pass `None` only from the `baseline` backfill migration
+/// itself; every other write path always has a live row to read from.
 ///
 /// # Errors
 ///
@@ -1139,6 +1150,7 @@ async fn insert_definition_version(
     event: &str,
     changed_by: Option<Uuid>,
     tenant_id: Option<Uuid>,
+    restored_from_version: Option<i32>,
 ) -> Result<(), StoreError> {
     // F2.10 (PR #59 review): `to_value(snapshot).unwrap_or(Value::Null)`
     // used to silently write JSON `null` when the encode failed. A
@@ -1158,8 +1170,9 @@ async fn insert_definition_version(
     // database boundary.
     let result = sqlx::query(
         "INSERT INTO pipeline_definition_version \
-            (pipeline_id, version, snapshot, event, changed_by, tenant_id) \
-         SELECT $1, COALESCE(MAX(version), 0) + 1, $2, $3, $4, $5 \
+            (pipeline_id, version, snapshot, event, changed_by, tenant_id, \
+             restored_from_version) \
+         SELECT $1, COALESCE(MAX(version), 0) + 1, $2, $3, $4, $5, $6 \
            FROM pipeline_definition_version WHERE pipeline_id = $1",
     )
     .bind(pipeline_id)
@@ -1167,6 +1180,7 @@ async fn insert_definition_version(
     .bind(event)
     .bind(changed_by)
     .bind(tenant_id)
+    .bind(restored_from_version)
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() != 1 {
@@ -1999,6 +2013,8 @@ schedule, description, incremental_column, fbic_enabled, transforms, \
         // row's tenant from the live row's. Both end up the same in
         // practice, but the `RETURNING` is the single source of truth.
         row.tenant_id,
+        // A create has no source version.
+        None,
     )
     .await?;
     if input.target_lag.is_some()
@@ -2182,7 +2198,7 @@ pub async fn update_pipeline(
     input: &UpdatePipelineInput,
     changed_by: Option<Uuid>,
 ) -> Result<Option<Pipeline>, StoreError> {
-    update_pipeline_with_event(pool, id, input, changed_by, "updated").await
+    update_pipeline_with_event(pool, id, input, changed_by, "updated", None).await
 }
 
 /// Restore an authored pipeline's definition to a previously-snapshotted
@@ -2191,7 +2207,9 @@ pub async fn update_pipeline(
 /// distinguishes "replayed a stored snapshot" from a plain edit (Plan
 /// R4 2b design bullet 3). The caller rebuilds the
 /// [`UpdatePipelineInput`] from a [`PipelineDefinitionSnapshot`] returned
-/// by `pipelines::get_definition_version`.
+/// by `pipelines::get_definition_version`, and passes that snapshot's
+/// `version` as `restored_from_version` so the new row names the version it
+/// replayed (BLD-30, QA `LH-BLD-15-04` finding 2).
 ///
 /// # Errors
 ///
@@ -2204,8 +2222,17 @@ pub async fn restore_pipeline(
     id: &str,
     input: &UpdatePipelineInput,
     changed_by: Option<Uuid>,
+    restored_from_version: i32,
 ) -> Result<Option<Pipeline>, StoreError> {
-    update_pipeline_with_event(pool, id, input, changed_by, "restored").await
+    update_pipeline_with_event(
+        pool,
+        id,
+        input,
+        changed_by,
+        "restored",
+        Some(restored_from_version),
+    )
+    .await
 }
 
 /// BLD-17 P3: every table an update (or restore) writes, as `(zone, table)`
@@ -2252,12 +2279,14 @@ async fn claimed_tables_for_update(
 /// guards the `"created" | "updated" | "restored" | "deleted"`
 /// vocabulary — there is no Rust-side enum here on purpose, because the
 /// vocabulary is the database's contract, not the store's.
+/// `restored_from_version` is `Some` only for a restore (BLD-30).
 async fn update_pipeline_with_event(
     pool: &PgPool,
     id: &str,
     input: &UpdatePipelineInput,
     changed_by: Option<Uuid>,
     event: &str,
+    restored_from_version: Option<i32>,
 ) -> Result<Option<Pipeline>, StoreError> {
     // BLD-1 part 1 / D3 + D13: same single derivation as `create_pipeline`,
     // so the legacy columns and the new shape cannot disagree after an edit.
@@ -2397,6 +2426,7 @@ owner = COALESCE($10, owner), max_retries = COALESCE($11, max_retries), \
         // F2.3: same as `create_pipeline` — stamp from the post-update
         // `RETURNING`, not from a separate read.
         row.tenant_id,
+        restored_from_version,
     )
     .await?;
     tx.commit().await?;
@@ -2468,6 +2498,8 @@ pub async fn delete_pipeline(
         // live row is gone, so a re-read would be impossible; the
         // in-hand `row` is the only source available.
         row.tenant_id,
+        // A delete has no source version.
+        None,
     )
     .await?;
     tx.commit().await?;
@@ -3092,7 +3124,7 @@ pub async fn list_definition_versions(
     pipeline_id: &str,
 ) -> Result<Vec<PipelineVersionMeta>, StoreError> {
     let rows: Vec<VersionRow> = sqlx::query_as(
-        "SELECT version, event, changed_by, changed_at, tenant_id \
+        "SELECT version, event, changed_by, changed_at, restored_from_version, tenant_id \
            FROM pipeline_definition_version \
           WHERE pipeline_id = $1 \
           ORDER BY version DESC",

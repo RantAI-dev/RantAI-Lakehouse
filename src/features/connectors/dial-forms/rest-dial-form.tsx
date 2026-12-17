@@ -123,6 +123,13 @@ export function RestDialForm({
             placeholder="X-API-Key"
             autoComplete="off"
           />
+          {/* QA `LH-SEC-15-02` (`SEC-99`): the placeholder is an example, not a
+              stored value, and the field starts empty. A manager who typed no
+              name used to save it anyway; the test then failed in 0 ms as
+              "connection failed". Say what the field is for. */}
+          <p className="text-xs text-muted-foreground">
+            The request header that carries your API key, such as X-API-Key. This is the header&apos;s name, not the key.
+          </p>
         </div>
       ) : null}
       {dial.auth.type === "oauth2_client_credentials" ? (

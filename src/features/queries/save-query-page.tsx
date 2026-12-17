@@ -182,7 +182,15 @@ function SaveQueryForm({ draft }: { draft: SaveQueryDraft }) {
     // which query the save produced: the tab keeps its "Save" button.
     // The tab lives in one person's draft (`QS-8`), so only a signed-in
     // caller has one to point at the query just saved.
-    if (user) rememberSavedTab(queryDraftKey(user.id, activeTenantId), draft.tabId, saved.id, saved.level)
+    if (user) {
+      rememberSavedTab(
+        queryDraftKey(user.id, activeTenantId),
+        draft.tabId,
+        saved.id,
+        saved.level,
+        saved.title
+      )
+    }
     clearSaveQueryDraft()
     router.push(backHref)
   }

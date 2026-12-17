@@ -114,6 +114,14 @@ fn clause_hides(sql: &str, board: &str) -> bool {
         let after = &rest[at + 5..];
         let Some(end) = after.find(')') else { break };
         let list = &after[..end];
+        // SEC-96: a `tenant_id IN (...)` list is not a board/owner permission
+        // list, and its ids are never a board id; the stand-in skips it the way
+        // the engine would judge it by the row's own tenant.
+        if before.ends_with("tenant_id") {
+            consumed += at + 5 + end;
+            rest = &sql[consumed..];
+            continue;
+        }
         if !list.starts_with("SELECT") {
             let negated = before.ends_with(" NOT");
             if list.contains(&quoted) == negated {

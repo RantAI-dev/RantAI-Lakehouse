@@ -2225,6 +2225,19 @@ pub(crate) async fn audit_settings_refusal(
 
 // ── Single Sign-On / OIDC (`ADM-12`) ─────────────────────────────────────
 
+/// What a caller who is not a Platform Admin is told when they try to save,
+/// test or read a test of the single sign-on connection (`ADM-12` D5).
+///
+/// QA LH-ADM-12-04 (`ADM-21`): these three refusals answered
+/// `ApiError::Forbidden`, whose body is the embed feature's fixed
+/// `embedding_disabled` — a sentence about a different feature entirely, and
+/// no explanation of what the caller would need. The global
+/// [`ApiError::Forbidden`] body stays as it is (embed clients depend on it);
+/// this is a permission refusal, so it is [`ApiError::PermissionDenied`] with
+/// one sentence, which the console renders as written
+/// (`src/services/errors.ts` `readDenied`).
+const SSO_ADMIN_ONLY: &str = "Only a Platform Admin can change single sign-on settings.";
+
 /// What the person is told when the body is not the SSO fields.
 const SSO_BODY_SHAPE: &str = "body must be {\"issuer\"?: string|null, \"clientId\"?: string|null, \
 \"clientSecret\"?: string|null, \"providerName\"?: string|null, \"groupsClaim\"?: string|null, \
@@ -2383,8 +2396,8 @@ pub async fn get_sso(
 /// `PUT /api/settings/sso` — save the SSO / OIDC settings (`ADM-12`, plan D1, D5).
 ///
 /// Floor: `RequiresPermission("settings:write")`.
-/// Choke point: Also requires `crate::routes::catalog::is_unrestricted(&principal)`
-/// returning 403 Forbidden because a role map can grant Platform Admin.
+/// Choke point: Also requires `crate::routes::catalog::is_unrestricted(&principal)`,
+/// answering 403 with [`SSO_ADMIN_ONLY`] because a role map can grant Platform Admin.
 #[allow(
     clippy::too_many_lines,
     reason = "validates each SSO setting field against server ownership, saves sealed secret and role map, clears cache and records audit"
@@ -2396,8 +2409,10 @@ pub async fn put_sso(
 ) -> ApiResult<ApiJson<Value>> {
     // Choke point (D5): only a Platform Admin (*:*) may configure SSO or role mapping,
     // because role mapping can grant Platform Admin.
+    // QA LH-ADM-12-04 (`ADM-21`): a permission refusal says so, not the
+    // embed feature's `embedding_disabled`.
     if !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::Forbidden.into());
+        return Err(ApiError::PermissionDenied(SSO_ADMIN_ONLY.to_owned()).into());
     }
 
     let parsed = parse_body(&body, &SSO_FIELDS, SSO_BODY_SHAPE)?;
@@ -2592,8 +2607,10 @@ pub async fn post_sso_test(
     body: Bytes,
 ) -> ApiResult<Response> {
     // Choke point (D5): only a Platform Admin (*:*) may test SSO settings.
+    // QA LH-ADM-12-04 (`ADM-21`): a permission refusal says so, not the
+    // embed feature's `embedding_disabled`.
     if !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::Forbidden.into());
+        return Err(ApiError::PermissionDenied(SSO_ADMIN_ONLY.to_owned()).into());
     }
 
     let parsed = parse_body(&body, &SSO_FIELDS, SSO_BODY_SHAPE)?;
@@ -2834,8 +2851,11 @@ pub async fn get_sso_test(
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> ApiResult<ApiJson<Value>> {
     // Choke point (D5): only a Platform Admin (*:*) may view SSO test results.
+    // QA LH-ADM-12-04 (`ADM-21`): the same refusal the save and test routes
+    // give — a permission refusal says so, not the embed feature's
+    // `embedding_disabled`.
     if !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::Forbidden.into());
+        return Err(ApiError::PermissionDenied(SSO_ADMIN_ONLY.to_owned()).into());
     }
 
     let Some(pool) = state.pg.as_deref() else {

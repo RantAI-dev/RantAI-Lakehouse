@@ -191,6 +191,9 @@ fn require_user(principal: &Principal) -> Result<String, ApiError> {
 pub struct StatusResponse {
     /// Whether the connector holds a refresh token it can read.
     signed_in: bool,
+    /// When a person last signed it in (RFC 3339), or `null` when none is
+    /// recorded. A run that rotates the token does not move it (`SRC-63`).
+    signed_in_at: Option<String>,
     /// The address to enter in the provider's app settings; `null` when the
     /// operator has not set it (then Sign in is refused too).
     callback_url: Option<String>,
@@ -213,8 +216,10 @@ pub async fn status(
 ) -> ApiResult<ApiJson<StatusResponse>> {
     let info = dial_info_of(&state, &id).await?;
     let app = app_of(&info).ok_or_else(|| ApiError::Conflict(NOT_AN_OAUTH_CONNECTOR.to_owned()))?;
+    let signed_in_at = store_oauth::signed_in_at(pool(&state)?, &id).await?;
     Ok(ApiJson(StatusResponse {
         signed_in: refresh_token_of(&state, &info).await.is_some(),
+        signed_in_at,
         callback_url: state.config.connector_oauth_redirect_uri.clone(),
         revocation_configured: app.revocation_url.is_some(),
     }))
@@ -337,13 +342,33 @@ pub async fn start(
 
 // ── callback ───────────────────────────────────────────────────────────────
 
-/// The provider's redirect. `error` and `error_description` are never read:
-/// the presence of `error` is all the handler uses.
+/// The provider's redirect. `error_description` is never read; `error` is used
+/// for its presence and, mapped to a closed list ([`declined_code`]), for the
+/// log (`SRC-62`).
 #[derive(Debug, Deserialize)]
 pub struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
+}
+
+/// The `error` of a declined sign-in as the log names it (`SRC-62`): one of the
+/// codes RFC 6749 section 4.1.2.1 lists, else `other`. The request's own text is
+/// never returned.
+fn declined_code(error: &str) -> &'static str {
+    const CODES: [&str; 7] = [
+        "invalid_request",
+        "unauthorized_client",
+        "access_denied",
+        "unsupported_response_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+    ];
+    CODES
+        .into_iter()
+        .find(|code| *code == error)
+        .unwrap_or("other")
 }
 
 /// Why a callback ended without signing in. Each one renders as a fixed
@@ -518,7 +543,15 @@ async fn finish_sign_in(
     }
     let code = match (&query.error, query.code.as_deref()) {
         (None, Some(code)) if !code.is_empty() && code.len() <= MAX_CODE_LEN => code,
-        _ => return Err(Refusal::ProviderDeclined),
+        (error, _) => {
+            if let Some(error) = error {
+                tracing::warn!(
+                    error = declined_code(error),
+                    "the provider declined the sign-in"
+                );
+            }
+            return Err(Refusal::ProviderDeclined);
+        }
     };
 
     let info = connectors::get_connector_dial_info(pool, &pending.connector_id)
@@ -559,13 +592,26 @@ async fn finish_sign_in(
     )
     .await
     .map_err(|_| Refusal::Store)?;
+    // `SRC-63` (QA `SN-F2`): the time the connector page waits for, written here
+    // only. The token is already stored, so a failure here does not make the
+    // sign-in a failed one; the page then does not see it as new.
+    if let Err(err) = store_oauth::mark_signed_in(pool, &pending.connector_id).await {
+        tracing::warn!(
+            connector_id = %pending.connector_id,
+            error = %err,
+            "could not record the time of a sign-in"
+        );
+    }
     Ok(pending.connector_id)
 }
 
 /// The fixed page the person's window ends on. `message` is always one of this
 /// module's constants, never request or provider text, so it is written into
 /// the page as it is. The script (allowed by a one-time nonce; nothing else
-/// may run) tells the console window and closes this one.
+/// may run) closes this window and does nothing else: the console opens it
+/// with `noopener`, so `window.opener` is empty and a message posted to it
+/// reaches nobody. The console learns of the sign-in by asking for the status
+/// (`SRC-63`, QA `SN-F2`).
 fn result_page(ok: bool, message: &str) -> Response {
     let nonce = lakehouse_auth::generate_opaque_token();
     let nonce = nonce.expose();
@@ -580,9 +626,8 @@ fn result_page(ok: bool, message: &str) -> Response {
          <title>{title}</title>\
          <style>body{{font:16px system-ui,sans-serif;margin:3rem auto;max-width:34rem;padding:0 1rem}}</style>\
          </head><body><h1>{title}</h1><p>{message}</p>\
-         <script nonce=\"{nonce}\">try{{if(window.opener){{window.opener.postMessage(\
-         {{type:\"lakehouse-oauth\",ok:{ok}}},window.location.origin)}}}}catch(e){{}}\
-         setTimeout(function(){{window.close()}},{close_after})</script></body></html>",
+         <script nonce=\"{nonce}\">setTimeout(function(){{window.close()}},{close_after})\
+         </script></body></html>",
         close_after = if ok { 1500 } else { 8000 },
     );
     let mut response = (StatusCode::OK, body).into_response();

@@ -414,9 +414,79 @@ pub(crate) async fn visible_rules(
 /// and normalizes the `error` field for them in the parity harness. This
 /// produces a sensible equivalent — a 400 naming the parse failure — rather
 /// than contorting the parser to chase Bun's exact wording.
-fn parse_body(body: &Bytes) -> Result<AlertRuleInput, ApiError> {
-    serde_json::from_slice(body)
-        .map_err(|err| ApiError::BadRequest(format!("JSON is invalid: {err}")))
+///
+/// `may_write` is the caller's `alert:write`: without it the answer names no
+/// field, because serde's message for this struct lists the whole write
+/// schema (`QA LH-ADM-13-03`, ADM-22; see
+/// [`refuse_unless_may_write_alerts`]).
+fn parse_body(body: &Bytes, may_write: bool) -> Result<AlertRuleInput, ApiError> {
+    serde_json::from_slice(body).map_err(|err| {
+        if may_write {
+            ApiError::BadRequest(format!("JSON is invalid: {err}"))
+        } else {
+            // `QA LH-ADM-13-03` (ADM-22): serde's message for a `deny_unknown_fields`
+            // struct lists every field of the write schema, and "name is
+            // required" reads the same way. A caller without `alert:write`
+            // may still fix their own chart alert (the only body this path
+            // can carry, see `refuse_unless_may_write_alerts`), so the
+            // answer says the body could not be read and names no field.
+            ApiError::BadRequest("The alert rule could not be read.".to_owned())
+        }
+    })
+}
+
+/// `QA LH-ADM-13-03` (ADM-22): the permission is settled on the RAW body,
+/// before [`AlertRuleInput`]'s `deny_unknown_fields` parse.
+///
+/// `POST`/`PUT /api/alerts` are `Policy::RequiresAuth` because any viewer may
+/// alert themselves on a chart (`BI-19` C3) and the handler decides the rest.
+/// Deserialising first made that decision arrive too late: a caller without
+/// `alert:write` got serde's answer instead — an empty object read "name is
+/// required", and an unknown field read a 400 listing every field of the
+/// write schema. That is a map of the API handed to somebody who may not use
+/// it.
+///
+/// So the one write such a caller may make is recognised without the schema:
+/// a body that names a chart goes on to the checks that decide ownership and
+/// target ([`crate::routes::chart_alerts::authorise_save`]); anything else —
+/// empty, malformed, a field of some other rule — is the permission refusal,
+/// with no body text at all. A caller holding `alert:write` skips this and
+/// keeps the schema's own messages, which are useful to somebody who may
+/// write rules.
+///
+/// A request with **no** principal is not a permission question: it is an
+/// authentication failure, and the handler's existing checks answer 401 for
+/// it. `PR #834 review 2 BLOCKER`: gating on "no principal" turned that 401
+/// into this gate's 403, so the gate runs only for a signed-in caller and a
+/// `None` caller reaches the existing path unchanged.
+///
+/// # Errors
+///
+/// 403 [`ApiError::PermissionDenied`] for a signed-in caller without
+/// `alert:write` whose body does not name a chart.
+fn refuse_unless_may_write_alerts(
+    caller: Option<&Principal>,
+    body: &Bytes,
+) -> Result<(), ApiError> {
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    if caller.has("alert:write") {
+        return Ok(());
+    }
+    let names_a_chart = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| {
+            body.get("chart")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+        .is_some_and(|chart| !chart.is_empty());
+    if names_a_chart {
+        return Ok(());
+    }
+    Err(ApiError::PermissionDenied("alert:write".to_owned()))
 }
 
 /// The refusal for a rule scoped to every connector or to uploads, by
@@ -671,7 +741,35 @@ async fn gate_rule_statement(
         crate::routes::gold::gold_export_gate_actor(principal, headers),
     )
     .check(&sql)
-    .await
+    .await?;
+    // QA LH-GOV-7-03 finding 1 (GOV-24): the tenant gate answers "may this
+    // person reach that table at all"; it does not ask the other question
+    // Query Studio asks, "do this person's roles read it". Without this, a
+    // rule over a mart the role does not include — or one that does not
+    // exist — was saved and only failed when it was evaluated. Ask the
+    // guard Query Studio asks, on the statement the run would send, so the
+    // save is refused with the same 404 for a hidden table and an unknown
+    // one, before any row is written.
+    if let Some(principal) = principal {
+        let access = crate::routes::catalog::table_access_for(state, principal).await?;
+        let hidden = crate::policy_engine::hidden_read(
+            &sql,
+            &crate::routes::query::CLICKHOUSE_DIALECT,
+            &access,
+        );
+        if let Some(hidden) = hidden {
+            let refusal = match hidden {
+                crate::policy_engine::HiddenRead::Table(table) => {
+                    crate::policy_engine::EnforcementError::TableNotReadable(table)
+                }
+                crate::policy_engine::HiddenRead::Listing => {
+                    crate::policy_engine::EnforcementError::Unresolvable
+                }
+            };
+            return Err(crate::routes::support::enforcement_refusal(&sql, &refusal));
+        }
+    }
+    Ok(())
 }
 
 /// The check on a stored rule that an update or a delete acts on (`SRC-7`
@@ -951,20 +1049,32 @@ async fn check_digest_schedule(
 
 /// `POST /api/alerts` — create a rule.
 ///
+/// `QA LH-ADM-13-03` (ADM-22): a caller without `alert:write` is refused
+/// before the body is parsed ([`refuse_unless_may_write_alerts`]), so an
+/// empty, malformed or unknown-field body never answers with the schema's
+/// own text. The one exception is their own chart alert (`BI-19` C3), which
+/// still reaches the checks below.
+///
 /// # Errors
 ///
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body or a
 /// validation failure (see `lakehouse_alerts::save_rule`) — matching the
 /// `TypeScript`'s single `catch` around both. For the `SRC-7` rule kinds, a
-/// 401, 403 or 404 from [`authorise_rule_scope`].
+/// 401, 403 or 404 from [`authorise_rule_scope`]; 403 for a signed-in caller
+/// without `alert:write` whose body is not their own chart alert (a request
+/// with no principal keeps its 401, `PR #834 review 2`).
 pub async fn create(
     State(state): State<AppState>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut input = parse_body(&body)?;
     let caller = principal.as_ref().map(|Extension(p)| p);
+    let may_write = caller.is_some_and(|p| p.has("alert:write"));
+    // `PR #834 review 2 BLOCKER`: only a signed-in caller is asked for the
+    // permission; a request with no principal reaches the handler's own 401.
+    refuse_unless_may_write_alerts(caller, &body)?;
+    let mut input = parse_body(&body, may_write)?;
     let rule = save_rule_with_checks(&state, caller, &headers, None, &mut input).await?;
     Ok(ApiJson(json!({ "ok": true, "rule": rule })))
 }
@@ -979,18 +1089,25 @@ pub async fn create(
 ///
 /// Returns a 400 [`ApiError::BadRequest`] on an unparseable body, a missing
 /// `id`, or a validation failure — matching the `TypeScript`. For the
-/// `SRC-7` rule kinds, a 401, 403 or 404 from [`authorise_rule_update`].
+/// `SRC-7` rule kinds, a 401, 403 or 404 from [`authorise_rule_update`];
+/// 403 for a signed-in caller without `alert:write` whose body is not their
+/// own chart alert, decided before the body is parsed
+/// ([`refuse_unless_may_write_alerts`], `QA LH-ADM-13-03`, ADM-22). A request
+/// with no principal keeps its 401 (`PR #834 review 2`).
 pub async fn update(
     State(state): State<AppState>,
     headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut input = parse_body(&body)?;
+    let caller = principal.as_ref().map(|Extension(p)| p);
+    let may_write = caller.is_some_and(|p| p.has("alert:write"));
+    // `PR #834 review 2 BLOCKER`: the same signed-in-only gate as `create`.
+    refuse_unless_may_write_alerts(caller, &body)?;
+    let mut input = parse_body(&body, may_write)?;
     let Some(id) = input.id.clone() else {
         return Err(ApiError::BadRequest("id is required".to_owned()).into());
     };
-    let caller = principal.as_ref().map(|Extension(p)| p);
     let rule = save_rule_with_checks(&state, caller, &headers, Some(&id), &mut input).await?;
     let rule = rule_json_for(caller, &rule).map_err(|err| {
         tracing::warn!(%err, rule_id = %rule.id, "an alert rule could not be serialized");
@@ -4016,6 +4133,148 @@ mod save_tenant_scope {
         );
         Ok(())
     }
+
+    /// A person in the catalog's tenant holding `alert:read, alert:write`
+    /// whose role reads ONLY `grants` (`GOV-7` D2's "Only these").
+    async fn narrowed_writer(pool: &PgPool, grants: &[(&str, &str)]) -> Principal {
+        let role_name = format!("GOV-24 narrow {}", Uuid::new_v4());
+        let role_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO role (name, permissions, read_scope, description) \
+             VALUES ($1, 'alert:read,alert:write', 'listed', 'test: GOV-24') RETURNING id",
+        )
+        .bind(&role_name)
+        .fetch_one(pool)
+        .await
+        .expect("insert the narrowed role");
+        for (schema, table) in grants {
+            sqlx::query(
+                "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, $2, $3)",
+            )
+            .bind(role_id)
+            .bind(*schema)
+            .bind(*table)
+            .execute(pool)
+            .await
+            .expect("insert the role's read grant");
+        }
+        Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: vec![CATALOG_TENANT.parse().expect("a seeded tenant id")],
+            display_name: "Narrowed writer".to_owned(),
+            permissions: lakehouse_auth::PermissionSet::parse("alert:read, alert:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: vec![role_name],
+        }
+    }
+
+    fn mart_rule_body_for(mart: &str) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "name": "Mart spike",
+                "type": "alert",
+                "mart": mart,
+                "measure": "visitors",
+                "agg": "sum",
+                "op": ">",
+                "threshold": 10,
+                "channel": "email",
+                "target": "ops@example.com",
+            }))
+            .expect("serialisable"),
+        )
+    }
+
+    /// QA `LH-GOV-7-03` finding 1 (GOV-24): a rule over a mart the person's
+    /// role does not read is refused AT SAVE with Query Studio's own 404,
+    /// and nothing is written; the refusal only arrived when the rule was
+    /// evaluated before this.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_mart_rule_the_role_does_not_read_is_a_404(pool: PgPool) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_kuliner"),
+        )
+        .await;
+
+        let rejection = result.expect_err("the role does not read mart_kuliner");
+        assert_eq!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            rejection.0.to_string(),
+            "Table not found or not available to your organisation: serving.mart_kuliner"
+        );
+        assert_eq!(
+            alert_rule_inserts(&server).await,
+            0,
+            "a refused rule must not be written"
+        );
+        Ok(())
+    }
+
+    /// QA `LH-GOV-7-03` finding 1 (GOV-24): a mart the deployment does not
+    /// have reads byte for byte like the one the role hides, so the save
+    /// cannot be used to learn which marts exist.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_rule_on_an_unknown_mart_reads_like_the_hidden_one(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_nope_gov7"),
+        )
+        .await;
+
+        let rejection = result.expect_err("the role does not read an unknown mart either");
+        assert_eq!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            rejection.0.to_string(),
+            "Table not found or not available to your organisation: serving.mart_nope_gov7"
+        );
+        assert_eq!(alert_rule_inserts(&server).await, 0, "nothing is written");
+        Ok(())
+    }
+
+    /// The other side of the same rule (GOV-24): a mart the role DOES read is
+    /// saved, so the new refusal is the check answering, not one that refuses
+    /// every narrowed writer.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn saving_a_mart_rule_the_role_reads_reaches_the_write(pool: PgPool) -> sqlx::Result<()> {
+        let server = engine().await;
+        let state = state_for(&pool, &server.uri());
+        let writer = narrowed_writer(&pool, &[("serving", "mart_wisman")]).await;
+
+        let result = create(
+            State(state),
+            HeaderMap::new(),
+            Some(Extension(writer)),
+            mart_rule_body_for("serving.mart_wisman"),
+        )
+        .await;
+
+        // As for the catalog tenant above: the read-back from a fake engine
+        // that answers no rows is `save_rule`'s own error, never the gate's.
+        if let Err(rejection) = &result {
+            assert_ne!(rejection.0.status(), axum::http::StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            alert_rule_inserts(&server).await,
+            1,
+            "the role's own mart is saved: {result:?}"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -4268,6 +4527,37 @@ mod rule_scope_authorisation {
         create_as(&state, Some(engineer()), "pipeline_failure", None)
             .await
             .unwrap();
+    }
+
+    /// `PR #834 review 2 BLOCKER`: a request with no principal is an
+    /// authentication failure (401), never a missing permission — and the
+    /// pre-parse `alert:write` gate must not turn the one into the other.
+    ///
+    /// The two answers are asserted together so they cannot drift: no caller
+    /// keeps the handler's 401 for an `SRC-7` kind, while a signed-in caller
+    /// without `alert:write` whose body names no chart is still the gate's
+    /// permission refusal (403), decided before the body is parsed.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn no_principal_is_a_401_and_a_signed_in_reader_without_the_permission_is_a_403(
+        pool: sqlx::PgPool,
+    ) {
+        let (state, _ch) = setup(&pool, ("connector_failure", OWN_CONNECTOR)).await;
+        let err = create_as(&state, None, "connector_failure", Some(OWN_CONNECTOR))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 401, "no principal is not a permission answer");
+        let reader = Principal {
+            permissions: PermissionSet::parse("alert:read"),
+            ..engineer()
+        };
+        let err = create_as(&state, Some(reader), "pipeline_failure", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            403,
+            "a signed-in reader without alert:write names no chart"
+        );
     }
 
     /// An update may not take over or move a rule the caller could not have

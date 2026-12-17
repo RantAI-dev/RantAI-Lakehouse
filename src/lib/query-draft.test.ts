@@ -329,6 +329,29 @@ test("rememberSavedTab points the tab that saved at the query it produced", () =
   }
 })
 
+// QS-18 (b): a saved tab is named by its saved title, not "Query 3".
+test("rememberSavedTab names the tab by the saved title, and keeps its name without one", () => {
+  window.localStorage.clear()
+  try {
+    writeTabs(KEY, {
+      tabs: [
+        { ...PARAMETER_TAB, id: "a", name: "Query 3" },
+        { ...PARAMETER_TAB, id: "b", name: "Query 4" },
+      ],
+      activeId: "a",
+      question: "",
+      tab: "sql",
+    })
+    rememberSavedTab(KEY, "a", "q2", "edit", "  Revenue by region ")
+    rememberSavedTab(KEY, "b", "q3", "edit")
+    const saved = readTabs(KEY)
+    assert.equal(saved?.tabs[0]?.name, "Revenue by region")
+    assert.equal(saved?.tabs[1]?.name, "Query 4")
+  } finally {
+    window.localStorage.clear()
+  }
+})
+
 test("rememberSavedTab changes nothing when the tab is not in the draft", () => {
   window.localStorage.clear()
   try {

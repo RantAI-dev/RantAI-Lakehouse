@@ -3,6 +3,7 @@
 import * as React from "react"
 import { SelectField } from "@/components/patterns/select-field"
 import { Pill } from "@/components/patterns/status-badge"
+import { WithheldCount } from "@/components/patterns/withheld-count"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -19,8 +20,9 @@ import { Textarea } from "@/components/ui/textarea"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useService, useServiceAction } from "@/hooks/use-service"
 import { notifySuccess } from "@/lib/notify"
-import { formatBytes, formatNumber } from "@/lib/format"
-import { fmtMeasured } from "@/lib/measured"
+import { formatBytes, formatDateTime, formatNumber } from "@/lib/format"
+import { isIcebergCandidate } from "@/lib/lakehouse-view"
+import { fmtMeasured, type Measured } from "@/lib/measured"
 import { CLASSIFICATION_LABEL, ENGINE_CATEGORY_LABEL } from "@/lib/status"
 import { cn } from "@/lib/utils"
 import { assetService, tagKeysService } from "@/services"
@@ -261,6 +263,7 @@ export function AssetDetails({
   asset: a,
   schemaLabel,
   rowsGone,
+  currentRows,
   onChanged,
 }: {
   asset: AssetDetail
@@ -275,6 +278,14 @@ export function AssetDetails({
    * count the registry recorded is not shown.
    */
   rowsGone: boolean
+  /**
+   * `DATA-72` (QA `LH-DATA-58-01`): the Iceberg table's current version's row
+   * count (`stats.recordCount`), once the table has been read; `null` while
+   * the read runs, when it failed, and for an asset with no Iceberg table.
+   * It wins over the registry's count, which is the one recorded at the last
+   * sync (a Bronze table showed 3,000 for 201,000 rows).
+   */
+  currentRows: Measured
   /** Called after a save, to reload the asset. */
   onChanged: () => void
 }) {
@@ -283,6 +294,7 @@ export function AssetDetails({
   const governedPairs = governedPairLabels(a.governedTags)
   const tableRule = (a.classificationRules ?? []).find((r) => r.column === undefined)
   const stricterNote = stricterBecauseOfColumns(a)
+  const countsWithheld = a.countsWithheld === "row_filter"
 
   return (
     <div className="flex flex-col gap-3">
@@ -301,14 +313,35 @@ export function AssetDetails({
           <DetailRow label="Publisher classification">{a._meta.klasifikasi}</DetailRow>
         ) : null}
         <DetailRow label="Rows">
-          {rowsGone ? (
+          {countsWithheld ? (
+            // GOV-27: withheld by the API, so it stays withheld here whatever
+            // the Iceberg read says (the table detail withholds its own).
+            <WithheldCount />
+          ) : rowsGone ? (
             <span title="No Iceberg table for this asset: the count the registry recorded is not shown.">—</span>
+          ) : currentRows !== null ? (
+            <span className="tabular-nums" title="The table's current version">
+              {formatNumber(currentRows)}
+            </span>
           ) : (
-            <span className="tabular-nums">{fmtMeasured(a.rows, formatNumber)}</span>
+            <>
+              <span className="tabular-nums">{fmtMeasured(a.rows, formatNumber)}</span>
+              {/* DATA-72: a Bronze count is the registry's, recorded at its
+                  last sync, not the table's own; say so with its date. */}
+              {a.rows !== null && isIcebergCandidate(a) ? (
+                <span className="ml-1.5 text-xs text-muted-foreground">
+                  {a.lastUpdated ? `as of ${formatDateTime(a.lastUpdated)}` : "as the registry recorded"}
+                </span>
+              ) : null}
+            </>
           )}
         </DetailRow>
         <DetailRow label="Size">
-          <span className="tabular-nums">{fmtMeasured(a.sizeBytes, formatBytes)}</span>
+          {countsWithheld ? (
+            <WithheldCount />
+          ) : (
+            <span className="tabular-nums">{fmtMeasured(a.sizeBytes, formatBytes)}</span>
+          )}
         </DetailRow>
         <DetailRow label="Stored in">{`${ENGINE_CATEGORY_LABEL[a.engine]} · ${a.format}`}</DetailRow>
         <DetailRow label="Residency">{a.residency || "—"}</DetailRow>

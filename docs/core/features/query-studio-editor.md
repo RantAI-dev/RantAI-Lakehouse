@@ -68,7 +68,7 @@ and the last result) keeps working, and follows the active query tab.
 | 2 | Suggestions show within 200 ms of a keystroke once the table's columns are loaded *(proposed in the spec)*. The first time a table is named, its columns may take one request longer, and the list says it is loading them | 200 ms | Owner, 2026-10-23 |
 | 3 | Run all sends the statements one after another, as separate requests, in the order written. It stops at the first failure, and the statements after it show "Not run" in their tabs. The server keeps its one-statement rule | Stop at the first failure | Owner, 2026-10-23 |
 | 4 | Run all runs at most 20 statements; more is refused with a message before anything runs *(proposed)* | 20 | Owner, 2026-10-23 |
-| 5 | Query tabs are stored in this browser (`localStorage`), not on the server, under a key of the signed-in person and their active tenant: each tab keeps its name, SQL and engine, not its result. A person never sees another person's tabs on the same browser; signing out keeps their tabs for their next sign-in on that browser. The entry every person shared before `QS-8` is removed, not migrated. At most 20 tabs *(proposed)* | Browser only, 20 tabs | Owner, 2026-10-23; changed 2026-11-12 (`QS-8`), *(proposed, not yet signed)* |
+| 5 | Query tabs are stored in this browser (`localStorage`), not on the server, under a key of the signed-in person and their active tenant: each tab keeps its name, SQL and engine, not its result. The results of a tab are kept in this page's memory while the person visits Saved, History or Save and comes back (`QS-18`); they are never written to the browser's storage, and a reload, a closed tab or a sign-out empties them. A person never sees another person's tabs on the same browser; signing out keeps their tabs for their next sign-in on that browser. The entry every person shared before `QS-8` is removed, not migrated. At most 20 tabs *(proposed)* | Browser only, 20 tabs | Owner, 2026-10-23; changed 2026-11-12 (`QS-8`), *(proposed, not yet signed)* |
 | 6 | ⌘/Ctrl+Enter runs the selection when there is one, and otherwise the whole tab (Run all). Today it runs the whole buffer | Selection, else all | Owner, 2026-10-23 |
 | 7 | Format keeps this repository's small formatter and adds two settings, kept in this browser: keyword case (upper, lower, as typed) and indent (none, 2 or 4 spaces). Indent puts each clause's body on the line after its keyword, indented by that width; none is today's output. No new dependency | Upper case, no indent (today's output) | Owner, 2026-10-23; indent default corrected by the planner the same day, because today's formatter does not indent and a 2-space default would change everyone's output |
 | 8 | Find and replace, comment toggling, bracket matching and folding come from the editor component already installed; the work is to check each one and add the shortcut list | none | Owner, 2026-10-23 |
@@ -87,6 +87,15 @@ and the last result) keeps working, and follows the active query tab.
   browser's site data removes them; saved queries are not affected. They are
   kept per signed-in person and tenant; an administrator cannot read or move
   them.
+- A tab's results survive a visit to Saved, History or Save, but not a reload or a sign-out: they can hold rows a policy let
+  one person read, so they are kept in memory only (`QS-18`). A run that was still going when the person left is not kept.
+- A tab saved as a query takes the saved title as its name. A saved query opened in the Studio starts with each parameter's
+  default as its value; saving a query keeps the value a parameter has as its default when it had none (`QS-18`).
+- When the tabs do not fit the bar, a fade and a scroll button show at the clipped side, and the tab that opens is scrolled
+  into view (`QS-18`).
+- A table in the Bronze layer can be written as `bronze.<table>` on both engines; the name is rewritten to the engine's
+  Iceberg name before the tenant check and the policies, and History keeps the SQL as written. Only `bronze` is rewritten,
+  and only where a table is read in a query: a table named in DESCRIBE or SHOW COLUMNS is not (`QS-19`).
 - Run all is not a transaction. A statement that ran before a failure is not
   undone (the editor runs read-only statements, so nothing was written).
 - Autocomplete and the schema browser know only the tables the catalog shows

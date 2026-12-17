@@ -173,11 +173,12 @@ async fn create_user_links_roles_and_tenants_by_name(pool: PgPool) -> sqlx::Resu
     assert_eq!(user.status, "active", "column default");
     assert_eq!(user.roles, vec!["Analyst", "Approver"]);
     assert_eq!(user.tenants, vec!["Meridian Group", "Meridian Retail"]);
-    // J18: nothing writes `app_user.last_activity_at`, so a freshly created
-    // user must not be served its insert-time default as "active now".
+    // ADM-23 / QA LH-EXTRA-04: the column is nullable and has no default,
+    // so a user created but never signed in must not be served a made-up
+    // "active now" activity time.
     assert_eq!(
         user.last_activity, None,
-        "last_activity is never served: nothing writes the column"
+        "a user who never signed in has no recorded activity"
     );
 
     let refetched = get_user(&pool, &user.id).await.unwrap();
@@ -556,14 +557,14 @@ async fn an_unexpired_identity_keeps_its_stored_status(pool: PgPool) -> sqlx::Re
     Ok(())
 }
 
-/// `User.last_activity` is still served as `None` (nothing writes the column
-/// yet — the analogue for users remains J18-honest until its own task), and
-/// — because this is the wire-format-facing check — the *serialized* JSON
-/// keeps the key present with an explicit `null` rather than dropping it,
-/// matching what `src/services/contracts/identity.ts` declares (`string |
-/// null`, not an optional field).
+/// `User.last_activity` is `null` until something records a sign-in
+/// (ADM-23 / QA `LH-EXTRA-04`, `0168_app_user_last_activity_on_sign_in.sql`),
+/// and — because this is the wire-format-facing check — the *serialized*
+/// JSON keeps the key present with an explicit `null` rather than dropping
+/// it, matching what `src/services/contracts/identity.ts` declares
+/// (`string | null`, not an optional field).
 #[sqlx::test(migrations = "../../migrations")]
-async fn user_activity_timestamps_are_not_served(pool: PgPool) -> sqlx::Result<()> {
+async fn user_activity_is_null_until_a_sign_in_records_it(pool: PgPool) -> sqlx::Result<()> {
     let users = list_users(&pool, &UserFilter::default()).await.unwrap();
     assert!(
         users.iter().all(|u| u.last_activity.is_none()),
@@ -574,6 +575,43 @@ async fn user_activity_timestamps_are_not_served(pool: PgPool) -> sqlx::Result<(
         user_json.get("lastActivity"),
         Some(&serde_json::Value::Null)
     );
+    Ok(())
+}
+
+/// Once a sign-in has moved `app_user.last_activity_at`
+/// (ADM-23 / QA `LH-EXTRA-04`), whoever reads the directory serves it —
+/// `list_users` and `get_user` agree — in the same `toISOString` shape
+/// every other timestamp in this contract uses.
+///
+/// The write is driven directly here rather than through `lakehouse-auth`
+/// so this crate's test does not depend on another crate's code; the
+/// sign-in that performs it is covered by
+/// `lakehouse-api`'s `identity_last_activity` test.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_recorded_last_activity_is_served_by_list_and_get(pool: PgPool) -> sqlx::Result<()> {
+    let rina_id = "33333333-3333-4333-8333-000000000001";
+    sqlx::query("UPDATE app_user SET last_activity_at = now() WHERE id = $1::uuid")
+        .bind(rina_id)
+        .execute(&pool)
+        .await?;
+
+    let listed = list_users(&pool, &UserFilter::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| u.id == rina_id)
+        .expect("seeded Rina Wijaya (0002_seed_identity.sql)");
+    let activity = listed
+        .last_activity
+        .as_deref()
+        .expect("a recorded sign-in is served, not swallowed");
+    assert!(
+        activity.ends_with('Z') && activity.len() == 24,
+        "the contract's timestamps are JavaScript `toISOString()` strings, got {activity}"
+    );
+
+    let fetched = get_user(&pool, rina_id).await.unwrap();
+    assert_eq!(fetched, listed, "list and get agree on the same row");
     Ok(())
 }
 

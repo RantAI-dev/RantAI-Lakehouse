@@ -334,6 +334,31 @@ pub async fn create_user(
     // `lakehouse_auth::password::create_local_identity_in_tx`.
     let mut tx = pool.begin().await.map_err(StoreError::from)?;
     let user_id = identity::create_user_in_tx(&mut tx, &input).await?;
+
+    // SEC-93 / QA LH-ADM-16-04: an invite is a role grant, so it obeys the
+    // SAME rule `PUT /api/identity/users/{id}/roles` does (ADM-4 D5): a
+    // caller without the unrestricted grant may not hand out a role that
+    // holds it. The roles are read back from what the transaction actually
+    // attached, through the same one rule, so a role that appears between
+    // the insert and this read is judged too. A refusal drops `tx` without
+    // committing, so neither the user nor its credential is created.
+    let granted = identity::user_role_names_in_tx(&mut tx, user_id).await?;
+    let resolved = identity::resolve_roles_in_tx(&mut tx, &granted).await?;
+    if let Err(refusal) = refuse_unrestricted_grant(&principal, &resolved) {
+        // SEC-93 / QA LH-ADM-16-04: the refused grant is audited before the
+        // transaction rolls back; the caller still gets the rule's own 404.
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.invite",
+            None,
+            serde_json::json!({ "roles": granted }),
+            "the requested role grants the unrestricted permission",
+        )
+        .await;
+        return Err(refusal.into());
+    }
+
     password::create_local_identity_in_tx(
         &mut tx,
         user_id,
@@ -455,6 +480,17 @@ pub async fn reset_user_password(
     if let PrincipalId::User(caller_id) = principal.id
         && caller_id == user_id
     {
+        // SEC-93 / QA LH-EXTRA-10: the refused reset is audited; the
+        // event never carries a password (none is generated here).
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.password_reset",
+            Some(&id),
+            serde_json::json!({}),
+            "a caller may not reset their own password here",
+        )
+        .await;
         return Err(ApiError::BadRequest(
             "use POST /api/auth/change-password to change your own password".to_owned(),
         )
@@ -486,6 +522,17 @@ pub async fn reset_user_password(
     // user. The refusal is the SAME 404 an unknown user gets, body for
     // body, so a probe cannot tell the two apart.
     if target_holds_unrestricted && !crate::routes::catalog::is_unrestricted(&principal) {
+        // SEC-93 / QA LH-EXTRA-10: the refusal is audited; nothing that
+        // could identify a credential is recorded (no password exists yet).
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.password_reset",
+            Some(&id),
+            serde_json::json!({}),
+            "the target holds the unrestricted grant",
+        )
+        .await;
         return Err(ApiError::NotFound("record not found".to_owned()).into());
     }
 
@@ -567,6 +614,17 @@ pub async fn add_user_to_tenant(
     // read, and fails with the unknown-tenant answer below.
     let tenant_not_found = || ApiError::NotFound("tenant not found".to_owned());
     if !crate::routes::catalog::is_unrestricted(&principal) && !principal.in_tenant(tenant_id) {
+        // SEC-93 / QA LH-EXTRA-10: a refused membership change is audited;
+        // the response stays the same 404 an unknown tenant gets.
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.tenant.add",
+            Some(&id),
+            serde_json::json!({ "tenantId": tenant_id.to_string() }),
+            "the caller may not change this tenant",
+        )
+        .await;
         return Err(tenant_not_found().into());
     }
     if !identity::tenant_exists(pool, tenant_id).await? {
@@ -641,6 +699,17 @@ pub async fn remove_user_from_tenant(
     // read, and fails with the unknown-tenant answer below.
     let tenant_not_found = || ApiError::NotFound("tenant not found".to_owned());
     if !crate::routes::catalog::is_unrestricted(&principal) && !principal.in_tenant(tenant_id) {
+        // SEC-93 / QA LH-EXTRA-10: a refused membership change is audited;
+        // the response stays the same 404 an unknown tenant gets.
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.tenant.remove",
+            Some(&id),
+            serde_json::json!({ "tenantId": tenant_id.to_string() }),
+            "the caller may not change this tenant",
+        )
+        .await;
         return Err(tenant_not_found().into());
     }
     if !identity::tenant_exists(pool, tenant_id).await? {
@@ -768,6 +837,17 @@ pub async fn set_user_roles(
     let target_holds_unrestricted =
         lakehouse_auth::repository::user_holds_unrestricted(pool, user_id).await?;
     if target_holds_unrestricted && !crate::routes::catalog::is_unrestricted(&principal) {
+        // SEC-93 / QA LH-EXTRA-10: the refusal is audited with the target
+        // the caller named; the response stays the same 404.
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.roles.set",
+            Some(&id),
+            serde_json::json!({ "newRoles": &requested }),
+            "the target holds the unrestricted grant",
+        )
+        .await;
         return Err(ApiError::NotFound("record not found".to_owned()).into());
     }
     // An unknown user is the same 404.
@@ -780,25 +860,31 @@ pub async fn set_user_roles(
 
     // The roles the request names, and what they grant.
     let resolved = identity::resolve_roles_in_tx(&mut tx, &requested).await?;
-    let grants_unrestricted = resolved
-        .iter()
-        .any(|role| lakehouse_auth::PermissionSet::parse(&role.permissions).grants_unrestricted());
-
     // ADM-4 D5: only an unrestricted caller may GRANT a role that holds
     // `*:*`. The refusal is the same 404 as above, and it comes BEFORE
     // the unknown-name answer below: a caller who may not grant the
     // unrestricted role learns nothing about which role names exist.
-    if grants_unrestricted && !crate::routes::catalog::is_unrestricted(&principal) {
-        return Err(ApiError::NotFound("record not found".to_owned()).into());
-    }
+    let grants_unrestricted = match refuse_unrestricted_grant(&principal, &resolved) {
+        Ok(grants) => grants,
+        Err(refusal) => {
+            // SEC-93 / QA LH-EXTRA-10: the refused grant is audited with
+            // the target and the role names the caller asked for.
+            record_identity_refusal(
+                &state,
+                &principal,
+                "identity.user.roles.set",
+                Some(&id),
+                serde_json::json!({ "newRoles": &requested }),
+                "the requested role grants the unrestricted permission",
+            )
+            .await;
+            return Err(refusal.into());
+        }
+    };
 
     // ADM-4 D1: an unknown role name is a 400.
     if resolved.len() != requested.len() {
-        let unknown = requested
-            .iter()
-            .find(|name| !resolved.iter().any(|role| role.name == name.as_str()))
-            .cloned()
-            .unwrap_or_default();
+        let unknown = missing_role_name(&requested, &resolved).unwrap_or_default();
         return Err(ApiError::BadRequest(format!(
             "unknown role name: {}",
             unknown.chars().take(64).collect::<String>()
@@ -825,6 +911,17 @@ pub async fn set_user_roles(
     let administrators =
         lakehouse_auth::repository::active_unrestricted_user_ids_in_tx(&mut tx).await?;
     if administrators.is_empty() {
+        // SEC-93 / QA LH-EXTRA-10: the refused change is audited before
+        // the transaction rolls it back.
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.roles.set",
+            Some(&id),
+            serde_json::json!({ "newRoles": &requested }),
+            "the change would leave no active administrator",
+        )
+        .await;
         return Err(ApiError::Conflict(
             "the change would leave no active administrator".to_owned(),
         )
@@ -836,6 +933,15 @@ pub async fn set_user_roles(
         && target_holds_unrestricted
         && !grants_unrestricted
     {
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.roles.set",
+            Some(&id),
+            serde_json::json!({ "newRoles": &requested }),
+            "a caller may not remove their own unrestricted grant",
+        )
+        .await;
         return Err(ApiError::BadRequest(
             "you may not remove your own unrestricted grant".to_owned(),
         )
@@ -876,6 +982,91 @@ fn user_roles_set_audit_event(
         })),
         ..Default::default()
     }
+}
+
+/// ADM-4 D5's grant rule, written once: a caller that does not hold the
+/// unrestricted `*:*` grant may not grant ANY role whose own permissions
+/// include it.
+///
+/// SEC-93 / QA LH-ADM-16-04: the invite path (`POST /api/identity/users`)
+/// attached roles without this check, so a delegated identity manager
+/// (a role with `identity:read` and `identity:write`) could create a
+/// Platform Admin. Invite now runs this same rule instead of a second
+/// copy of it (AGENTS.md rule 4).
+///
+/// The refusal is the SAME `404` + "record not found" an unknown user gets
+/// (ADM-3 D3), so a probe cannot tell a role it may not grant from one
+/// that does not exist.
+///
+/// Returns whether the resolved set holds an unrestricted role, so the
+/// self-lockout rule that also needs that fact reads it from here rather
+/// than from a second predicate.
+///
+/// # Errors
+///
+/// [`ApiError::NotFound`] when `resolved` holds an unrestricted role and
+/// `principal` is not unrestricted.
+fn refuse_unrestricted_grant(
+    principal: &Principal,
+    resolved: &[identity::RoleGrant],
+) -> Result<bool, ApiError> {
+    let grants_unrestricted = resolved
+        .iter()
+        .any(|role| lakehouse_auth::PermissionSet::parse(&role.permissions).grants_unrestricted());
+    if grants_unrestricted && !crate::routes::catalog::is_unrestricted(principal) {
+        return Err(ApiError::NotFound("record not found".to_owned()));
+    }
+    Ok(grants_unrestricted)
+}
+
+/// ADM-4 D1: the first requested role name that `resolved` does not carry,
+/// so the 400 can name it. `None` when every name resolved.
+fn missing_role_name(requested: &[String], resolved: &[identity::RoleGrant]) -> Option<String> {
+    requested
+        .iter()
+        .find(|name| !resolved.iter().any(|role| role.name == name.as_str()))
+        .cloned()
+}
+
+/// One `refused` row for an `identity.user.*` write the handler turned
+/// away before writing anything (`SEC-93`, QA `LH-EXTRA-10` and QA
+/// `LH-ADM-16-06`).
+///
+/// A delegated identity manager's attempt on a protected account used to
+/// leave no trace at all: the handler answered its masked `404` and the
+/// gate (which writes a row when IT refuses a caller) had already let the
+/// request through. This writes the one row the attempt deserves.
+///
+/// `target_id` is the id AS THE CALLER SENT IT, never a parsed `Uuid`: the
+/// trail must name the account the attempt was aimed at even when the id
+/// is malformed. It is `None` only for an invite, where no target exists
+/// yet. `args` carries names (roles, a tenant, a status), never a
+/// password, a hash, a session or a token.
+///
+/// The write is best effort, like every `record_best_effort` row: the
+/// caller's response is the refusal the route already answered with, and a
+/// failed audit write never changes it.
+async fn record_identity_refusal(
+    state: &AppState,
+    principal: &Principal,
+    action: &str,
+    target_id: Option<&str>,
+    args: serde_json::Value,
+    detail: &str,
+) {
+    let event = NewAuditEvent {
+        principal_id: Some(principal.id.uuid().to_string()),
+        principal_kind: Some(principal.kind_for_audit().to_owned()),
+        actor_label: Some(principal.display_name.clone()),
+        action: action.to_owned(),
+        resource_kind: Some("user".to_owned()),
+        resource_id: target_id.map(str::to_owned),
+        args: Some(args),
+        outcome: "refused".to_owned(),
+        detail: Some(detail.to_owned()),
+        ..Default::default()
+    };
+    audit_coverage::record_best_effort(state, event).await;
 }
 
 /// `POST /api/identity/users/{id}/deactivate` — switch a user off.
@@ -988,6 +1179,17 @@ async fn change_user_status(
     if lakehouse_auth::repository::user_holds_unrestricted(pool, user_id).await?
         && !crate::routes::catalog::is_unrestricted(principal)
     {
+        // SEC-93 / QA LH-EXTRA-10: the refused status change is audited
+        // with the target the caller named; the response is unchanged.
+        record_identity_refusal(
+            state,
+            principal,
+            action,
+            Some(id),
+            serde_json::json!({ "status": status }),
+            "the target holds the unrestricted grant",
+        )
+        .await;
         return Err(ApiError::NotFound("record not found".to_owned()).into());
     }
     // An unknown user is the same 404.
@@ -1011,6 +1213,17 @@ async fn change_user_status(
     let administrators =
         lakehouse_auth::repository::active_unrestricted_user_ids_in_tx(&mut tx).await?;
     if administrators.is_empty() {
+        // SEC-93 / QA LH-EXTRA-10: the refused change is audited before
+        // the transaction rolls it back.
+        record_identity_refusal(
+            state,
+            principal,
+            action,
+            Some(id),
+            serde_json::json!({ "status": status }),
+            "the change would leave no active administrator",
+        )
+        .await;
         return Err(ApiError::Conflict(
             "the change would leave no active administrator".to_owned(),
         )
@@ -1030,6 +1243,17 @@ async fn change_user_status(
         && let PrincipalId::User(caller_id) = principal.id
         && caller_id == user_id
     {
+        // SEC-93 / QA LH-ADM-16-06: an administrator's self-deactivation is
+        // refused and audited, with the caller's own id as the target.
+        record_identity_refusal(
+            state,
+            principal,
+            action,
+            Some(id),
+            serde_json::json!({ "status": status }),
+            "a caller may not deactivate their own account",
+        )
+        .await;
         return Err(
             ApiError::BadRequest("you may not deactivate your own account".to_owned()).into(),
         );
@@ -2089,6 +2313,17 @@ pub async fn update_user(
     let target_holds_unrestricted =
         lakehouse_auth::repository::user_holds_unrestricted(pool, user_id).await?;
     if target_holds_unrestricted && !crate::routes::catalog::is_unrestricted(&principal) {
+        // SEC-93 / QA LH-EXTRA-10: a refused write is audited server-side;
+        // the caller still gets the same 404 an unknown user gets.
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.update",
+            Some(&id),
+            serde_json::json!({}),
+            "the target holds the unrestricted grant",
+        )
+        .await;
         return Err(ApiError::NotFound("record not found".to_owned()).into());
     }
 

@@ -61,9 +61,16 @@ function CatalogPicker({
 }
 
 /** A component that shows what `useTableColumns` answered. */
-function ColumnsOf({ id }: { id: string | null }) {
-  const columns = useTableColumns(id)
-  return <p data-testid="columns">{columns === null ? "none" : columns.join(",")}</p>
+function ColumnsOf({ id, table }: { id: string | null; table: string }) {
+  const columns = useTableColumns(id, table)
+  return (
+    <>
+      <p data-testid="columns">
+        {columns.state === "ready" ? columns.columns.join(",") : columns.state}
+      </p>
+      {columns.state === "unavailable" ? <p data-testid="columns-note">{columns.note}</p> : null}
+    </>
+  )
 }
 
 describe("TablePicker", () => {
@@ -148,11 +155,38 @@ describe("useTableColumns", () => {
     )
     render(
       <>
-        <ColumnsOf id="silver.orders" />
-        <ColumnsOf id={null} />
+        <ColumnsOf id="silver.orders" table="silver.orders" />
+        <ColumnsOf id={null} table="" />
       </>
     )
-    await waitFor(() => expect(screen.getAllByTestId("columns").map((p) => p.textContent)).toEqual(["id,amount", "none"]))
+    await waitFor(() =>
+      expect(screen.getAllByTestId("columns").map((p) => p.textContent)).toEqual(["id,amount", "no-table"])
+    )
+  })
+
+  // QA LH-WEB-13-01 (WEB-20) finding 3: a read in flight is not the same as a
+  // table with no columns, so the field can stay a picker while it waits.
+  it("says the columns of a picked table are being read before it answers", async () => {
+    let answer: (detail: AssetDetail) => void = () => {}
+    spyOn(assetService, "getAsset").mockImplementation(
+      () => new Promise<AssetDetail>((resolve) => { answer = resolve })
+    )
+    render(<ColumnsOf id="silver.orders" table="silver.orders" />)
+    expect(screen.getByTestId("columns").textContent).toBe("loading")
+    answer(detailOf(ASSETS[0] as Asset))
+    await waitFor(() => expect(screen.getByTestId("columns").textContent).toBe("id,amount"))
+  })
+
+  it("says why a picked table has no columns to offer", async () => {
+    spyOn(assetService, "getAsset").mockRejectedValue(new Error("asset not found"))
+    render(<ColumnsOf id="silver.orders" table="silver.orders" />)
+    await waitFor(() =>
+      expect(screen.getByTestId("columns").textContent).toBe("unavailable")
+    )
+    // The reason, in the client's own words, and what to do instead.
+    expect(screen.getByTestId("columns-note").textContent).toBe(
+      "Could not read the columns of silver.orders: asset not found. Type the column name instead."
+    )
   })
 })
 

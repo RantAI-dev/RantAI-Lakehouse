@@ -310,7 +310,7 @@ impl Respond for FakeCh {
         };
         // The state lookup every board edit makes first (BI-18 part C, part 2):
         // live, and nobody's personal board.
-        if sql.starts_with("SELECT is_deleted, owner_id FROM console.bi_board") {
+        if sql.starts_with("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board") {
             let found: Vec<Value> = self
                 .boards
                 .lock()

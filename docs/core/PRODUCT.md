@@ -161,7 +161,7 @@ hands-on testing.
 | Row-level rules | **Partial.** The policy engine applies row filters and masks on read; masking is proven end to end (gate `ops/g8`), row filters are not gate-tested | Yes | Prove row filters |
 | Catalog and search | **Partial.** Search finds a table by its name, columns, tags, description or owner, forgives a typo and ranks (`DATA-11`, accepted 2026-10-23; speed on 10,000 tables not measured, and a typo that matches only a table's name carries no "approximate match" label, `DATA-24`, `DATA-32`). Certified and deprecated marks, governed tags, and the marks in the chart builder and Query Studio are built and accepted (`DATA-12`, 2026-10-23); per-user table visibility is not built | Yes: columns, tags, certification | `DATA-12`, `DATA-20`, `DATA-24` |
 | Lineage | **Partial** | Yes, including outside systems | Depth |
-| Data quality checks | **Partial.** Hand-written rules; freshness against a set target | Yes: ready check libraries, anomaly detection | `DATA-14` |
+| Data quality checks | **Have.** A library of ready checks, freshness and volume anomaly detection, incidents, and alerts on a failed check (`DATA-14`, released 2026-12-13) | Yes: ready check libraries, anomaly detection | — |
 | Audit trail | **Partial.** 182 of the 224 routes that change something record an audit row (identity, policies, governance, connectors, pipelines, sharing, the assistant's actions, and now dashboards, saved queries, alerts, report subscriptions and the settings); the other 42 are excluded, each with a listed reason. `GOV-1` closes it. | Yes | Full coverage |
 | Single sign-on | **Partial.** The sign-in start, callback and provider-list routes exist in the API; not tested against a real identity provider. | Yes | Test it |
 
@@ -173,7 +173,7 @@ hands-on testing.
 | Calculated fields | **Missing** | Yes: Metabase about 100 functions | `BI-8` |
 | Chart types | **Partial.** About two dozen, including maps, sankey, sunburst, box plot, calendar; no pivot table, KPI comparison, raw-row table or Gantt | Yes | `BI-16` |
 | Chart formatting | **Partial.** The saved number format is ignored; one palette | Yes | `BI-17` |
-| Share by link and embed in other sites | **Partial.** Public links never expire; embed tokens can lack an expiry | Yes; often a paid extra | `BI-19`, `BI-26`, `SEC-12` |
+| Share by link and embed in other sites | **Partial.** Embed tokens need an expiry, can be withdrawn, and open only on the sites a dashboard lists (`SEC-12`, released 2026-12-13). Expiry and passwords for public links are built and in acceptance (`BI-19`) | Yes; often a paid extra | `BI-19`, `BI-26` |
 | Alerts on a threshold | **Partial.** Email and webhook; one aggregate per table, re-fires every check | Yes | `BI-19` |
 | Scheduled reports with PDF or spreadsheet attached | **Released** (#204, 2026-10-26; released by the product owner 2026-11-21 on the planner's run, since the owner does not check e-mail in the dev setup). Email on a schedule with the dashboard as PDF and charts as Excel or CSV; needs SMTP and the PDF settings below. The assistant can set one up (`AI-10`) | Yes, all three BI tools | `RPT-1`, `BI-35` |
 | Export to PDF or spreadsheet | **Released** (#204, 2026-10-26; accepted by the product owner 2026-11-16). A server-made PDF of every tab (Gotenberg), chart data as Excel or CSV up to 1,000,000 rows, a chart as PNG (`BI-37`); the assistant gives the same links (`AI-10`). Off until `CONSOLE_INTERNAL_URL` is set (`docs/OPERATIONS.md`, `REL-18`); image cards print from the content sites; web cards do not (`BI-42`) | Yes | `BI-1`, `BI-36`, `BI-42`, `REL-18` |
@@ -354,7 +354,7 @@ customer would hit first, not matching every feature.
 
 | Item | Why |
 | --- | --- |
-| Accept the merged features: session cleanup (`SEC-5`), file upload (`DATA-9`). Gold publishing (`DATA-1`), result caching (`BI-4`), upload formats (`DATA-17`) and upload folders (`DATA-35`) were accepted on 2026-11-20; login lockout (`SEC-2`) and connector credential protection (`SEC-14`) released on 2026-12-07 | Blocker 1; merged is not accepted |
+| Accept the merged features: session cleanup (`SEC-5`), file upload (`DATA-9`). Gold publishing (`DATA-1`), result caching (`BI-4`), upload formats (`DATA-17`) and upload folders (`DATA-35`) were accepted on 2026-11-20; login lockout (`SEC-2`) and connector credential protection (`SEC-14`) released on 2026-12-07; the dashboard reader (`BI-61`), data quality (`DATA-14`), Kafka and REST sources (`DATA-60`) and embed tokens (`SEC-12`) on 2026-12-13 | Blocker 1; merged is not accepted |
 | Fix the security findings under Now: `SEC-10`, `SEC-11`, `SEC-13`, `SEC-14`, `SEC-15` | Blocker 6; they come before feature work |
 | Clear blockers 2 and 4 | Small, and they are embarrassing if found |
 
@@ -369,7 +369,7 @@ an order in its roadmap phase.
 | Assistant for dashboards | `AI-1`, `AI-12`, `AI-15` now; each other `AI-` item ships with its BI item | Agentic-first: what a user can click, they can ask for (`AGENTS.md`) |
 | Data | Fix and test every connector (`SRC-6`, `SRC-9`), failure alerts and schema changes (`SRC-7`, `SRC-8`), then the catalog (`DATA-11` to `DATA-16`) and upload depth (`DATA-17` to `DATA-19`) | Make what we advertise work before adding more |
 | Query Studio | Its security fixes (`SEC-19` to `SEC-21`); ~~editor, results, saved queries and history (`QS-1` to `QS-4`)~~ accepted 2026-11-14 | Every SQL user expects these |
-| Security and platform | `SEC-12`, `SEC-16` to `SEC-18`, single sign-on (`SEC-3`), audit coverage (`GOV-1`), row filters (`VER-1`), table cleanup (`OPS-1`), usage view (`OPS-8`) | Found in every evaluation |
+| Security and platform | `SEC-16` to `SEC-18`, single sign-on (`SEC-3`), audit coverage (`GOV-1`), row filters (`VER-1`), table cleanup (`OPS-1`), usage view (`OPS-8`) | Found in every evaluation |
 | Pipelines | Pipelines built from steps: SQL steps first, then joins and aggregations as forms (`BLD-1`) | Today a pipeline reads one table and has five operations; anything else needs SQL written outside the builder |
 
 ### Later

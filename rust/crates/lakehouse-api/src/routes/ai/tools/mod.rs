@@ -1205,7 +1205,9 @@ mod tests {
                     })],
                     None => Vec::new(),
                 }
-            } else if sql.contains("SELECT is_deleted, owner_id FROM console.bi_board FINAL") {
+            } else if sql
+                .contains("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board FINAL")
+            {
                 // `board_row_state`: the dashboard exists, live, unowned.
                 ["b1", "b2"]
                     .iter()

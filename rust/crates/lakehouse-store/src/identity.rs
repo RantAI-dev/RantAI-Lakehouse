@@ -129,25 +129,38 @@ pub struct User {
     /// Role *names* (not ids) this user holds, matching the contract's
     /// `roles: string[]`.
     pub roles: Vec<String>,
+    /// Role names an identity provider's groups grant this account right
+    /// now (`SEC-93`, QA `LH-ADM-12-01`).
+    ///
+    /// These are NOT rows of `app_user_role`: an OIDC login maps the
+    /// provider's groups onto local role names and records them on the
+    /// session (`0045_session_oidc_mapped_roles.sql`), never on the user.
+    /// The list is read from the account's live sessions, is read-only, and
+    /// is empty for a local account. It exists because `roles` alone made an
+    /// SSO administrator look role-less ("—") in the console.
+    pub sso_roles: Vec<String>,
     /// Tenant *names* (not ids or slugs) this user belongs to, matching the
     /// contract's `tenants: string[]` and the mock fixtures, which use
     /// `"Meridian Group"` rather than `"meridian-group"`.
     pub tenants: Vec<String>,
-    /// `app_user.last_activity_at`. Always `None`: the column defaults to
-    /// `now()` at insert time (`0001_init.sql:68`) but nothing in this
-    /// workspace — no login, session, or token use — ever updates it (J18),
-    /// so serving the stored value would report a seeded user as "active"
-    /// forever and a brand-new user as active at the moment of creation.
+    /// `app_user.last_activity_at`: the last successful sign-in (ADM-23,
+    /// QA `LH-EXTRA-04`).
+    ///
+    /// `lakehouse-auth` records it when a verified password or `OIDC` login
+    /// proves who the user is, and — throttled to once per five minutes per
+    /// user — when a request carries their live session. Loading a user's
+    /// principal on someone else's behalf (a render, a pipeline's run-as
+    /// account) records nothing (ADM-23 review 1). `None`
+    /// means no sign-in has been recorded yet — a freshly invited account
+    /// is not "active now", and before `0168_app_user_last_activity_on_sign_in.sql`
+    /// the column only ever held its insert-time default, which was a
+    /// creation time wearing an activity label.
     /// Serializes as `lastActivity`.
     pub last_activity: Option<String>,
 }
 
 /// The raw row shape [`list_users`]/[`get_user`] select, before
 /// ids are rendered as strings.
-///
-/// `last_activity_at` is deliberately not selected (see
-/// [`User::last_activity`]'s doc comment), so there is no column here to
-/// decode it into.
 #[derive(Debug, FromRow)]
 struct UserRow {
     id: Uuid,
@@ -156,7 +169,15 @@ struct UserRow {
     email: Option<String>,
     status: String,
     roles: Vec<String>,
+    sso_roles: Vec<String>,
     tenants: Vec<String>,
+    /// `app_user.last_activity_at`, `NULL` until a sign-in records one
+    /// (`0168_app_user_last_activity_on_sign_in.sql`). Rendered through
+    /// [`iso_millis`] in [`User::last_activity`].
+    ///
+    /// `USER_SELECT` aliases the column to this field's name (PR #835
+    /// review 2 BLOCKER): `sqlx` maps by column name, not by position.
+    last_activity: Option<OffsetDateTime>,
 }
 
 impl From<UserRow> for User {
@@ -168,8 +189,9 @@ impl From<UserRow> for User {
             email: row.email,
             status: row.status,
             roles: row.roles,
+            sso_roles: row.sso_roles,
             tenants: row.tenants,
-            last_activity: None,
+            last_activity: row.last_activity.map(iso_millis),
         }
     }
 }
@@ -191,9 +213,24 @@ pub struct UserFilter {
 /// yields an empty array (not a `[null]` from `array_agg`), and the two
 /// independent many-to-many relationships cannot multiply each other's row
 /// counts the way two joins in one query would.
+///
+/// Every read that decodes [`UserRow`] uses THIS select — `list_users`,
+/// `get_user`, and the re-read after `update_user` — so the column aliases
+/// here define the row shape once. `last_activity_at` is aliased to
+/// `last_activity` because `sqlx`'s `FromRow` maps by column NAME (PR #835
+/// review 2 BLOCKER: without the alias it looked for a bare `last_activity`
+/// column and every user read failed with
+/// `ColumnNotFound("last_activity")`). A column added to [`UserRow`] gets
+/// its alias here, never in one query alone.
 const USER_SELECT: &str = "SELECT u.id, u.name, u.username, u.email, u.status, \
+     u.last_activity_at AS last_activity, \
      ARRAY(SELECT r.name FROM app_user_role ur JOIN role r ON r.id = ur.role_id \
            WHERE ur.user_id = u.id ORDER BY r.name) AS roles, \
+     ARRAY(SELECT DISTINCT r.name FROM session s \
+           CROSS JOIN LATERAL unnest(s.oidc_mapped_roles) AS mapped(name) \
+           JOIN role r ON r.name = mapped.name \
+           WHERE s.app_user_id = u.id AND s.revoked_at IS NULL AND s.expires_at > now() \
+           ORDER BY r.name) AS sso_roles, \
      ARRAY(SELECT t.name FROM app_user_tenant ut JOIN tenant t ON t.id = ut.tenant_id \
            WHERE ut.user_id = u.id ORDER BY t.name) AS tenants \
      FROM app_user u";
@@ -2006,6 +2043,7 @@ mod tests {
             email: Some("rina@meridian.example".to_owned()),
             status: "active".to_owned(),
             roles: vec!["Analyst".to_owned()],
+            sso_roles: vec!["Platform Admin".to_owned()],
             tenants: vec!["Meridian Group".to_owned()],
             last_activity: None,
         };
@@ -2017,6 +2055,7 @@ mod tests {
             "email",
             "status",
             "roles",
+            "ssoRoles",
             "tenants",
             "lastActivity",
         ] {

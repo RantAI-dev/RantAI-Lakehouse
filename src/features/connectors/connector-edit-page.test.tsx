@@ -588,4 +588,48 @@ describe("ConnectorEditPage", () => {
     expect(page.queryByLabelText("Password")).toBeNull()
     expect(page.getByText(/Typing a value is turned off/)).toBeDefined()
   })
+
+  /**
+   * QA `LH-SEC-15-02` (`SEC-99`): editing only the API-key header name used
+   * to leave the Review step empty, because the diff had no item holding the
+   * header name. It shows as a before → after change now, and never the key.
+   */
+  it("shows a header-only REST api_key edit in Review", async () => {
+    const restSpec = {
+      adapter: "rest",
+      ingestMode: "batch",
+      dial: {
+        baseUrl: "https://api.example.com",
+        auth: { type: "api_key", header: "X-API-Key" },
+        pagination: { type: "none" },
+        endpoints: [{ path: "/v1/items", recordsPath: null }],
+      },
+      sourceObjects: [],
+      scheduleCron: null,
+      secretRefs: { primary: "file:/run/secrets/connector_managed_conn_a_api_key", secondary: null },
+    }
+    const calls = stubFetch(
+      {
+        "GET /api/connectors/types": () =>
+          json([{ name: "REST API", adapter: "rest", supported: true, docsUrl: null, unsupportedReason: null }]),
+        "GET /api/connectors/conn-a/ingest-spec": () => json(restSpec),
+        "PUT /api/connectors/conn-a/ingest-spec": () => json(restSpec),
+      },
+      { ...DETAIL, type: "REST API", credentialManaged: true, credentialSource: "managed", credentialKind: "api_key" }
+    )
+    const page = renderPage()
+    await waitFor(() => page.getByLabelText("Name"))
+    next(page)
+    const header = page.getByLabelText("Header name") as HTMLInputElement
+    expect(header.value).toBe("X-API-Key")
+    fireEvent.change(header, { target: { value: "X-Api-Key" } })
+    next(page)
+    next(page)
+    // The Review step is not empty: it names the field and the value change.
+    expect(page.getByText("API key header")).toBeDefined()
+    expect(page.getByText("X-API-Key → X-Api-Key")).toBeDefined()
+    // Nothing that could be the key itself is ever rendered by the review.
+    expect(page.queryByText(/s3cret|api[-_]?key.?value/i)).toBeNull()
+    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
 })

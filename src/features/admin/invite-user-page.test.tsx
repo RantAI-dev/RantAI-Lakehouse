@@ -210,6 +210,30 @@ describe("InviteUserPage (WEB-7 D2/D3)", () => {
     expect(await screen.findByText(/At least 12 characters/)).toBeTruthy()
   })
 
+  // QA LH-ADM-11-05 (ADM-20) TEMUAN 1: a password under the minimum only
+  // disabled the Invite button; nothing said the typed password was too
+  // short. The form now states the rule at the field, in the server's own
+  // number, and the same number is what the button checks.
+  it("says a typed password is too short, in the server's length (LH-ADM-11-05)", async () => {
+    setupFetch()
+    renderPage()
+    await screen.findByLabelText("Analyst")
+    await fillInvite({ passwordMode: "set", password: "too-short" })
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toBe("Too short: the password must be at least 12 characters.")
+    expect(screen.getByLabelText("Password").getAttribute("aria-invalid")).toBe("true")
+    expect(screen.getByRole("button", { name: "Invite" }).hasAttribute("disabled")).toBe(true)
+
+    // Long enough: the sentence goes and the button opens.
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "customPassword123!" },
+    })
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+    expect(screen.getByLabelText("Password").getAttribute("aria-invalid")).toBe("false")
+    expect(screen.getByRole("button", { name: "Invite" }).hasAttribute("disabled")).toBe(false)
+  })
+
   it("sends the full payload with selected roles and tenants as checkboxes", async () => {
     setupFetch()
     renderPage()

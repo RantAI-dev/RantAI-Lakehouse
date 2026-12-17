@@ -154,7 +154,11 @@ async fn a_database_at_an_internal_address_creates_nothing() {
     let (status, answer) = send(&fx, "POST", "/api/connectors", Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     let error = answer["error"].as_str().expect("an error sentence");
-    assert!(error.starts_with("refusing to dial"), "{error}");
+    assert_eq!(
+        error,
+        lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED,
+        "{error}"
+    );
     assert_eq!(count(&fx, "da-internal").await, 0);
 }
 
@@ -219,6 +223,49 @@ async fn saving_refused_connection_settings_answers_the_same_sentence() {
         json!("The connection settings are not valid: account is not in the form this vendor uses"),
         "{answer}"
     );
+}
+
+/// `SRC-64` (QA `SN-F3`, `SN-N5`): "Add by name" saved any text as a
+/// `ServiceNow` table, and the first run failed. A name of the wrong shape is
+/// refused at the save with the rule, and the text is not echoed.
+#[tokio::test]
+async fn saving_a_servicenow_table_name_of_the_wrong_shape_is_refused() {
+    let fx = fixture(false).await;
+    let (status, answer) = send(
+        &fx,
+        "POST",
+        "/api/connectors",
+        Some(create_body("da-snow", "ServiceNow")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let id = answer["id"].as_str().expect("the created id").to_owned();
+
+    for name in ["incident; drop", "../sys_user"] {
+        let put = json!({
+            "adapter": "saas",
+            "ingestMode": "batch",
+            "dial": {
+                "vendor": "servicenow", "account": "acme",
+                "auth": {"type": "oauth2_authorization_code", "clientId": "app"}
+            },
+            "sourceObjects": [{"name": name, "target": "snow_table"}]
+        });
+        let (status, answer) = send(
+            &fx,
+            "PUT",
+            &format!("/api/connectors/{id}/ingest-spec"),
+            Some(put),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(
+            answer["error"],
+            json!(lakehouse_store::ingest_spec::SERVICENOW_TABLE_RULE),
+            "{answer}"
+        );
+        assert!(!answer.to_string().contains(name), "{answer}");
+    }
 }
 
 /// `SRC-44` (QA `LH-SRC-6-41`): a Kafka connector saved as a batch, or a

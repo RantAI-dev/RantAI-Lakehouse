@@ -145,6 +145,8 @@ export function AssetOverview({
   // table that is gone has no rows to count. Any other failure of the read
   // keeps the count: it does not prove the table is gone.
   const rowsGone = iceberg.status === "error" && iceberg.error.code === "not_found"
+  // DATA-72: the current version's row count, once the table is read.
+  const currentRows = table?.stats.recordCount ?? null
   const { rows } = schemaRows(a.schema, table, a.type !== "iceberg-table")
   // The Iceberg table's current schema version, once loaded; the API's
   // own list otherwise — for a Silver or Gold table, the version the console
@@ -212,7 +214,13 @@ export function AssetOverview({
 
       <aside className="flex min-w-0 flex-col gap-6">
         <Section title="Details">
-          <AssetDetails asset={a} schemaLabel={schemaLabel} rowsGone={rowsGone} onChanged={onAssetChanged} />
+          <AssetDetails
+            asset={a}
+            schemaLabel={schemaLabel}
+            rowsGone={rowsGone}
+            currentRows={currentRows}
+            onChanged={onAssetChanged}
+          />
         </Section>
         <Section title="Lineage">
           <LineageShortList asset={a} state={lineage} onOpen={() => onNavigate("lineage")} />

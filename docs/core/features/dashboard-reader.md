@@ -6,14 +6,14 @@
 | Backlog | `BI-61` |
 | Kind | Feature |
 | Spec | `docs/core/specs/bi-61.md` |
-| Status | Building |
+| Status | Released (accepted 2026-12-13) |
 | Priority | P1 |
 | Owner | The module's owner, in the base. |
 | Acceptor | The product owner. |
 | Plan | `docs/superpowers/plans/2026-11-14-bi-61-dashboard-page.md` |
 | Started | 2026-11-14 |
-| Shipped | |
-| Evidence | |
+| Shipped | 2026-11-25 |
+| Evidence | #541; QA cases `LH-BI-61-01` to `LH-BI-61-04` |
 
 ## What the user can do when this is done
 
@@ -59,11 +59,16 @@ No tool changes. The page context the dashboard sends to the assistant stays the
 
 ## Acceptance checklist
 
-- [ ] `BI-61-AC1`: in reading mode the header shows Edit, Share and ⋯ only (Edit for writers only).
-- [ ] `BI-61-AC2`: the ⋯ menu is grouped as above, with auto-refresh as one submenu, and every old
+- [x] `BI-61-AC1`: in reading mode the header shows Edit, Share and ⋯ only (Edit for writers only).
+- [x] `BI-61-AC2`: the ⋯ menu is grouped as above, with auto-refresh as one submenu, and every old
   entry is still reachable.
-- [ ] `BI-61-AC3`: no tile shows a badge in reading mode; the tile ⋯ holds the refresh mode and the
+- [x] `BI-61-AC3`: no tile shows a badge in reading mode; the tile ⋯ holds the refresh mode and the
   downloads.
-- [ ] `BI-61-AC4`: Comments and the AI Copilot never show as two panels at once.
+- [x] `BI-61-AC4`: Comments and the AI Copilot never show as two panels at once.
 - [ ] `BI-61-AC5`: at 1190×800, 1366×900 and phone width, in light and dark, nothing overlaps and the
   composer covers no tile.
+
+**Accepted by:** the product owner **Date:** 2026-12-13 **Build:** staging v0.2.1 (QA run of 2026-12-09)
+
+Exception (product owner): `BI-61-AC5` has no QA case of its own. The single-column layout at 390 px
+passed under `LH-BI-18-03` (2026-12-10); the two desktop sizes and dark mode are not recorded.

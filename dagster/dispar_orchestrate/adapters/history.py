@@ -522,6 +522,13 @@ def ensure_columns(
     calls that write from its own thread with no argument of ours."""
     resource = dlt.resource(pa.Table.from_pylist([], schema=schema), name=table, columns=HISTORY_HINTS)
     adapt(resource)
+    # SRC-69 (QA LH-SRC-10-51): the `open_table` calls above synced the pipeline from the
+    # bucket, which can bring another connector's table into its schema; the run below
+    # stores that schema, so it goes first (`sink._keep_only_own_table` says why). Imported
+    # here because `sink` imports this module; by the time this runs both are loaded.
+    from dispar_orchestrate.adapters.sink import _keep_only_own_table
+
+    _keep_only_own_table(pipeline, table)
     with iceberg_stream.snapshot_properties_for(table, snapshot_properties(author)):
         pipeline.run(resource, table_name=table, table_format="iceberg", write_disposition="append")
 

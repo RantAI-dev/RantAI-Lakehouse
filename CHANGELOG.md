@@ -28,6 +28,7 @@ once a first release is tagged.
 
 ### Fixed
 
+- RustFS logs at `warn` instead of `info` (set `RUSTFS_LOG_LEVEL=info` to debug). At `info` it wrote a line for every internal span into `/logs` inside the container, not a volume, which reached 32 GB in one hour on staging and filled the disk, so Postgres, Keycloak, Lakekeeper and the other services restarted in a loop.
 - Connector names are unique ignoring case (backlog `AI-16`). Creating a connector, or renaming one, to a name that differs from an existing connector's only in case is refused with one sentence — "A connector with that name already exists (names ignore case)." — by the database itself, so the assistant can never again be handed a name it resolves to two connectors. On an existing database the new migration renames the newer row of every case-insensitive name pair to `<name> (<last 8 characters of its id>)` and keeps the oldest row's name unchanged; nothing is deleted, and every rename is printed in the migration log.
 - On a Trino tab, a Bronze table that is still being checked says so, and clicking it checks it at once, instead of saying its SQL name is not known.
 - The assistant suggests sensitive columns and quality checks in Ask mode too, states that a text-match result is a word match, not a semantic search, and does not put tool numbers into SQL literals. Saving a suggestion as a draft still needs Build mode (backlog `AI-16`).

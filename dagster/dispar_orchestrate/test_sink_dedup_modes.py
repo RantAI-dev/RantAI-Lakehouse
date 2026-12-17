@@ -23,7 +23,7 @@ from dlt.sources.sql_database import sql_database
 
 from dispar_orchestrate import ingest_factory as f
 from dispar_orchestrate import schema_observer
-from dispar_orchestrate.adapters import dedup
+from dispar_orchestrate.adapters import dedup, iceberg_stream
 from dispar_orchestrate.adapters import sink as sink_module
 from dispar_orchestrate.adapters.dedup import MissingKeyValue, TooManyKeys
 from dispar_orchestrate.adapters.sink import LoadPlan, UnsupportedLoadMode, load_via_sink
@@ -343,6 +343,86 @@ def test_incremental_dedup_works_with_the_schema_observers_column_selection(
     source = _events_source(tmp_path, schema_observer.keep_only(["id", "updated_at"]))
     _dedup_load(lab, source, "events2", "replace_dedup", ("id",), "updated_at")
     assert all("v" not in r for r in lab.rows("events2")) and len(lab.rows("events2")) == 3
+
+
+def _empty_snapshots(lab: Lab, table: str) -> int:
+    """Snapshots that added and deleted no file: the one `SRC-61` writes to carry a new schema."""
+    changed = ("added-data-files", "deleted-data-files")
+    return sum(
+        1
+        for snapshot in lab.table(table).snapshots()
+        if not any(snapshot.summary.additional_properties.get(key) for key in changed)
+    )
+
+
+def _snapshot_columns(lab: Lab, table: str) -> set[str]:
+    """The columns a scan of the table's current snapshot reads."""
+    loaded = lab.table(table)
+    return {field.name for field in loaded.schemas()[loaded.current_snapshot().schema_id].fields}
+
+
+def _add_a_column(events_db: sqlite3.Connection, column: str, row: tuple[int, str, int], value: str) -> None:
+    events_db.execute(f"ALTER TABLE events ADD COLUMN {column} TEXT")
+    events_db.execute(f"INSERT INTO events (id, v, updated_at, {column}) VALUES (?,?,?,?)", (*row, value))
+    events_db.commit()
+
+
+def test_incremental_dedup_merges_rows_that_bring_a_new_column(
+    lab: Lab, events_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """`SRC-61` (QA `SF-F3`): the schema was evolved but no snapshot carried it, so the
+    merge read the matched rows without the column and failed on every later run."""
+    _incremental_dedup(lab, tmp_path)
+    _add_a_column(events_db, "note", (2, "b2", 90), "hello")
+    _incremental_dedup(lab, tmp_path)
+    assert _values(lab, "events") == {1: "a-new", 2: "b2", 3: "c"}
+    assert {r["id"]: r["note"] for r in lab.rows("events")} == {1: None, 2: "hello", 3: None}
+    assert _empty_snapshots(lab, "events") == 1
+
+
+def test_a_table_left_stuck_by_an_earlier_failed_merge_loads_on_the_next_run(
+    lab: Lab, events_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """The state QA's tables are in: `dlt` added the column to the schema, the merge
+    failed, and no snapshot carries it."""
+    _incremental_dedup(lab, tmp_path)
+    _add_a_column(events_db, "note", (2, "b2", 90), "hello")
+    with pytest.MonkeyPatch.context() as before_the_fix:
+        before_the_fix.setattr(iceberg_stream, "_snapshot_new_columns", lambda _table, _data: None)
+        with pytest.raises(Exception, match="field names are not matching"):
+            _incremental_dedup(lab, tmp_path)
+    assert "note" in {field.name for field in lab.table("events").schema().fields}
+    assert "note" not in _snapshot_columns(lab, "events")
+    _incremental_dedup(lab, tmp_path)
+    assert _values(lab, "events") == {1: "a-new", 2: "b2", 3: "c"}
+    assert {r["id"]: r["note"] for r in lab.rows("events")}[2] == "hello"
+
+
+def test_a_merge_that_brings_no_new_column_writes_no_extra_snapshot(
+    lab: Lab, events_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    _incremental_dedup(lab, tmp_path)
+    events_db.execute("INSERT INTO events VALUES (2, 'b2', 90)")
+    events_db.commit()
+    _incremental_dedup(lab, tmp_path)
+    assert _values(lab, "events")[2] == "b2"
+    assert _empty_snapshots(lab, "events") == 0
+
+
+def test_a_merge_adds_neither_a_left_out_nor_a_held_column(
+    lab: Lab, events_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """A column the person left out (`SRC-48`) and one "Ask first" holds are both removed
+    by the `keep_only` the factory hands the load, before the sink sees a row."""
+    _incremental_dedup(lab, tmp_path)
+    for column in ("added", "left_out", "held"):
+        events_db.execute(f"ALTER TABLE events ADD COLUMN {column} TEXT")
+    events_db.execute("INSERT INTO events VALUES (2, 'b2', 90, 'yes', 'no', 'no')")
+    events_db.commit()
+    _incremental_dedup(lab, tmp_path, schema_observer.keep_only(["id", "v", "updated_at", "added"]))
+    assert {r["id"]: r["added"] for r in lab.rows("events")}[2] == "yes"
+    assert _snapshot_columns(lab, "events") & {"added", "left_out", "held"} == {"added"}
+    assert not {"left_out", "held"} & {field.name for field in lab.table("events").schema().fields}
 
 
 def test_a_key_column_the_selection_removed_fails_as_a_missing_key_value(

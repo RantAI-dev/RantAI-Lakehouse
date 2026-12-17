@@ -108,6 +108,32 @@ const TENANTS = [
     quotaCompute: 0,
     usedCompute: 0,
   },
+  // ADM-23 / QA LH-EXTRA-06: the tenant the add dialog offers, and one the
+  // caller does not manage (used by the narrowed-picker test).
+  {
+    id: "11111111-1111-4111-8111-000000000001",
+    name: "Meridian Group",
+    slug: "meridian-group",
+    plan: "Enterprise",
+    residency: "Jakarta (ID)",
+    users: 3,
+    agents: 0,
+    storageBytes: 0,
+    quotaCompute: 0,
+    usedCompute: 0,
+  },
+  {
+    id: "11111111-1111-4111-8111-000000000004",
+    name: "Meridian Labs (sandbox)",
+    slug: "meridian-labs",
+    plan: "Trial",
+    residency: "Singapore (SG)",
+    users: 0,
+    agents: 0,
+    storageBytes: 0,
+    quotaCompute: 0,
+    usedCompute: 0,
+  },
 ]
 
 afterEach(() => {
@@ -152,6 +178,8 @@ function jsonResponse(body: unknown, status = 200): Response {
  *                                  NEW temporary password
  * - PUT  /api/identity/users/{id}/roles
  *                                → the role change (ADM-4 D1)
+ * - PUT  /api/identity/users/{id}/tenants/{tenant_id}
+ *                                → giving a user a tenant (ADM-23)
  * - DELETE /api/identity/users/{id}/tenants/{tenant_id}
  *                                → the tenant removal (ADM-4 D2)
  * - POST /api/identity/users/{id}/deactivate and /reactivate
@@ -167,8 +195,16 @@ function setupFetch(opts: {
   rolesStatus?: number
   tenantsStatus?: number
   setRolesStatus?: number
+  addTenantStatus?: number
   deactivateStatus?: number
+  /** QA LH-ADM-11-04 (ADM-20): the identity edit's answer (409 duplicates). */
+  updateStatus?: number
   row?: typeof ROW
+  /** The caller's permissions (`GET /api/auth/me`); `*:*` by default. */
+  permissions?: string[]
+  /** The tenants the caller belongs to — the only ones it may add to
+   *  without `*:*` (ADM-23 / QA LH-EXTRA-06). */
+  principalTenantIds?: string[]
 } = {}): void {
   const row = opts.row ?? ROW
   fetchCalls = []
@@ -193,8 +229,10 @@ function setupFetch(opts: {
           name: "Test",
           email: null,
           roles: ["admin"],
-          permissions: ["identity:write", "*:*"],
-          tenants: [{ id: "t1", name: "Acme", slug: "acme" }],
+          permissions: opts.permissions ?? ["identity:write", "*:*"],
+          tenants: TENANTS.filter(
+            (tenant) => (opts.principalTenantIds ?? []).includes(tenant.id)
+          ).map((tenant) => ({ id: tenant.id, name: tenant.name, slug: tenant.slug })),
         })
       }
 
@@ -213,6 +251,19 @@ function setupFetch(opts: {
       // tenant.
       if (method === "DELETE" && url.includes("/tenants/")) {
         return jsonResponse({ ...row, tenants: [] }, 200)
+      }
+
+      // ADM-23 / QA LH-EXTRA-06: giving a user a tenant. The answer lists
+      // the tenant it was given.
+      if (method === "PUT" && url.includes("/tenants/")) {
+        const status = opts.addTenantStatus ?? 200
+        if (status >= 400) {
+          return jsonResponse({ error: "add failed" }, status)
+        }
+        return jsonResponse(
+          { ...row, tenants: [...row.tenants, "Meridian Group"] },
+          status
+        )
       }
 
       // ADM-4 D3: the status switch.
@@ -247,11 +298,17 @@ function setupFetch(opts: {
       }
 
       if (method === "PATCH" && url.includes("/api/identity/users/")) {
+        const status = opts.updateStatus ?? 200
+        if (status >= 400) {
+          // The server's own sentence for a duplicate identifier
+          // (`lakehouse_store::identity::update_user_identity_in_tx`).
+          return jsonResponse({ error: "Username already in use" }, status)
+        }
         const body = JSON.parse(String(init?.body ?? "{}")) as {
           username?: string
           email?: string | null
         }
-        return jsonResponse({ ...row, ...body }, 200)
+        return jsonResponse({ ...row, ...body }, status)
       }
 
       if (method === "POST" && url.endsWith("/reset-password")) {
@@ -500,6 +557,86 @@ describe("UsersPage remove from tenant (ADM-4 D2/D7)", () => {
   })
 })
 
+describe("UsersPage add to tenant (ADM-23, QA LH-EXTRA-06)", () => {
+  // The row carries both tenants the picker would otherwise offer, so the
+  // dialogs below have exactly one `Add` button to press.
+  const ROW_IN_TWO_TENANTS: User = {
+    ...ROW,
+    tenants: ["Meridian Retail", "Meridian Labs (sandbox)"],
+  }
+
+  it("adds the user to the tenant picked in the dialog with the PUT the invite form uses", async () => {
+    setupFetch({ row: ROW_IN_TWO_TENANTS })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    await openRowAction(/add to tenant/i)
+
+    const add = await screen.findByRole("button", { name: "Add to Meridian Group" })
+    fireEvent.click(add)
+
+    await waitFor(() => {
+      const put = fetchCalls.find(
+        (c) =>
+          c.method === "PUT" &&
+          c.url.endsWith(`/api/identity/users/${ROW.id}/tenants/${TENANTS[1].id}`)
+      )
+      expect(put).toBeDefined()
+      // The route takes no body; the tenant is named in the path.
+      expect(put?.body).toBeUndefined()
+    })
+    // The success is reported in the dialog, which stays open for a second
+    // tenant, and the tenant it was added to is no longer offered.
+    expect(await screen.findByText(/Added to Meridian Group/)).toBeDefined()
+    expect(screen.queryByRole("button", { name: /^Add to / })).toBeNull()
+  })
+
+  it("shows the failure in the dialog and leaves it open to retry", async () => {
+    setupFetch({ row: ROW_IN_TWO_TENANTS, addTenantStatus: 500 })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    await openRowAction(/add to tenant/i)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add to Meridian Group" }))
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("add failed")
+    // The picker is still there: a failed add is not a closed dialog.
+    expect(
+      screen.getByRole("button", { name: "Add to Meridian Group" })
+    ).toBeDefined()
+  })
+
+  it("offers only the tenants the caller may manage", async () => {
+    // No `*:*`: the route accepts only tenants the caller belongs to, so
+    // the picker must not offer the others either.
+    setupFetch({
+      row: { ...ROW, tenants: [] },
+      permissions: ["identity:write"],
+      principalTenantIds: [TENANTS[1].id],
+    })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    await openRowAction(/add to tenant/i)
+
+    expect(await screen.findByText("Meridian Group")).toBeDefined()
+    expect(screen.queryByText("Meridian Labs (sandbox)")).toBeNull()
+  })
+
+  it("hides Remove from tenant for a user who is in no tenant", async () => {
+    setupFetch({ row: { ...ROW, tenants: [] } })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: /user actions/i }))
+    expect(
+      await screen.findByRole("menuitem", { name: /add to tenant/i })
+    ).toBeDefined()
+    expect(
+      screen.queryByRole("menuitem", { name: /remove from tenant/i })
+    ).toBeNull()
+  })
+})
+
 describe("UsersPage deactivate and reactivate (ADM-4 D3/D7)", () => {
   it("deactivating asks for confirmation first, and then switches the user off", async () => {
     setupFetch({})
@@ -637,6 +774,52 @@ describe("UsersPage edit username and email (ADM-11 D8/D11)", () => {
         email: "rinanew@meridian.example",
       })
     })
+  })
+
+  // QA LH-ADM-11-04 (ADM-20) TEMUAN 1: a 409 from the server used to leave the
+  // dialog open and silent, unlike the invite form which names the taken
+  // identifier. The dialog now says what the server said, keeps the entered
+  // values for fixing, and drops the sentence once they are edited.
+  it("says why the server refused an edit, keeps the dialog, and clears on the next edit (LH-ADM-11-04)", async () => {
+    setupFetch({ updateStatus: 409 })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    await openRowAction(/edit username and email/i)
+
+    const usernameInput = await screen.findByLabelText("Username")
+    fireEvent.change(usernameInput, { target: { value: "taken" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toBe("Username already in use")
+    // Still the same dialog, the value still there to correct.
+    expect(screen.getByLabelText("Username").getAttribute("value")).toBe("taken")
+
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "taken2" } })
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+  })
+})
+
+describe("UsersPage SSO-mapped roles (SEC-93, QA LH-ADM-12-01)", () => {
+  it("shows an SSO-mapped administrator as a via SSO role instead of roles \"—\"", async () => {
+    setupFetch({ row: { ...ROW, roles: [], ssoRoles: ["Platform Admin"] } })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+
+    // The local role set is empty, but the mapped role is named and marked
+    // as the provider's, not as an editable local role.
+    expect(screen.getByText(/Platform Admin/)).toBeDefined()
+    expect(screen.getByText("via SSO")).toBeDefined()
+  })
+
+  it("names the SSO roles in the detail drawer as read-only", async () => {
+    setupFetch({ row: { ...ROW, roles: [], ssoRoles: ["Platform Admin"] } })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    fireEvent.click(screen.getByText("Rina Wijaya"))
+    expect(
+      await screen.findByText(/come from the identity provider and cannot be edited/)
+    ).toBeDefined()
   })
 })
 

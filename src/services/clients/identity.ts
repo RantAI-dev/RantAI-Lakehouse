@@ -104,7 +104,9 @@ function patch<T>(
   );
 }
 
-/** `PUT` a JSON body. ADM-4 D1's role change is the only caller today. */
+/** `PUT` a JSON body. ADM-4 D1's role change is the only caller today.
+ *  A `null` body omits the body entirely, for a PUT route that takes none
+ *  (ADM-23's `addUserToTenant`). */
 function put<T>(
   url: string,
   body: unknown,
@@ -116,7 +118,7 @@ function put<T>(
     {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: body === null || body === undefined ? undefined : JSON.stringify(body),
       signal,
     },
     fallback
@@ -252,6 +254,16 @@ export const postgresIdentityService: IdentityService = {
       { roles },
       signal,
       "Failed to update roles"
+    );
+  },
+  // ADM-23 / QA LH-EXTRA-06: give a user a tenant. The route takes no
+  // body; the answer is the updated user, whose `tenants` now lists it.
+  addUserToTenant(id: string, tenantId: string, signal) {
+    return put<User>(
+      `/api/identity/users/${encodeURIComponent(id)}/tenants/${encodeURIComponent(tenantId)}`,
+      null,
+      signal,
+      "Failed to add the user to the tenant"
     );
   },
   // ADM-4 D2: take a user out of a tenant.

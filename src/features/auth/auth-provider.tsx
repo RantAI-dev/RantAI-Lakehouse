@@ -10,6 +10,7 @@ import { clearActiveTenantId, readActiveTenantId, writeActiveTenantId } from "@/
 // SHOULD-FIX 1). A browser-storage concern of the session, not a dashboard
 // read, so it is imported from its module rather than through `@/services`.
 import { forgetRow, setRowOwner } from "@/features/dashboards/dashboards-row";
+import { forgetAllRuns } from "@/features/queries/studio-run-store";
 
 /**
  * Route prefixes reachable without a session. Kept in sync with
@@ -32,6 +33,15 @@ const PUBLIC_PREFIXES = ["/login", "/public", "/embed", "/render"];
 export function isPublicPath(pathname: string): boolean {
   return PUBLIC_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
+
+/**
+ * Where a session with a password rotation pending is sent (`ADM-20`,
+ * QA LH-ADM-11-03). The page is the console's own change-password form, which
+ * renders the forced variant (no current-password field) for such a session;
+ * it is the same screen the sign-in page shows inline after a login that
+ * answers `mustChangePassword`.
+ */
+export const PASSWORD_CHANGE_PATH = "/account/change-password";
 
 export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
 
@@ -187,6 +197,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     router.replace(`/login${next}`);
   }, [status, pathname, router]);
 
+  // QA LH-ADM-11-03 (ADM-20): a session minted from a temporary credential
+  // reaches only the page that changes it. Every other page's requests are
+  // refused by the API with "password rotation required", which the page then
+  // shows as a permission problem ("Ask a workspace admin") — the one thing
+  // the person can fix themselves is a password change, so send them there.
+  // `/login` is public and decides the same way in its own effect.
+  const rotationPending = user?.mustChangePassword === true;
+  React.useEffect(() => {
+    if (status !== "authenticated" || !rotationPending) return;
+    if (pathname === PASSWORD_CHANGE_PATH || isPublicPath(pathname)) return;
+    router.replace(PASSWORD_CHANGE_PATH);
+  }, [status, rotationPending, pathname, router]);
+
   const logout = React.useCallback(async () => {
     // ADM-15 (#483 review, D5): the key goes before the request, so it is gone
     // even when that request never returns — otherwise the next person to sign
@@ -197,6 +220,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // same reason and at the same moment.
     forgetRow();
     setRowOwner(null);
+    // QS-18 (d): the Studio's results can hold governed rows and are kept in
+    // memory for the session only; they go at the same moment.
+    forgetAllRuns();
     const result = await authClient.logout();
     setStoredActiveTenantId(null);
     setUser(null);

@@ -54,6 +54,7 @@ use lakehouse_store::connector_run::{
     RunTrigger,
 };
 use lakehouse_store::connectors::{self, ResumeOutcome};
+use lakehouse_store::ingest_spec::Dial;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -408,6 +409,44 @@ pub async fn pause(
     Ok(ApiJson(PauseResponse { paused: true }))
 }
 
+/// The answer to `POST /api/connectors/{id}/change-capture/restart`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartCaptureResponse {
+    /// Always `true`: `Kafka Connect` accepted the request. Whether the capture
+    /// then runs is what the state read says.
+    restarted: bool,
+}
+
+/// `POST /api/connectors/{id}/change-capture/restart` -- start the failed parts
+/// of a change-capture connector again (`SRC-55`). Written to the audit trail.
+///
+/// # Errors
+///
+/// 404 for another tenant's or an unknown connector, or one `Kafka Connect`
+/// does not hold; 409 for a connector that does not capture changes; 503 when
+/// `Kafka Connect` is not configured, cannot be reached or does not answer in
+/// time; 503/500 as the store reports.
+pub async fn restart_capture(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<ApiJson<RestartCaptureResponse>> {
+    if !crate::cdc_lifecycle::is_change_capture(&state, &id).await? {
+        return Err(ApiError::Conflict(NOT_CHANGE_CAPTURE.to_owned()).into());
+    }
+    crate::cdc_lifecycle::restart_capture(&state, &id).await?;
+    let event = connector_audit_event(
+        &principal,
+        "connector.capture_restart",
+        &id,
+        json!({}),
+        "executed",
+    );
+    audit_coverage::record_best_effort(&state, event).await;
+    Ok(ApiJson(RestartCaptureResponse { restarted: true }))
+}
+
 /// The answer to `GET /api/connectors/{id}/change-capture`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -427,9 +466,12 @@ pub struct ChangeCaptureResponse {
     /// alert is open (`SRC-4` slice 4); absent when not supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     lag: Option<super::capture_lag::LagReadout>,
-    /// Setup checks a failed connector's trace explains (`SRC-4` Amendment 11, S11-d): for an
-    /// Oracle connector that failed because `ARCHIVELOG` or minimal supplemental logging is off.
-    /// Absent otherwise.
+    /// RFC 3339 time since which the source has given no sign of life, while the
+    /// capture says `running` (`SRC-53`). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    silent_since: Option<String>,
+    /// Setup checks a failed connector's trace explains (`SRC-4` Amendment 11, S11-d), or, when it
+    /// explains nothing, the one `Capture failure` check (`SRC-68`). Absent when not failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_checks: Option<Vec<connectors::SetupCheck>>,
 }
@@ -457,6 +499,7 @@ pub async fn change_capture(
             reason: Some(NOT_CHANGE_CAPTURE),
             state: None,
             lag: None,
+            silent_since: None,
             setup_checks: None,
         }));
     }
@@ -468,6 +511,7 @@ pub async fn change_capture(
                 reason: Some(crate::kafka_connect::NOT_CONFIGURED),
                 state: None,
                 lag: None,
+                silent_since: None,
                 setup_checks: None,
             }));
         }
@@ -481,19 +525,30 @@ pub async fn change_capture(
         found,
         CaptureState::State(crate::kafka_connect::ConnectState::Running)
     );
-    let lag = super::capture_lag::read_lag(&state, &id, running, OffsetDateTime::now_utc()).await?;
-    // S11-d: a failed Oracle connector says why, when its trace carries one of the two messages
-    // `Debezium` throws for a source that is not set up. The trace itself is never shown.
+    let read =
+        super::capture_lag::read_lag(&state, &id, running, OffsetDateTime::now_utc()).await?;
+    // S11-d, widened by `SRC-52` (QA `LH-SRC-4-06`, 2026-11-27) from Oracle to every driver: a
+    // failed connector says why, when its trace carries a message `Debezium` or the driver throws
+    // for a source that is not set up or not reachable. The trace itself is never shown.
     let failed = matches!(
         found,
         CaptureState::State(crate::kafka_connect::ConnectState::Failed)
     );
-    let setup_checks = if failed && oracle_connector(&state, &id).await {
-        let checks = crate::cdc_lifecycle::failure_trace(&state, &id)
+    let setup_checks = if failed {
+        let user = capture_user(&state, &id).await;
+        let mut checks = crate::cdc_lifecycle::failure_trace(&state, &id)
             .await
-            .map(|trace| crate::cdc_setup_check::oracle_trace_checks(&trace))
+            .map(|trace| crate::cdc_setup_check::trace_checks(&trace, user.as_deref()))
             .unwrap_or_default();
-        (!checks.is_empty()).then_some(checks)
+        // SRC-68: a failed capture always says something. When no fragment matched, or the
+        // trace could not be read, the one fallback check names the connector (the API's own
+        // name, not upstream text) and sends the person to Test and the Kafka Connect log.
+        if checks.is_empty() {
+            let name = lakehouse_store::cdc::connect_connector_name(&id)
+                .unwrap_or_else(|_| format!("lakehouse-{id}"));
+            checks.push(crate::cdc_setup_check::unexplained_failure(&name));
+        }
+        Some(checks)
     } else {
         None
     };
@@ -501,21 +556,22 @@ pub async fn change_capture(
         supported: true,
         reason: None,
         state: Some(state_word),
-        lag: Some(lag),
+        lag: Some(read.lag),
+        silent_since: read
+            .silent_since
+            .and_then(|since| since.format(&Rfc3339).ok()),
         setup_checks,
     }))
 }
 
-/// Whether connector `id` is an Oracle change-capture connector; a store error is "no" (the
-/// checks are advice, and the state answer must not fail for them).
-async fn oracle_connector(state: &AppState, id: &str) -> bool {
-    let Ok(pool) = pool(state) else {
-        return false;
-    };
-    matches!(
-        connectors::get_connector_dial_info(pool, id).await,
-        Ok(Some(info)) if crate::cdc_oracle::is_oracle_cdc(&info)
-    )
+/// The login of connector `id`'s change-capture dial, for the command of a check that names the
+/// account. `None` when the dial cannot be read or has no such login (a `MongoDB` dial): the
+/// checks are advice, and the state answer must not fail for them.
+async fn capture_user(state: &AppState, id: &str) -> Option<String> {
+    let pool = pool(state).ok()?;
+    let info = connectors::get_connector_dial_info(pool, id).await.ok()??;
+    let dial = Dial::parse(info.adapter.as_deref()?, &info.dial).ok()?;
+    dial.as_cdc().map(|cdc| cdc.user.clone())
 }
 
 // ── The orchestrator's reports ─────────────────────────────────────────────
@@ -1458,6 +1514,25 @@ mod tests {
             .unwrap();
     }
 
+    /// `SRC-72`: Restart capture writes the connector's password file, so the
+    /// connector names a credential the harness can resolve.
+    async fn give_password(pool: &sqlx::PgPool, id: &str) {
+        sqlx::query("UPDATE connector SET secret_ref = 'env:TEST_CDC_PASSWORD' WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// `h` with a resolver that knows `TEST_CDC_PASSWORD` (`SRC-72`).
+    fn with_password(mut h: Harness) -> Harness {
+        h.state.connector_secret_resolver =
+            std::sync::Arc::new(lakehouse_core::secret::EnvSecretResolver::with_map(
+                HashMap::from([("TEST_CDC_PASSWORD".to_owned(), "a-test-password".to_owned())]),
+            ));
+        h
+    }
+
     /// `SRC-4` S2-e: pausing a change-capture connector pauses its Kafka
     /// Connect connector, resuming resumes it, and a worker that refuses the
     /// pause leaves the registry row as it was.
@@ -1586,6 +1661,363 @@ mod tests {
         let (_, answer) = call(&h, &me, "GET", &uri, None).await;
         assert_eq!(answer["supported"], true);
         assert_eq!(answer["state"], "failed", "a failed task is not running");
+    }
+
+    /// `SRC-55`: Restart is refused for an unknown connector, for one that captures no
+    /// changes, and while `Kafka Connect` cannot be asked, each in its own words; otherwise
+    /// only the failed parts are restarted and the request is on the audit trail.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn restarting_a_capture_restarts_only_what_failed_and_says_why_it_cannot(
+        pool: sqlx::PgPool,
+    ) {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let plain = harness(&pool).await;
+        let me = user(&[plain.tenant]);
+        let batch = connector(&plain, "runs restart one").await;
+        let cdc = connector(&plain, "runs restart two").await;
+        make_cdc(&pool, &cdc).await;
+        // `SRC-72`: Restart writes the password file before it asks the worker,
+        // so this connector needs a credential that resolves and a directory.
+        give_password(&pool, &cdc).await;
+        let secrets = tempfile::tempdir().unwrap();
+        let secrets_dir = secrets.path().to_str().unwrap();
+        let restart = |id: &str| format!("/api/connectors/{id}/change-capture/restart");
+
+        let (status, _) = call(&plain, &me, "POST", &restart("conn-nowhere"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, answer) = call(&plain, &me, "POST", &restart(&batch), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert!(answer.to_string().contains(NOT_CHANGE_CAPTURE), "{answer}");
+        let (status, answer) = call(&plain, &me, "POST", &restart(&cdc), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert!(answer.to_string().contains("is not configured"), "{answer}");
+
+        // Nothing listens on the discard port.
+        let dead = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", "http://127.0.0.1:9"),
+                    ("CDC_SECRETS_DIR", secrets_dir),
+                ],
+            )
+            .await,
+        );
+        let (status, answer) = call(&dead, &me, "POST", &restart(&cdc), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert!(answer.to_string().contains("not reachable"), "{answer}");
+
+        let server = MockServer::start().await;
+        // The call above wrote the password file before it found the worker
+        // unreachable, so this one finds it unchanged and restarts only what
+        // failed (`SRC-72`).
+        let h = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", server.uri().as_str()),
+                    ("CDC_SECRETS_DIR", secrets_dir),
+                ],
+            )
+            .await,
+        );
+        Mock::given(method("POST"))
+            .and(path(format!("/connectors/lakehouse-{cdc}/restart")))
+            .and(query_param("includeTasks", "true"))
+            .and(query_param("onlyFailed", "true"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (status, answer) = call(&h, &me, "POST", &restart(&cdc), None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["restarted"], true);
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_event \
+             WHERE action = 'connector.capture_restart' AND resource_id = $1",
+        )
+        .bind(&cdc)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1, "only the accepted restart is on the trail");
+    }
+
+    /// `SRC-72`: Restart capture writes the password file first. With the file
+    /// missing (the host restarted) the worker gets the full restart; with it
+    /// present and unchanged only the failed parts, as before.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn restarting_a_capture_writes_a_missing_password_file_and_restarts_everything(
+        pool: sqlx::PgPool,
+    ) {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let secrets = tempfile::tempdir().unwrap();
+        let h = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", server.uri().as_str()),
+                    ("CDC_SECRETS_DIR", secrets.path().to_str().unwrap()),
+                ],
+            )
+            .await,
+        );
+        let me = user(&[h.tenant]);
+        let id = connector(&h, "runs restart four").await;
+        make_cdc(&pool, &id).await;
+        give_password(&pool, &id).await;
+        let restart = format!("/api/connectors/{id}/change-capture/restart");
+        let restart_path = format!("/connectors/lakehouse-{id}/restart");
+        for only_failed in ["false", "true"] {
+            Mock::given(method("POST"))
+                .and(path(restart_path.clone()))
+                .and(query_param("includeTasks", "true"))
+                .and(query_param("onlyFailed", only_failed))
+                .respond_with(ResponseTemplate::new(202))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        assert!(!secrets.path().join(&id).exists());
+        let (status, answer) = call(&h, &me, "POST", &restart, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            std::fs::read_to_string(secrets.path().join(&id)).unwrap(),
+            "a-test-password",
+            "the file is written before the worker is asked"
+        );
+        // The file is there now and unchanged: only what failed restarts.
+        let (status, answer) = call(&h, &me, "POST", &restart, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// `SRC-72`: a credential that does not resolve answers 422 with the fixed
+    /// sentence, and the worker is not asked to restart anything.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn restarting_a_capture_whose_credential_does_not_resolve_sends_nothing(
+        pool: sqlx::PgPool,
+    ) {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let secrets = tempfile::tempdir().unwrap();
+        let h = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", server.uri().as_str()),
+                    ("CDC_SECRETS_DIR", secrets.path().to_str().unwrap()),
+                ],
+            )
+            .await,
+        );
+        let me = user(&[h.tenant]);
+        let id = connector(&h, "runs restart five").await;
+        make_cdc(&pool, &id).await;
+        sqlx::query("UPDATE connector SET secret_ref = 'env:TEST_NO_SUCH_PASSWORD' WHERE id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (status, answer) = call(
+            &h,
+            &me,
+            "POST",
+            &format!("/api/connectors/{id}/change-capture/restart"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert!(
+            answer
+                .to_string()
+                .contains("the connector's credential could not be resolved"),
+            "{answer}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "the worker is not asked anything"
+        );
+        assert!(!secrets.path().join(&id).exists());
+    }
+
+    /// `SRC-68`: a failed capture always says something. An unknown trace gives the one
+    /// `Capture failure` check naming the connector, a running one gives no checks, and a known
+    /// trace gives only its own check, with no fallback added.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_capture_always_shows_a_reason_or_the_capture_failure_check(
+        pool: sqlx::PgPool,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let me_tenant = harness(&pool).await.tenant;
+        let me = user(&[me_tenant]);
+        let server = MockServer::start().await;
+        let h = harness_with(&pool, &[("KAFKA_CONNECT_URL", server.uri().as_str())]).await;
+        let id = connector(&h, "runs failure fallback").await;
+        make_cdc(&pool, &id).await;
+        let uri = format!("/api/connectors/{id}/change-capture");
+        let status_path = format!("/connectors/lakehouse-{id}/status");
+        // Reset between cases: a second mock for the same path would not replace the first.
+        let kafka_connect_says = |task: serde_json::Value| {
+            let server = &server;
+            let status_path = status_path.clone();
+            async move {
+                server.reset().await;
+                Mock::given(method("GET"))
+                    .and(path(status_path))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "connector": {"state": "RUNNING"},
+                        "tasks": [task],
+                    })))
+                    .mount(server)
+                    .await;
+            }
+        };
+
+        kafka_connect_says(serde_json::json!({
+            "state": "FAILED",
+            "trace": "java.lang.NullPointerException: secret-detail at Foo.bar"
+        }))
+        .await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        assert_eq!(answer["state"], "failed", "{answer}");
+        let checks = answer["setupChecks"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{answer}");
+        assert_eq!(checks[0]["setting"], "Capture failure");
+        assert_eq!(checks[0]["status"], "unchecked");
+        assert!(checks[0].get("command").is_none());
+        assert!(
+            checks[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("connector lakehouse-{id}."))
+        );
+        assert!(!answer.to_string().contains("secret-detail"));
+
+        kafka_connect_says(serde_json::json!({ "state": "FAILED" })).await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        assert_eq!(
+            answer["setupChecks"][0]["setting"], "Capture failure",
+            "a trace that could not be read still gets the fallback: {answer}"
+        );
+
+        kafka_connect_says(serde_json::json!({ "state": "RUNNING" })).await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        assert_eq!(answer["state"], "running", "{answer}");
+        assert!(answer.get("setupChecks").is_none(), "{answer}");
+
+        kafka_connect_says(serde_json::json!({
+            "state": "FAILED",
+            "trace": "User does not have the 'LOCK TABLES' privilege required to obtain a \
+                consistent snapshot"
+        }))
+        .await;
+        let (_, answer) = call(&h, &me, "GET", &uri, None).await;
+        let checks = answer["setupChecks"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{answer}");
+        assert_eq!(checks[0]["setting"], "snapshot privileges");
+    }
+
+    /// `SRC-55`: a save over a capture `Kafka Connect` reports failed restarts what failed,
+    /// once; over a running one, nothing. A restart that is refused does not fail the save.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_save_restarts_a_capture_that_is_failed(pool: sqlx::PgPool) {
+        use std::sync::Arc;
+
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let secrets = tempfile::tempdir().unwrap();
+        let mut h = harness_with(
+            &pool,
+            &[
+                ("KAFKA_CONNECT_URL", server.uri().as_str()),
+                ("CDC_SECRETS_DIR", secrets.path().to_str().unwrap()),
+            ],
+        )
+        .await;
+        h.state.connector_secret_resolver =
+            Arc::new(lakehouse_core::secret::EnvSecretResolver::with_map(
+                HashMap::from([("TEST_CDC_PASSWORD".to_owned(), "a-test-password".to_owned())]),
+            ));
+        let id = connector(&h, "runs restart three").await;
+        sqlx::query(
+            "UPDATE connector SET adapter = 'cdc', ingest_mode = 'cdc', \
+             secret_ref = 'env:TEST_CDC_PASSWORD', dial = $2, source_objects = $3 WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(serde_json::json!({
+            "driver": "postgres", "host": "db.internal", "port": 5432, "database": "orders",
+            "user": "app_reader", "slotName": "orders_slot", "publicationName": "orders_pub"
+        }))
+        .bind(serde_json::json!([{ "name": "public.orders" }]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let name = format!("lakehouse-{id}");
+        Mock::given(method("PUT"))
+            .and(path(format!("/connectors/{name}/config")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let status = |task: &str| {
+            Mock::given(method("GET"))
+                .and(path(format!("/connectors/{name}/status")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "connector": {"state": "RUNNING"},
+                    "tasks": [{"state": task}],
+                })))
+        };
+        // The restarts of only what failed; the one a changed password file asks
+        // for (`onlyFailed=false`) is not counted here.
+        let restarted = || async {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r.url.path().ends_with("/restart")
+                        && r.url.query() == Some("includeTasks=true&onlyFailed=true")
+                })
+                .count()
+        };
+
+        let running = status("RUNNING").mount_as_scoped(&server).await;
+        // The first save writes the password file; the second finds it unchanged.
+        for _ in 0..2 {
+            crate::cdc_lifecycle::provision(&h.state, &id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(restarted().await, 0);
+        drop(running);
+
+        status("FAILED").mount(&server).await;
+        crate::cdc_lifecycle::provision(&h.state, &id)
+            .await
+            .unwrap();
+        assert_eq!(restarted().await, 1);
+
+        Mock::given(method("POST"))
+            .and(query_param("onlyFailed", "true"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+        crate::cdc_lifecycle::provision(&h.state, &id)
+            .await
+            .expect("a refused restart is not an error of the save");
+        assert_eq!(restarted().await, 2);
     }
 
     /// The history answers the newest 50 whatever other connectors ran.

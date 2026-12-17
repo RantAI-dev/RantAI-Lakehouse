@@ -151,8 +151,8 @@ fn restore_board_statement(id: &str) -> String {
 /// The same for the charts a board's delete took.
 fn restore_charts_of_statement(board: &str) -> String {
     format!(
-        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, is_deleted, deleted_at, deleted_by, deleted_with) \
-         SELECT id, title, spec_json, board, created_by, 0, toDateTime(0), '', '' \
+        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, tenant_id, is_deleted, deleted_at, deleted_by, deleted_with) \
+         SELECT id, title, spec_json, board, created_by, tenant_id, 0, toDateTime(0), '', '' \
          FROM console.bi_chart FINAL WHERE is_deleted = 2 AND deleted_with = {}",
         SqlLiteral::from(board)
     )
@@ -161,8 +161,8 @@ fn restore_charts_of_statement(board: &str) -> String {
 /// The same for one chart.
 fn restore_chart_statement(id: &str) -> String {
     format!(
-        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, is_deleted, deleted_at, deleted_by, deleted_with) \
-         SELECT id, title, spec_json, board, created_by, 0, toDateTime(0), '', '' \
+        "INSERT INTO console.bi_chart (id, title, spec_json, board, created_by, tenant_id, is_deleted, deleted_at, deleted_by, deleted_with) \
+         SELECT id, title, spec_json, board, created_by, tenant_id, 0, toDateTime(0), '', '' \
          FROM console.bi_chart FINAL WHERE is_deleted = 2 AND id = {}",
         SqlLiteral::from(id)
     )

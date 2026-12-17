@@ -1301,7 +1301,7 @@ impl Respond for EmbedFake {
             .expect("the statement log")
             .push(sql.clone());
         // The board's state lookup (live, nobody's personal board).
-        if sql.starts_with("SELECT is_deleted, owner_id FROM console.bi_board") {
+        if sql.starts_with("SELECT is_deleted, owner_id, tenant_id FROM console.bi_board") {
             return rows(
                 &["is_deleted", "owner_id"],
                 &[json!({"is_deleted": 0, "owner_id": ""})],

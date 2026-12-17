@@ -8,6 +8,15 @@
 //! takes `now` as a parameter, so a test pins a time instead of waiting for
 //! one and nothing here reads a clock.
 //!
+//! # A silent source (`SRC-53`)
+//!
+//! A capture that lost its source keeps `running` and writes nothing, so its
+//! topics are empty like those of a quiet source. `Debezium`'s heartbeat tells
+//! them apart: when the last one is older than [`HEARTBEAT_STALE`]
+//! ([`Silence`]), a table is behind by the time since its last applied change or
+//! that heartbeat, whichever is later, and is not "up to date". A connector
+//! with no heartbeat yet is judged as before.
+//!
 //! # The five answers ([`TableLag`])
 //!
 //! - **Paused**: a person paused the connector. No number: a pause is not lag.
@@ -27,11 +36,45 @@
 //!   number is 30 s, the true lag 10 s). Slice 4 review SHOULD-FIX 1.
 
 use lakehouse_store::capture_lag::CaptureTable;
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 /// A backlog report older than this is "not known since". The sensor reports
 /// every 30 seconds, so two minutes allows a few missed ticks.
 pub const STALE_AFTER: Duration = Duration::minutes(2);
+
+/// A heartbeat older than this means the source gave no sign of life.
+/// `Debezium` writes one every 30 seconds, so three minutes allows a few missed
+/// ones.
+pub const HEARTBEAT_STALE: Duration = Duration::minutes(3);
+
+/// A capture that stopped giving signs of life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Silence {
+    /// The last heartbeat read.
+    pub heartbeat_at: OffsetDateTime,
+    /// The time the silence counts from: that heartbeat, or the end of a later
+    /// pause.
+    pub since: OffsetDateTime,
+}
+
+/// Whether the capture is silent at `now`. A connector that never gave a
+/// heartbeat is not: there is nothing to measure it by. The time of a pause is
+/// not silence, so the age counts from the later of the last heartbeat and the
+/// last resume.
+#[must_use]
+pub fn silence(
+    heartbeat_at: Option<OffsetDateTime>,
+    resumed_at: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Option<Silence> {
+    let heartbeat_at = heartbeat_at?;
+    let since = resumed_at.map_or(heartbeat_at, |resumed| resumed.max(heartbeat_at));
+    (now - since > HEARTBEAT_STALE).then_some(Silence {
+        heartbeat_at,
+        since,
+    })
+}
 
 /// One table's lag, in the words the console shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,12 +98,14 @@ pub enum TableLag {
 }
 
 /// One table's lag at `now`. `running` is whether `Kafka Connect` says the
-/// connector runs; `paused_by_person` whether a person paused it.
+/// connector runs; `paused_by_person` whether a person paused it; `silent` the
+/// capture's [`silence`].
 #[must_use]
 pub fn table_lag(
     table: Option<&CaptureTable>,
     running: bool,
     paused_by_person: bool,
+    silent: Option<Silence>,
     now: OffsetDateTime,
 ) -> TableLag {
     if paused_by_person {
@@ -75,6 +120,12 @@ pub fn table_lag(
     if now - observed_at > STALE_AFTER {
         return TableLag::NotKnownSince { since: observed_at };
     }
+    if let Some(silent) = silent {
+        let anchor = table.last_source_ts.map_or(silent.heartbeat_at, |changed| {
+            changed.max(silent.heartbeat_at)
+        });
+        return behind(anchor, now);
+    }
     if running && table.backlog == Some(0) {
         return TableLag::UpToDate;
     }
@@ -84,6 +135,10 @@ pub fn table_lag(
         (Some(only), None) | (None, Some(only)) => only,
         (None, None) => return TableLag::NotKnownYet,
     };
+    behind(anchor, now)
+}
+
+fn behind(anchor: OffsetDateTime, now: OffsetDateTime) -> TableLag {
     TableLag::Behind {
         seconds: (now - anchor).whole_seconds().max(0),
     }
@@ -97,13 +152,15 @@ pub fn tables_lag(
     stored: &[CaptureTable],
     running: bool,
     paused_by_person: bool,
+    silent: Option<Silence>,
     now: OffsetDateTime,
 ) -> Vec<(String, TableLag)> {
     selected
         .iter()
         .map(|name| {
             let row = stored.iter().find(|row| &row.table_name == name);
-            (name.clone(), table_lag(row, running, paused_by_person, now))
+            let lag = table_lag(row, running, paused_by_person, silent, now);
+            (name.clone(), lag)
         })
         .collect()
 }
@@ -129,30 +186,48 @@ pub enum LagAlert {
     Crossed {
         /// The worst table.
         table: String,
-        /// Its lag, in seconds.
+        /// Its lag, in seconds; for a table whose lag is not known, the time
+        /// since it last was.
         seconds: i64,
+        /// Set when the lag is not known, rather than a number over the limit.
+        not_known_since: Option<OffsetDateTime>,
     },
     /// The lag is back under the limit while an alert was open.
     BackUnder,
 }
 
-/// Compare `lags` with the limit. `open` is whether an alert has fired and not
-/// been answered. A crossing needs one table over the limit; "back under" needs
+/// Compare `lags` with the limit at `now`. `open` is whether an alert has fired
+/// and not been answered. A crossing needs one table over the limit, or one
+/// whose lag has not been known for longer than the limit (`SRC-53`: a capture
+/// nobody can measure must not stay quiet); "back under" needs
 /// every table to be known (up to date, or behind by no more than the limit):
 /// a table whose lag is not known is not a reason to say the problem is over.
 /// Paused tables are not evaluated (the caller skips a paused connector).
 #[must_use]
-pub fn alert_step(open: bool, limit_minutes: i32, lags: &[(String, TableLag)]) -> LagAlert {
+pub fn alert_step(
+    open: bool,
+    limit_minutes: i32,
+    lags: &[(String, TableLag)],
+    now: OffsetDateTime,
+) -> LagAlert {
     let limit_seconds = i64::from(limit_minutes) * 60;
-    if let Some((table, seconds)) = worst(lags)
-        && seconds > limit_seconds
-    {
+    // A number over the limit says more than "not known", so it comes first.
+    let over = worst(lags)
+        .filter(|(_, seconds)| *seconds > limit_seconds)
+        .map(|(table, seconds)| (table, seconds, None))
+        .or_else(|| {
+            unknown_longest(lags, now)
+                .filter(|(_, seconds, _)| *seconds > limit_seconds)
+                .map(|(table, seconds, since)| (table, seconds, Some(since)))
+        });
+    if let Some((table, seconds, not_known_since)) = over {
         return if open {
             LagAlert::Nothing
         } else {
             LagAlert::Crossed {
                 table: table.to_owned(),
                 seconds,
+                not_known_since,
             }
         };
     }
@@ -166,16 +241,46 @@ pub fn alert_step(open: bool, limit_minutes: i32, lags: &[(String, TableLag)]) -
     }
 }
 
+/// The table whose lag has not been known for the longest, with the seconds
+/// since and the time itself.
+fn unknown_longest(
+    lags: &[(String, TableLag)],
+    now: OffsetDateTime,
+) -> Option<(&str, i64, OffsetDateTime)> {
+    lags.iter()
+        .filter_map(|(name, lag)| match lag {
+            TableLag::NotKnownSince { since } => {
+                Some((name.as_str(), (now - *since).whole_seconds(), *since))
+            }
+            _ => None,
+        })
+        .max_by_key(|(_, seconds, _)| *seconds)
+}
+
 /// The text of the alert for a crossing, in fixed words: the connector, the
-/// worst table, its lag in whole minutes and the limit. Names and numbers only.
+/// worst table, its lag in whole minutes (or since when it is not known) and the
+/// limit. Names, times and numbers only.
 #[must_use]
 pub fn crossed_text(
     connector_name: &str,
     connector_id: &str,
     table: &str,
     seconds: i64,
+    not_known_since: Option<OffsetDateTime>,
     limit_minutes: i32,
 ) -> String {
+    if let Some(since) = not_known_since {
+        let since = since
+            .replace_nanosecond(0)
+            .ok()
+            .and_then(|whole| whole.format(&Rfc3339).ok())
+            .unwrap_or_else(|| "an unreadable time".to_owned());
+        return format!(
+            "Connector {connector_name} ({connector_id}): the lag of change capture of {table} is \
+             not known since {since}, longer than the limit of {limit_minutes} min. View: \
+             /connectors/{connector_id}",
+        );
+    }
     format!(
         "Connector {connector_name} ({connector_id}): change capture of {table} is {} min behind \
          the source, over the limit of {limit_minutes} min. View: /connectors/{connector_id}",
@@ -220,16 +325,22 @@ mod tests {
     #[test]
     fn a_paused_connector_has_no_number() {
         let r = row(Some(0), Some(0), Some(5), Some(10));
-        assert_eq!(table_lag(Some(&r), true, true, at(20)), TableLag::Paused);
+        assert_eq!(
+            table_lag(Some(&r), true, true, None, at(20)),
+            TableLag::Paused
+        );
     }
 
     #[test]
     fn a_table_nobody_reported_is_not_known_yet() {
-        assert_eq!(table_lag(None, true, false, at(0)), TableLag::NotKnownYet);
+        assert_eq!(
+            table_lag(None, true, false, None, at(0)),
+            TableLag::NotKnownYet
+        );
         // A last-change report alone proves nobody is looking at the backlog.
         let r = row(Some(0), None, None, None);
         assert_eq!(
-            table_lag(Some(&r), true, false, at(5)),
+            table_lag(Some(&r), true, false, None, at(5)),
             TableLag::NotKnownYet
         );
     }
@@ -238,7 +349,7 @@ mod tests {
     fn a_backlog_report_with_no_time_to_count_from_is_not_known_yet() {
         let r = row(None, None, Some(7), Some(0));
         assert_eq!(
-            table_lag(Some(&r), true, false, at(10)),
+            table_lag(Some(&r), true, false, None, at(10)),
             TableLag::NotKnownYet
         );
     }
@@ -247,12 +358,12 @@ mod tests {
     fn an_old_report_is_not_known_since_its_time_whatever_it_said() {
         let r = row(Some(0), Some(0), Some(0), Some(0));
         assert_eq!(
-            table_lag(Some(&r), true, false, at(121)),
+            table_lag(Some(&r), true, false, None, at(121)),
             TableLag::NotKnownSince { since: at(0) }
         );
         // Exactly two minutes is still current.
         assert_eq!(
-            table_lag(Some(&r), true, false, at(120)),
+            table_lag(Some(&r), true, false, None, at(120)),
             TableLag::UpToDate
         );
     }
@@ -260,11 +371,14 @@ mod tests {
     #[test]
     fn an_empty_topic_is_up_to_date_only_while_kafka_connect_runs() {
         let r = row(None, Some(50), Some(0), Some(50));
-        assert_eq!(table_lag(Some(&r), true, false, at(60)), TableLag::UpToDate);
+        assert_eq!(
+            table_lag(Some(&r), true, false, None, at(60)),
+            TableLag::UpToDate
+        );
         // Stopped: nothing reaches the topic either, so 0 proves nothing; the
         // lag counts from the last moment the table was known up to date.
         assert_eq!(
-            table_lag(Some(&r), false, false, at(100)),
+            table_lag(Some(&r), false, false, None, at(100)),
             TableLag::Behind { seconds: 50 }
         );
     }
@@ -275,13 +389,13 @@ mod tests {
         // is applied: the later time, 1000, is the anchor.
         let r = row(Some(900), Some(1000), Some(3), Some(1010));
         assert_eq!(
-            table_lag(Some(&r), true, false, at(1030)),
+            table_lag(Some(&r), true, false, None, at(1030)),
             TableLag::Behind { seconds: 30 }
         );
         // The last change is later than the last caught-up time.
         let r = row(Some(1020), Some(1000), Some(3), Some(1025));
         assert_eq!(
-            table_lag(Some(&r), true, false, at(1030)),
+            table_lag(Some(&r), true, false, None, at(1030)),
             TableLag::Behind { seconds: 10 }
         );
     }
@@ -290,7 +404,7 @@ mod tests {
     fn a_change_time_in_the_future_never_gives_a_negative_lag() {
         let r = row(Some(500), None, Some(1), Some(100));
         assert_eq!(
-            table_lag(Some(&r), true, false, at(110)),
+            table_lag(Some(&r), true, false, None, at(110)),
             TableLag::Behind { seconds: 0 }
         );
     }
@@ -315,16 +429,17 @@ mod tests {
     fn the_alert_fires_once_when_the_limit_is_passed_and_not_again_while_open() {
         let over = lags(&[("a", TableLag::Behind { seconds: 61 })]);
         assert_eq!(
-            alert_step(false, 1, &over),
+            alert_step(false, 1, &over, at(0)),
             LagAlert::Crossed {
                 table: "a".to_owned(),
-                seconds: 61
+                seconds: 61,
+                not_known_since: None
             }
         );
-        assert_eq!(alert_step(true, 1, &over), LagAlert::Nothing);
+        assert_eq!(alert_step(true, 1, &over, at(0)), LagAlert::Nothing);
         // Exactly at the limit is not over it.
         let at_limit = lags(&[("a", TableLag::Behind { seconds: 60 })]);
-        assert_eq!(alert_step(false, 1, &at_limit), LagAlert::Nothing);
+        assert_eq!(alert_step(false, 1, &at_limit, at(0)), LagAlert::Nothing);
     }
 
     #[test]
@@ -333,13 +448,13 @@ mod tests {
             ("a", TableLag::UpToDate),
             ("b", TableLag::Behind { seconds: 30 }),
         ]);
-        assert_eq!(alert_step(true, 1, &under), LagAlert::BackUnder);
-        assert_eq!(alert_step(false, 1, &under), LagAlert::Nothing);
+        assert_eq!(alert_step(true, 1, &under, at(0)), LagAlert::BackUnder);
+        assert_eq!(alert_step(false, 1, &under, at(0)), LagAlert::Nothing);
         let unknown = lags(&[
             ("a", TableLag::UpToDate),
             ("b", TableLag::NotKnownSince { since: at(0) }),
         ]);
-        assert_eq!(alert_step(true, 1, &unknown), LagAlert::Nothing);
+        assert_eq!(alert_step(true, 1, &unknown, at(0)), LagAlert::Nothing);
     }
 
     #[test]
@@ -349,7 +464,7 @@ mod tests {
             ("b", TableLag::Behind { seconds: 7200 }),
         ]);
         assert!(matches!(
-            alert_step(false, 15, &l),
+            alert_step(false, 15, &l, at(0)),
             LagAlert::Crossed { seconds: 7200, .. }
         ));
     }
@@ -357,7 +472,7 @@ mod tests {
     #[test]
     fn the_texts_hold_only_names_and_numbers() {
         assert_eq!(
-            crossed_text("Orders DB", "conn-1", "public.orders", 125, 1),
+            crossed_text("Orders DB", "conn-1", "public.orders", 125, None, 1),
             "Connector Orders DB (conn-1): change capture of public.orders is 2 min behind the \
              source, over the limit of 1 min. View: /connectors/conn-1"
         );
@@ -372,8 +487,78 @@ mod tests {
     fn tables_with_no_stored_row_are_not_known_yet() {
         let stored = vec![row(Some(0), Some(0), Some(0), Some(0))];
         let selected = vec!["public.orders".to_owned(), "public.items".to_owned()];
-        let l = tables_lag(&selected, &stored, true, false, at(10));
+        let l = tables_lag(&selected, &stored, true, false, None, at(10));
         assert_eq!(l[0].1, TableLag::UpToDate);
         assert_eq!(l[1].1, TableLag::NotKnownYet);
+    }
+
+    /// `SRC-53`: with the heartbeat stale, an empty topic no longer reads up to
+    /// date; the lag counts from the later of the last change and the heartbeat.
+    #[test]
+    fn a_silent_capture_is_behind_even_with_nothing_waiting() {
+        let r = row(Some(100), Some(500), Some(0), Some(500));
+        let silent = silence(Some(at(300)), None, at(500));
+        assert_eq!(
+            table_lag(Some(&r), true, false, silent, at(500)),
+            TableLag::Behind { seconds: 200 }
+        );
+        let fresh = silence(Some(at(400)), None, at(500));
+        assert_eq!(fresh, None);
+        assert_eq!(
+            table_lag(Some(&r), true, false, fresh, at(500)),
+            TableLag::UpToDate
+        );
+    }
+
+    #[test]
+    fn silence_needs_a_heartbeat_and_does_not_count_a_pause() {
+        assert_eq!(silence(None, None, at(10_000)), None);
+        assert_eq!(silence(None, Some(at(0)), at(10_000)), None);
+        // Exactly three minutes is not yet silent.
+        assert_eq!(silence(Some(at(0)), None, at(180)), None);
+        // Just resumed after a long pause: nothing is expected yet.
+        assert_eq!(silence(Some(at(0)), Some(at(9_900)), at(10_000)), None);
+        assert_eq!(
+            silence(Some(at(0)), Some(at(9_000)), at(10_000)),
+            Some(Silence {
+                heartbeat_at: at(0),
+                since: at(9_000)
+            })
+        );
+    }
+
+    /// `SRC-53`: a lag nobody can measure crosses once it has been unknown for
+    /// longer than the limit, says so in its own words, and is not "back under".
+    #[test]
+    fn a_lag_unknown_for_longer_than_the_limit_is_a_crossing() {
+        let l = lags(&[
+            ("a", TableLag::UpToDate),
+            ("b", TableLag::NotKnownSince { since: at(0) }),
+        ]);
+        assert_eq!(alert_step(false, 15, &l, at(600)), LagAlert::Nothing);
+        assert_eq!(
+            alert_step(false, 15, &l, at(1200)),
+            LagAlert::Crossed {
+                table: "b".to_owned(),
+                seconds: 1200,
+                not_known_since: Some(at(0))
+            }
+        );
+        assert_eq!(alert_step(true, 15, &l, at(1200)), LagAlert::Nothing);
+        let known = lags(&[("a", TableLag::UpToDate), ("b", TableLag::UpToDate)]);
+        assert_eq!(alert_step(true, 15, &known, at(1200)), LagAlert::BackUnder);
+        assert_eq!(
+            crossed_text(
+                "Orders DB",
+                "conn-1",
+                "public.orders",
+                1200,
+                Some(at(0)),
+                15
+            ),
+            "Connector Orders DB (conn-1): the lag of change capture of public.orders is not \
+             known since 2023-11-14T22:13:20Z, longer than the limit of 15 min. View: \
+             /connectors/conn-1"
+        );
     }
 }

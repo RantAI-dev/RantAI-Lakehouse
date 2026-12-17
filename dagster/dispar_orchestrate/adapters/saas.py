@@ -117,6 +117,7 @@ def _auth(
     connector_id: str | None,
     resolve_checked: Callable[..., ssrf_guard.ResolvedAddress],
     report_refresh_token: Callable[[str], None] | None,
+    reread_refresh_token: Callable[[], str] | None,
 ) -> tuple[Callable[[], dict], Callable[[], None] | None, Callable[[], str | None]]:
     """The headers provider of the connector's sign-in, the function that
     forgets the access token (for a 401), `None` when there is no token, and the
@@ -137,6 +138,7 @@ def _auth(
             secrets,
             resolve_checked=resolve_checked,
             report_refresh_token=report_refresh_token,
+            reread_refresh_token=reread_refresh_token,
         )
         return session.headers, session.refresh, lambda: session.instance_url
     if kind == "integration":
@@ -169,6 +171,7 @@ def open_session(
     http_get: Callable[..., Any] | None = None,
     http_post: Callable[..., Any] | None = None,
     report_refresh_token: Callable[[str], None] | None = None,
+    reread_refresh_token: Callable[[], str] | None = None,
     sleep: Callable[[float], None] | None = None,
 ) -> tuple[Any, vendors.Vendor, vendors.AccountParts, SaasSession]:
     """The vendor module, the vendor, the account parts and a session for a dial.
@@ -192,6 +195,7 @@ def open_session(
         connector_id=connector_id,
         resolve_checked=resolve_checked,
         report_refresh_token=report_refresh_token,
+        reread_refresh_token=reread_refresh_token,
     )
     extra: dict[str, Any] = {}
     if sleep is not None:
@@ -260,6 +264,7 @@ def build_source(
     http_get: Callable[..., Any] | None = None,
     http_post: Callable[..., Any] | None = None,
     report_refresh_token: Callable[[str], None] | None = None,
+    reread_refresh_token: Callable[[], str] | None = None,
     sleep: Callable[[float], None] | None = None,
 ) -> AdapterBuildResult | None:
     """The source of ONE object (`source_objects` holds exactly it, as for the
@@ -281,6 +286,7 @@ def build_source(
         http_get=http_get,
         http_post=http_post,
         report_refresh_token=report_refresh_token,
+        reread_refresh_token=reread_refresh_token,
         sleep=sleep,
     )
     name = _object_name(obj)

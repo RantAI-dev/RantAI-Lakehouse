@@ -258,7 +258,7 @@ fn mysql_string(value: &str) -> String {
 }
 
 /// The `MySQL` checks: the binary log, its format and row image, the login's
-/// replication privileges and the binlog retention.
+/// replication and snapshot privileges and the binlog retention.
 #[must_use]
 pub fn mysql_checks(facts: &MysqlFacts, user: &str) -> Vec<SetupCheck> {
     // Slice 4 review SHOULD-FIX 8: the account is the one the server says, not the dial's
@@ -288,6 +288,7 @@ pub fn mysql_checks(facts: &MysqlFacts, user: &str) -> Vec<SetupCheck> {
             "binlog_row_image must be FULL for change capture.",
         ),
         mysql_grants(facts, &account),
+        mysql_snapshot(facts, &account),
         mysql_retention(facts),
     ]
 }
@@ -324,9 +325,8 @@ fn mysql_setting(
     }
 }
 
-/// Whether the grants hold the two replication privileges on every database
-/// (`ON *.*`), directly or through `ALL PRIVILEGES`.
-fn has_replication_grants(grants: &[String]) -> bool {
+/// The privileges the grants hold on every database (`ON *.*`), upper-cased.
+fn global_privileges(grants: &[String]) -> Vec<String> {
     // Only the privilege list between `GRANT ` and ` ON *.*` counts (a role name or a
     // table name that contains a privilege's words must not).
     let mut held: Vec<String> = Vec::new();
@@ -342,6 +342,13 @@ fn has_replication_grants(grants: &[String]) -> bool {
             held.extend(privileges.split(',').map(|p| p.trim().to_owned()));
         }
     }
+    held
+}
+
+/// Whether the grants hold the two replication privileges on every database
+/// (`ON *.*`), directly or through `ALL PRIVILEGES`.
+fn has_replication_grants(grants: &[String]) -> bool {
+    let held = global_privileges(grants);
     held.iter().any(|p| p == "ALL PRIVILEGES")
         || (held.iter().any(|p| p == "REPLICATION SLAVE")
             && held.iter().any(|p| p == "REPLICATION CLIENT"))
@@ -360,6 +367,36 @@ fn mysql_grants(facts: &MysqlFacts, account: &str) -> SetupCheck {
             "The login needs REPLICATION SLAVE and REPLICATION CLIENT.",
             format!("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO {account};"),
         ),
+    }
+}
+
+/// Whether the grants let `Debezium` take its initial snapshot (`SRC-52`): the default
+/// snapshot takes a global read lock, which needs `RELOAD`, and falls back to table locks,
+/// which need `LOCK TABLES`; either one, or `ALL PRIVILEGES`, is enough.
+fn has_snapshot_grants(grants: &[String]) -> bool {
+    global_privileges(grants)
+        .iter()
+        .any(|p| matches!(p.as_str(), "ALL PRIVILEGES" | "RELOAD" | "LOCK TABLES"))
+}
+
+const SNAPSHOT_SETTING: &str = "snapshot privileges";
+
+fn mysql_snapshot_missing(account: &str) -> SetupCheck {
+    missing(
+        SNAPSHOT_SETTING,
+        "The login needs RELOAD or LOCK TABLES to take a consistent snapshot of the tables.",
+        format!("GRANT RELOAD, LOCK TABLES ON *.* TO {account};"),
+    )
+}
+
+fn mysql_snapshot(facts: &MysqlFacts, account: &str) -> SetupCheck {
+    match facts.grants.as_deref() {
+        None => unchecked(SNAPSHOT_SETTING, UNREAD),
+        Some(grants) if has_snapshot_grants(grants) => ok(
+            SNAPSHOT_SETTING,
+            "The login holds a privilege that lets the snapshot lock the tables.",
+        ),
+        Some(_) => mysql_snapshot_missing(account),
     }
 }
 
@@ -423,6 +460,10 @@ pub struct MssqlFacts {
     pub tables: Option<Vec<(String, String, bool)>>,
     /// The Agent's state.
     pub agent: AgentState,
+    /// Whether the login holds `SELECT` on the `cdc` schema. `None` when it could
+    /// not be read, or the database has no such schema yet (the server answers
+    /// `NULL`).
+    pub cdc_schema_select: Option<bool>,
 }
 
 /// `N'value'` with embedded quotes doubled.
@@ -431,13 +472,38 @@ fn mssql_string(value: &str) -> String {
 }
 
 /// The `SQL Server` checks: `CDC` on the database, `CDC` on each selected
-/// table, and the Agent.
+/// table, the login's read access to the `cdc` schema, and the Agent. `user`
+/// is the dial's, for the command that grants the access.
 #[must_use]
-pub fn mssql_checks(facts: &MssqlFacts, tables: &[String]) -> Vec<SetupCheck> {
+pub fn mssql_checks(facts: &MssqlFacts, user: &str, tables: &[String]) -> Vec<SetupCheck> {
     let mut checks = vec![mssql_database(facts)];
     checks.extend(tables.iter().map(|table| mssql_table(facts, table)));
+    checks.push(mssql_cdc_schema(facts, user));
     checks.push(mssql_agent(facts));
     checks
+}
+
+/// `name` as a bracketed identifier, with `]` doubled.
+fn mssql_identifier(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+/// `SRC-56` (QA `LH-SRC-4-09`, 2026-12-14): without `SELECT` on the `cdc`
+/// schema every other check passed, the capture ran, and no row arrived.
+fn mssql_cdc_schema(facts: &MssqlFacts, user: &str) -> SetupCheck {
+    const SETTING: &str = "Read access to the cdc schema";
+    match facts.cdc_schema_select {
+        None => unchecked(
+            SETTING,
+            "Could not be read. The cdc schema exists only once CDC is enabled on the database.",
+        ),
+        Some(true) => ok(SETTING, "The login may read the cdc schema."),
+        Some(false) => missing(
+            SETTING,
+            "The login may not read the cdc schema, where the captured changes are kept, so no row arrives.",
+            format!("GRANT SELECT ON SCHEMA::cdc TO {};", mssql_identifier(user)),
+        ),
+    }
 }
 
 fn mssql_database(facts: &MssqlFacts) -> SetupCheck {
@@ -758,10 +824,26 @@ fn oracle_privileges(facts: &OracleSetupFacts, user: &str) -> SetupCheck {
 const TRACE_ARCHIVELOG: &str = "LOG_MODE=ARCHIVELOG and restart the connector";
 const TRACE_SUPPLEMENTAL: &str = "Supplemental logging not properly configured";
 
-/// The setup checks a failed Oracle connector's `trace` explains: `missing` for each of the two
-/// settings above whose message it carries. Empty for any other trace. Pure.
+/// Two more `Oracle` traces (`SRC-68`, QA retest `LH-SRC-4-12`, staging, 2026-12-16), each seen
+/// in the `Kafka Connect` log of a failed capture that the two messages above did not explain:
+///
+/// - `LOGMINING` revoked: `java.sql.SQLSyntaxErrorException: ORA-01031: insufficient privileges`
+///   with `ORA-06512: at "SYS.DBMS_LOGMNR"`, raised from `sys.dbms_logmnr.start_logmnr` ("Got
+///   exception when starting mining session"). Both fragments are required, because `ORA-01031`
+///   alone is any refused statement.
+/// - A table the capture's dictionary could not resolve: "Failed to resolve a table for object id
+///   N in the UPDATE event with SCN ... table was dropped and purged, or ... data dictionary
+///   predates a schema change". `Restart capture` did not clear it in QA; deleting and recreating
+///   the connector (a new snapshot) did.
+const TRACE_ORACLE_REFUSED: &str = "ORA-01031";
+const TRACE_ORACLE_LOGMNR: &str = "DBMS_LOGMNR";
+const TRACE_ORACLE_UNRESOLVED_TABLE: &str = "Failed to resolve a table for object id";
+
+/// The setup checks a failed Oracle connector's `trace` explains: `missing` for each of the
+/// settings above whose message it carries. `user` is the dial's login, for the `LOGMINING`
+/// grant (`"<login>"` when the dial has none). Empty for any other trace. Pure.
 #[must_use]
-pub fn oracle_trace_checks(trace: &str) -> Vec<SetupCheck> {
+pub fn oracle_trace_checks(trace: &str, user: Option<&str>) -> Vec<SetupCheck> {
     let mut checks = Vec::new();
     if trace.contains(TRACE_ARCHIVELOG) {
         checks.push(oracle_archivelog(&OracleSetupFacts {
@@ -774,6 +856,112 @@ pub fn oracle_trace_checks(trace: &str) -> Vec<SetupCheck> {
             supplemental_min: Some(OracleSupplementalMin::No),
             ..OracleSetupFacts::default()
         }));
+    }
+    if trace.contains(TRACE_ORACLE_REFUSED) && trace.contains(TRACE_ORACLE_LOGMNR) {
+        checks.push(missing(
+            "LogMiner privileges",
+            "Oracle refused to start LogMiner for this login (insufficient privileges). Grant \
+             LOGMINING, then Restart capture; Test lists every privilege the login lacks.",
+            format!(
+                "GRANT LOGMINING TO {} CONTAINER=ALL;",
+                user.map_or_else(|| "\"<login>\"".to_owned(), oracle_ident)
+            ),
+        ));
+    }
+    if trace.contains(TRACE_ORACLE_UNRESOLVED_TABLE) {
+        checks.push(missing_without_command(
+            "Capture dictionary",
+            "The capture read a change to a table it cannot identify: the table was dropped and \
+             recreated, or changed before the capture's dictionary was taken. Restart capture \
+             does not clear this. Delete and recreate the connector to start from a new snapshot.",
+        ));
+    }
+    checks
+}
+
+/// The one check a failed capture shows when its trace explained nothing, or could not be read
+/// (`SRC-68`): so a failure never answers with no next step. `unchecked`, not `missing`, because
+/// no setting is known to be missing; no command. `connect_name` is the API's own connector name
+/// (`lakehouse-<id>`), never upstream text. Pure.
+#[must_use]
+pub fn unexplained_failure(connect_name: &str) -> SetupCheck {
+    unchecked(
+        "Capture failure",
+        &format!(
+            "Kafka Connect reports that the capture failed with an error this version does not \
+             explain. Run Test to check the source's setup, then Restart capture. The error is in \
+             the Kafka Connect log of connector {connect_name}."
+        ),
+    )
+}
+
+// ── Failed captures, every driver (`SRC-52`) ───────────────────────────────
+
+/// Fragments of the failure traces `Debezium` and its drivers produce for a source that is not
+/// set up or cannot be reached (QA `LH-SRC-4-06` and `-19`, 2026-11-27, both traces seen on
+/// staging). Each is a fixed string, never a pattern built from the trace, and the trace itself is
+/// never shown (principle 4).
+///
+/// - `MySQL`: "User does not have the 'LOCK TABLES' privilege required to obtain a consistent
+///   snapshot by preventing concurrent writes to tables." and its `RELOAD` counterpart.
+/// - `MySQL`: "Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT
+///   privilege(s) for this operation" (and the `REPLICATION SLAVE` form).
+/// - `PostgreSQL`: "Creation of replication slot failed", and the server's "must be superuser or
+///   replication role to use replication slots".
+/// - Any driver: the JDBC and socket messages for a source that could not be reached.
+const TRACE_MYSQL_LOCK: &str = "'LOCK TABLES' privilege";
+const TRACE_MYSQL_RELOAD: &str = "RELOAD privilege";
+const TRACE_MYSQL_ACCESS_DENIED: &str = "Access denied";
+const TRACE_PG_SLOT_FAILED: &str = "Creation of replication slot failed";
+const TRACE_PG_REPLICATION_ROLE: &str = "must be superuser or replication role";
+const TRACE_UNREACHABLE: [&str; 4] = [
+    "Communications link failure",
+    "Connect timed out",
+    "Connection refused",
+    "UnknownHostException",
+];
+
+/// The setup checks a failed capture's `trace` explains, for every driver: `missing` for each
+/// fixed fragment above whose message it carries, plus the `Oracle` ones
+/// ([`oracle_trace_checks`]). `user` is the dial's login, for the command of a check that names
+/// the account; `None` leaves a placeholder. Empty for a trace that matches nothing. Pure.
+#[must_use]
+pub fn trace_checks(trace: &str, user: Option<&str>) -> Vec<SetupCheck> {
+    let mut checks = oracle_trace_checks(trace, user);
+    let mysql_account = user.map_or_else(
+        || "<account>".to_owned(),
+        |u| format!("{}@'%'", mysql_string(u)),
+    );
+    if trace.contains(TRACE_MYSQL_LOCK) || trace.contains(TRACE_MYSQL_RELOAD) {
+        checks.push(mysql_snapshot_missing(&mysql_account));
+    }
+    if trace.contains(TRACE_MYSQL_ACCESS_DENIED)
+        && (trace.contains("REPLICATION SLAVE") || trace.contains("REPLICATION CLIENT"))
+    {
+        checks.push(mysql_grants(
+            &MysqlFacts {
+                grants: Some(Vec::new()),
+                ..MysqlFacts::default()
+            },
+            &mysql_account,
+        ));
+    }
+    if trace.contains(TRACE_PG_SLOT_FAILED) || trace.contains(TRACE_PG_REPLICATION_ROLE) {
+        checks.push(pg_replication(
+            &PgFacts {
+                replication: Some(vec![vec![Some("f".to_owned())]]),
+                ..PgFacts::default()
+            },
+            user.unwrap_or("<login>"),
+        ));
+    }
+    if TRACE_UNREACHABLE.iter().any(|f| trace.contains(f)) {
+        checks.push(SetupCheck {
+            setting: "source reachable".to_owned(),
+            status: SetupStatus::Missing,
+            message: "Kafka Connect could not reach the source database.".to_owned(),
+            command: None,
+        });
     }
     checks
 }
@@ -921,7 +1109,8 @@ mod tests {
             binlog_format: Some("ROW".to_owned()),
             binlog_row_image: Some("FULL".to_owned()),
             grants: Some(vec![
-                "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc`@`%`".to_owned(),
+                "GRANT RELOAD, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc`@`%`"
+                    .to_owned(),
                 "GRANT SELECT ON `app`.* TO `cdc`@`%`".to_owned(),
             ]),
             expire_seconds: Some("2592000".to_owned()),
@@ -933,7 +1122,7 @@ mod tests {
     #[test]
     fn a_ready_mysql_source_passes_every_check() {
         let checks = mysql_checks(&mysql_ready(), "cdc");
-        assert_eq!(checks.len(), 5);
+        assert_eq!(checks.len(), 6);
         assert!(statuses(&checks).iter().all(|s| *s == SetupStatus::Ok));
     }
 
@@ -966,6 +1155,104 @@ mod tests {
             Some("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'cdc'@'%';")
         );
         assert_eq!(checks[0].status, SetupStatus::Ok);
+    }
+
+    /// `SRC-52` (QA `LH-SRC-4-06`, 2026-11-27): a login with the two replication privileges
+    /// but neither `RELOAD` nor `LOCK TABLES` passed every check and then failed in `Debezium`.
+    #[test]
+    fn the_snapshot_privileges_check_needs_all_privileges_reload_or_lock_tables() {
+        let check = |grants: Option<&[&str]>| {
+            let facts = MysqlFacts {
+                grants: grants.map(|g| g.iter().map(|s| (*s).to_owned()).collect()),
+                ..mysql_ready()
+            };
+            mysql_snapshot(&facts, "'cdc'@'%'")
+        };
+        let all = check(Some(&["GRANT ALL PRIVILEGES ON *.* TO `u`@`%`"]));
+        assert_eq!(all.status, SetupStatus::Ok);
+        let reload = check(Some(&["GRANT SELECT, RELOAD ON *.* TO `u`@`%`"]));
+        assert_eq!(reload.status, SetupStatus::Ok);
+        let lock = check(Some(&["GRANT LOCK TABLES ON *.* TO `u`@`%`"]));
+        assert_eq!(lock.status, SetupStatus::Ok);
+        let neither = check(Some(&[
+            "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `u`@`%`",
+            "GRANT LOCK TABLES ON `app`.* TO `u`@`%`",
+        ]));
+        assert_eq!(neither.status, SetupStatus::Missing);
+        assert_eq!(
+            neither.command.as_deref(),
+            Some("GRANT RELOAD, LOCK TABLES ON *.* TO 'cdc'@'%';")
+        );
+        assert_eq!(check(None).status, SetupStatus::Unchecked);
+    }
+
+    /// `SRC-52`: the two traces seen on staging on 2026-11-27, and one that explains nothing.
+    #[test]
+    fn a_failed_capture_trace_is_matched_against_fixed_fragments_for_every_driver() {
+        let mysql = "org.apache.kafka.connect.errors.ConnectException: User does not have the \
+            'LOCK TABLES' privilege required to obtain a consistent snapshot by preventing \
+            concurrent writes to tables.";
+        let checks = trace_checks(mysql, Some("cdc"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "snapshot privileges");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("GRANT RELOAD, LOCK TABLES ON *.* TO 'cdc'@'%';")
+        );
+        assert!(!checks[0].message.contains("ConnectException"));
+
+        let pg = "io.debezium.DebeziumException: Creation of replication slot failed; when \
+            setting up a new slot, ERROR: permission denied to create replication slot";
+        let checks = trace_checks(pg, Some("cdc"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "replication role");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("ALTER ROLE \"cdc\" REPLICATION;")
+        );
+
+        assert_eq!(
+            trace_checks("java.lang.NullPointerException at Foo.bar", Some("cdc")).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_trace_that_names_a_replication_privilege_denial_or_an_unreachable_source_is_explained() {
+        let denied = "Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT \
+            privilege(s) for this operation";
+        let checks = trace_checks(denied, None);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "replication privileges");
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO <account>;")
+        );
+        let down = trace_checks("Communications link failure The last packet sent", None);
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].setting, "source reachable");
+        assert_eq!(down[0].command, None);
+        assert_eq!(
+            down[0].message,
+            "Kafka Connect could not reach the source database."
+        );
+        // An access denial that is not about replication explains nothing.
+        assert_eq!(
+            trace_checks("Access denied for user 'x'@'y'", None).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_oracle_fragments_still_apply_through_the_every_driver_matcher() {
+        let both = trace_checks(
+            "LOG_MODE=ARCHIVELOG and restart the connector Supplemental logging not properly \
+             configured",
+            None,
+        );
+        assert_eq!(both.len(), 2);
     }
 
     #[test]
@@ -1034,10 +1321,11 @@ mod tests {
             cdc_enabled: Some(true),
             tables: Some(Vec::new()),
             agent: AgentState::NotListed,
+            cdc_schema_select: Some(true),
         };
-        let checks = mssql_checks(&facts, &[]);
-        assert_eq!(checks[1].status, SetupStatus::Unchecked);
-        assert!(checks[1].message.contains("lists no SQL Server Agent"));
+        let checks = mssql_checks(&facts, "cdc", &[]);
+        assert_eq!(checks[2].status, SetupStatus::Unchecked);
+        assert!(checks[2].message.contains("lists no SQL Server Agent"));
     }
 
     #[test]
@@ -1070,13 +1358,14 @@ mod tests {
                 ("dbo".to_owned(), "extra".to_owned(), false),
             ]),
             agent: AgentState::Unread,
+            cdc_schema_select: Some(true),
         };
         let selected = vec![
             "dbo.orders".to_owned(),
             "dbo.items".to_owned(),
             "dbo.extra".to_owned(),
         ];
-        let checks = mssql_checks(&facts, &selected);
+        let checks = mssql_checks(&facts, "cdc", &selected);
         assert_eq!(
             statuses(&checks),
             [
@@ -1084,6 +1373,7 @@ mod tests {
                 SetupStatus::Ok,
                 SetupStatus::Ok,
                 SetupStatus::Missing,
+                SetupStatus::Ok,
                 SetupStatus::Unchecked
             ]
         );
@@ -1093,7 +1383,7 @@ mod tests {
                 "EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'extra', @role_name = NULL;"
             )
         );
-        assert!(checks[4].message.contains("VIEW SERVER STATE"));
+        assert!(checks[5].message.contains("VIEW SERVER STATE"));
     }
 
     #[test]
@@ -1102,13 +1392,15 @@ mod tests {
             cdc_enabled: Some(false),
             tables: Some(Vec::new()),
             agent: AgentState::NotRunning,
+            cdc_schema_select: None,
         };
-        let checks = mssql_checks(&facts, &["dbo.orders".to_owned()]);
+        let checks = mssql_checks(&facts, "cdc", &["dbo.orders".to_owned()]);
         assert_eq!(
             statuses(&checks),
             [
                 SetupStatus::Missing,
                 SetupStatus::Missing,
+                SetupStatus::Unchecked,
                 SetupStatus::Missing
             ]
         );
@@ -1116,10 +1408,41 @@ mod tests {
             checks[0].command.as_deref(),
             Some("EXEC sys.sp_cdc_enable_db;")
         );
-        assert!(checks[2].command.is_none());
-        let unread = mssql_checks(&MssqlFacts::default(), &["dbo.orders".to_owned()]);
+        assert!(checks[3].command.is_none());
+        let unread = mssql_checks(&MssqlFacts::default(), "cdc", &["dbo.orders".to_owned()]);
         assert_eq!(unread[0].status, SetupStatus::Unchecked);
         assert_eq!(unread[1].status, SetupStatus::Unchecked);
+    }
+
+    /// `SRC-56`: granted, not granted, and not answerable.
+    #[test]
+    fn sql_server_says_whether_the_login_may_read_the_cdc_schema() {
+        let check = |cdc_schema_select, user: &str| {
+            let facts = MssqlFacts {
+                cdc_schema_select,
+                ..MssqlFacts::default()
+            };
+            mssql_checks(&facts, user, &[])
+                .into_iter()
+                .find(|c| c.setting == "Read access to the cdc schema")
+                .unwrap()
+        };
+
+        let granted = check(Some(true), "cdc");
+        assert_eq!(granted.status, SetupStatus::Ok);
+        assert!(granted.command.is_none());
+
+        let refused = check(Some(false), "o]dd");
+        assert_eq!(refused.status, SetupStatus::Missing);
+        assert_eq!(
+            refused.command.as_deref(),
+            Some("GRANT SELECT ON SCHEMA::cdc TO [o]]dd];")
+        );
+
+        let unanswered = check(None, "cdc");
+        assert_eq!(unanswered.status, SetupStatus::Unchecked);
+        assert!(unanswered.message.contains("once CDC is enabled"));
+        assert!(unanswered.command.is_none());
     }
 
     // ── MongoDB (SRC-4 Amendment 8) ──
@@ -1408,25 +1731,79 @@ mod tests {
             The Oracle server is not configured to use a archive log LOG_MODE, which is required for this \
             connector to work properly. Change the Oracle configuration to use a LOG_MODE=ARCHIVELOG and \
             restart the connector.";
-        let checks = oracle_trace_checks(archive);
+        let checks = oracle_trace_checks(archive, None);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].setting, "ARCHIVELOG");
         assert_eq!(checks[0].status, SetupStatus::Missing);
         let supplemental = "io.debezium.DebeziumException: Supplemental logging not properly configured. \
             Use: ALTER DATABASE ADD SUPPLEMENTAL LOG DATA";
-        let checks = oracle_trace_checks(supplemental);
+        let checks = oracle_trace_checks(supplemental, None);
         assert_eq!(checks.len(), 1);
         assert_eq!(
             checks[0].command.as_deref(),
             Some("ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;")
         );
-        let both = oracle_trace_checks(&format!("{archive}\n{supplemental}"));
+        let both = oracle_trace_checks(&format!("{archive}\n{supplemental}"), None);
         assert_eq!(both.len(), 2);
         // Anything else explains nothing, and none of its text is carried.
         assert_eq!(
-            oracle_trace_checks("ORA-01017: invalid username/password SECRET_USER").len(),
+            oracle_trace_checks("ORA-01017: invalid username/password SECRET_USER", None).len(),
             0
         );
+    }
+
+    /// `SRC-68`: the `LOGMINING` refusal needs both `ORA-01031` and `DBMS_LOGMNR`.
+    #[test]
+    fn oracle_a_refused_logminer_start_names_the_logmining_grant() {
+        let trace = "java.sql.SQLSyntaxErrorException: ORA-01031: insufficient privileges\n\
+            ORA-06512: at \"SYS.DBMS_LOGMNR\", line 68\nORA-06512: at line 1";
+        let checks = oracle_trace_checks(trace, Some("c##capture"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "LogMiner privileges");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(
+            checks[0].command.as_deref(),
+            Some("GRANT LOGMINING TO \"C##CAPTURE\" CONTAINER=ALL;")
+        );
+        assert!(!checks[0].message.contains("ORA-"));
+        let anonymous = oracle_trace_checks(trace, None);
+        assert_eq!(
+            anonymous[0].command.as_deref(),
+            Some("GRANT LOGMINING TO \"<login>\" CONTAINER=ALL;")
+        );
+        // ORA-01031 alone is any refused statement: it explains nothing.
+        assert_eq!(
+            oracle_trace_checks("ORA-01031: insufficient privileges", Some("c##capture")).len(),
+            0
+        );
+    }
+
+    /// `SRC-68`: a change to a table the dictionary cannot resolve says what to do.
+    #[test]
+    fn oracle_an_unresolvable_table_says_to_recreate_the_connector() {
+        let trace = "io.debezium.DebeziumException: Failed to resolve a table for object id \
+            12345 in the UPDATE event with SCN 100";
+        let checks = oracle_trace_checks(trace, Some("c##capture"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].setting, "Capture dictionary");
+        assert_eq!(checks[0].status, SetupStatus::Missing);
+        assert_eq!(checks[0].command, None);
+        assert!(
+            checks[0]
+                .message
+                .contains("Delete and recreate the connector")
+        );
+        assert!(!checks[0].message.contains("12345"));
+    }
+
+    /// `SRC-68`: the fallback names the connector and carries no command.
+    #[test]
+    fn an_unexplained_failure_names_the_connector_and_has_no_command() {
+        let check = unexplained_failure("lakehouse-conn-7");
+        assert_eq!(check.setting, "Capture failure");
+        assert_eq!(check.status, SetupStatus::Unchecked);
+        assert_eq!(check.command, None);
+        assert!(check.message.contains("connector lakehouse-conn-7."));
     }
 
     #[test]

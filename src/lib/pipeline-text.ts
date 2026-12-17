@@ -36,6 +36,7 @@ import { Document, LineCounter, Scalar, isAlias, isNode, isScalar, parseAllDocum
 import { initialColumnChange, knownStep } from "./pipeline-editor"
 import type {
   OnColumnChange,
+  PipelineDefinitionSnapshot,
   PipelineDetail,
   PartitionGranularity,
   PipelineInput,
@@ -275,6 +276,43 @@ export function storedPipelineValues(
     materialization,
     schedule: pipeline.schedule,
     targetLag: pipeline.targetLag ?? null,
+  }
+}
+
+/**
+ * BLD-30: the same text for a stored version's snapshot, so the History
+ * dialog can show a version beside the current definition and a restore's
+ * result is readable. `targetLag` is not part of a version snapshot (the
+ * page sets it, not the editor), so neither side writes it: the comparison
+ * shows what a restore replays, not a lag it never stored.
+ */
+export function snapshotPipelineValues(snapshot: PipelineDefinitionSnapshot): PipelineTextValues {
+  const materialization: PipelineTextMaterialization =
+    snapshot.kind !== "incremental"
+      ? { kind: "batch" }
+      : snapshot.incrementalStrategy === "partition_replace"
+        ? {
+            kind: "incremental",
+            strategy: "partition_replace",
+            cursor: snapshot.incrementalColumn ?? "",
+            partitionBy: snapshot.partitionGranularity === "month" ? "month" : "day",
+            lookbackHours: snapshot.lookbackHours ?? 0,
+          }
+        : { kind: "incremental", strategy: "append", cursor: snapshot.incrementalColumn ?? "" }
+  return {
+    name: snapshot.name,
+    description: snapshot.description ?? "",
+    inputs: snapshot.inputs,
+    steps: snapshot.steps,
+    published: snapshot.published ?? [],
+    output: {
+      zone: snapshot.targetZone,
+      table: snapshot.targetTable,
+      onColumnChange: initialColumnChange(snapshot.onColumnChange, false),
+    },
+    materialization,
+    schedule: snapshot.schedule,
+    targetLag: null,
   }
 }
 

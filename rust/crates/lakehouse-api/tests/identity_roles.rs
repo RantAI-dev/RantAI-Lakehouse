@@ -233,6 +233,388 @@ mod identity {
         );
     }
 
+    /// SEC-93 / QA LH-ADM-16-04: an invite is a role grant, so it obeys
+    /// ADM-4 D5's grant rule too. Before this, a delegated identity
+    /// manager (a role with `identity:read` + `identity:write`, and no
+    /// `*:*`) could invite a user straight into Platform Admin — the
+    /// account came back active with `*:*` and its temporary password.
+    ///
+    /// The refusal is the SAME 404 the role-assignment route answers with,
+    /// and nothing is created.
+    #[tokio::test]
+    async fn a_caller_without_the_unrestricted_grant_cannot_invite_a_platform_admin() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+        let username = format!("escalated-{}", Uuid::new_v4().simple());
+
+        let (status, body) = request(
+            &app,
+            "POST",
+            "/api/identity/users",
+            Some(&caller_cookie),
+            Some(json!({
+                "name": "Escalated Invite",
+                "username": username,
+                "roles": ["Platform Admin"],
+                "tenants": ["Meridian Retail"],
+                "password": { "mode": "generate" },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(
+            body["error"], "record not found",
+            "the same refusal the role-assignment rule gives: {body}"
+        );
+
+        let created: i64 = sqlx::query_scalar("SELECT count(*) FROM app_user WHERE username = $1")
+            .bind(&username)
+            .fetch_one(&app.pool)
+            .await
+            .expect("count the refused invite");
+        assert_eq!(created, 0, "a refused invite creates no account");
+
+        // SEC-93 / QA LH-ADM-16-04: the refused grant is on the trail, with
+        // the role names it asked for (an invite has no target id yet).
+        let rows: Vec<(Option<String>, String, Option<Value>)> = sqlx::query_as(
+            "SELECT resource_id, outcome, args FROM audit_event \
+             WHERE action = 'identity.user.invite'",
+        )
+        .fetch_all(&app.pool)
+        .await
+        .expect("read the invite audit rows");
+        assert_eq!(rows.len(), 1, "one row for the refused invite: {rows:?}");
+        assert_eq!(rows[0].0, None);
+        assert_eq!(rows[0].1, "refused");
+        assert_eq!(
+            rows[0].2.as_ref().expect("the row names the roles")["roles"],
+            json!(["Platform Admin"])
+        );
+    }
+
+    /// SEC-93 / QA LH-EXTRA-10 and QA LH-ADM-16-06: every refused
+    /// `identity.user.*` write against a protected account leaves exactly
+    /// ONE `refused` row naming the actor, the attempted action and the
+    /// target id — and the caller's answer is byte-identical to the one an
+    /// unknown id gets.
+    #[tokio::test]
+    async fn refused_writes_against_a_protected_user_are_audited_with_the_target() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+        let target = create_principal_with_permissions(&app.pool, "*:*").await;
+        let missing = Uuid::new_v4();
+
+        let actions = [
+            "identity.user.roles.set",
+            "identity.user.deactivate",
+            "identity.user.reactivate",
+            "identity.user.password_reset",
+        ];
+        for (method, suffix, body) in [
+            ("PUT", "roles", Some(json!({ "roles": ["Analyst"] }))),
+            ("POST", "deactivate", None),
+            ("POST", "reactivate", None),
+            ("POST", "reset-password", None),
+        ] {
+            let (status, refusal) = request(
+                &app,
+                method,
+                &format!("/api/identity/users/{target}/{suffix}"),
+                Some(&caller_cookie),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} …/{suffix}: {refusal}"
+            );
+
+            let (missing_status, missing_refusal) = request(
+                &app,
+                method,
+                &format!("/api/identity/users/{missing}/{suffix}"),
+                Some(&caller_cookie),
+                body,
+            )
+            .await;
+            assert_eq!(missing_status, StatusCode::NOT_FOUND);
+            assert_eq!(
+                refusal, missing_refusal,
+                "the protected refusal stays byte-identical to an unknown id"
+            );
+        }
+
+        let rows: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT action, resource_id, principal_id, outcome FROM audit_event \
+             WHERE action = ANY($1) AND outcome = 'refused' ORDER BY action",
+        )
+        .bind(&actions[..])
+        .fetch_all(&app.pool)
+        .await
+        .expect("read the refused rows");
+        assert_eq!(rows.len(), 4, "one row per refused write: {rows:?}");
+        // The query orders by action, so compare against the sorted set.
+        let mut expected = actions;
+        expected.sort_unstable();
+        assert_eq!(
+            rows.iter()
+                .map(|(action, ..)| action.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "one row per attempted action"
+        );
+        for (action, resource_id, principal_id, outcome) in &rows {
+            assert_eq!(
+                resource_id.as_deref(),
+                Some(target.to_string().as_str()),
+                "{action} names the target as the caller gave it"
+            );
+            assert_eq!(
+                principal_id.as_deref(),
+                Some(caller.to_string().as_str()),
+                "{action} names the actor"
+            );
+            assert_eq!(outcome, "refused", "{action}");
+        }
+    }
+
+    /// SEC-93 / QA LH-ADM-16-06: an administrator's self-deactivation is
+    /// refused with the same 400 as before, and the attempt is on the trail
+    /// with the caller's own id.
+    #[tokio::test]
+    async fn an_administrator_self_deactivation_is_refused_and_audited() {
+        let app = spin_up().await;
+        let admin = create_principal_with_permissions(&app.pool, "*:*").await;
+        let admin_cookie = session_cookie_for_user(&app.pool, admin).await;
+
+        let (status, refusal) = request(
+            &app,
+            "POST",
+            &format!("/api/identity/users/{admin}/deactivate"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+
+        let rows: Vec<(Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT resource_id, principal_id, outcome FROM audit_event \
+             WHERE action = 'identity.user.deactivate'",
+        )
+        .fetch_all(&app.pool)
+        .await
+        .expect("read the refusal row");
+        assert_eq!(rows.len(), 1, "exactly one row: {rows:?}");
+        assert_eq!(rows[0].0.as_deref(), Some(admin.to_string().as_str()));
+        assert_eq!(rows[0].1.as_deref(), Some(admin.to_string().as_str()));
+        assert_eq!(rows[0].2, "refused");
+
+        let status_after: String = sqlx::query_scalar("SELECT status FROM app_user WHERE id = $1")
+            .bind(admin)
+            .fetch_one(&app.pool)
+            .await
+            .expect("re-read the administrator");
+        assert_eq!(status_after, "active", "the refused change wrote nothing");
+    }
+
+    /// SEC-93 / QA LH-EXTRA-10: a refusal the GATE makes (the caller lacks
+    /// `identity:write`) names the account the attempt was aimed at.
+    #[tokio::test]
+    async fn a_gate_refusal_of_an_identity_write_names_the_target() {
+        let app = spin_up().await;
+        let nobody = create_principal_with_permissions(&app.pool, "query:read").await;
+        let cookie = session_cookie_for_user(&app.pool, nobody).await;
+        let target = create_principal_with_permissions(&app.pool, "query:read").await;
+
+        let (status, _) = request(
+            &app,
+            "POST",
+            &format!("/api/identity/users/{target}/deactivate"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let row: (Option<String>, String) = sqlx::query_as(
+            "SELECT resource_id, outcome FROM audit_event \
+             WHERE action = 'identity.user.deactivate'",
+        )
+        .fetch_one(&app.pool)
+        .await
+        .expect("read the gate's refusal row");
+        assert_eq!(row.0.as_deref(), Some(target.to_string().as_str()));
+        assert_eq!(row.1, "refused");
+    }
+
+    /// SEC-93 / QA LH-ADM-12-01 (2): an OIDC account whose `IdP` group is
+    /// mapped to Platform Admin holds `*:*` at runtime while its record's
+    /// `roles` stays empty. The protected-user rule reads the effective
+    /// grants, so a delegated identity manager is refused every write
+    /// against it with the SAME 404 a local administrator gets.
+    #[tokio::test]
+    async fn delegated_writes_against_an_sso_mapped_admin_are_refused() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+
+        // The target: no `app_user_role` rows, an external identity, and a
+        // session recording the mapped role exactly as the OIDC callback does.
+        let target = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO app_user (id, name, username, email) VALUES ($1, 'SSO Admin', $2, $3)",
+        )
+        .bind(target)
+        .bind(format!("sso-admin-{}", target.simple()))
+        .bind(format!("sso-admin-{target}@meridian.example"))
+        .execute(&app.pool)
+        .await
+        .expect("insert the SSO-linked target");
+        sqlx::query(
+            "INSERT INTO auth_identity (provider, external_subject, app_user_id) \
+             VALUES ('oidc:test', $1, $2)",
+        )
+        .bind(format!("subject-{target}"))
+        .bind(target)
+        .execute(&app.pool)
+        .await
+        .expect("link the external identity");
+        let _session = lakehouse_auth::session::create_session(
+            &app.pool,
+            target,
+            lakehouse_auth::session::DEFAULT_SESSION_TTL,
+            None,
+            None,
+            &["Platform Admin".to_owned()],
+        )
+        .await
+        .expect("record the mapped role on a session");
+
+        for (method, suffix, body) in [
+            ("PUT", "roles", Some(json!({ "roles": ["Analyst"] }))),
+            ("POST", "deactivate", None),
+            ("POST", "reactivate", None),
+            ("POST", "reset-password", None),
+        ] {
+            let (status, refusal) = request(
+                &app,
+                method,
+                &format!("/api/identity/users/{target}/{suffix}"),
+                Some(&caller_cookie),
+                body,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} …/{suffix} against an SSO admin: {refusal}"
+            );
+            assert_eq!(
+                refusal["error"], "record not found",
+                "the same answer a local administrator gets: {refusal}"
+            );
+        }
+
+        let (status, has_local_roles): (String, bool) = sqlx::query_as(
+            "SELECT status, EXISTS (SELECT 1 FROM app_user_role WHERE user_id = $1) \
+             FROM app_user WHERE id = $1",
+        )
+        .bind(target)
+        .fetch_one(&app.pool)
+        .await
+        .expect("re-read the untouched account");
+        assert_eq!(status, "active", "no refused write changed the status");
+        assert!(!has_local_roles, "no refused write granted a local role");
+
+        // SEC-93 / QA LH-ADM-12-01 (1): the Users list names the mapped role
+        // read-only, so the account is not shown as role-less.
+        let (status, list) = request(
+            &app,
+            "GET",
+            "/api/identity/users",
+            Some(&caller_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let row = list
+            .as_array()
+            .expect("a list of users")
+            .iter()
+            .find(|user| user["id"] == target.to_string())
+            .expect("the SSO account in the list");
+        assert_eq!(row["roles"], json!([]), "no local roles");
+        assert_eq!(
+            row["ssoRoles"],
+            json!(["Platform Admin"]),
+            "the mapped role is served read-only: {row}"
+        );
+    }
+
+    /// `PR #825 review 1`: a recorded mapping that grants no `*:*` is a
+    /// known answer, so an SSO Analyst stays manageable by a delegated
+    /// identity manager. Before the review fix, the fail-closed rule
+    /// protected every external account, so these two ordinary writes were
+    /// refused with the protected-user 404.
+    #[tokio::test]
+    async fn a_delegated_identity_manager_can_manage_an_sso_analyst() {
+        let app = spin_up().await;
+        let caller =
+            create_principal_with_permissions(&app.pool, "identity:read, identity:write").await;
+        let caller_cookie = session_cookie_for_user(&app.pool, caller).await;
+
+        let target = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO app_user (id, name, username, email) VALUES ($1, 'SSO Analyst', $2, $3)",
+        )
+        .bind(target)
+        .bind(format!("sso-analyst-{}", target.simple()))
+        .bind(format!("sso-analyst-{target}@meridian.example"))
+        .execute(&app.pool)
+        .await
+        .expect("insert the SSO-linked target");
+        sqlx::query(
+            "INSERT INTO auth_identity (provider, external_subject, app_user_id) \
+             VALUES ('oidc:test', $1, $2)",
+        )
+        .bind(format!("subject-{target}"))
+        .bind(target)
+        .execute(&app.pool)
+        .await
+        .expect("link the external identity");
+        let _session = lakehouse_auth::session::create_session(
+            &app.pool,
+            target,
+            lakehouse_auth::session::DEFAULT_SESSION_TTL,
+            None,
+            None,
+            &["Analyst".to_owned()],
+        )
+        .await
+        .expect("record the ordinary mapped role on a session");
+
+        let (status, body) = set_roles(&app, &caller_cookie, target, &["Approver"]).await;
+        assert_eq!(status, StatusCode::OK, "the role change: {body}");
+        assert_eq!(body["roles"], json!(["Approver"]));
+
+        let (status, body) = request(
+            &app,
+            "POST",
+            &format!("/api/identity/users/{target}/deactivate"),
+            Some(&caller_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the status change: {body}");
+        assert_eq!(body["status"], "inactive");
+    }
+
     /// ADM-4 D5, the other side of the same rule: only an unrestricted
     /// caller may change the roles of a user who HOLDS `*:*`. The rule is
     /// about the TARGET here, not about the role being granted.

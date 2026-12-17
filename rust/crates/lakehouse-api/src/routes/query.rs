@@ -406,6 +406,22 @@ async fn rewrite_sql_for_principal_inner(
                 ApiError::Unprocessable(crate::policy_engine::refusal_message(&err).to_owned())
             })?,
     };
+    // QS-19 (LH-UX-9-04): the Catalog's name for a Bronze table,
+    // `bronze.<t>`, is written as the engine's own Iceberg name BEFORE the
+    // tenant gate and the policy rewrite, so both see the name they see for
+    // the full spelling (`canonicalize` gives `bronze.<t>` for all of them).
+    // History keeps the SQL as the person wrote it (the caller records its own
+    // `statement`, not this text).
+    let sql = crate::sql_rewrite::expand_bronze_short_names(
+        &sql,
+        engine_kind,
+        state
+            .config
+            .iceberg_query_db
+            .as_ref()
+            .map(lakehouse_core::ident::Ident::as_str),
+    )
+    .unwrap_or(sql);
     let placeholders = crate::sql_rewrite::PlaceholderValues {
         principal_id: Some(principal.id.uuid().to_string()),
         principal_tenant_ids: principal
@@ -996,7 +1012,7 @@ pub(crate) async fn saved_query_scope(
 /// 503 when the count cannot be read: the store's own fixed message and a
 /// reference id, through [`upstream_error`] (the raw error text never
 /// reaches the response, `AGENTS.md` principle 4).
-async fn deployment_tenant_count(state: &AppState) -> Result<Option<i64>, ApiError> {
+pub(crate) async fn deployment_tenant_count(state: &AppState) -> Result<Option<i64>, ApiError> {
     let Some(pool) = state.pg.as_deref() else {
         return Ok(None);
     };
@@ -1236,6 +1252,34 @@ fn check_listing_against_reach(reach: TenantReach) -> Result<(), ApiError> {
     }
 }
 
+/// `SEC-98` (QA `LH-ADM-18-01`): a catalog's own metadata, checked against a
+/// reach that is already resolved.
+///
+/// `information_schema` and the `system`/`jmx` catalogs hold no tenant's
+/// table but every tenant's names: schemas, tables and columns, including
+/// the partition bounds and column statistics in `information_schema.columns`
+/// that a metadata read could expose. There is nothing to filter row by row
+/// in the console, so the read is REFUSED (`fail closed`, AGENTS.md
+/// principle 3) for every caller whose reach is narrower than everybody's —
+/// the shared catalog's own tenant included, because another tenant's
+/// uploads live in the same catalog. A single-tenant deployment reaches
+/// [`TenantReach::All`] here and is unchanged.
+///
+/// The refusal is the table refusal's own 404 and sentence, so a metadata
+/// read and an absent table answer the same way and neither confirms what
+/// the deployment holds.
+///
+/// # Errors
+///
+/// 404 with the fixed sentence of [`table_not_available`] for every reach
+/// but [`TenantReach::All`].
+fn check_catalog_metadata_against_reach(reach: TenantReach, table: &str) -> Result<(), ApiError> {
+    match reach {
+        TenantReach::All => Ok(()),
+        TenantReach::Tenant { .. } | TenantReach::NoTenant => Err(table_not_available(table)),
+    }
+}
+
 /// `SEC-50` slice 2 M1: a refusal the gate keeps, so every statement of one
 /// request is refused the same way.
 ///
@@ -1357,6 +1401,23 @@ impl<'a> StatementGate<'a> {
                 let reach = self.reach().await?;
                 check_listing_against_reach(reach)
             }
+            // `SEC-98` (QA `LH-ADM-18-01`): a catalog's own metadata — an
+            // `information_schema` view, Trino's `system`/`jmx` catalogs —
+            // lists every tenant's schemas, tables and columns. Only a reach
+            // that already covers everybody (the unrestricted grant, or a
+            // deployment with one tenant) may read it; the shared catalog's
+            // own tenant may not, because another tenant's uploads live in
+            // the same catalog.
+            crate::sql_rewrite::GateTargets::CatalogMetadata { table } => {
+                let reach = self.reach().await?;
+                check_catalog_metadata_against_reach(reach, table)
+            }
+            // `SEC-98`: a `$` suffix this guard does not know is refused for
+            // every caller, without asking the deployment anything — there
+            // is no base table whose access could decide it.
+            crate::sql_rewrite::GateTargets::UnknownMetadata { table } => {
+                Err(table_not_available(table))
+            }
         }
     }
 
@@ -1447,12 +1508,12 @@ fn tables_named(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> Vec<Str
     tables
 }
 
-/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version
-/// BY TIMESTAMP is still refused on `Trino` — no engine has a timestamp
-/// form, `ClickHouse` included — while a past version by its id runs on
-/// both engines now.
-const PAST_VERSION_TRINO_MESSAGE: &str =
-    "Querying a past version of a table is available on the ClickHouse engine only.";
+/// Fixed text for `DATA-16` F3, narrowed by `DATA-21` D4: a past version is
+/// selected by its version id (`FOR VERSION AS OF`), which both engines run,
+/// while no engine has a timestamp form (`ClickHouse` included). The sentence
+/// says both, so a caller who typed `FOR TIMESTAMP AS OF` learns what is
+/// missing and what to use instead (QA `LH-GOV-6-01` finding 1, `GOV-24`).
+const PAST_VERSION_TRINO_MESSAGE: &str = "A past version is selected by its version id (FOR VERSION AS OF); a timestamp is not supported on any engine.";
 
 /// Whether `sql`'s tokens contain the keyword run `TIMESTAMP AS OF` —
 /// the one past-version form no engine has (`DATA-21` D2/D4). Reads
@@ -1815,8 +1876,9 @@ async fn execute_query_against_engine(
     }
 }
 
-/// What [`run_engine_detached`] needs, all owned: the task it spawns outlives
-/// the request that asked for it, so it borrows nothing from the handler.
+/// What [`run_engine_and_record`] needs, all owned: the task that runs it
+/// outlives the request that asked for it, so it borrows nothing from the
+/// handler.
 struct DetachedRun {
     state: AppState,
     principal: Principal,
@@ -1838,8 +1900,10 @@ struct DetachedRun {
 /// engine call (see [`execute_query_against_engine`]).
 type EngineRows = (Vec<String>, Vec<Value>, u64, u64);
 
-/// Runs the engine call, and records a run that did not complete, in a
-/// detached task that this function awaits (`BI-63`, finding `BI-5-AC2`).
+/// Calls the engine, and records a run that did not complete (`BI-63`,
+/// finding `BI-5-AC2`). It runs inside the detached task of
+/// [`run_statement_detached`], so the row is written even when the request is
+/// dropped.
 ///
 /// Why detached: Stop makes the console abort the run request at once, and
 /// axum drops the handler's future with the connection. A history write
@@ -1854,15 +1918,22 @@ type EngineRows = (Vec<String>, Vec<Value>, u64, u64);
 /// query, but `Trino` has no kill here, so its query runs to its end and
 /// the row still says stopped, not completed.
 ///
+/// `QS-17`: a run already stopped when this starts (Stop landed during the
+/// limits read or the policy rewrite) is not sent to the engine at all. Its
+/// recorded duration is the time to Stop, not the time until the engine
+/// ended the query: a `ClickHouse` kill is asynchronous and `Trino` has no
+/// kill, so the engine can run on for seconds after Stop.
+///
 /// A completed run's history row is still written by the caller.
 ///
 /// # Errors
 ///
 /// The [`EngineFailure`] of the call, or the fixed "stopped" failure when the
-/// run was stopped, or a fixed internal failure when the task itself died
-/// (a panic); the task's own error text goes to the log only.
-async fn run_engine_detached(call: DetachedRun) -> Result<EngineRows, EngineFailure> {
-    let task = tokio::spawn(async move {
+/// run was stopped.
+async fn run_engine_and_record(call: DetachedRun) -> Result<EngineRows, EngineFailure> {
+    let outcome = if call.run.is_stopped() {
+        Err(EngineFailure::stopped())
+    } else {
         let outcome = execute_query_against_engine(
             &call.state,
             &call.engine,
@@ -1874,35 +1945,231 @@ async fn run_engine_detached(call: DetachedRun) -> Result<EngineRows, EngineFail
         )
         .await;
         // BI-63 decision 2: a stop wins over whatever the engine answered.
-        let outcome = if call.run.is_stopped() {
+        if call.run.is_stopped() {
             Err(EngineFailure::stopped())
         } else {
             outcome
-        };
-        if let Err(failure) = &outcome {
-            record_uncompleted_run(
-                &call.state,
-                (&call.principal, &call.headers),
-                &call.statement,
-                &call.engine,
-                failure.status,
-                &failure.message,
-                &call.tables_read,
-                call.started.elapsed().as_millis(),
-            )
-            .await;
         }
-        outcome
-    });
-    match task.await {
+    };
+    if let Err(failure) = &outcome {
+        // QS-17 (LH-UX-9-03): a stopped run lasted until the Stop, not until
+        // the engine finished ending it.
+        let duration_ms = match (failure.status, call.run.stopped_at()) {
+            ("stopped", Some(at)) => at.saturating_duration_since(call.started).as_millis(),
+            _ => call.started.elapsed().as_millis(),
+        };
+        record_uncompleted_run(
+            &call.state,
+            (&call.principal, &call.headers),
+            &call.statement,
+            &call.engine,
+            failure.status,
+            &failure.message,
+            &call.tables_read,
+            duration_ms,
+        )
+        .await;
+    }
+    outcome
+}
+
+/// What [`run_statement_detached`] needs, all owned (see [`DetachedRun`]).
+struct StatementCall {
+    state: AppState,
+    principal: Principal,
+    headers: HeaderMap,
+    /// The text the person wrote, with its `{{name}}` placeholders filled.
+    statement: String,
+    engine: String,
+    user_id: String,
+    tables_read: Vec<String>,
+    run: std::sync::Arc<crate::query_limits::QueryRun>,
+    text: FailureText,
+}
+
+/// What a statement that reached an answer hands back to the handler.
+struct StatementRan {
+    engine_rows: EngineRows,
+    /// What the engine ran, for the audit event.
+    rewritten: String,
+    /// What the rewrite applied, for the result's metrics.
+    obligations: Vec<&'static str>,
+    started_epoch_ms: i64,
+    row_limit: usize,
+}
+
+/// Runs a statement from the limits read through the engine call in a
+/// detached task that this function awaits (`QS-17`, see the call site in
+/// [`run_statement_with`]).
+///
+/// # Errors
+///
+/// The failure of any step, as [`run_statement_task`] reports it, or a fixed
+/// internal failure when the task itself died (a panic); the task's own error
+/// text goes to the log only.
+async fn run_statement_detached(call: StatementCall) -> Result<StatementRan, AssistantFailure> {
+    match tokio::spawn(run_statement_task(call)).await {
         Ok(outcome) => outcome,
         Err(err) => {
             tracing::error!(%err, "the detached query task did not finish");
-            Err(EngineFailure::fixed(ApiError::Internal(
+            Err(AssistantFailure::fixed(ApiError::Internal(
                 "The query could not be completed.".to_owned(),
             )))
         }
     }
+}
+
+/// The body of the detached task: the limits read, the Trino keyword guard,
+/// the policy rewrite, the settings guard and the engine call, in the order
+/// `run_statement_with` always kept. Every refusal writes its history row
+/// exactly as before; the difference is that none of it is cancelled when the
+/// request is dropped.
+///
+/// # Errors
+///
+/// The refusal or failure of the first step that stops the statement.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the guards of `run_statement_with` moved here whole (QS-17): one linear \
+              order, each ending in its own history record; splitting them would \
+              scatter an order whose sequence is the route's correctness"
+)]
+async fn run_statement_task(call: StatementCall) -> Result<StatementRan, AssistantFailure> {
+    let StatementCall {
+        state,
+        principal: p,
+        headers,
+        statement,
+        engine,
+        user_id,
+        tables_read,
+        run,
+        text,
+    } = call;
+    // `QS-17`: the clock starts with the statement, before the limits read,
+    // so a run stopped early is timed from its start.
+    let started = Instant::now();
+    let started_epoch_ms = epoch_ms();
+    // BI-5: this caller's limits.
+    let limits = run.limits().await?;
+    let row_limit = limits.studio_rows as usize;
+
+    if engine == "trino" && !is_trino_safe(&statement) {
+        let refusal = ApiError::Unprocessable(
+            "This statement is not permitted against Trino (write, session, or procedure \
+             keyword detected)."
+                .to_owned(),
+        );
+        record_blocked(
+            &state,
+            &p,
+            &headers,
+            &statement,
+            &engine,
+            &tables_read,
+            &refusal,
+        )
+        .await;
+        return Err(AssistantFailure::fixed(refusal));
+    }
+
+    // WS7 item C2: every ad hoc SQL surface is rewritten through the same
+    // `sql_rewrite::enforce` (Phase B) before it reaches EITHER engine —
+    // still after `is_read_only`, per this route's existing ordering.
+    // `rewrite_and_report_for_principal` times the rewrite itself for
+    // `policyDecisionP95Ms`, so starting the run's clock earlier changes
+    // nothing there.
+    //
+    // `statement` is what the user wrote with its `{{name}}` placeholders
+    // already filled (`query-parameters.md`, decision 14): query history records it, literals
+    // included, so `download` re-rewrites it for the caller's roles at that
+    // time and needs no values. `rewritten` is what the engine runs and the
+    // audit event records (`SEC-21`, `SEC-33`).
+    // QS-10 (LH-QS-2-05), D4: keep what the rewrite applied so the result
+    // reports it; `rewritten` is still the SQL the engine runs.
+    let rewrite =
+        match rewrite_and_report_for_principal(&state, &statement, &engine, &p, &headers).await {
+            Ok(rewrite) => rewrite,
+            Err(err) => {
+                // A 4xx from the rewrite is the gate refusing (the policy, the
+                // tenant's tables, the caller's own tenant header); a 5xx is
+                // the service failing while asking. The history row says
+                // which.
+                let status: &'static str = if err.status() < 500 {
+                    "blocked"
+                } else {
+                    "failed"
+                };
+                record_uncompleted_run(
+                    &state,
+                    (&p, &headers),
+                    &statement,
+                    &engine,
+                    status,
+                    &err.to_string(),
+                    &tables_read,
+                    0,
+                )
+                .await;
+                return Err(AssistantFailure::fixed(err));
+            }
+        };
+    let rewritten = rewrite.sql;
+    // SEC-21: a statement's own `SETTINGS` would override the cap the run
+    // sends with the request. Trino has no such settings in its client.
+    if !is_trino_engine(&engine)
+        && let Err(refusal) = refuse_unlisted_settings(&rewritten)
+    {
+        record_blocked(
+            &state,
+            &p,
+            &headers,
+            &statement,
+            &engine,
+            &tables_read,
+            &refusal,
+        )
+        .await;
+        return Err(AssistantFailure::fixed(refusal));
+    }
+
+    // QS-4: every run that reaches the engine is recorded, whether it
+    // answered or not. BI-5's limits travel with the call, so a run the time
+    // limit or a Stop ended ends here with the limit's own fixed sentence —
+    // and that sentence, not the engine's text, is what the history row
+    // carries, exactly as the response does. A Stop is recorded `stopped`; a
+    // statement the engine refused is recorded as a classified sentence with
+    // the reference the response carries (`EngineFailure`).
+    //
+    // LH-QS-2-08 (owner 2026-11-12): the failure comes in two copies — the
+    // model's copy (`failure.response`, the engine's trimmed diagnosis so
+    // the model can correct its SQL) and the browser's copy
+    // (`failure.message`, the fixed sentence and the same reference). The
+    // console's copy is the response's text already; the assistant's tools
+    // need both.
+    let engine_rows = run_engine_and_record(DetachedRun {
+        state,
+        principal: p,
+        headers,
+        statement,
+        rewritten: rewritten.clone(),
+        engine,
+        user_id,
+        tables_read,
+        run,
+        limits,
+        text,
+        started,
+    })
+    .await
+    .map_err(AssistantFailure::from_engine)?;
+    Ok(StatementRan {
+        engine_rows,
+        rewritten,
+        obligations: rewrite.obligations,
+        started_epoch_ms,
+        row_limit,
+    })
 }
 
 /// Answers whether `sql` would run for `principal` on `engine`, without
@@ -2259,114 +2526,36 @@ async fn run_statement_with(
         return Err(AssistantFailure::fixed(ApiError::unauthorized()));
     };
     let user_id = p.id.uuid().to_string();
-    // BI-5: this caller's limits and the run (`X-Run-Id`) the statement
-    // belongs to, so Stop can find it.
+    // BI-5: the run (`X-Run-Id`) the statement belongs to, so Stop can find
+    // it. It is read here, not in the task below: a task-local does not cross
+    // `tokio::spawn`.
     let run = crate::query_limits::QueryRun::current_or_detached();
-    let limits = run.limits().await?;
-    let row_limit = limits.studio_rows as usize;
 
-    if engine == "trino" && !is_trino_safe(statement) {
-        let refusal = ApiError::Unprocessable(
-            "This statement is not permitted against Trino (write, session, or procedure \
-             keyword detected)."
-                .to_owned(),
-        );
-        record_blocked(state, p, headers, statement, engine, &tables_read, &refusal).await;
-        return Err(AssistantFailure::fixed(refusal));
-    }
-
-    // WS7 item C2: every ad hoc SQL surface is rewritten through the same
-    // `sql_rewrite::enforce` (Phase B) before it reaches EITHER engine —
-    // still after `is_read_only`, per this route's existing ordering, and
-    // before `started`/`Instant::now()` below so the elapsed time recorded
-    // for `policyDecisionP95Ms` covers exactly the rewrite step, nothing
-    // else.
-    //
-    // `statement` is what the user wrote with its `{{name}}` placeholders
-    // already filled (`query-parameters.md`, decision 14): query history records it, literals
-    // included, so `download` re-rewrites it for the caller's roles at that
-    // time and needs no values. `rewritten` is what the engine runs and the
-    // audit event records (`SEC-21`, `SEC-33`).
-    // QS-10 (LH-QS-2-05), D4: keep what the rewrite applied so the result
-    // reports it; `rewritten` is still the SQL the engine runs.
-    let rewrite = match rewrite_and_report_for_principal(state, statement, engine, p, headers).await
-    {
-        Ok(rewrite) => rewrite,
-        Err(err) => {
-            // A 4xx from the rewrite is the gate refusing (the policy, the
-            // tenant's tables, the caller's own tenant header); a 5xx is
-            // the service failing while asking. The history row says
-            // which.
-            let status: &'static str = if err.status() < 500 {
-                "blocked"
-            } else {
-                "failed"
-            };
-            record_uncompleted_run(
-                state,
-                (p, headers),
-                statement,
-                engine,
-                status,
-                &err.to_string(),
-                &tables_read,
-                0,
-            )
-            .await;
-            return Err(AssistantFailure::fixed(err));
-        }
-    };
-    let rewritten = rewrite.sql;
-    // SEC-21: a statement's own `SETTINGS` would override the cap the run
-    // sends with the request. Trino has no such settings in its client.
-    if !is_trino_engine(engine)
-        && let Err(refusal) = refuse_unlisted_settings(&rewritten)
-    {
-        record_blocked(state, p, headers, statement, engine, &tables_read, &refusal).await;
-        return Err(AssistantFailure::fixed(refusal));
-    }
-
-    let started = Instant::now();
-    let started_epoch_ms = epoch_ms();
-
-    // QS-4: every run that reaches the engine is recorded, whether it
-    // answered or not. BI-5's limits travel with the call, so a run the time
-    // limit or a Stop ended ends here with the limit's own fixed sentence —
-    // and that sentence, not the engine's text, is what the history row
-    // carries, exactly as the response does. A Stop is recorded `stopped`; a
-    // statement the engine refused is recorded as a classified sentence with
-    // the reference the response carries (`EngineFailure`).
-    //
-    // `BI-63` (`BI-5-AC2`): the engine call and the write of a run that did not
-    // complete run in a detached task (`run_engine_detached`), because the
-    // console aborts the run request right after it presses Stop and axum
-    // drops this future with the connection; a write placed after the call
-    // here never ran for a stopped run.
-    let (columns, mut rows, duration_ms, scanned_bytes) = match run_engine_detached(DetachedRun {
+    // `QS-17` (LH-UX-9-03): everything from the limits read to the engine
+    // call runs in ONE detached task. The console aborts the run request
+    // right after it presses Stop, and axum drops this future with the
+    // connection; before, a Stop that landed during the limits read or the
+    // policy rewrite dropped the request before the task that records a
+    // stopped run existed, so History had no row. A spawned task is not
+    // dropped with its caller, so the run is recorded either way, once.
+    let StatementRan {
+        engine_rows: (columns, mut rows, duration_ms, scanned_bytes),
+        rewritten,
+        obligations,
+        started_epoch_ms,
+        row_limit,
+    } = run_statement_detached(StatementCall {
         state: state.clone(),
         principal: p.clone(),
         headers: headers.clone(),
         statement: statement.to_owned(),
-        rewritten: rewritten.clone(),
         engine: engine.to_owned(),
         user_id: user_id.clone(),
         tables_read: tables_read.clone(),
         run,
-        limits,
         text,
-        started,
     })
-    .await
-    {
-        Ok(result) => result,
-        // LH-QS-2-08 (owner 2026-11-12): the failure comes in two
-        // copies — the model's copy (`failure.response`, the engine's
-        // trimmed diagnosis so the model can correct its SQL) and the
-        // browser's copy (`failure.message`, the fixed sentence and the
-        // same reference). The console's copy is the response's text
-        // already; the assistant's tools need both.
-        Err(failure) => return Err(AssistantFailure::from_engine(failure)),
-    };
+    .await?;
 
     // The console renders every row it receives, so an unbounded `SELECT *`
     // used to be enough to freeze the tab — see the note above this function.
@@ -2475,7 +2664,7 @@ async fn run_statement_with(
         // what the rewrite actually applied. `metrics` is the field the
         // console reads; no table or column name is reported.
         if let Some(metrics) = map.get_mut("metrics").and_then(Value::as_object_mut) {
-            metrics.insert("policyObligations".to_owned(), json!(rewrite.obligations));
+            metrics.insert("policyObligations".to_owned(), json!(obligations));
         }
     }
     Ok(ApiJson(body))

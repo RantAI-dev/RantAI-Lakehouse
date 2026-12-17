@@ -794,7 +794,7 @@ async fn mock_clickhouse_with_stored_chart(owner: &str, stale_format: bool) -> M
     });
     Mock::given(method("POST"))
         .and(body_string_contains(
-            "SELECT is_deleted, board FROM console.bi_chart",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart",
         ))
         .respond_with(rows(&json!([{ "is_deleted": 0, "board": STORED_BOARD }])))
         .mount(&ch)
@@ -814,7 +814,7 @@ async fn mock_clickhouse_with_stored_chart(owner: &str, stale_format: bool) -> M
         .await;
     Mock::given(method("POST"))
         .and(body_string_contains(
-            "SELECT is_deleted, owner_id FROM console.bi_board",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board",
         ))
         .respond_with(rows(&json!([{ "is_deleted": 0, "owner_id": owner }])))
         .mount(&ch)

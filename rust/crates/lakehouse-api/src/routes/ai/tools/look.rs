@@ -455,7 +455,9 @@ async fn save_edited_chart(
     // QA `LH-BI-5-01` (`BI-45`, plan D5): the reformat saves the chart through
     // the checked save, so a limit that ends its statement is the tile's
     // answer and nothing is stored.
-    crate::routes::support::insert_chart_checked(ch, &spec)
+    // SEC-96: the rewritten tile records the caller's tenant.
+    let tenant = principal.map_or_else(String::new, crate::routes::dashboard_access::first_tenant);
+    crate::routes::support::insert_chart_checked(ch, &spec, &tenant)
         .await
         .map_err(crate::routes::support::failure_as_tool_reply)?;
     snapshot_as(ch, &spec.board, principal).await;

@@ -207,10 +207,37 @@ pub enum GateTargets {
     /// The tables the statement names, canonicalised (see [`canonicalize`])
     /// and sorted, so the same statement always hands the gate the same
     /// list.
+    ///
+    /// An Iceberg metadata table is named as its base table: a statement
+    /// reading `bronze.orders$files` (or `"bronze"."orders$partitions"`)
+    /// hands the gate `bronze.orders`, the table whose access decides it
+    /// (`SEC-98`, QA `LH-ADM-18-01`). Reading a table's metadata is reading
+    /// that table.
     Tables(Vec<String>),
     /// The statement lists objects (`SHOW TABLES`, `SHOW DATABASES`, ...)
     /// without naming one table to gate.
     ListsObjects,
+    /// The statement reads a catalog's own metadata (`information_schema`,
+    /// Trino's `system`/`jmx` catalogs, or a catalog's `system` schema).
+    ///
+    /// Such a read lists every tenant's schemas, tables and columns, so a
+    /// narrowed caller is refused it; the catalog's own tenant is one of
+    /// those callers in a deployment that holds several (`SEC-98`, QA
+    /// `LH-ADM-18-01`). The caller decides, because only the caller knows
+    /// the caller's reach.
+    CatalogMetadata {
+        /// The metadata object as the statement named it — the fixed
+        /// refusal sentence names it and nothing upstream does.
+        table: String,
+    },
+    /// A table reference with a `$` metadata suffix this guard does not
+    /// know. Refused for every caller (`SEC-98`): the guard cannot prove
+    /// what such a name reads, so it does not pass it along.
+    UnknownMetadata {
+        /// The reference as the statement named it, for the refusal
+        /// sentence.
+        table: String,
+    },
 }
 
 /// The tables `sql` names, or that it lists objects without naming one
@@ -259,9 +286,12 @@ pub fn gate_targets(sql: &str, dialect: &dyn Dialect) -> Option<GateTargets> {
     for stmt in &statements {
         match statement_gate_targets(stmt) {
             GateTargets::Tables(named) => tables.extend(named),
-            // Fail closed: one statement that lists objects makes the
-            // whole input a listing, whatever the others name.
-            GateTargets::ListsObjects => return Some(GateTargets::ListsObjects),
+            // Fail closed: one statement that lists objects, names an
+            // unknown metadata table or reads a catalog's own metadata
+            // decides the whole input, whatever the others name.
+            refusal @ (GateTargets::ListsObjects
+            | GateTargets::CatalogMetadata { .. }
+            | GateTargets::UnknownMetadata { .. }) => return Some(refusal),
         }
     }
     // Sorted: the same statement must hand the gate the same list every
@@ -275,19 +305,16 @@ pub fn gate_targets(sql: &str, dialect: &dyn Dialect) -> Option<GateTargets> {
 fn statement_gate_targets(stmt: &Statement) -> GateTargets {
     match stmt {
         // A query's tables are the ones `referenced_tables` finds in it.
-        Statement::Query(_) => GateTargets::Tables(
-            referenced_tables_of(std::slice::from_ref(stmt))
-                .into_iter()
-                .map(|key| key.short)
-                .collect(),
-        ),
+        Statement::Query(_) => {
+            classify_table_keys(referenced_tables_of(std::slice::from_ref(stmt)))
+        }
         Statement::Explain { statement, .. } => statement_gate_targets(statement),
         Statement::ExplainTable { table_name, .. } => {
-            GateTargets::Tables(vec![canonical_object_name(table_name)])
+            classify_table_keys([table_keys_of(table_name)])
         }
         Statement::ShowColumns { show_options, .. } => {
             if let Some(name) = show_columns_table(show_options) {
-                GateTargets::Tables(vec![canonical_object_name(name)])
+                classify_table_keys([table_keys_of(name)])
             } else {
                 GateTargets::ListsObjects
             }
@@ -295,6 +322,123 @@ fn statement_gate_targets(stmt: &Statement) -> GateTargets {
         // Every other kind names no table the gate could check: it is a
         // listing, never "no tables".
         _ => GateTargets::ListsObjects,
+    }
+}
+
+/// [`TableKeys`] for one `ObjectName` — the two keys the gate's
+/// classification reads.
+fn table_keys_of(name: &ObjectName) -> TableKeys {
+    TableKeys::from_parts(&object_name_parts(name))
+}
+
+/// The Iceberg metadata-table suffixes `Trino`'s Iceberg connector exposes
+/// (Trino 484, "Metadata tables"): `$properties`, `$history`,
+/// `$metadata_log_entries`, `$snapshots`, `$manifests` and
+/// `$all_manifests`, `$partitions`, `$files`, `$entries` and `$all_entries`,
+/// `$refs`.
+///
+/// The list is closed on purpose: a suffix outside it is
+/// [`GateTargets::UnknownMetadata`], not a table this guard guesses about
+/// (`SEC-98`, AGENTS.md principle 3).
+const METADATA_TABLE_SUFFIXES: [&str; 11] = [
+    "properties",
+    "history",
+    "metadata_log_entries",
+    "snapshots",
+    "manifests",
+    "all_manifests",
+    "partitions",
+    "files",
+    "entries",
+    "all_entries",
+    "refs",
+];
+
+/// One table reference, as the tenant gate reads it.
+enum GateName {
+    /// A real table to gate — a plain name, or a metadata table's base.
+    Table(String),
+    /// A catalog's own metadata object — see [`GateTargets::CatalogMetadata`].
+    CatalogMetadata(String),
+    /// A `$` suffix this guard does not know — see
+    /// [`GateTargets::UnknownMetadata`].
+    UnknownMetadata(String),
+}
+
+/// Classify every table a query names, with the same collector the policy
+/// rewrite uses (`AGENTS.md` rule 4) plus the metadata rules `SEC-98` adds.
+///
+/// The first refusal in sorted order decides the statement, so the same
+/// statement always answers the same way: `HashSet` iteration order is not
+/// stable, and a refusal sentence that changed between two runs would be
+/// an oracle of its own.
+fn classify_table_keys(keys: impl IntoIterator<Item = TableKeys>) -> GateTargets {
+    let mut keys: Vec<TableKeys> = keys.into_iter().collect();
+    keys.sort_by(|a, b| a.short.cmp(&b.short).then_with(|| a.full.cmp(&b.full)));
+    let mut tables = Vec::new();
+    for key in &keys {
+        match gate_name(key) {
+            GateName::Table(name) => tables.push(name),
+            GateName::CatalogMetadata(table) => {
+                return GateTargets::CatalogMetadata { table };
+            }
+            GateName::UnknownMetadata(table) => {
+                return GateTargets::UnknownMetadata { table };
+            }
+        }
+    }
+    GateTargets::Tables(tables)
+}
+
+/// How the gate reads one table reference.
+///
+/// A metadata table is its base table: `bronze.orders$files`,
+/// `iceberg.bronze."orders$partitions"` and a `VERSION AS OF` query on
+/// either all gate `bronze.orders`, because reading the metadata of a table
+/// is reading that table (`SEC-98`, QA `LH-ADM-18-01`). A catalog's own
+/// metadata is recognised before the suffix rule: `information_schema` and
+/// the `system` schemas hold no tenant's table but every tenant's names.
+fn gate_name(key: &TableKeys) -> GateName {
+    if is_catalog_metadata(&key.full) {
+        return GateName::CatalogMetadata(key.short.clone());
+    }
+    let short = &key.short;
+    let (schema, table) = match short.rsplit_once('.') {
+        Some((schema, table)) => (Some(schema), table),
+        None => (None, short.as_str()),
+    };
+    let Some((base, suffix)) = table.split_once('$') else {
+        return GateName::Table(short.clone());
+    };
+    if base.is_empty() || !METADATA_TABLE_SUFFIXES.contains(&suffix) {
+        return GateName::UnknownMetadata(short.clone());
+    }
+    GateName::Table(match schema {
+        Some(schema) => format!("{schema}.{base}"),
+        None => base.to_owned(),
+    })
+}
+
+/// Whether the full dotted name reads a catalog's own metadata rather than
+/// a table a tenant can own.
+///
+/// The short key drops a leading catalog, so the catalog is read from
+/// `full`: `system.metadata.*` and `system.jdbc.*` are Trino's system
+/// catalog, `jmx.*` its JMX catalog, and `<catalog>.information_schema.*`
+/// and `<catalog>.system.*` the connector's own metadata schema.
+fn is_catalog_metadata(full: &str) -> bool {
+    let parts: Vec<&str> = full.split('.').collect();
+    match parts.as_slice() {
+        // `schema.table`: `information_schema` is the metadata schema of the
+        // catalog the statement is run in.
+        [schema, _table] => matches!(*schema, "information_schema"),
+        // `catalog.schema.table`: the catalog itself, or the connector's
+        // `information_schema`/`system` schema.
+        [catalog, schema, _table, ..] => {
+            matches!(*catalog, "system" | "jmx")
+                || matches!(*schema, "information_schema" | "system")
+        }
+        _ => false,
     }
 }
 
@@ -683,6 +827,131 @@ pub(crate) fn short_key_of(table: &str) -> String {
     }
 }
 
+/// The catalog name `Trino` reads Iceberg tables under (`iceberg.bronze.<t>`).
+const TRINO_ICEBERG_CATALOG: &str = "iceberg";
+
+/// Rewrites `bronze.<t>` to the engine's own Iceberg name (`QS-19`).
+struct BronzeShortNames<'a> {
+    engine: Engine,
+    /// `ICEBERG_QUERY_DB`, the `ClickHouse` database that exposes the Iceberg
+    /// catalog; `None` when the deployment has none.
+    iceberg_db: Option<&'a str>,
+    rewrote: bool,
+}
+
+impl sqlparser::ast::VisitorMut for BronzeShortNames<'_> {
+    type Break = Infallible;
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Infallible> {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        else {
+            return ControlFlow::Continue(());
+        };
+        let [
+            ObjectNamePart::Identifier(schema),
+            ObjectNamePart::Identifier(table),
+        ] = name.0.as_slice()
+        else {
+            return ControlFlow::Continue(());
+        };
+        if !schema.value.eq_ignore_ascii_case("bronze") {
+            return ControlFlow::Continue(());
+        }
+        let table = table.clone();
+        let parts = match self.engine {
+            Engine::Trino => vec![
+                SqlIdent::new(TRINO_ICEBERG_CATALOG),
+                SqlIdent::new("bronze"),
+                table,
+            ],
+            Engine::ClickHouse => {
+                let Some(db) = self.iceberg_db else {
+                    return ControlFlow::Continue(());
+                };
+                // `ClickHouse` exposes an Iceberg table as one identifier
+                // named `namespace.table` inside the catalog database.
+                vec![
+                    SqlIdent::new(db),
+                    SqlIdent::with_quote('`', format!("bronze.{}", table.value)),
+                ]
+            }
+        };
+        name.0 = parts.into_iter().map(ObjectNamePart::Identifier).collect();
+        self.rewrote = true;
+        ControlFlow::Continue(())
+    }
+}
+
+/// `QS-19` (`LH-UX-9-04`): the Catalog calls a Bronze table `bronze.<t>`, a
+/// name neither engine runs (`Trino` has no session catalog; `ClickHouse` has
+/// no database `bronze`). A two-part table reference whose schema is `bronze`
+/// (any case, quoted or not) becomes the engine's own Iceberg name:
+/// `iceberg.bronze.<t>` on `Trino`, ``<ICEBERG_QUERY_DB>.`bronze.<t>` `` on
+/// `ClickHouse`.
+///
+/// It goes through the parsed statement, never a string replace, and runs
+/// BEFORE the tenant gate and the policy rewrite so both see the name they
+/// see for the full spelling: [`canonicalize`] gives `bronze.<t>` for all
+/// three. Only `bronze` is rewritten; a CTE or an alias named `bronze` is a
+/// single part or a column qualifier, never a two-part `FROM` name.
+///
+/// `None` means the statement is unchanged: it does not parse (the policy
+/// rewrite refuses it later with its own answer), it names no such table, or
+/// the engine is `ClickHouse` and `iceberg_db` is not configured (no name to
+/// rewrite to, so the engine's own refusal stands).
+#[must_use]
+pub fn expand_bronze_short_names(
+    sql: &str,
+    engine: Engine,
+    iceberg_db: Option<&str>,
+) -> Option<String> {
+    match engine {
+        Engine::Trino => expand_bronze_with(sql, &TrinoDialect::default(), engine, iceberg_db),
+        Engine::ClickHouse => expand_bronze_with(
+            sql,
+            &sqlparser::dialect::ClickHouseDialect {},
+            engine,
+            iceberg_db,
+        ),
+    }
+}
+
+fn expand_bronze_with(
+    sql: &str,
+    dialect: &dyn Dialect,
+    engine: Engine,
+    iceberg_db: Option<&str>,
+) -> Option<String> {
+    let mut statements = Parser::parse_sql(dialect, sql).ok()?;
+    let mut visitor = BronzeShortNames {
+        engine,
+        iceberg_db,
+        rewrote: false,
+    };
+    for stmt in &mut statements {
+        let _: ControlFlow<Infallible> = sqlparser::ast::VisitMut::visit(stmt, &mut visitor);
+    }
+    if !visitor.rewrote {
+        return None;
+    }
+    // The statement is printed again, so a literal is re-encoded as the
+    // policy rewrite does (see `ReEncodeLiterals`).
+    if dialect.supports_string_literal_backslash_escape() {
+        for stmt in &mut statements {
+            let _ = sqlparser::ast::VisitMut::visit(stmt, &mut ReEncodeLiterals);
+        }
+    }
+    Some(
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 /// `DATA-15` F2: the literal-free form of a query and the identifiers it
 /// uses, which the asset page's usage figures are built from.
 #[cfg(test)]
@@ -733,6 +1002,133 @@ mod usage_forms {
         let mut used: Vec<String> = used.into_iter().collect();
         used.sort();
         assert_eq!(used, vec!["amount", "id", "status"]);
+    }
+}
+
+#[cfg(test)]
+mod bronze_short_names {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use sqlparser::dialect::ClickHouseDialect;
+
+    use super::{Engine, TrinoDialect, expand_bronze_short_names, referenced_table_keys};
+
+    fn trino(sql: &str) -> Option<String> {
+        expand_bronze_short_names(sql, Engine::Trino, None)
+    }
+
+    fn clickhouse(sql: &str) -> Option<String> {
+        expand_bronze_short_names(sql, Engine::ClickHouse, Some("icecat_api"))
+    }
+
+    /// `QS-19`: the Catalog's name runs on `Trino` as `iceberg.bronze.<t>`.
+    #[test]
+    fn a_short_bronze_name_becomes_the_trino_iceberg_name() {
+        let out = trino("select * from bronze.t").unwrap();
+        assert_eq!(out, "SELECT * FROM iceberg.bronze.t");
+    }
+
+    /// `QS-19`: and on `ClickHouse` as the catalog database's one identifier.
+    #[test]
+    fn a_short_bronze_name_becomes_the_clickhouse_iceberg_name() {
+        let out = clickhouse("select * from bronze.t").unwrap();
+        assert_eq!(out, "SELECT * FROM icecat_api.`bronze.t`");
+    }
+
+    #[test]
+    fn the_schema_is_matched_in_any_case_and_quoted_or_not() {
+        assert_eq!(
+            trino("SELECT * FROM BRONZE.t").unwrap(),
+            "SELECT * FROM iceberg.bronze.t"
+        );
+        assert_eq!(
+            trino("SELECT * FROM \"bronze\".\"t\"").unwrap(),
+            "SELECT * FROM iceberg.bronze.\"t\""
+        );
+        assert_eq!(
+            clickhouse("SELECT * FROM BRONZE.t").unwrap(),
+            "SELECT * FROM icecat_api.`bronze.t`"
+        );
+        assert_eq!(
+            clickhouse("SELECT * FROM `bronze`.`t`").unwrap(),
+            "SELECT * FROM icecat_api.`bronze.t`"
+        );
+    }
+
+    /// A reference in a join, a subquery or a CTE body is reached too, and
+    /// its alias is kept.
+    #[test]
+    fn a_short_name_in_a_join_a_subquery_and_a_cte_is_rewritten_with_its_alias() {
+        let out = trino(
+            "WITH c AS (SELECT id FROM bronze.a) \
+             SELECT * FROM c JOIN bronze.b AS b ON c.id = b.id \
+             WHERE b.id IN (SELECT id FROM bronze.d)",
+        )
+        .unwrap();
+        assert!(out.contains("FROM iceberg.bronze.a"), "{out}");
+        assert!(out.contains("JOIN iceberg.bronze.b AS b"), "{out}");
+        assert!(out.contains("FROM iceberg.bronze.d"), "{out}");
+    }
+
+    #[test]
+    fn silver_a_full_name_and_a_cte_named_bronze_are_not_rewritten() {
+        for sql in [
+            "SELECT * FROM silver.t",
+            "SELECT * FROM iceberg.bronze.t",
+            "SELECT * FROM icecat_api.`bronze.t`",
+            "SELECT * FROM `bronze.t`",
+            "WITH bronze AS (SELECT 1 AS t) SELECT t FROM bronze",
+            "SELECT bronze.t FROM x AS bronze",
+        ] {
+            assert_eq!(trino(sql), None, "trino: {sql}");
+            assert_eq!(clickhouse(sql), None, "clickhouse: {sql}");
+        }
+    }
+
+    /// With no `ICEBERG_QUERY_DB` there is no `ClickHouse` name to rewrite to,
+    /// and a statement that does not parse is left to the policy rewrite.
+    #[test]
+    fn nothing_is_rewritten_without_a_clickhouse_catalog_database_or_a_parse() {
+        assert_eq!(
+            expand_bronze_short_names("SELECT * FROM bronze.t", Engine::ClickHouse, None),
+            None
+        );
+        assert_eq!(trino("orders, please"), None);
+    }
+
+    /// The gate and the policies bind on the same key for the short name,
+    /// the full Trino name and the `ClickHouse` name.
+    #[test]
+    fn the_rewritten_name_binds_the_same_policy_key_as_every_spelling() {
+        let short = |sql: &str| {
+            referenced_table_keys(sql, &ClickHouseDialect {})
+                .unwrap()
+                .into_iter()
+                .map(|k| k.short)
+                .collect::<Vec<_>>()
+        };
+        let before = short("SELECT * FROM bronze.t");
+        assert_eq!(before, vec!["bronze.t".to_owned()]);
+        assert_eq!(
+            short(&clickhouse("SELECT * FROM bronze.t").unwrap()),
+            before
+        );
+        let trino_keys = referenced_table_keys(
+            &trino("SELECT * FROM bronze.t").unwrap(),
+            &TrinoDialect::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|k| k.short)
+        .collect::<Vec<_>>();
+        assert_eq!(trino_keys, before);
+    }
+
+    /// A backslash literal survives the second print.
+    #[test]
+    fn a_literal_with_a_backslash_survives_the_rewrite() {
+        let out = clickhouse("SELECT * FROM bronze.t WHERE c = 'a\\\\b'").unwrap();
+        assert!(out.contains("'a\\\\b'"), "{out}");
     }
 }
 
@@ -938,7 +1334,22 @@ mod gate_targets {
 
     use sqlparser::dialect::{ClickHouseDialect, Dialect, GenericDialect};
 
-    use super::GateTargets;
+    use super::{GateTargets, TrinoDialect};
+
+    /// The Iceberg metadata-table suffixes the guard reads (`SEC-98`).
+    const METADATA_SUFFIXES: [&str; 11] = [
+        "properties",
+        "history",
+        "metadata_log_entries",
+        "snapshots",
+        "manifests",
+        "all_manifests",
+        "partitions",
+        "files",
+        "entries",
+        "all_entries",
+        "refs",
+    ];
 
     /// The two dialects the API reads SQL with.
     fn dialects() -> Vec<Box<dyn Dialect>> {
@@ -1076,6 +1487,174 @@ mod gate_targets {
     fn sql_that_does_not_parse_has_no_gate_targets() {
         for dialect in dialects() {
             assert_eq!(super::gate_targets("SELECT !?", dialect.as_ref()), None);
+        }
+    }
+
+    /// `SEC-98` (QA `LH-ADM-18-01`): reading a table's Iceberg metadata is
+    /// reading that table, so the gate checks the base table for every
+    /// suffix Trino exposes. Otherwise the metadata name looks like an
+    /// unclaimed table and the catalog's own tenant — who may not read
+    /// another tenant's upload — reads its `$files`/`$partitions`/… rows.
+    #[test]
+    fn a_metadata_table_gates_its_base_table_for_every_suffix() {
+        for suffix in METADATA_SUFFIXES {
+            for sql in [
+                format!("SELECT * FROM iceberg.bronze.\"orders${suffix}\""),
+                format!("SELECT * FROM \"iceberg\".\"bronze\".\"orders${suffix}\""),
+            ] {
+                for dialect in dialects() {
+                    assert_eq!(
+                        super::gate_targets(&sql, dialect.as_ref()),
+                        Some(GateTargets::Tables(vec!["bronze.orders".to_owned()])),
+                        "sql={sql}"
+                    );
+                }
+            }
+            // Trino reads `$` as an identifier character, so the reported
+            // QA shape (`qa_adm18_b$files`) needs no quotes there; the
+            // ClickHouse dialect does not, which is why the quoted form
+            // above is the one both dialects read.
+            let unquoted = format!("SELECT * FROM iceberg.bronze.orders${suffix}");
+            assert_eq!(
+                super::gate_targets(&unquoted, &TrinoDialect::default()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()])),
+                "sql={unquoted}"
+            );
+        }
+    }
+
+    /// The quoted forms name the same base table, and so do `DESCRIBE` and
+    /// `SHOW COLUMNS`, `SEC-98`: a metadata read through another statement
+    /// kind is still the same table's metadata.
+    #[test]
+    fn a_quoted_or_described_metadata_table_still_gates_its_base() {
+        for dialect in dialects() {
+            assert_eq!(
+                super::gate_targets(
+                    "SELECT * FROM iceberg.bronze.\"orders$partitions\"",
+                    dialect.as_ref()
+                ),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+            assert_eq!(
+                super::gate_targets("DESCRIBE iceberg.bronze.\"orders$files\"", dialect.as_ref()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+            assert_eq!(
+                super::gate_targets(
+                    "SHOW COLUMNS FROM iceberg.bronze.\"orders$snapshots\"",
+                    dialect.as_ref()
+                ),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+        }
+    }
+
+    /// `DATA-21` D2's `VERSION AS OF` form is parsed by
+    /// [`TrinoDialect`], and the version a metadata read names does not
+    /// change which table it reads (`SEC-98`).
+    #[test]
+    fn a_metadata_table_for_a_past_version_gates_its_base() {
+        for sql in [
+            "SELECT * FROM iceberg.bronze.\"orders$files\" VERSION AS OF 12",
+            "SELECT * FROM iceberg.bronze.\"orders$snapshots\" FOR VERSION AS OF 12",
+        ] {
+            let normalized = super::normalize_past_version_clause(sql).expect("a version id");
+            assert_eq!(
+                super::gate_targets(&normalized, &TrinoDialect::default()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()])),
+                "sql={sql}"
+            );
+        }
+    }
+
+    /// `SEC-98`: a `$` suffix outside the list is refused for every caller.
+    /// The guard cannot prove what such a name reads, so it does not hand it
+    /// to the table-by-table check as if it were a plain table.
+    #[test]
+    fn an_unknown_metadata_suffix_is_refused() {
+        for (sql, table) in [
+            (
+                "SELECT * FROM iceberg.bronze.\"orders$bogus\"",
+                "bronze.orders$bogus",
+            ),
+            ("SELECT * FROM iceberg.bronze.\"orders$\"", "bronze.orders$"),
+            (
+                "SELECT * FROM iceberg.bronze.\"orders$files$history\"",
+                "bronze.orders$files$history",
+            ),
+        ] {
+            for dialect in dialects() {
+                assert_eq!(
+                    super::gate_targets(sql, dialect.as_ref()),
+                    Some(GateTargets::UnknownMetadata {
+                        table: table.to_owned()
+                    }),
+                    "sql={sql}"
+                );
+            }
+        }
+    }
+
+    /// `SEC-98`: a catalog's own metadata lists every tenant's schema, table
+    /// and column names, so the guard reports it instead of treating it as an
+    /// unclaimed table. `information_schema` (two- or three-part) and Trino's
+    /// `system`/`jmx` catalogs and per-catalog `system` schema are the
+    /// shapes.
+    #[test]
+    fn a_catalogs_own_metadata_is_reported_not_gated_as_a_table() {
+        for (sql, table) in [
+            (
+                "SELECT table_name FROM iceberg.information_schema.tables",
+                "information_schema.tables",
+            ),
+            (
+                "SELECT column_name FROM iceberg.information_schema.columns",
+                "information_schema.columns",
+            ),
+            (
+                "SELECT schema_name FROM iceberg.information_schema.schemata",
+                "information_schema.schemata",
+            ),
+            (
+                "SELECT * FROM information_schema.tables",
+                "information_schema.tables",
+            ),
+            (
+                "SELECT * FROM iceberg.system.iceberg_tables",
+                "system.iceberg_tables",
+            ),
+            ("SELECT * FROM system.jdbc.tables", "jdbc.tables"),
+            (
+                "SELECT * FROM system.metadata.table_comments",
+                "metadata.table_comments",
+            ),
+        ] {
+            for dialect in dialects() {
+                assert_eq!(
+                    super::gate_targets(sql, dialect.as_ref()),
+                    Some(GateTargets::CatalogMetadata {
+                        table: table.to_owned()
+                    }),
+                    "sql={sql}"
+                );
+            }
+        }
+    }
+
+    /// The rule did not widen: a plain table is still its own name, and a
+    /// `$` outside the table part is not a metadata suffix.
+    #[test]
+    fn a_plain_table_is_still_its_own_name() {
+        for dialect in dialects() {
+            assert_eq!(
+                super::gate_targets("SELECT * FROM bronze.orders", dialect.as_ref()),
+                Some(GateTargets::Tables(vec!["bronze.orders".to_owned()]))
+            );
+            assert_eq!(
+                super::gate_targets("SELECT * FROM bronze.\"a$b\".orders", dialect.as_ref()),
+                Some(GateTargets::Tables(vec!["a$b.orders".to_owned()]))
+            );
         }
     }
 }
@@ -4810,6 +5389,17 @@ const SENSITIVE_SYSTEM_TABLES: &[&str] = &[
     "system.text_log",
 ];
 
+/// Whether `canonical` is one of [`SENSITIVE_SYSTEM_TABLES`].
+///
+/// The assistant's SQL boundary (`routes::ai::tools::data`, QA
+/// `LH-ADM-13-05`, `SEC-95`) reads this instead of copying the list: a
+/// sensitive table already has its own refusal ("Use the Audit page"), and
+/// that sentence must win over the boundary's generic one.
+#[must_use]
+pub(crate) fn is_sensitive_system_table(canonical: &str) -> bool {
+    SENSITIVE_SYSTEM_TABLES.contains(&canonical)
+}
+
 /// Internal console objects are NEVER readable through user SQL, for ANY
 /// principal — not even one holding `audit:read` or `*:*`. They carry
 /// other users' chat transcripts, dashboard definitions and the source
@@ -4821,6 +5411,17 @@ const SENSITIVE_SYSTEM_TABLES: &[&str] = &[
 /// name (including a three-part name canonicalised to its last two
 /// segments) and can never swallow an ordinary `bronze.<t>` table.
 const INTERNAL_CONSOLE_TABLE_PREFIXES: &[&str] = &["console.", "bronze_meta.", "bronze_meta_sec."];
+
+/// Whether `canonical` names an internal console object — the ONE reading of
+/// [`INTERNAL_CONSOLE_TABLE_PREFIXES`], shared by the governed rewrite below
+/// and the assistant's own SQL boundary (`routes::ai::tools::data`, QA
+/// `LH-ADM-13-05`, `SEC-95`) so the two refuse the same tables.
+#[must_use]
+pub(crate) fn is_internal_console_table(canonical: &str) -> bool {
+    INTERNAL_CONSOLE_TABLE_PREFIXES
+        .iter()
+        .any(|prefix| canonical.starts_with(*prefix))
+}
 
 /// `ClickHouse` table functions this module allows in a governed
 /// query — empty, deliberately. A table-function call reads data by a
@@ -5139,17 +5740,14 @@ impl Visitor for Classifier<'_> {
             return ControlFlow::Continue(());
         }
         let canonical = canonical_object_name(name);
-        if SENSITIVE_SYSTEM_TABLES.contains(&canonical.as_str())
+        if is_sensitive_system_table(&canonical)
             && !self.permissions.iter().any(|p| p == "audit:read")
         {
             return ControlFlow::Break(RewriteError::SensitiveSystemTable { table: canonical });
         }
         // No permissions exception here, unlike the system tables above:
         // an internal console object is refused for every principal.
-        if INTERNAL_CONSOLE_TABLE_PREFIXES
-            .iter()
-            .any(|prefix| canonical.starts_with(*prefix))
-        {
+        if is_internal_console_table(&canonical) {
             return ControlFlow::Break(RewriteError::ConsoleInternalTable { table: canonical });
         }
         ControlFlow::Continue(())

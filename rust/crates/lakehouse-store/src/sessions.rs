@@ -116,6 +116,37 @@ pub async fn list_sessions_for_caller(
     Ok(rows)
 }
 
+/// The id of the live session whose token hash is `token_hash`, or `None`.
+///
+/// `GET /api/auth/sessions` uses it to mark the caller's own row `current`
+/// (`QA LH-ADM-19-02`, ADM-22): the browser cannot be trusted to know which
+/// row it is, and the page must not let a person revoke the session they are
+/// using by accident. The caller passes the SHA-256 of the cookie token it
+/// presented ([`lakehouse_auth::hash_token`]) — the hash is compared inside
+/// Postgres and never returned, logged or put in a response: it is
+/// bearer-equivalent, exactly as [`SessionRow`]'s doc comment explains.
+///
+/// The predicate is [`list_sessions_for_caller`]'s "live" one
+/// (`revoked_at IS NULL AND expires_at > now()`), so a row that would not
+/// authenticate today is never marked current.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] on any query failure.
+pub async fn live_session_id_for_token_hash(
+    pool: &PgPool,
+    token_hash: &str,
+) -> Result<Option<String>, StoreError> {
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id::text FROM session \
+         WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
 /// What can go wrong revoking a session by id — distinct from
 /// [`StoreError`] because the non-enumeration rule on this route is
 /// load-bearing: a session that exists but belongs to someone else, and a

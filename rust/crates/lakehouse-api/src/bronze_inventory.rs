@@ -351,7 +351,9 @@ pub fn unregistered_bronze_tables<S1: std::hash::BuildHasher, S2: std::hash::Bui
 pub async fn resolve(state: &AppState, id: &str) -> Result<ResolvedBronze, ApiError> {
     if let Some(raw_table) = id.strip_prefix("bronze.") {
         if raw_table.is_empty() {
-            return Err(ApiError::NotFound("Asset not found".to_owned()));
+            return Err(ApiError::NotFound(
+                crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+            ));
         }
         if let Some(found) = lookup_registry_by_table_name(state, raw_table).await? {
             return Ok(found);
@@ -363,7 +365,9 @@ pub async fn resolve(state: &AppState, id: &str) -> Result<ResolvedBronze, ApiEr
                 registered: false,
             });
         }
-        return Err(ApiError::NotFound("Asset not found".to_owned()));
+        return Err(ApiError::NotFound(
+            crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+        ));
     }
 
     if let Some(found) = lookup_registry_by_slug(state, id).await? {
@@ -378,7 +382,9 @@ pub async fn resolve(state: &AppState, id: &str) -> Result<ResolvedBronze, ApiEr
         });
     }
 
-    Err(ApiError::NotFound("Asset not found".to_owned()))
+    Err(ApiError::NotFound(
+        crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+    ))
 }
 
 /// How a Bronze restore identifier was resolved (`DATA-67` review fix,
@@ -435,12 +441,16 @@ pub async fn resolve_with_dropped_fallback(
     }
 
     let Some(pool) = state.pg.as_deref() else {
-        return Err(ApiError::NotFound("Asset not found".to_owned()));
+        return Err(ApiError::NotFound(
+            crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+        ));
     };
 
     let dropped = if let Some(raw_table) = id.strip_prefix("bronze.") {
         if raw_table.is_empty() {
-            return Err(ApiError::NotFound("Asset not found".to_owned()));
+            return Err(ApiError::NotFound(
+                crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+            ));
         }
         lakehouse_store::uploads::dropped_table(pool, raw_table).await?
     } else {
@@ -449,7 +459,7 @@ pub async fn resolve_with_dropped_fallback(
 
     dropped
         .map(RestoreResolution::DroppedUpload)
-        .ok_or_else(|| ApiError::NotFound("Asset not found".to_owned()))
+        .ok_or_else(|| ApiError::NotFound(crate::routes::catalog::ASSET_NOT_FOUND.to_owned()))
 }
 
 /// Loads full `Iceberg` table detail from `Lakekeeper`'s `bronze` namespace for

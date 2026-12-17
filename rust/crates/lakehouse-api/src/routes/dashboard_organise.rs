@@ -114,7 +114,9 @@ pub(crate) fn author_of(principal: &Principal) -> Author {
 /// [`Gate::Store`] when the store is unreachable.
 pub(crate) async fn require_board(ch: &ChClient, id: &str, viewer: &Viewer) -> Result<(), Gate> {
     match store::board_row_state(ch, id).await.map_err(Gate::Store)? {
-        Some((0, owner)) if viewer.sees_board(id, &owner) => Ok(()),
+        // SEC-96 (QA LH-ADM-18-04): the tenant rides on the row state, so a
+        // foreign tenant's dashboard is the same "missing" as an unknown id.
+        Some((0, owner, tenant)) if viewer.sees_board(id, &owner, &tenant) => Ok(()),
         _ => Err(Gate::Missing(BOARD_NOT_FOUND)),
     }
 }
@@ -154,8 +156,8 @@ pub(crate) async fn require_chart_board(
         // A dashboard that was purged for good (state 1) is refused like one
         // in the trash: a chart may not be created on a dashboard that is
         // gone (`PR #199 review O SHOULD-FIX 2`).
-        None | Some((1 | 2, _)) => Err(Gate::Missing(BOARD_NOT_FOUND)),
-        Some((_, owner)) if !viewer.sees_board(board, &owner) => {
+        None | Some((1 | 2, _, _)) => Err(Gate::Missing(BOARD_NOT_FOUND)),
+        Some((_, owner, tenant)) if !viewer.sees_board(board, &owner, &tenant) => {
             Err(Gate::Missing(BOARD_NOT_FOUND))
         }
         _ => Ok(()),
@@ -240,10 +242,16 @@ pub(crate) async fn visible_live_chart_board(
     id: &str,
     viewer: &Viewer,
 ) -> Result<Option<String>, Gate> {
-    let Some((state, board)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)? else {
+    let Some((state, board, tenant)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)?
+    else {
         return Ok(None);
     };
     if state != 0 {
+        return Ok(None);
+    }
+    // SEC-96 (QA LH-ADM-18-04): a chart of another tenant is not a chart the
+    // caller may see, whatever board it names.
+    if !viewer.sees_tenant(&tenant) {
         return Ok(None);
     }
     Ok(require_chart_board(ch, Some(&board), viewer)
@@ -270,12 +278,18 @@ pub(crate) async fn require_editable_chart(
     id: &str,
     viewer: &Viewer,
 ) -> Result<String, Gate> {
-    let Some((state, board)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)? else {
+    let Some((state, board, tenant)) = store::chart_row_state(ch, id).await.map_err(Gate::Store)?
+    else {
         // An id that never existed used to be edited into a new chart, so the
         // status code told a caller that the chart is unknown, while one on a
         // board they cannot see was refused.
         return Err(Gate::Missing(CHART_NOT_FOUND));
     };
+    // SEC-96 (QA LH-ADM-18-04): another tenant's chart answers like an id that
+    // never existed; a mutation must never reach it.
+    if !viewer.sees_tenant(&tenant) {
+        return Err(Gate::Missing(CHART_NOT_FOUND));
+    }
     match state {
         0 => {
             // The chart's own sentence, not the dashboard's: a caller must not
@@ -728,8 +742,11 @@ pub(crate) async fn restore_version(
     // write is a store failure and the same request can be sent again.
     // A chart that was in the trash comes out of it here: the new row has the
     // defaults (`is_deleted = 0`, no `deleted_*`), and is the newest of its id.
+    // SEC-96 (QA LH-ADM-18-04): a reverted tile records the caller's tenant; it
+    // is still read through its dashboard's own tenant (`Viewer::chart_clause`).
+    let tenant = crate::routes::dashboard_access::first_tenant(principal);
     for chart in &plan.charts {
-        store::insert_chart_unchecked(ch, chart)
+        store::insert_chart_unchecked(ch, chart, &tenant)
             .await
             .map_err(|err| classify_ch_error(&err))?;
     }
@@ -864,7 +881,7 @@ pub async fn trash_restore(
             }
         }
         Some(Kind::Chart) => {
-            if let Some((_, board)) = store::chart_row_state(ch, id)
+            if let Some((_, board, _tenant)) = store::chart_row_state(ch, id)
                 .await
                 .map_err(|err| classify_ch_error(&err))?
             {
@@ -915,7 +932,7 @@ pub async fn trash_restore(
     match outcome.kind {
         "board" => snapshot(ch, id, &principal).await,
         _ => {
-            if let Some((_, board)) = store::chart_row_state(ch, id)
+            if let Some((_, board, _tenant)) = store::chart_row_state(ch, id)
                 .await
                 .map_err(|err| classify_ch_error(&err))?
             {

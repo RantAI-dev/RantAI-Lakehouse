@@ -77,6 +77,7 @@ Signed by the product owner on 2026-10-09.
 - On Trino the version belongs to the table it is written on: a query that
   reads two raw tables can pin one of them only.
 - A past version cannot be selected by date and time, on either engine.
+- The version menu lists the namespaces the person may read. When their grants name a namespace whose table count timed out, it is still listed, with no count; a namespace they hold no grant on is not. When there is none, the menu says "No namespace you can read" (`DATA-73`).
 
 ## Acceptance checklist
 

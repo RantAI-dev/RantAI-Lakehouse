@@ -4,7 +4,7 @@
 use super::Policy;
 
 #[rustfmt::skip]
-pub(crate) const CONNECTORS_UPLOADS_ENTRIES: [(&str, &str, Policy); 56] = [
+pub(crate) const CONNECTORS_UPLOADS_ENTRIES: [(&str, &str, Policy); 57] = [
     // ── Connectors: seeded Data Engineer permission `connector:manage`. ──
     ("GET",  "/api/connectors",             Policy::RequiresPermission("connector:manage")),
     // `ingest:read` (`0033_connector_ingest_spec.sql`'s grant) is a
@@ -107,6 +107,8 @@ pub(crate) const CONNECTORS_UPLOADS_ENTRIES: [(&str, &str, Policy); 56] = [
     // connector's state in Kafka Connect; same permission and tenant gate.
     ("POST", "/api/connectors/{id}/pause", Policy::RequiresPermission("connector:manage")),
     ("GET",  "/api/connectors/{id}/change-capture", Policy::RequiresPermission("connector:manage")),
+    // `SRC-55`: start a failed capture again; same permission and tenant gate.
+    ("POST", "/api/connectors/{id}/change-capture/restart", Policy::RequiresPermission("connector:manage")),
     // `SRC-4` slice 4: a person sets the lag a change-capture connector may have
     // before it alerts; the orchestrator posts each table's backlog and last
     // applied change. `ingest:read` is the one permission its service identity

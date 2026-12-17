@@ -9,11 +9,16 @@
 // bun's `toBeNull` on a live element neither fails nor returns quickly, so
 // the count is the honest assertion.
 
+/** Every address the page pushed, in order (QS-18 (a): a row click opens the query). */
+let pushed: string[] = []
+
 mock.module("next/navigation", () => ({
   usePathname: () => "/query-studio/saved",
   useSearchParams: () => new URLSearchParams(),
   useRouter: () => ({
-    push: () => {},
+    push: (href: string) => {
+      pushed.push(href)
+    },
     replace: () => {},
     refresh: () => {},
     back: () => {},
@@ -37,6 +42,7 @@ import { ServiceError } from "@/services/errors"
 import { SavedQueriesPage } from "./saved-queries-page"
 
 afterEach(() => {
+  pushed = []
   cleanup()
   mock.restore()
 })
@@ -254,6 +260,27 @@ describe("the saved-queries console", () => {
     // Editing needs **edit**: the server refuses it below that level (C2).
     expect(menuItems("Rename")).toBe(0)
     expect(menuItems("Delete")).toBe(0)
+  })
+
+  // QS-18 (a), LH-UX-9-02: the row opens the query; the menu does not.
+  it("opens a saved query in the Studio when its row is clicked", async () => {
+    stubServices([saved({ id: "q 1", title: "Revenue", level: "view" })])
+    renderPage()
+
+    fireEvent.click(await screen.findByText("Revenue"))
+
+    expect(pushed).toEqual(["/query-studio?saved=q%201"])
+  })
+
+  it("does not open the row when its actions menu or an item in it is clicked", async () => {
+    stubServices([saved({ id: "q1", title: "Revenue", level: "view" })])
+    renderPage()
+
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for Revenue" }))
+    expect(pushed).toEqual([])
+    // The menu is portalled, but React events still bubble to the row.
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }))
+    expect(pushed).toEqual([])
   })
 
   it("offers an editor the rename and the delete, and keeps the move away", async () => {

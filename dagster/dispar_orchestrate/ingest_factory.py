@@ -131,7 +131,8 @@ connector's run loads nothing and ends `paused` (D13, `SRC-18`).
 A source object's `excludedColumns` is applied inside the before-load gate
 (`_leave_out_columns`), AFTER the API has been shown the whole table, so a
 column left out is never reported as removed at the source (D9). Only the
-batch SQL path has such a gate.
+batch SQL path has such a gate. The same names go to the sink as `drop_columns`
+(`SRC-48`), which removes them from a table that is replaced on every load.
 
 # Secrets
 
@@ -192,11 +193,22 @@ from dispar_orchestrate.adapters import sftp as sftp_adapter
 from dispar_orchestrate.adapters import sheets as sheets_adapter
 from dispar_orchestrate.adapters import sink as sink_adapter
 from dispar_orchestrate.adapters import sql as sql_adapter
-from dispar_orchestrate.adapters.kafka import consume_one_batch
+from dispar_orchestrate.adapters.kafka import check_brokers, consume_one_batch
+from dispar_orchestrate.adapters.kafka import topic_id as kafka_topic_id
 from dispar_orchestrate.adapters.sink import LoadPlan, UnsupportedLoadMode, load_via_sink
-from dispar_orchestrate.bronze_catalog import record_ingest_offset, record_ingest_run
+from dispar_orchestrate.bronze_catalog import (
+    ClickHouseTarget,
+    last_committed_offset,
+    record_ingest_offset,
+    record_ingest_run,
+)
 from dispar_orchestrate.column_gate import UnsupportedColumnType, reject_unsupported_column_types
-from dispar_orchestrate.ingest_errors import KafkaTargetMissing, UnknownAdapter, UnsupportedKafkaAuth
+from dispar_orchestrate.ingest_errors import (
+    KafkaTargetMissing,
+    StoreUnreachable,
+    UnknownAdapter,
+    UnsupportedKafkaAuth,
+)
 from dispar_orchestrate.op_metadata import source_metadata
 from dispar_orchestrate.saas import vendors as saas_vendors
 from dispar_orchestrate.secret_map import secret_field_names
@@ -501,6 +513,24 @@ def _resolve_object_secrets(connector: dict, adapter_name: str, dial: dict) -> d
     return dict(zip(fields, values))
 
 
+def _rotating_sign_in(dial: Any) -> bool:
+    """Whether the connector signs in with a browser sign-in's refresh token,
+    which a provider may replace on every use (`SRC-60`): a `rest` or `saas`
+    dial with `auth.type` `oauth2_authorization_code`."""
+    auth = dial.get("auth") if isinstance(dial, dict) else None
+    return isinstance(auth, dict) and auth.get("type") == saas_vendors.OAUTH_AUTH_TYPE
+
+
+def _sign_in_options(connector: dict, dial: dict) -> dict[str, Any]:
+    """The extra `build_source` argument of a rotating sign-in: how to read the
+    stored refresh token again after a refused refresh (`SRC-60`). Empty for
+    every other connector, whose call is unchanged."""
+    if not _rotating_sign_in(dial):
+        return {}
+    ref = connector.get("secretRefSecondary")
+    return {"reread_refresh_token": lambda: secret_resolver.resolve_secret_ref(ref)}
+
+
 def _register_in_catalog(connector_id: str, obj: dict) -> None:
     """Put a table that just loaded into the console catalog
     (`connector_catalog.py`). The load itself already succeeded and is
@@ -721,6 +751,17 @@ def _leave_out_columns(
 _WAITING_MESSAGE = "waiting for a decision on a schema change at the source"
 
 
+def _columns_to_drop(adapter_name: str, obj: dict) -> list[str]:
+    """`SRC-48` (decision 10, `QA TC-1706`): the Bronze names of a source object's
+    `excludedColumns`, for `load_via_sink(drop_columns=...)`. Only the batch SQL path has
+    excluded columns (this module's doc); the sink decides which tables lose them (those
+    replaced on every load) and which names are kept (system, key and cursor columns)."""
+    if adapter_name != "sql":
+        return []
+    names = [n for n in (obj.get("excludedColumns") or []) if isinstance(n, str)]
+    return sink_adapter.bronze_column_names(names)
+
+
 def _make_gate(connector: dict, obj: dict, run_id: str | None):
     """The `before_load` observation for one source object (SRC-8, D4): what
     `dlt` reflected goes to the API and its decision comes back."""
@@ -905,6 +946,10 @@ def _run_one_object(
         )
         plan = _load_plan(adapter_name, column_obj, refresh=_REFRESH_OF_ACTION.get(action or ""))
         gate = _make_gate(connector, column_obj, run_id)
+        # SRC-48: only passed when there are some, so a load with no exclusions calls the
+        # sink exactly as before.
+        drop = _columns_to_drop(adapter_name, column_obj)
+        drop_kwargs: dict[str, Any] = {"drop_columns": drop} if drop else {}
 
         if adapter_name == "sql" and dial.get("driver") in _POSTGRES_DRIVERS:
             # See this module's docstring, "Postgres routing" -- pinned
@@ -919,6 +964,7 @@ def _run_one_object(
                 # append or incremental, and it records the run's label like the
                 # Clear, Oracle and generic paths below do.
                 author=_run_author(connector_id, run_id),
+                **drop_kwargs,
             )
             if outcome.get("waiting"):
                 _record(rows=None, status="waiting", error=_WAITING_MESSAGE)
@@ -955,6 +1001,7 @@ def _run_one_object(
                     dlt_pipeline.BronzeIngestConfig.from_env(), author=_run_author(connector_id, run_id)
                 ),
                 plan,
+                **drop_kwargs,
             )
             _record(rows=outcome.rows, status="succeeded")
             _register_in_catalog(connector_id, obj)
@@ -1013,7 +1060,9 @@ def _run_one_object(
             # resolves and pins every host itself (link rule, AD3), so `resolved`
             # stays None and nothing is wrapped here. A vendor that describes
             # its fields is observed BEFORE the load through `gate` (AD7).
-            saas_result = adapter.build_source(dial, secrets, [obj], connector_id=connector_id, gate=gate)
+            saas_result = adapter.build_source(
+                dial, secrets, [obj], connector_id=connector_id, gate=gate, **_sign_in_options(connector, dial)
+            )
             if saas_result is None:
                 _record(rows=None, status="waiting", error=_WAITING_MESSAGE)
                 return None
@@ -1022,7 +1071,9 @@ def _run_one_object(
         elif adapter_name == "rest":
             # SRC-12 part C: the connector's id lets a REST load report a refresh
             # token the provider rotated (`adapters/rest.py`, OAUTH).
-            result = adapter.build_source(dial, secrets, [obj], connector_id=connector_id)
+            result = adapter.build_source(
+                dial, secrets, [obj], connector_id=connector_id, **_sign_in_options(connector, dial)
+            )
             source, resolved = result.source, result.resolved
         else:
             result = adapter.build_source(dial, secrets, [obj])
@@ -1032,7 +1083,7 @@ def _run_one_object(
             sink_config = sink_adapter.SinkConfig.from_bronze_ingest_config(
                 dlt_pipeline.BronzeIngestConfig.from_env(), author=_run_author(connector_id, run_id)
             )
-            return sink_adapter.load_via_sink(source, obj["target"], sink_config, plan)
+            return sink_adapter.load_via_sink(source, obj["target"], sink_config, plan, **drop_kwargs)
 
         host = _host_of(dial)
         if resolved is not None and host is not None:
@@ -1104,6 +1155,74 @@ def kafka_security_kwargs(spec: dict, secrets: dict) -> dict:
     raise UnsupportedKafkaAuth(f"kafka auth type {auth_type!r} is not supported by this consumer")
 
 
+def _store_did_not_answer(exc: requests.RequestException) -> bool:
+    """A connection error, a timeout or a 5xx: the store did not ANSWER. A 4xx is
+    an answer (a refused query) and keeps its own class."""
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(exc.response, "status_code", None)
+        return isinstance(status, int) and status >= 500
+    return isinstance(exc, (requests.ConnectionError, requests.Timeout))
+
+
+def _resume_lost_group_offsets(consumer, *, connector_id: str, topic: str, group_id: str) -> dict[int, int]:
+    """`SRC-58` (QA `LH-SRC-6-43`): give the group back the position it lost.
+
+    Kafka drops the offsets of an idle group after `offsets.retention.minutes`, and
+    a re-created broker drops them all. A group with no offset reads from
+    `auto_offset_reset="earliest"`, which for a connector that had loaded the topic
+    was a silent second copy of it in Bronze. The BROKER's offset wins: for every
+    partition where `consumer.committed` is `None` (kafka-python returns `None`
+    only for "no offset"; every fetch error is raised), the platform's own record
+    (`bronze_meta.ingest_offset`) is read, and when it is for this group and this
+    topic incarnation `recorded + 1` is committed to the group, BEFORE the
+    subscribe. No rebalance listener: kafka-python swallows a listener's
+    exception. A commit made while unsubscribed carries no generation, which a
+    group without live members accepts; a group with live members refuses it and
+    that failure surfaces as a failed run, not swallowed.
+
+    The store is read ONLY when a partition lost its offset, so a run whose broker
+    has them never touches ClickHouse. When the store does not answer the run fails
+    (`StoreUnreachable`, retried): "could not read the record" is not "first run".
+    The broker calls run under the checking resolver (the SSRF layer of
+    `consume_one_batch`); the ClickHouse call must not, it is an internal address.
+
+    Returns the next offset committed per partition (empty: nothing resumed).
+
+    # Errors
+
+    `StoreUnreachable` when ClickHouse did not answer; `ssrf_guard.SsrfBlocked` for
+    a refused broker; any other broker or store error as it came.
+    """
+    with ssrf_guard.checking_resolver():
+        partitions = sorted(consumer.partitions_for_topic(topic) or ())
+        check_brokers(consumer)
+        lost = [p for p in partitions if consumer.committed(TopicPartition(topic, p)) is None]
+    if not lost:
+        return {}
+    tid = kafka_topic_id(consumer, topic)
+    resume: dict[int, int] = {}
+    try:
+        target = ClickHouseTarget.from_env()
+        for partition in lost:
+            recorded = last_committed_offset(target, connector_id, topic, partition, group_id=group_id, topic_id=tid)
+            if recorded is not None:
+                resume[partition] = recorded + 1
+    except requests.RequestException as exc:
+        if not _store_did_not_answer(exc):
+            raise
+        raise StoreUnreachable("the platform's own offset record could not be read") from None
+    if resume:
+        with ssrf_guard.checking_resolver():
+            consumer.commit({TopicPartition(topic, p): OffsetAndMetadata(nxt) for p, nxt in resume.items()})
+        # Numbers only: no broker address, no group ID.
+        logger.warning(
+            "kafka run resumed from the platform's record: the broker had lost the group's offsets; "
+            "committed next offsets by partition %s",
+            dict(sorted(resume.items())),
+        )
+    return resume
+
+
 def run_kafka_stream_batch(
     *,
     connector_id: str,
@@ -1123,7 +1242,13 @@ def run_kafka_stream_batch(
     =False` so nothing commits on its own) AND to `bronze_meta.ingest_offset`
     (`record_ingest_offset`, this build's own durable record, since a
     fresh `KafkaConsumer` is constructed per scheduled run rather than kept
-    alive between runs). A crash between the sink write and either commit
+    alive between runs). SRC-58: that record is also READ, by
+    `_resume_lost_group_offsets`, before the subscribe: when the broker has
+    lost the group's offset for a partition (idle-group expiry, a re-created
+    broker) the record's `offset + 1` is committed back to the group, so the
+    topic is not read from its start a second time. The broker's own offset
+    always wins, and the record is not read at all while the broker has
+    them. A crash between the sink write and either commit
     call re-delivers the same batch on the next scheduled run -- a
     deliberate, documented at-least-once gap (`adapters/sink.py`'s Iceberg
     append path is not deduplicated), never a silent skip.
@@ -1194,8 +1319,8 @@ def run_kafka_stream_batch(
             value_deserializer=lambda v: v,  # raw bytes -- consume_one_batch does its own json.loads
             **kafka_security_kwargs(spec, secrets),
         )
-        consumer.subscribe([spec["topic"]])
     topic = spec.get("topic", "")
+    group_id = spec.get("groupId") or ""
     job_name = "ingest_job"
     object_name = target
     started_at = datetime.now(timezone.utc).isoformat()
@@ -1214,6 +1339,12 @@ def run_kafka_stream_batch(
 
     try:
         try:
+            # SRC-58: before the subscribe, and inside this `try`, so an SSRF refusal is
+            # recorded `rejected` and any other failure `failed`, once each. A caller-
+            # supplied consumer gets the same step; only an owned one is subscribed here.
+            _resume_lost_group_offsets(consumer, connector_id=connector_id, topic=topic, group_id=group_id)
+            if owns_consumer:
+                consumer.subscribe([topic])
             batch = consume_one_batch(consumer, topic=topic, max_seconds=spec.get("microBatchSeconds", 60))
             if not batch.rows:
                 return 0
@@ -1233,8 +1364,9 @@ def run_kafka_stream_batch(
                     for partition, offset in batch.offsets_to_commit.items()
                 }
             )
+            tid = kafka_topic_id(consumer, topic)
             for partition, offset in batch.offsets_to_commit.items():
-                record_ingest_offset(connector_id, topic, partition, offset)
+                record_ingest_offset(connector_id, topic, partition, offset, group_id=group_id, topic_id=tid)
             _record(rows=outcome.rows, status="succeeded")
             # The same Catalog entry every batch adapter's table gets
             # (`_run_one_object`): without it a topic's Bronze table held
@@ -1730,8 +1862,21 @@ def ingest_job() -> None:
     run_ingest().map(lambda payload: ingest_source_object(payload)).collect()
 
 
-def _ingest_run_config(connector_id: str) -> dict[str, Any]:
-    return {"ops": {"run_ingest": {"config": {"connector_id": connector_id}}}}
+def _ingest_run_config(connector_id: str, dial: Any = None) -> dict[str, Any]:
+    """The run config of one `ingest_job` launch.
+
+    `SRC-60` (QA `SF-F2`): the tables of a rotating sign-in
+    (`_rotating_sign_in`) are read one at a time. Each mapped step refreshes the
+    stored token on its first request, so two at once send the same token and
+    the provider refuses the second. `max_concurrent: 1` on this run's
+    multiprocess executor bounds this run's steps only; other runs and other
+    connectors keep their parallel steps. `lakehouse-api` builds the same
+    config for "Run now" (`routes/connectors.rs::ingest_run_config`): keep the
+    two in step."""
+    run_config: dict[str, Any] = {"ops": {"run_ingest": {"config": {"connector_id": connector_id}}}}
+    if _rotating_sign_in(dial):
+        run_config["execution"] = {"config": {"multiprocess": {"max_concurrent": 1}}}
+    return run_config
 
 
 # How far back a gap in evaluations (the daemon down, the API unreachable)
@@ -1810,7 +1955,7 @@ def due_run_requests(
         run_requests.append(
             RunRequest(
                 run_key=f"{connector_id}@{until.isoformat()}",
-                run_config=_ingest_run_config(connector_id),
+                run_config=_ingest_run_config(connector_id, connector.get("dial")),
                 tags={"lakehouse/connector_id": connector_id, "lakehouse/trigger": "schedule"},
             )
         )

@@ -1334,6 +1334,7 @@ async fn create_pipeline_writes_one_created_version_in_the_same_transaction(
             connector_id: pipelines::ConnectorChange::Keep,
         },
         None,
+        1,
     )
     .await
     .expect("restore via restore_pipeline should succeed");
@@ -1374,6 +1375,119 @@ async fn create_pipeline_writes_one_created_version_in_the_same_transaction(
     assert_eq!(
         versions[2].event, "created",
         "the original create is event=created"
+    );
+    Ok(())
+}
+
+/// BLD-30 (QA `LH-BLD-15-04` finding 2): a `restored` version row names the
+/// version it replayed, and no other event does.
+///
+/// Before migration `0170` the history said only "restored", so v3, v4 and
+/// v5 of a QA pipeline could not be told apart without opening each
+/// snapshot. The value is read back through the list API's own shape
+/// (`restoredFromVersion`), both from the typed row and from its JSON, so
+/// the metadata the console lists is the recorded fact.
+#[sqlx::test(migrations = "../../migrations")]
+async fn restore_pipeline_records_the_version_it_restored_from(pool: PgPool) -> sqlx::Result<()> {
+    let created = pipelines::create_pipeline(&pool, &input(), None)
+        .await
+        .expect("create should succeed");
+    pipelines::update_pipeline(
+        &pool,
+        &created.id,
+        &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: "append".to_owned(),
+            partition_granularity: "day".to_owned(),
+            lookback_hours: 0,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            run_as: pipelines::RunAsChange::Keep,
+            kind: "batch".to_owned(),
+            source_zone: "silver".to_owned(),
+            source_table: "events".to_owned(),
+            incremental_column: None,
+            transforms: vec!["dedupe(id)".to_owned()],
+            fbic_enabled: false,
+            target_zone: "gold".to_owned(),
+            target_table: "events_clean".to_owned(),
+            schedule: "0 2 * * *".to_owned(),
+            owner: None,
+            description: Some("edited".to_owned()),
+            max_retries: Some(4),
+            depends_on: None,
+            connector_id: pipelines::ConnectorChange::Keep,
+        },
+        None,
+    )
+    .await
+    .expect("update should succeed");
+
+    let snap = pipelines::get_definition_version(&pool, &created.id, 1)
+        .await
+        .unwrap()
+        .expect("v=1 exists");
+    pipelines::restore_pipeline(
+        &pool,
+        &created.id,
+        &UpdatePipelineInput {
+            published: None,
+            on_column_change: None,
+            incremental_strategy: snap.incremental_strategy.clone(),
+            partition_granularity: snap.partition_granularity.clone(),
+            lookback_hours: snap.lookback_hours,
+            inputs: Vec::new(),
+            steps: Vec::new(),
+            run_as: pipelines::RunAsChange::Keep,
+            kind: snap.kind,
+            source_zone: snap.source_zone,
+            source_table: snap.source_table,
+            incremental_column: snap.incremental_column,
+            transforms: snap.transforms,
+            fbic_enabled: snap.fbic_enabled,
+            target_zone: snap.target_zone,
+            target_table: snap.target_table,
+            schedule: snap.schedule,
+            owner: Some(snap.owner),
+            description: snap.description,
+            max_retries: Some(snap.max_retries),
+            depends_on: Some(snap.depends_on),
+            connector_id: pipelines::ConnectorChange::Keep,
+        },
+        None,
+        1,
+    )
+    .await
+    .expect("restore should succeed");
+
+    let versions = pipelines::list_definition_versions(&pool, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(versions[0].event, "restored");
+    assert_eq!(
+        versions[0].restored_from_version,
+        Some(1),
+        "the restored row must name the version it replayed"
+    );
+    assert_eq!(
+        versions[1].restored_from_version, None,
+        "an updated row has no source version"
+    );
+    assert_eq!(
+        versions[2].restored_from_version, None,
+        "a created row has no source version"
+    );
+
+    let json = serde_json::to_value(&versions).unwrap();
+    assert_eq!(
+        json[0]["restoredFromVersion"], 1,
+        "the list API's camelCase shape must carry the source version: {json}"
+    );
+    assert!(
+        json[1]["restoredFromVersion"].is_null(),
+        "a row without a source version is an honest null, not a guess: {json}"
     );
     Ok(())
 }
@@ -1467,6 +1581,7 @@ async fn restore_pipeline_writes_exactly_one_restored_version(pool: PgPool) -> s
             connector_id: pipelines::ConnectorChange::Keep,
         },
         None,
+        1,
     )
     .await
     .expect("restore should succeed");
@@ -4826,7 +4941,7 @@ async fn restoring_a_snapshot_that_claims_a_taken_output_table_is_refused(
         target_table: snapshot.target_table,
         ..update_input_for(&a)
     };
-    let err = pipelines::restore_pipeline(&pool, &a.id, &restore, None)
+    let err = pipelines::restore_pipeline(&pool, &a.id, &restore, None, 1)
         .await
         .unwrap_err();
     assert!(
@@ -5070,6 +5185,7 @@ async fn a_snapshot_written_before_0163_restores_no_published_step_and_replace(
             ..update_input_for(&created)
         },
         None,
+        2,
     )
     .await
     .expect("restore the legacy snapshot")

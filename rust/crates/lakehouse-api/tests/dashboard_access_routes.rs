@@ -133,7 +133,7 @@ impl Respond for Store {
                 .collect()
         } else if let Some(wanted) = state_lookup(
             &sql,
-            "SELECT is_deleted, board FROM console.bi_chart FINAL WHERE id = '",
+            "SELECT is_deleted, board, tenant_id FROM console.bi_chart FINAL WHERE id = '",
         ) {
             CHARTS
                 .iter()
@@ -142,7 +142,7 @@ impl Respond for Store {
                 .collect()
         } else if let Some(wanted) = state_lookup(
             &sql,
-            "SELECT is_deleted, owner_id FROM console.bi_board FINAL WHERE id = '",
+            "SELECT is_deleted, owner_id, tenant_id FROM console.bi_board FINAL WHERE id = '",
         ) {
             BOARDS
                 .iter()
