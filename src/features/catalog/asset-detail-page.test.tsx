@@ -322,6 +322,96 @@ describe("AssetDetailPage row count (QA LH-DATA-15-07)", () => {
   })
 })
 
+/** An Iceberg table detail, as the API sends it, whose current version holds `recordCount` rows. */
+function icebergDetail(recordCount: number | null, extra: Record<string, unknown> = {}) {
+  return {
+    schema: [{ id: 1, name: "id", type: "long", required: true }],
+    schemaVersions: [],
+    partitionSpec: [],
+    properties: {},
+    snapshots: [],
+    stats: {
+      fileCount: 1,
+      smallFileCount: 0,
+      smallFileThresholdBytes: 1024,
+      recordCount,
+      totalBytes: 2048,
+      snapshotCount: 0,
+      metadataLogCount: 0,
+    },
+    compactionAvailable: false,
+    ...extra,
+  }
+}
+
+const BRONZE = {
+  layer: "bronze",
+  type: "iceberg-table",
+  tableName: "orders",
+  tableKey: "bronze.orders",
+  rows: 3000,
+  lastUpdated: "2026-10-01T00:00:00Z",
+} as const
+
+/** Answers the table read with `answer`, everything else as `stubApi` does. */
+function stubTableRead(fetchSpy: ReturnType<typeof stubApi>, answer: () => Promise<Response> | Response) {
+  const base = fetchSpy.getMockImplementation()
+  fetchSpy.mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/lakehouse/tables/bronze/orders")) return answer()
+    return base ? base(input, init) : json({ error: "not stubbed" }, 404)
+  }) as unknown as typeof fetch)
+}
+
+describe("AssetDetailPage Bronze row count (DATA-72, QA LH-DATA-58-01)", () => {
+  it("shows the current version's count, not the registry's", async () => {
+    const fetchSpy = stubApi({ ...BRONZE })
+    stubTableRead(fetchSpy, () => json(icebergDetail(201000)))
+    renderPage()
+    expect(await screen.findByText("201,000")).toBeTruthy()
+    expect(screen.queryByText("3,000")).toBeNull()
+    expect(screen.queryByText(/^as of /)).toBeNull()
+  })
+
+  it("shows the registry's count with its date while the Iceberg read runs", async () => {
+    const fetchSpy = stubApi({ ...BRONZE })
+    stubTableRead(fetchSpy, () => new Promise<Response>(() => {}))
+    renderPage()
+    expect(await screen.findByText("3,000")).toBeTruthy()
+    expect(screen.getByText(/^as of .*2026/)).toBeTruthy()
+  })
+})
+
+describe("AssetDetailPage withheld counts (GOV-27, QA LH-UX-8-03)", () => {
+  const HINT = "Hidden: a row filter applies to you"
+
+  it("shows a dash with the reason where the API withheld Rows and Size", async () => {
+    stubApi({ rows: null, sizeBytes: null, countsWithheld: "row_filter" })
+    renderPage()
+    expect(await screen.findByText("Orders Silver")).toBeTruthy()
+    await waitFor(() => expect(screen.getAllByTitle(HINT)).toHaveLength(2))
+    expect(screen.getByText("Rows").nextElementSibling?.textContent).toContain("—")
+    expect(screen.getByText("Size").nextElementSibling?.textContent).toContain("—")
+  })
+
+  it("keeps a withheld Bronze count withheld whatever the Iceberg read says", async () => {
+    const fetchSpy = stubApi({ ...BRONZE, rows: null, sizeBytes: null, countsWithheld: "row_filter" })
+    // The table detail withholds its own count for the same caller.
+    stubTableRead(fetchSpy, () => json(icebergDetail(null, { countsWithheld: "row_filter" })))
+    renderPage()
+    expect(await screen.findByText("Orders Silver")).toBeTruthy()
+    await waitFor(() => expect(screen.getAllByTitle(HINT).length).toBeGreaterThanOrEqual(2))
+    expect(screen.queryByText("3,000")).toBeNull()
+  })
+
+  it("shows a caller with no row filter the counts as before", async () => {
+    stubApi({})
+    renderPage()
+    expect(await screen.findByText("Orders Silver")).toBeTruthy()
+    await waitFor(() => expect(screen.getByText("10")).toBeTruthy())
+    expect(screen.queryByTitle(HINT)).toBeNull()
+  })
+})
+
 describe("AssetDetailPage Copilot page context (AI-26)", () => {
   const observed: { current: PageContext | null } = { current: null }
   const currentContext = (): PageContext | null => observed.current

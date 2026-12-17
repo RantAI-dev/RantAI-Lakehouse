@@ -41,7 +41,7 @@ mock.module("next/navigation", () => ({
   }),
 }))
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { TableProviders } from "@/components/app-shell/table-providers"
 import { AuthProvider } from "@/features/auth/auth-provider"
@@ -101,6 +101,8 @@ let assetList: Asset[] = ASSET_LIST
 let droppedTables: unknown[] = []
 /** Optional bronzeListing wire status (`"partial"` when Lakekeeper is unreachable, DATA-67). */
 let bronzeListing: string | undefined
+/** While set, the list answers only once it resolves (UX-11: a slow re-sort). */
+let holdQuery: Promise<void> | null = null
 
 function stubApi() {
   spyOn(globalThis, "fetch").mockImplementation((async (
@@ -111,6 +113,7 @@ function stubApi() {
       return json({ id: "u1", name: "Reader", email: null, roles: [], permissions, tenants: [] })
     }
     if (target.startsWith("/api/catalog/query")) {
+      if (holdQuery) await holdQuery
       return json({
         totalItems: assetList.length,
         totalPages: 1,
@@ -171,6 +174,7 @@ beforeEach(() => {
   assetList = ASSET_LIST
   droppedTables = []
   bronzeListing = undefined
+  holdQuery = null
   namespacesFail = false
   setWindowWidth(1280)
   // The table remembers its layout per user, so a leftover one would decide
@@ -492,4 +496,39 @@ describe("the Catalog's Lakekeeper Bronze inventory (DATA-67)", () => {
     expect(await screen.findByText(/Lakekeeper could not be reached/)).toBeTruthy()
     expect(screen.getByText("Orders Silver")).toBeTruthy()
   })
+})
+
+describe("the Catalog while a new sort or filter loads (UX-11, LH-UX-8-02)", () => {
+  it("marks the old rows busy and shows a spinner until the new answer arrives", async () => {
+    const view = renderPage()
+    expect(await screen.findByText("Orders Silver")).toBeTruthy()
+    expect(screen.getByTestId("catalog-results").getAttribute("aria-busy")).toBe("false")
+    expect(screen.queryByText("Updating results…")).toBeNull()
+
+    // A new search changes the query key: the old rows stay as placeholder
+    // data while the held answer is outstanding.
+    let release: () => void = () => {}
+    holdQuery = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    currentQuery = "search=orders"
+    view.rerender(
+      <AuthProvider>
+        <TableProviders>
+          <CatalogPage />
+        </TableProviders>
+      </AuthProvider>
+    )
+
+    expect(await screen.findByText("Updating results…")).toBeTruthy()
+    expect(screen.getByTestId("catalog-results").getAttribute("aria-busy")).toBe("true")
+    expect(screen.getByText("Orders Silver")).toBeTruthy()
+
+    release()
+    // A boolean, not the element: a failed `toBeNull` prints the whole DOM node.
+    await waitFor(() => expect(screen.queryByText("Updating results…") === null).toBe(true), {
+      timeout: 10000,
+    })
+    expect(screen.getByTestId("catalog-results").getAttribute("aria-busy")).toBe("false")
+  }, 30000)
 })

@@ -1068,7 +1068,12 @@ services:
       # before exposing this listener beyond localhost.
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?RUSTFS_ACCESS_KEY is required (object store access key; run ops/init-env.sh or see docs/OPERATIONS.md)}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?RUSTFS_SECRET_KEY is required (object store secret key; run ops/init-env.sh or see docs/OPERATIONS.md)}
-      RUSTFS_OBS_LOGGER_LEVEL: info
+      # `warn`, not `info`: at `info` RustFS writes one JSON line per internal
+      # span close (IAM config reads, scanner cycles) to /logs, which sits in
+      # the container's writable layer, not a volume. On staging that reached
+      # 32 GB in one hour and filled the disk (2026-12-16). Override with
+      # RUSTFS_LOG_LEVEL=info when debugging.
+      RUSTFS_OBS_LOGGER_LEVEL: ${RUSTFS_LOG_LEVEL:-warn}
     ports:
       - "${RUSTFS_HOST_PORT:-9010}:9000"
       - "${RUSTFS_CONSOLE_HOST_PORT:-9011}:9001"

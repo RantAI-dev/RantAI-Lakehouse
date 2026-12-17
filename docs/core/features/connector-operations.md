@@ -87,6 +87,7 @@ others are beyond the spec. The planner's recommendation is the Default.
 
 ## Limits to tell a customer
 
+- A connector's health follows a run only when the orchestrator reports the run, which is not instant. The connector page reads it again every 10 seconds for 3 minutes after a run ends, then every 30 seconds up to 10 minutes while the page is open, and from the 3-minute mark says "Health updates when the orchestrator reports the run." The 10 minutes is a proposed bound, not a measured one (`SRC-49`).
 - Retries cover a source that is briefly unreachable. A table that fails
   for 21 minutes fails its run.
 - The log is the product's account of the run. It does not show the
@@ -94,6 +95,8 @@ others are beyond the spec. The planner's recommendation is the Default.
 - Column choice works for PostgreSQL, MySQL, MariaDB and SQL Server.
 - A column left out and ticked again is filled from the next load; older
   rows stay empty in it.
+- A column left out of a table that is replaced on every load is removed from
+  that table at the next load; ticked again, it comes back from the load after.
 - Logs older than 30 days are gone.
 - A load that needs more than 6 hours is stopped unless `INGEST_RUN_MAX_RUNTIME_SECONDS` is raised.
 - A run's status changes when the orchestrator reports the end of the run, which can be minutes after the last table's rows are counted. The report is the run-status sensor's: it is evaluated at most every 30 seconds (`minimum_interval_seconds` of `pipeline_run_finished_sensor`), handles at most 5 ended runs of all jobs per evaluation (`DAGSTER_RUN_STATUS_SENSOR_PROCESS_LIMIT`), and waits its turn behind the other sensors (`sensors.use_threads` in `dagster/dagster.yaml` is off). Which of these made the five to six minutes QA saw (`LH-SRC-6-16`) was not measured.

@@ -338,14 +338,23 @@ impl QueryRun {
             .unwrap_or_else(|_| Arc::new(Self::detached()))
     }
 
-    /// Whether the caller pressed Stop on this run (`BI-5` review S2).
+    /// When the caller pressed Stop on this run, if they did (`QS-17`): the
+    /// instant [`mark_stopped`] kept. A run's recorded time is measured to
+    /// here, not to the moment the engine finished ending the query.
     #[must_use]
-    pub fn is_stopped(&self) -> bool {
+    pub fn stopped_at(&self) -> Option<Instant> {
         STOPPED_RUNS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&format!("{}:{}", self.principal, self.run_id))
-            .is_some_and(|at| at.elapsed() < STOPPED_MARK_TTL)
+            .copied()
+            .filter(|at| at.elapsed() < STOPPED_MARK_TTL)
+    }
+
+    /// Whether the caller pressed Stop on this run (`BI-5` review S2).
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped_at().is_some()
     }
 
     /// The run id (a UUID in its hyphenated form).

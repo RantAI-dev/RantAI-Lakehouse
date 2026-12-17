@@ -43,7 +43,7 @@ use lakehouse_store::connectors::{CredentialKind, CredentialSource, derive_secre
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use tower::ServiceExt;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request as WireRequest, ResponseTemplate};
 
 use common::{
@@ -64,6 +64,8 @@ enum Mode {
     /// to the next one (`refresh-1` -> `refresh-2` -> ...).
     Issue,
     Refuse,
+    /// Refuse the app's own credentials (`invalid_client`, `SRC-62`).
+    RefuseClient,
     NoRefreshToken,
 }
 
@@ -97,6 +99,13 @@ fn form(request: &WireRequest) -> HashMap<String, String> {
         .collect()
 }
 
+/// The answer of a provider that refuses the app's own credentials.
+fn refused_client() -> ResponseTemplate {
+    ResponseTemplate::new(401).set_body_json(json!({
+        "error": "invalid_client", "error_description": PROVIDER_WORDS
+    }))
+}
+
 async fn provider_server(provider: &Arc<Mutex<Provider>>) -> MockServer {
     let server = MockServer::start().await;
     let state = Arc::clone(provider);
@@ -112,6 +121,9 @@ async fn provider_server(provider: &Arc<Mutex<Provider>>) -> MockServer {
             };
             if matches!(p.mode, Mode::Refuse) {
                 return refuse();
+            }
+            if matches!(p.mode, Mode::RefuseClient) {
+                return refused_client();
             }
             let form = form(request);
             if form.get("client_id").map(String::as_str) != Some("app-1")
@@ -170,25 +182,31 @@ async fn provider_server(provider: &Arc<Mutex<Provider>>) -> MockServer {
         })
         .mount(&server)
         .await;
-    let state = Arc::clone(provider);
-    Mock::given(method("GET"))
-        .and(path("/api"))
-        .respond_with(move |request: &WireRequest| {
-            let want = format!("Bearer {}", state.lock().unwrap().last_access);
-            let got = request
-                .headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
-            if got == want {
-                ResponseTemplate::new(200).set_body_json(json!([]))
-            } else {
-                ResponseTemplate::new(401)
-            }
-        })
-        .mount(&server)
-        .await;
+    // `PR #859 review R2-1` (`SRC-49` (1)): the test now calls the first
+    // declared endpoint (`/items`, joined onto the base URL `/api`), not the
+    // base URL, so the mock must answer both with the same token check. Only
+    // the mock changed; the assertions did not.
+    for route in ["/api", "/api/items"] {
+        let state = Arc::clone(provider);
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(move |request: &WireRequest| {
+                let want = format!("Bearer {}", state.lock().unwrap().last_access);
+                let got = request
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                if got == want {
+                    ResponseTemplate::new(200).set_body_json(json!([]))
+                } else {
+                    ResponseTemplate::new(401)
+                }
+            })
+            .mount(&server)
+            .await;
+    }
     server
 }
 
@@ -503,6 +521,45 @@ async fn a_good_callback_stores_the_refresh_token_sealed_and_nothing_else() {
     assert!(!text.contains("refresh-1") && !text.contains(&state) && !text.contains("CODE-1"));
 }
 
+/// `SRC-63` (QA `SN-F2`): the status says when a person last signed in, so the
+/// page can tell a new sign-in from the one the connector already had. A token
+/// rotated by a run does not move it.
+#[tokio::test]
+async fn the_status_says_when_a_person_last_signed_in_and_a_rotation_does_not_move_it() {
+    let fx = fixture().await;
+    save_client_secret(&fx).await;
+    let (_, before) = send(&fx, "GET", &url_of("oauth"), None).await;
+    assert_eq!(before["signedInAt"], Value::Null, "{before}");
+
+    sign_in(&fx).await;
+    let (_, signed) = send(&fx, "GET", &url_of("oauth"), None).await;
+    let first = signed["signedInAt"].as_str().expect("a time").to_owned();
+
+    let bearer = ingest_service_bearer(&fx.app.pool).await;
+    let (status, text) = report(
+        &fx.app,
+        &bearer,
+        ID,
+        json!({ "refreshToken": "rotated-by-run" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, rotated) = send(&fx, "GET", &url_of("oauth"), None).await;
+    assert_eq!(rotated["signedInAt"], first.as_str(), "{rotated}");
+
+    sqlx::query(
+        "UPDATE connector SET oauth_signed_in_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(ID)
+    .execute(&fx.app.pool)
+    .await
+    .unwrap();
+    sign_in(&fx).await;
+    let (_, again) = send(&fx, "GET", &url_of("oauth"), None).await;
+    let second = again["signedInAt"].as_str().expect("a time");
+    assert!(second >= first.as_str(), "{second} is before {first}");
+}
+
 #[tokio::test]
 async fn an_unknown_or_missing_state_is_refused_and_calls_the_provider_for_nothing() {
     let fx = fixture().await;
@@ -636,6 +693,42 @@ async fn a_provider_that_refuses_the_exchange_changes_nothing_and_its_words_stay
     assert_eq!(stored_files(&fx), before);
 }
 
+/// `SRC-62` (QA `SN-F1`): a wrong client secret is not something signing in
+/// again can fix, and the page and the connection test say what to check.
+#[tokio::test]
+async fn refused_app_credentials_say_what_to_check_and_keep_the_providers_words_out() {
+    let fx = fixture().await;
+    save_client_secret(&fx).await;
+    let before = stored_files(&fx);
+    fx.provider.lock().unwrap().mode = Mode::RefuseClient;
+    let (state, _) = start(&fx, &fx.cookie).await;
+    let (_, page) = callback(&fx, &fx.cookie, &format!("code=CODE-1&state={state}")).await;
+    assert!(
+        page.contains("Check the client ID, the client secret and the scopes"),
+        "{page}"
+    );
+    assert!(page.contains("Nothing was saved"), "{page}");
+    assert!(
+        !page.contains(PROVIDER_WORDS) && !page.contains("invalid_client"),
+        "{page}"
+    );
+    assert_eq!(stored_files(&fx), before);
+
+    // The connection test of a signed-in connector says the same.
+    fx.provider.lock().unwrap().mode = Mode::Issue;
+    sign_in(&fx).await;
+    fx.provider.lock().unwrap().mode = Mode::RefuseClient;
+    let (status, body) = send(&fx, "POST", &url_of("test"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false);
+    let text = body.to_string();
+    assert!(text.contains("refused this app's credentials"), "{text}");
+    assert!(
+        !text.contains(PROVIDER_WORDS) && !text.contains("invalid_client"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn a_provider_that_issues_no_refresh_token_stores_nothing() {
     let fx = fixture().await;
@@ -755,6 +848,42 @@ async fn a_signed_out_connector_cannot_be_run_and_leaves_no_run_behind() {
         !body.to_string().contains("is not signed in"),
         "a bearer connector is not asked to sign in: {body}"
     );
+}
+
+/// `SRC-60` (QA `SF-F2`): "Run now" of a signed-in connector asks `Dagster` to
+/// read its tables one at a time, so two steps never refresh the stored token
+/// at once.
+#[tokio::test]
+async fn run_now_of_a_signed_in_connector_asks_for_one_table_at_a_time() {
+    let dagster = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("runsOrError"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "runsOrError": { "__typename": "Runs", "results": [] } }
+        })))
+        .mount(&dagster)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("launchRun"))
+        .and(body_partial_json(json!({ "variables": { "cfg": {
+            "execution": { "config": { "multiprocess": { "max_concurrent": 1 } } }
+        } } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "launchRun": { "__typename": "LaunchRunSuccess",
+                "run": { "runId": "run-src60" } } }
+        })))
+        .expect(1)
+        .mount(&dagster)
+        .await;
+    let url = format!("{}/graphql", dagster.uri());
+    let fx = fixture_with(&[("DAGSTER_URL", url.as_str())], true).await;
+    save_client_secret(&fx).await;
+    sign_in(&fx).await;
+
+    let (status, body) = send(&fx, "POST", &url_of("ingest/run"), None).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runId"], "run-src60", "{body}");
 }
 
 async fn ingest_service_bearer(pool: &sqlx::PgPool) -> String {

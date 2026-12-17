@@ -24,7 +24,7 @@ from dispar_orchestrate.adapters.kafka import BatchResult
 from dispar_orchestrate.adapters.sink import SinkResult
 from datetime import datetime, timedelta, timezone
 
-from dagster import DagsterInstance, build_sensor_context
+from dagster import DagsterInstance, build_sensor_context, validate_run_config
 
 from dispar_orchestrate.ingest_factory import (
     IngestFactoryConfig,
@@ -144,6 +144,72 @@ def test_due_run_requests_launch_the_one_static_job_per_due_connector() -> None:
     # the same window twice never launches twice.
     assert requests_[0].run_key == "conn-a@2026-09-30T02:00:00+00:00"
     assert requests_[0].tags["lakehouse/trigger"] == "schedule"
+
+
+def _with_auth(connector_id: str, adapter: str, auth_type: str) -> dict:
+    return {**_due(connector_id, adapter), "dial": {"auth": {"type": auth_type}}}
+
+
+def test_the_run_of_a_rotating_sign_in_reads_its_tables_one_at_a_time() -> None:
+    # SRC-60 (QA SF-F2): parallel steps would each refresh the same stored token.
+    import dispar_orchestrate.ingest_factory as f
+
+    requests_, _ = due_run_requests(
+        [
+            _with_auth("conn-saas", "saas", "oauth2_authorization_code"),
+            _with_auth("conn-rest", "rest", "oauth2_authorization_code"),
+            _with_auth("conn-integration", "saas", "integration"),
+            _with_auth("conn-cc", "rest", "oauth2_client_credentials"),
+            _due("conn-sql"),
+        ],
+        UNTIL,
+        set(),
+    )
+    serial = {"config": {"multiprocess": {"max_concurrent": 1}}}
+    executions = {r.tags["lakehouse/connector_id"]: r.run_config.get("execution") for r in requests_}
+    assert executions == {
+        "conn-saas": serial,
+        "conn-rest": serial,
+        "conn-integration": None,
+        "conn-cc": None,
+        "conn-sql": None,
+    }
+    for request in requests_:
+        # Dagster accepts it for this job: a config it refused would raise here.
+        validate_run_config(f.ingest_job, request.run_config)
+
+
+@pytest.mark.parametrize("auth_type", ["oauth2_authorization_code", "bearer"])
+def test_only_a_rotating_sign_in_is_given_a_way_to_read_the_stored_token_again(monkeypatch, auth_type) -> None:
+    import dispar_orchestrate.ingest_factory as f
+
+    stored = {"file:/run/secrets/client": "client-secret", "file:/run/secrets/token": "refresh-1"}
+    seen: dict = {}
+
+    class _Stop(Exception):
+        pass
+
+    def build_source(dial, secrets, objs, **kwargs):
+        seen.update(kwargs)
+        raise _Stop()
+
+    monkeypatch.setattr(f, "record_ingest_run", lambda **kw: None)
+    monkeypatch.setattr(f.secret_resolver, "resolve_secret_ref", stored.__getitem__)
+    monkeypatch.setattr(f.rest_adapter, "build_source", build_source)
+    connector = {
+        "id": "conn-a",
+        "adapter": "rest",
+        "dial": {"baseUrl": "https://api.example.com", "auth": {"type": auth_type}},
+        "secretRef": "file:/run/secrets/client",
+        "secretRefSecondary": "file:/run/secrets/token",
+    }
+    with pytest.raises(_Stop):
+        f._run_one_object(connector, {"name": "/items", "target": "items"})
+    if auth_type == "bearer":
+        assert set(seen) == {"connector_id"}
+        return
+    stored["file:/run/secrets/token"] = "refresh-2"  # stored by another session's report
+    assert seen["reread_refresh_token"]() == "refresh-2", "read when asked, not when the run started"
 
 
 def test_window_start_continues_from_the_cursor_within_the_catch_up_limit() -> None:
@@ -1615,7 +1681,7 @@ def _wire_mysql(monkeypatch, *, loads: list, builds: list, table=None):
 
     monkeypatch.setitem(f._ADAPTERS, "sql", _Adapter())
 
-    def fake_load(source, target, sink_config, plan):
+    def fake_load(source, target, sink_config, plan, **kwargs):
         loads.append(target)
         return f.sink_adapter.SinkResult(rows=5, has_failed_jobs=False, load_info_str="")
 

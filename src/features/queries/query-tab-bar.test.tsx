@@ -11,9 +11,12 @@ import { assetService, queryService } from "@/services"
 import { ServiceError } from "@/services/errors"
 import { QueryTabBar } from "./query-tab-bar"
 import { useQueryStudio } from "./use-query-studio"
+import { forgetAllRuns } from "./studio-run-store"
 
 afterEach(() => {
   cleanup()
+  // QS-18 (d): runs are held in module memory across a trip away.
+  forgetAllRuns()
   mock.restore()
   window.localStorage.clear()
 })
@@ -259,6 +262,75 @@ describe("QueryTabBar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Orders" }))
 
     expect(openSql()).toBe("SELECT 1")
+  })
+})
+
+// QS-18 (e), LH-UX-9-03: tabs past the edge of the bar need a sign and a way
+// to reach them. happy-dom does no layout, so the scroller's geometry is set.
+describe("QueryTabBar overflow", () => {
+  function setGeometry(client: number, scroll: number, left = 0) {
+    const bar = tabBar()
+    Object.defineProperty(bar, "clientWidth", { value: client, configurable: true })
+    Object.defineProperty(bar, "scrollWidth", { value: scroll, configurable: true })
+    bar.scrollLeft = left
+    fireEvent.scroll(bar)
+  }
+
+  it("shows no scroll button and no fade while the tabs fit", () => {
+    stubServices()
+    render(<Harness />)
+    setGeometry(400, 300)
+
+    expect(screen.queryByRole("button", { name: "Scroll tabs right" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Scroll tabs left" })).toBeNull()
+    expect(screen.queryByTestId("tabs-fade-right")).toBeNull()
+  })
+
+  it("shows the right button and fade when tabs are clipped on the right, and scrolls on click", async () => {
+    stubServices()
+    render(<Harness />)
+    setGeometry(300, 900)
+
+    const right = await screen.findByRole("button", { name: "Scroll tabs right" })
+    expect(screen.queryByRole("button", { name: "Scroll tabs left" })).toBeNull()
+    expect(screen.getByTestId("tabs-fade-right")).toBeTruthy()
+
+    const before = tabBar().scrollLeft
+    fireEvent.click(right)
+    await waitFor(() => expect(tabBar().scrollLeft).toBeGreaterThan(before))
+  })
+
+  it("shows both buttons in the middle and only the left one at the end", async () => {
+    stubServices()
+    render(<Harness />)
+    setGeometry(300, 900, 200)
+    expect(await screen.findByRole("button", { name: "Scroll tabs left" })).toBeTruthy()
+    expect(screen.getByRole("button", { name: "Scroll tabs right" })).toBeTruthy()
+
+    setGeometry(300, 900, 600)
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Scroll tabs right" })).toBeNull())
+    expect(screen.getByRole("button", { name: "Scroll tabs left" })).toBeTruthy()
+  })
+})
+
+describe("QueryTabBar active tab in view", () => {
+  it("scrolls the tab that opens into view", async () => {
+    stubServices()
+    const scrolled: (string | null)[] = []
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(this.getAttribute("data-tab-id"))
+    }
+    try {
+      render(<Harness />)
+      fireEvent.click(screen.getByRole("button", { name: "Add query tab" }))
+      await waitFor(() => expect(tabButtons().length).toBe(2))
+      const openId = tabBar().querySelector('[aria-current="true"]')?.parentElement?.getAttribute("data-tab-id")
+      expect(openId).toBeTruthy()
+      expect(scrolled.at(-1)).toBe(openId ?? null)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
   })
 })
 

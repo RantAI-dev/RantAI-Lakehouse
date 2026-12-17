@@ -9,7 +9,7 @@
  * never populates one; `health` continues to live only on
  * `contracts/assets.ts`'s catalog contract.
  */
-import type { Measured } from "@/lib/measured"
+import type { CountsWithheld, Measured } from "@/lib/measured"
 
 export type LakehouseNamespace = {
   name: string
@@ -125,6 +125,13 @@ export type LakehouseTableDetail = {
    * coordinator is unreachable; only then may the console warn.
    */
   compactionAvailable: boolean
+  /**
+   * `GOV-27`: `"row_filter"` when the API sent `stats.recordCount`,
+   * `stats.totalBytes` and each snapshot's added, deleted and total records
+   * as `null` because a row filter applies to the caller on this table.
+   * Absent otherwise.
+   */
+  countsWithheld?: CountsWithheld
 }
 
 /** One row of `GET /api/lakehouse/compaction-status`'s `tables[]` (OPS-21). */

@@ -48,8 +48,8 @@
 //!
 //! # Principle 4: no source text, ever
 //!
-//! A failure is one of the eight words of [`ErrorClass`] (D10's classes, plus
-//! `address_refused` and `failed`, see its docs) and the fixed sentence the API
+//! A failure is one of the nine words of [`ErrorClass`] (D10's classes, plus
+//! `address_refused`, `tls_failed` and `failed`, see its docs) and the fixed sentence the API
 //! renders for it ([`ErrorClass::reason`]). The orchestrator's post is parsed
 //! into [`Listing`] or [`Preview`] with unknown fields refused, every string in
 //! it is checked (non-blank, bounded, no control characters), and what is
@@ -180,10 +180,12 @@ impl State {
 /// How a request failed: the fixed words of `SRC-13` decision D10, the only
 /// description of a failure that is ever stored or shown. The six words D10
 /// names are `unreachable`, `sign_in_refused`, `no_permission`, `timeout`,
-/// `too_many_objects` and `not_supported`. Two more are needed to stay honest:
+/// `too_many_objects` and `not_supported`. Three more are needed to stay honest:
 /// `address_refused` (the product's own address check refused the host, an
-/// action the operator can take something about) and `failed` (a failure no
-/// rule above names, said as such instead of guessed into another class).
+/// action the operator can take something about), `tls_failed` (`SRC-49`: the
+/// source answered but the TLS handshake failed, which the connection test
+/// already reported as a TLS error) and `failed` (a failure no rule above
+/// names, said as such instead of guessed into another class).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
@@ -193,6 +195,10 @@ pub enum ErrorClass {
     SignInRefused,
     /// The product's address check refused the host.
     AddressRefused,
+    /// The TLS handshake with the source failed (`SRC-49`): the source was
+    /// reached, so this is not [`Self::Unreachable`]. A connection test says
+    /// "TLS error" for the same cause, and the two now name one class.
+    TlsFailed,
     /// The credential works but may not list or read this at the source.
     NoPermission,
     /// The source did not answer in time.
@@ -213,6 +219,7 @@ impl ErrorClass {
             Self::Unreachable => "unreachable",
             Self::SignInRefused => "sign_in_refused",
             Self::AddressRefused => "address_refused",
+            Self::TlsFailed => "tls_failed",
             Self::NoPermission => "no_permission",
             Self::Timeout => "timeout",
             Self::TooManyObjects => "too_many_objects",
@@ -226,6 +233,7 @@ impl ErrorClass {
             Self::Unreachable,
             Self::SignInRefused,
             Self::AddressRefused,
+            Self::TlsFailed,
             Self::NoPermission,
             Self::Timeout,
             Self::TooManyObjects,
@@ -244,6 +252,7 @@ impl ErrorClass {
             Self::Unreachable => "The source could not be reached.",
             Self::SignInRefused => "The source refused the connector's credential.",
             Self::AddressRefused => "The source's address is not allowed by this installation.",
+            Self::TlsFailed => "The TLS handshake with the source failed.",
             Self::NoPermission => {
                 "The connector's account has no permission to read this at the source."
             }

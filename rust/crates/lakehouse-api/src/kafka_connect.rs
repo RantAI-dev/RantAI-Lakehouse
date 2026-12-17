@@ -64,6 +64,17 @@ pub const NOT_CONFIGURED: &str = "Change capture is not available on this deploy
 /// healthy worker and short enough that a stuck one fails the request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `SRC-56`: the two requests during which the worker itself dials the source
+/// (saving a configuration and validating one). On staging a save against a
+/// source that was not ready ran past ten seconds while the worker was up and
+/// still checking it (QA `LH-SRC-4-15`, 2026-12-14).
+const SOURCE_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `SRC-56`: shorter than both timeouts above, so a worker whose address does
+/// not answer fails as a connection failure ([`ConnectError::Unavailable`]) and
+/// not as a slow answer ([`ConnectError::TimedOut`]).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The longest answer read. `Kafka Connect`'s answers for one connector are a
 /// few hundred bytes; a larger one is not read.
 const MAX_ANSWER_BYTES: usize = 256 * 1024;
@@ -75,9 +86,13 @@ pub enum ConnectError {
     /// The connector class is not one this build starts.
     #[error("this connector's source type is not allowed to start change capture")]
     ClassNotAllowed,
-    /// The worker could not be reached, timed out, or is rebalancing.
+    /// The worker could not be reached, or is rebalancing.
     #[error("Kafka Connect is not reachable right now")]
     Unavailable,
+    /// The worker was reached and did not answer within the request's time
+    /// (`SRC-56`): it may still be doing what was asked.
+    #[error("Kafka Connect did not answer in time; it may still be checking the source")]
+    TimedOut,
     /// The worker refused the connector configuration.
     #[error("Kafka Connect refused the connector configuration")]
     Rejected,
@@ -92,7 +107,9 @@ impl From<ConnectError> for ApiError {
             ConnectError::ClassNotAllowed | ConnectError::Rejected => {
                 ApiError::Unprocessable(err.to_string())
             }
-            ConnectError::Unavailable => ApiError::Unavailable(err.to_string()),
+            ConnectError::Unavailable | ConnectError::TimedOut => {
+                ApiError::Unavailable(err.to_string())
+            }
             ConnectError::NotFound => ApiError::NotFound(err.to_string()),
         }
     }
@@ -231,6 +248,9 @@ impl ConfigValidation {
 pub struct KafkaConnectClient {
     base: String,
     http: reqwest::Client,
+    /// The time [`Self::put_config`] and [`Self::validate_config`] get
+    /// ([`SOURCE_DIAL_TIMEOUT`]); every other call has the client's own.
+    source_dial_timeout: Duration,
 }
 
 impl KafkaConnectClient {
@@ -242,13 +262,24 @@ impl KafkaConnectClient {
     }
 
     fn new(url: &str) -> Option<Self> {
+        Self::with_timeouts(url, REQUEST_TIMEOUT, SOURCE_DIAL_TIMEOUT)
+    }
+
+    /// [`Self::new`] with the two request times given, so a test of a slow
+    /// answer does not wait the real ones.
+    pub(crate) fn with_timeouts(
+        url: &str,
+        request: Duration,
+        source_dial: Duration,
+    ) -> Option<Self> {
         let base = url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             tracing::warn!("KAFKA_CONNECT_URL is not an http(s) address; change capture is off");
             return None;
         }
         let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(request)
+            .connect_timeout(CONNECT_TIMEOUT)
             // A redirect would send the connector configuration to wherever the
             // worker is told to point; the worker never redirects.
             .redirect(reqwest::redirect::Policy::none())
@@ -257,6 +288,7 @@ impl KafkaConnectClient {
         Some(Self {
             base: base.to_owned(),
             http,
+            source_dial_timeout: source_dial,
         })
     }
 
@@ -281,6 +313,7 @@ impl KafkaConnectClient {
         let request = self
             .http
             .put(format!("{}/connectors/{name}/config", self.base))
+            .timeout(self.source_dial_timeout)
             .json(config);
         self.send(request).await.map(|_| ())
     }
@@ -317,6 +350,7 @@ impl KafkaConnectClient {
                 "{}/connector-plugins/{class}/config/validate",
                 self.base
             ))
+            .timeout(self.source_dial_timeout)
             .json(&body);
         let body = self.send(request).await?;
         let answer: Value = serde_json::from_slice(&body).map_err(|_| ConnectError::Unavailable)?;
@@ -379,6 +413,23 @@ impl KafkaConnectClient {
         self.send(request).await.map(|_| ())
     }
 
+    /// Restart only what has failed of connector `name` (`POST
+    /// /connectors/<name>/restart?includeTasks=true&onlyFailed=true`,
+    /// `SRC-55`): a capture that failed stays failed after the source is fixed,
+    /// because `Kafka Connect` does not try again by itself and ignores a
+    /// configuration put again unchanged.
+    ///
+    /// # Errors
+    ///
+    /// The class of the failure; [`ConnectError::NotFound`] if it is not there.
+    pub async fn restart_failed(&self, name: &str) -> Result<(), ConnectError> {
+        let request = self.http.post(format!(
+            "{}/connectors/{name}/restart?includeTasks=true&onlyFailed=true",
+            self.base
+        ));
+        self.send(request).await.map(|_| ())
+    }
+
     /// Delete connector `name`. A connector that is not there is success: the
     /// call is made again after a half-finished delete.
     ///
@@ -417,7 +468,7 @@ impl KafkaConnectClient {
                 timeout = err.is_timeout(),
                 "Kafka Connect request failed"
             );
-            ConnectError::Unavailable
+            classify_request_error(&err)
         })?;
         let status = response.status();
         if !status.is_success() {
@@ -434,7 +485,7 @@ impl KafkaConnectClient {
                     body.extend_from_slice(&chunk);
                 }
                 Ok(None) => return Ok(body),
-                Err(_) => return Err(ConnectError::Unavailable),
+                Err(err) => return Err(classify_request_error(&err)),
             }
         }
     }
@@ -455,6 +506,18 @@ fn trace_of(status: &Value) -> Option<String> {
         .filter_map(|part| part.get("trace").and_then(Value::as_str))
         .collect();
     (!traces.is_empty()).then(|| traces.join("\n"))
+}
+
+/// The class of a request that got no whole answer. A connection that never
+/// opened is a worker that could not be reached, even when it was the clock that
+/// ended the attempt; past that, running out of time means the worker has the
+/// request and has not finished it (`SRC-56`).
+fn classify_request_error(err: &reqwest::Error) -> ConnectError {
+    if err.is_timeout() && !err.is_connect() {
+        ConnectError::TimedOut
+    } else {
+        ConnectError::Unavailable
+    }
 }
 
 /// The class of a non-success HTTP status. 404 is a missing connector, 400 and
@@ -619,6 +682,61 @@ mod tests {
             .put_config("lakehouse-a", &config(POSTGRES_CONNECTOR_CLASS))
             .await
             .unwrap();
+    }
+
+    /// `SRC-56` (QA `LH-SRC-4-15`): a worker that is up and slow is not one that
+    /// cannot be reached, and the two calls in which it dials the source get the
+    /// longer time.
+    #[tokio::test]
+    async fn a_slow_answer_times_out_except_where_the_worker_dials_the_source() {
+        let server = MockServer::start().await;
+        let slow = |status| {
+            ResponseTemplate::new(status)
+                .set_body_json(json!({}))
+                .set_delay(Duration::from_millis(400))
+        };
+        Mock::given(method("GET"))
+            .and(path("/connectors/lakehouse-a/status"))
+            .respond_with(slow(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/connectors/lakehouse-a/config"))
+            .respond_with(slow(201))
+            .mount(&server)
+            .await;
+        let client = KafkaConnectClient::with_timeouts(
+            &server.uri(),
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let err = client.state("lakehouse-a").await.unwrap_err();
+        assert_eq!(err, ConnectError::TimedOut);
+        assert_eq!(
+            err.to_string(),
+            "Kafka Connect did not answer in time; it may still be checking the source"
+        );
+        assert_eq!(ApiError::from(err).status(), 503);
+        client
+            .put_config("lakehouse-a", &config(POSTGRES_CONNECTOR_CLASS))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_unreachable_not_slow() {
+        // Bound, then dropped: nothing listens on the port any more.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let client = KafkaConnectClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let err = client.state("lakehouse-a").await.unwrap_err();
+        assert_eq!(err, ConnectError::Unavailable);
+        assert_eq!(err.to_string(), "Kafka Connect is not reachable right now");
     }
 
     /// `SRC-4` slices 5 and 6: `MongoDB`'s and `Oracle`'s classes are allowed, and the list is

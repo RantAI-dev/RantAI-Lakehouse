@@ -89,6 +89,9 @@ pub enum DropOutcome {
     Dropped,
     /// The object did not exist — nothing to do, not an error.
     NotPresent,
+    /// The object was left alone on purpose: another registered connector on
+    /// the same source still names it (`SRC-51`, [`plan_drops`]).
+    Kept,
 }
 
 /// The result of a full deprovision attempt: what happened to the
@@ -243,6 +246,68 @@ async fn with_timeout<T, E>(
     }
 }
 
+/// Where a `PostgreSQL` change-capture connector's slot and publication live
+/// and what it calls them: the facts [`plan_drops`] compares (`SRC-51`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureNames {
+    /// The source host as registered (compared case-insensitively).
+    pub host: String,
+    /// The source port.
+    pub port: u16,
+    /// The source database: a slot and a publication belong to one database.
+    pub database: String,
+    /// The replication slot name.
+    pub slot: String,
+    /// The publication name.
+    pub publication: String,
+}
+
+impl CaptureNames {
+    fn same_source(&self, other: &Self) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host)
+            && self.port == other.port
+            && self.database == other.database
+    }
+}
+
+/// What [`plan_drops`] decided for one connector being deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropPlan {
+    /// Drop the connector's own slot (no other connector names it).
+    pub drop_slot: bool,
+    /// Drop the connector's own publication (no other connector names it).
+    pub drop_publication: bool,
+    /// The id of a connector that still uses the slot, when it is kept.
+    pub slot_kept_for: Option<String>,
+    /// The id of a connector that still uses the publication, when it is kept.
+    pub publication_kept_for: Option<String>,
+}
+
+/// Decide which of `own`'s slot and publication may be dropped (`SRC-51`,
+/// QA 2026-11-27: deleting a connector tried to drop a publication another
+/// live connector captures through; had the dial worked, that connector's
+/// capture would have broken). An object is kept when another registered
+/// connector (`others`: id and names) on the same host, port and database
+/// names the same slot or publication. A slot nobody else names is still
+/// dropped, so risk R5 (a slot pinning WAL) stays covered.
+#[must_use]
+pub fn plan_drops(own: &CaptureNames, others: &[(String, CaptureNames)]) -> DropPlan {
+    let slot_kept_for = others
+        .iter()
+        .find(|(_, o)| o.same_source(own) && o.slot == own.slot)
+        .map(|(id, _)| id.clone());
+    let publication_kept_for = others
+        .iter()
+        .find(|(_, o)| o.same_source(own) && o.publication == own.publication)
+        .map(|(id, _)| id.clone());
+    DropPlan {
+        drop_slot: slot_kept_for.is_none(),
+        drop_publication: publication_kept_for.is_none(),
+        slot_kept_for,
+        publication_kept_for,
+    }
+}
+
 /// Drop the replication slot named `slot_name` and the publication named
 /// `publication_name` on the source database dialed via `target`.
 /// Idempotent: dropping an already-absent slot/publication is success, not
@@ -271,6 +336,28 @@ pub async fn drop_slot_and_publication(
     publication_name: &str,
     ca: Option<&Path>,
 ) -> Result<Deprovisioned, DeprovisionError> {
+    drop_planned(target, Some(slot_name), Some(publication_name), ca).await
+}
+
+/// [`drop_slot_and_publication`] for a [`DropPlan`] (`SRC-51`): an object the
+/// plan keeps is passed as `None` and reported as [`DropOutcome::Kept`]; when
+/// both are kept the source is not dialled at all.
+///
+/// # Errors
+///
+/// As [`drop_slot_and_publication`].
+pub async fn drop_planned(
+    target: &PgTarget,
+    slot_name: Option<&str>,
+    publication_name: Option<&str>,
+    ca: Option<&Path>,
+) -> Result<Deprovisioned, DeprovisionError> {
+    if slot_name.is_none() && publication_name.is_none() {
+        return Ok(Deprovisioned {
+            publication: DropOutcome::Kept,
+            slot: DropOutcome::Kept,
+        });
+    }
     // SEC-15 review fix (SHOULD-FIX 2): the TLS mode is set in one place,
     // `connector_probe`, shared with the connection test and discovery.
     let options = crate::connector_probe::pg_options_for_address(
@@ -290,8 +377,14 @@ pub async fn drop_slot_and_publication(
     )
     .await?;
 
-    let publication = drop_publication(&mut conn, publication_name).await?;
-    let slot = drop_slot(&mut conn, slot_name).await?;
+    let publication = match publication_name {
+        Some(name) => drop_publication(&mut conn, name).await?,
+        None => DropOutcome::Kept,
+    };
+    let slot = match slot_name {
+        Some(name) => drop_slot(&mut conn, name).await?,
+        None => DropOutcome::Kept,
+    };
 
     Ok(Deprovisioned { publication, slot })
 }
@@ -466,6 +559,84 @@ mod tests {
 
     use super::*;
     use crate::tls_proxy::TlsProxy;
+
+    fn names(host: &str, db: &str, slot: &str, publication: &str) -> CaptureNames {
+        CaptureNames {
+            host: host.to_owned(),
+            port: 5432,
+            database: db.to_owned(),
+            slot: slot.to_owned(),
+            publication: publication.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_publication_another_connector_names_is_kept_and_the_slot_is_dropped() {
+        let own = names("db", "oms", "a_slot", "shared_pub");
+        let others = [(
+            "conn-b".to_owned(),
+            names("db", "oms", "b_slot", "shared_pub"),
+        )];
+        let plan = plan_drops(&own, &others);
+        assert!(plan.drop_slot);
+        assert!(!plan.drop_publication);
+        assert_eq!(plan.publication_kept_for.as_deref(), Some("conn-b"));
+        assert_eq!(plan.slot_kept_for, None);
+    }
+
+    #[test]
+    fn a_slot_another_connector_names_is_kept() {
+        let own = names("db", "oms", "shared_slot", "a_pub");
+        let others = [(
+            "conn-b".to_owned(),
+            names("DB", "oms", "shared_slot", "b_pub"),
+        )];
+        let plan = plan_drops(&own, &others);
+        assert!(!plan.drop_slot);
+        assert!(plan.drop_publication);
+        assert_eq!(plan.slot_kept_for.as_deref(), Some("conn-b"));
+    }
+
+    #[test]
+    fn nothing_shared_drops_both() {
+        let own = names("db", "oms", "a_slot", "a_pub");
+        let others = [("conn-b".to_owned(), names("db", "oms", "b_slot", "b_pub"))];
+        let plan = plan_drops(&own, &others);
+        assert!(plan.drop_slot && plan.drop_publication);
+        assert_eq!(plan.slot_kept_for, None);
+        assert_eq!(plan.publication_kept_for, None);
+        assert!(plan_drops(&own, &[]).drop_slot);
+    }
+
+    #[test]
+    fn the_same_names_on_another_database_or_host_do_not_keep_anything() {
+        let own = names("db", "oms", "a_slot", "a_pub");
+        let other_db = names("db", "crm", "a_slot", "a_pub");
+        let other_host = names("db2", "oms", "a_slot", "a_pub");
+        let mut other_port = names("db", "oms", "a_slot", "a_pub");
+        other_port.port = 5433;
+        let others = [
+            ("c1".to_owned(), other_db),
+            ("c2".to_owned(), other_host),
+            ("c3".to_owned(), other_port),
+        ];
+        let plan = plan_drops(&own, &others);
+        assert!(plan.drop_slot && plan.drop_publication);
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_keeps_both_objects_never_dials() {
+        let target = PgTarget {
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+            user: "u".to_owned(),
+            password: SecretValue::new("p"),
+            database: "d".to_owned(),
+        };
+        let done = drop_planned(&target, None, None, None).await.unwrap();
+        assert_eq!(done.slot, DropOutcome::Kept);
+        assert_eq!(done.publication, DropOutcome::Kept);
+    }
 
     /// Build a [`PgTarget`] for the SAME per-test Postgres database
     /// `#[sqlx::test]` already handed us via `pool` — extracting

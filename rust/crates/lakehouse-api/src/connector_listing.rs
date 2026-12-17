@@ -150,7 +150,9 @@ pub enum Dispatch {
 pub(crate) fn class_of_sqlx(err: &sqlx::Error) -> ErrorClass {
     match err {
         sqlx::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => ErrorClass::Timeout,
-        sqlx::Error::Io(_) | sqlx::Error::Tls(_) => ErrorClass::Unreachable,
+        sqlx::Error::Io(_) => ErrorClass::Unreachable,
+        // `SRC-49`: a failed handshake is not an unreachable source.
+        sqlx::Error::Tls(_) => ErrorClass::TlsFailed,
         sqlx::Error::PoolTimedOut => ErrorClass::Timeout,
         sqlx::Error::Database(db) => {
             let mysql_number = db
@@ -184,9 +186,10 @@ pub(crate) fn class_of_tiberius(err: &tiberius::error::Error) -> ErrorClass {
         tiberius::error::Error::Io { kind, .. } if *kind == std::io::ErrorKind::TimedOut => {
             ErrorClass::Timeout
         }
-        tiberius::error::Error::Io { .. } | tiberius::error::Error::Tls(_) => {
-            ErrorClass::Unreachable
-        }
+        tiberius::error::Error::Io { .. } => ErrorClass::Unreachable,
+        // `SRC-49` (QA `TC-1712`): the connection test said "TLS error" and
+        // discovery said "could not be reached" for one cause.
+        tiberius::error::Error::Tls(_) => ErrorClass::TlsFailed,
         tiberius::error::Error::Server(_) => match err.code() {
             // 18456: login failed.
             Some(18_456) => ErrorClass::SignInRefused,
@@ -1489,9 +1492,10 @@ mod tests {
             )),
             ErrorClass::Unreachable
         );
+        // `SRC-49`: a failed TLS handshake has its own class, not "unreachable".
         assert_eq!(
             class_of_sqlx(&sqlx::Error::Tls("password=hunter2".into())),
-            ErrorClass::Unreachable
+            ErrorClass::TlsFailed
         );
         assert_eq!(class_of_sqlx(&sqlx::Error::RowNotFound), ErrorClass::Failed);
         assert_eq!(
@@ -1502,6 +1506,30 @@ mod tests {
             class_of_address_error("could not resolve host \"db\""),
             ErrorClass::Unreachable
         );
+    }
+
+    /// `SRC-49` (QA `TC-1712`): a SQL Server TLS failure is `tls_failed`, as
+    /// the connection test's "TLS error" is, and an I/O failure stays
+    /// `unreachable`. The class is read from the error's type, never its text.
+    #[test]
+    fn a_sql_server_tls_failure_is_tls_failed_and_an_io_failure_stays_unreachable() {
+        assert_eq!(
+            class_of_tiberius(&tiberius::error::Error::Tls(
+                "handshake: hunter2".to_owned()
+            )),
+            ErrorClass::TlsFailed
+        );
+        assert_eq!(
+            class_of_tiberius(&tiberius::error::Error::from(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused
+            ))),
+            ErrorClass::Unreachable
+        );
+        assert_eq!(
+            ErrorClass::TlsFailed.reason(),
+            "The TLS handshake with the source failed."
+        );
+        assert_eq!(ErrorClass::TlsFailed.as_str(), "tls_failed");
     }
 
     /// The address check refuses a loopback host before anything is dialled or

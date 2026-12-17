@@ -253,6 +253,8 @@ pub async fn test(
             None,
             "Kafka Connect is not reachable right now.",
         ),
+        // `SRC-56`: the worker was reached and is slower than the test waits.
+        Err(err @ ConnectError::TimedOut) => outcome(false, true, None, &format!("{err}.")),
     })
 }
 

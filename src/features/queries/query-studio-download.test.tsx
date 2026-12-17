@@ -35,9 +35,12 @@ import { queryDraftKey } from "@/lib/query-draft"
 import { assetService, lakehouseService, queryService } from "@/services"
 import { ServiceError } from "@/services/errors"
 import { QueryStudioPage } from "./query-studio-page"
+import { forgetAllRuns } from "./studio-run-store"
 
 afterEach(() => {
   cleanup()
+  // QS-18 (d): runs are held in module memory across a trip away.
+  forgetAllRuns()
   mock.restore()
   // The clock is faked in one test only; the next one starts from the real
   // one again.

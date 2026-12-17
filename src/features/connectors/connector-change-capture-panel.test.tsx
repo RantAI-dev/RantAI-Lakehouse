@@ -1,6 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock } from "bun:test"
+import { AuthProvider } from "@/features/auth/auth-provider"
 import { ConnectorChangeCapturePanel } from "./connector-change-capture-panel"
+
+mock.module("next/navigation", () => ({
+  usePathname: () => "/connectors/conn-a",
+  useSearchParams: () => new URLSearchParams(),
+  useRouter: () => ({ push: () => {}, replace: () => {}, refresh: () => {}, back: () => {} }),
+}))
 
 const originalFetch = global.fetch
 
@@ -27,13 +34,17 @@ const LAG = {
   alertOpen: true,
 }
 
-function stub(capture: unknown): Call[] {
+function stub(capture: unknown, permissions: string[] = ["connector:manage"]): Call[] {
   const calls: Call[] = []
   global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input).replace(/^https?:\/\/[^/]+/, "")
     const method = init?.method ?? "GET"
     calls.push({ url, method, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined })
+    if (url.endsWith("/api/auth/me")) {
+      return json({ id: "u1", name: "Admin", email: null, roles: [], permissions, tenants: [] })
+    }
     if (url.endsWith("/change-capture")) return json(capture)
+    if (url.endsWith("/change-capture/restart")) return json({ restarted: true })
     if (url.endsWith("/pause")) return json({ paused: true })
     if (url.endsWith("/resume")) return json({ resumed: true })
     if (url.endsWith("/lag-limit")) return json({ minutes: 30 })
@@ -42,7 +53,41 @@ function stub(capture: unknown): Call[] {
   return calls
 }
 
+/** A failed capture shows Restart, which reads the session. */
+function renderSignedIn() {
+  render(
+    <AuthProvider>
+      <ConnectorChangeCapturePanel connectorId="conn-a" pausedReason={null} />
+    </AuthProvider>
+  )
+}
+
 describe("ConnectorChangeCapturePanel", () => {
+  it("restarts a failed capture on request (SRC-55)", async () => {
+    const calls = stub({ supported: true, state: "failed", lag: LAG })
+    renderSignedIn()
+    fireEvent.click(await screen.findByRole("button", { name: "Restart" }))
+    await waitFor(() =>
+      expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/change-capture/restart"))).toBe(true)
+    )
+  })
+
+  it("offers no Restart to someone who cannot manage the connector, nor for a capture that has not failed", async () => {
+    const calls = stub({ supported: true, state: "failed", lag: LAG }, ["connector:read"])
+    renderSignedIn()
+    await screen.findByText("Failed")
+    await waitFor(() => expect(calls.some((c) => c.url.endsWith("/api/auth/me"))).toBe(true))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(screen.queryByRole("button", { name: "Restart" })).toBeNull()
+    cleanup()
+    stub({ supported: true, state: "running", lag: LAG })
+    renderSignedIn()
+    await screen.findByText("Running")
+    expect(screen.queryByRole("button", { name: "Restart" })).toBeNull()
+  })
+
   it("words the state and each table's lag as the API sent them, and says an alert is open", async () => {
     stub({ supported: true, state: "running", lag: LAG })
     render(<ConnectorChangeCapturePanel connectorId="conn-a" pausedReason={null} />)
@@ -52,6 +97,13 @@ describe("ConnectorChangeCapturePanel", () => {
     expect(screen.getByText("Not known yet")).toBeDefined()
     expect(screen.getByText(/^Not known since /)).toBeDefined()
     expect(screen.getByText(/An alert is open/)).toBeDefined()
+  })
+
+  it("says since when the source gave no sign of life, instead of saying changes are captured (SRC-53)", async () => {
+    stub({ supported: true, state: "running", silentSince: "2026-10-30T10:00:00Z", lag: LAG })
+    render(<ConnectorChangeCapturePanel connectorId="conn-a" pausedReason={null} />)
+    expect(await screen.findByText(/^No sign of life from the source since .+\. Kafka Connect keeps trying\.$/)).toBeDefined()
+    expect(screen.queryByText("Changes at the source are being captured.")).toBeNull()
   })
 
   it("shows why a failed Oracle connector failed, with the command that fixes it (Amendment 11, S11-d)", async () => {
@@ -68,7 +120,7 @@ describe("ConnectorChangeCapturePanel", () => {
         },
       ],
     })
-    render(<ConnectorChangeCapturePanel connectorId="conn-a" pausedReason={null} />)
+    renderSignedIn()
     expect(await screen.findByText("Supplemental logging")).toBeDefined()
     expect(screen.getByText("ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;")).toBeDefined()
   })

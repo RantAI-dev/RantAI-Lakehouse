@@ -984,6 +984,39 @@ impl<'a> PolicyEngineObligations<'a> {
             .any(|c| c.roles.iter().any(|r| roles.contains(r))))
     }
 
+    /// `GOV-27`: the tables (lowercased, reduced to their last two segments) on which
+    /// a `status = 'ready'` policy puts a row filter on a principal holding
+    /// `roles`. One policy read for any number of tables, so a catalog list
+    /// can ask once. It applies the same match as [`Self::obligations_for_async`]
+    /// (a table name compared ignoring case, any role in common), and counts a
+    /// row filter only when it is not blank, as that method does.
+    ///
+    /// # Errors
+    /// See [`PolicyEngineError`].
+    pub async fn row_filtered_tables_async(
+        &self,
+        roles: &[String],
+    ) -> Result<std::collections::HashSet<String>, PolicyEngineError> {
+        let Some(pg) = self.pg else {
+            return Ok(std::collections::HashSet::new());
+        };
+        let conditions = load_enforceable_conditions(pg).await?;
+        Ok(conditions
+            .iter()
+            .filter(|c| {
+                c.roles.iter().any(|r| roles.contains(r))
+                    && c.row_filter
+                        .as_deref()
+                        .is_some_and(|f| !f.trim().is_empty())
+            })
+            // `PR #859 review B2`: a policy may be authored on a three-part
+            // name (`iceberg.bronze.x`, `BI-44` slice 2), while an asset's
+            // key is two-part. Keeping the last two segments makes a
+            // three-part policy match on any catalog, the fail-closed reading.
+            .map(|c| crate::sql_rewrite::short_key_of(&c.table.to_ascii_lowercase()))
+            .collect())
+    }
+
     /// Fallible variant of [`Self::engine_and_definitions`] (`SEC-90 Opus R1
     /// review fix`, SHOULD-FIX 1): returns `Err` when `ClickHouse` cannot
     /// answer the `system.tables` query, so fail-closed callers can distinguish

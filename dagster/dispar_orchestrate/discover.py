@@ -141,13 +141,27 @@ KAFKA_PREVIEW_SECONDS = 10
 UNREACHABLE = "unreachable"
 SIGN_IN_REFUSED = "sign_in_refused"
 ADDRESS_REFUSED = "address_refused"
+# SRC-49 (QA TC-1712): the source answered but the TLS handshake failed. A SQL Server connection test
+# said "TLS error" while discovery said "could not be reached"; the class is mapped on the API side
+# (`class_of_tiberius`, `class_of_sqlx`) and kept here so this list stays the one the API accepts.
+TLS_FAILED = "tls_failed"
 NO_PERMISSION = "no_permission"
 TIMEOUT = "timeout"
 TOO_MANY_OBJECTS = "too_many_objects"
 NOT_SUPPORTED = "not_supported"
 FAILED = "failed"
 ERROR_CLASSES = frozenset(
-    {UNREACHABLE, SIGN_IN_REFUSED, ADDRESS_REFUSED, NO_PERMISSION, TIMEOUT, TOO_MANY_OBJECTS, NOT_SUPPORTED, FAILED}
+    {
+        UNREACHABLE,
+        SIGN_IN_REFUSED,
+        ADDRESS_REFUSED,
+        TLS_FAILED,
+        NO_PERMISSION,
+        TIMEOUT,
+        TOO_MANY_OBJECTS,
+        NOT_SUPPORTED,
+        FAILED,
+    }
 )
 
 # `test` (SRC-4 T1.1) is not a listing: it is the connection test of a connector whose driver only this
@@ -168,7 +182,12 @@ class TooManyObjects(Exception):
 # reports D10's. A word with no discovery counterpart (`source_busy`,
 # `api_unreachable`, `setting_rejected`, `schema_decision_pending`, `other`) is
 # `failed`: said as an unnamed failure, not guessed into another class.
+#
+# SRC-49 (QA TC-1712): a 401 or 403 from a REST endpoint is `ingest_errors.SIGN_IN_REFUSED`, and
+# discovery has the same word, so a preview says "The source refused the connector's credential."
+# instead of "The source could not be read."
 _FROM_INGEST = {
+    ingest_errors.SIGN_IN_REFUSED: SIGN_IN_REFUSED,
     ingest_errors.UNREACHABLE: UNREACHABLE,
     ingest_errors.TIMEOUT: TIMEOUT,
     ingest_errors.ADDRESS_REFUSED: ADDRESS_REFUSED,
