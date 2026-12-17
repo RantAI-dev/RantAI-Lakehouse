@@ -750,6 +750,21 @@ def open_bronze_table(bronze_table_name: str, config: SinkConfig) -> Any | None:
     return history.open_table(pipeline, bronze_table_name)
 
 
+def held_column_types(bronze_table_name: str, config: SinkConfig) -> dict[str, str]:
+    """The Iceberg type name (`string`, `long`, `double`, ...) of each column a Bronze table
+    holds now, or `{}` when it does not exist yet. For a load that must write each column as
+    the table already holds it (`SRC-74`: a CSV's typed cells meeting a table made when they
+    were all text); opens the table as `open_bronze_table` does.
+
+    # Errors
+
+    Raises what opening the table raises."""
+    table = open_bronze_table(bronze_table_name, config)
+    if table is None:
+        return {}
+    return {field.name: str(field.field_type) for field in table.schema().fields}
+
+
 def empty_table(pipeline: Any, bronze_table_name: str, author: str = "") -> bool:
     """Delete every row of a Bronze table in ONE `pyiceberg` transaction, keeping the
     table: its columns, its day partition on `_ingested_at`, `format-version` 2 and its

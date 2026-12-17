@@ -66,7 +66,50 @@ def test_build_source_reads_csv_rows_via_injected_get_object() -> None:
         get_object=lambda **_: b"id,name\n1,a\n2,b\n",
     )
     assert result.resolved is None
-    assert list(result.source) == [{"id": "1", "name": "a"}, {"id": "2", "name": "b"}]
+    assert list(result.source) == [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+
+
+def test_build_source_types_a_qa_orders_shaped_csv_as_the_preview_shows_it() -> None:
+    # SRC-74 (QA LH-SRC-6-51): `order_id` and `amount` loaded as text while the Table
+    # finder's preview showed `integer` and `number`.
+    body = b"order_id,customer,amount,placed_on\n1,acme,10.50,2026-10-15\n2,beta,3,2026-10-16\n"
+    result = build_source(
+        {"protocol": "s3", "bucket": "b", "format": "csv"},
+        secrets={"accessKey": "ak", "secretKey": "sk"},
+        source_objects=[{"name": "qa_orders.csv", "target": "qa_orders"}],
+        get_object=lambda **_: body,
+    )
+    rows = list(result.source)
+    assert [type(row["order_id"]) for row in rows] == [int, int]
+    assert [type(row["amount"]) for row in rows] == [float, float]
+    assert [row["amount"] for row in rows] == [10.5, 3.0]
+    assert [row["customer"] for row in rows] == ["acme", "beta"]
+    assert [row["placed_on"].isoformat() for row in rows] == ["2026-10-15", "2026-10-16"]
+
+
+def test_build_source_types_a_column_over_every_file_of_the_table() -> None:
+    # One table, two objects: the column is an integer only if it is in both.
+    bodies = {"a.csv": b"n\n1\n2\n", "b.csv": b"n\n3\nx\n"}
+    result = build_source(
+        {"protocol": "s3", "bucket": "b", "format": "csv"},
+        secrets={"accessKey": "ak", "secretKey": "sk"},
+        source_objects=[{"name": "a.csv", "target": "t"}, {"name": "b.csv", "target": "t"}],
+        get_object=lambda **kw: bodies[kw["key"]],
+    )
+    assert [row["n"] for row in result.source] == ["1", "2", "3", "x"]
+
+
+def test_build_source_reads_nothing_until_the_rows_are_asked_for() -> None:
+    # The read must stay inside the load's pinned resolution, so building the source
+    # fetches no object.
+    calls = []
+    build_source(
+        {"protocol": "s3", "bucket": "b", "format": "csv"},
+        secrets={"accessKey": "ak", "secretKey": "sk"},
+        source_objects=[{"name": "orders.csv", "target": "orders"}],
+        get_object=lambda **kw: calls.append(kw) or b"id\n1\n",
+    )
+    assert calls == []
 
 
 def test_build_source_rejects_an_unimplemented_format() -> None:

@@ -2674,3 +2674,69 @@ def test_a_batch_records_its_group_and_topic_id_with_the_offset(monkeypatch) -> 
     [(args, kwargs)] = offsets
     assert args == ("conn-k", "orders", 0, 7)
     assert kwargs == {"group_id": "grp-a", "topic_id": "tid-3"}
+
+
+# --- SRC-74: a CSV file's typed cells meet the table that already exists --------------------
+
+
+def _wire_csv_files(monkeypatch, csv_text: str, held: dict):
+    """A `files` connector whose adapter returns `CsvRows` (the real shape), a sink that
+    reports the table's `held` types and records what it was asked to load."""
+    import csv
+    import io
+
+    import dispar_orchestrate.ingest_factory as f
+    from dispar_orchestrate.adapters import csv_types
+
+    recorded: list = []
+    loaded: list = []
+    monkeypatch.setattr(f, "record_ingest_run", lambda **kw: recorded.append(kw))
+    monkeypatch.setattr(f.secret_resolver, "resolve_secret_ref", lambda ref: "s3cret")
+    monkeypatch.setattr(f, "_host_of", lambda dial: None)
+
+    class _Adapter:
+        def build_source(self, dial, secrets, objs):
+            rows = csv_types.CsvRows(lambda: csv.DictReader(io.StringIO(csv_text)))
+            return type("R", (), {"source": rows, "resolved": None})()
+
+    monkeypatch.setitem(f._ADAPTERS, "files", _Adapter())
+    monkeypatch.setattr(f.sink_adapter, "held_column_types", lambda table, config: held)
+
+    def fake_load(source, table, config, plan, **kwargs):
+        loaded.append(list(source))
+        return SinkResult(rows=len(loaded[-1]), has_failed_jobs=False, load_info_str="")
+
+    monkeypatch.setattr(f.sink_adapter, "load_via_sink", fake_load)
+    return recorded, loaded
+
+
+def test_a_new_table_is_loaded_with_the_files_typed_cells(monkeypatch) -> None:
+    import dispar_orchestrate.ingest_factory as f
+
+    recorded, loaded = _wire_csv_files(monkeypatch, "order_id,amount\n1,2.5\n2,3\n", held={})
+    f._run_one_object(_FILES_CONNECTOR, _FILES_OBJECT)
+    assert loaded == [[{"order_id": 1, "amount": 2.5}, {"order_id": 2, "amount": 3.0}]]
+    assert [r["status"] for r in recorded] == ["succeeded"]
+
+
+def test_a_table_that_holds_a_column_as_text_is_loaded_with_the_files_own_text_for_it(monkeypatch) -> None:
+    import dispar_orchestrate.ingest_factory as f
+
+    recorded, loaded = _wire_csv_files(
+        monkeypatch, "order_id,amount\n007,2.5\n", held={"order_id": "string", "amount": "string"}
+    )
+    f._run_one_object(_FILES_CONNECTOR, _FILES_OBJECT)
+    assert loaded == [[{"order_id": "007", "amount": "2.5"}]]
+    assert [r["status"] for r in recorded] == ["succeeded"]
+
+
+def test_a_file_that_does_not_fit_the_tables_column_is_rejected_before_anything_is_written(monkeypatch) -> None:
+    import dispar_orchestrate.ingest_factory as f
+    from dispar_orchestrate.adapters import csv_types
+
+    recorded, loaded = _wire_csv_files(monkeypatch, "order_id\n1\nsecret-cell-value\n", held={"order_id": "long"})
+    with pytest.raises(csv_types.ColumnTypeMismatch):
+        f._run_one_object(_FILES_CONNECTOR, _FILES_OBJECT)
+    assert loaded == [], "nothing reached the sink"
+    assert [r["status"] for r in recorded] == ["rejected"]
+    assert "order_id" in recorded[0]["error"] and "secret-cell-value" not in recorded[0]["error"]
