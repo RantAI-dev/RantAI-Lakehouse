@@ -348,8 +348,10 @@ export function CatalogPage() {
       isFetchingNextPage,
       totalItems,
       loadedCount: rows.length,
+      // UX-12: the footer must not say "End of list" about the old rows.
+      isReplacing: replacing,
     }),
-    [fetchNextPage, hasNextPage, isFetchingNextPage, rows.length, totalItems]
+    [fetchNextPage, hasNextPage, isFetchingNextPage, replacing, rows.length, totalItems]
   )
 
   const droppedCount = dropped.status === "success" ? dropped.data.length : null

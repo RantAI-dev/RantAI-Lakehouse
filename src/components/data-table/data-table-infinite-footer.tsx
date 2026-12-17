@@ -10,6 +10,12 @@ export interface DataTableInfiniteState {
   /** Left out when the server gives no total: the footer then names no total. */
   totalItems?: number;
   loadedCount: number;
+  /**
+   * UX-12: the rows on screen are placeholder data while a new sort or search
+   * loads. `hasNextPage` then describes the old list, so the footer makes no
+   * "End of list" claim until the new rows arrive.
+   */
+  isReplacing?: boolean;
 }
 
 interface DataTableInfiniteFooterProps extends React.ComponentProps<"div"> {
@@ -24,7 +30,7 @@ export function DataTableInfiniteFooter({
   className,
   ...props
 }: DataTableInfiniteFooterProps) {
-  const { loadedCount, totalItems, isFetchingNextPage, hasNextPage } = infinite;
+  const { loadedCount, totalItems, isFetchingNextPage, hasNextPage, isReplacing } = infinite;
   const showCount = loadedCount > 0 || (totalItems ?? 0) > 0;
   // GOV-1 review T-3: with no total the footer counts what is loaded and
   // says whether more can be loaded; it never invents a total.
@@ -49,7 +55,7 @@ export function DataTableInfiniteFooter({
       ) : showCount ? (
         <span>
           Showing {countText}
-          {!hasNextPage && loadedCount > 0 ? " · End of list" : null}
+          {!hasNextPage && !isReplacing && loadedCount > 0 ? " · End of list" : null}
           {selectedCount > 0 ? ` · ${selectedCount.toLocaleString()} selected` : null}
         </span>
       ) : null}
