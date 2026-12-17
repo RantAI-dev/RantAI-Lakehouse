@@ -220,6 +220,13 @@ promise it keeps better than it says:
   new snapshot).
 - **Restart** (`SRC-55`). A failed capture has a Restart button for users who can manage connectors, and
   saving the connector restarts a failed capture. Kafka Connect does not try a failed task again by itself.
+- **After a restart of the host, every connector gets its password file back** (`SRC-72`). The file the capture
+  reads its password from is kept in memory only, so a restart of the host empties it. At start the API writes
+  the file of every change-capture connector before it talks to Kafka Connect, then sends each connector to
+  Kafka Connect: a source that does not answer in time or a connector Kafka Connect refuses is logged by
+  connector id and the rest go on, and an unreachable Kafka Connect is waited for up to about ten minutes. A
+  connector whose file was missing is restarted, so its task reads the password. Restart capture writes the
+  file first too: with the file missing it restarts the connector and its tasks, otherwise only what failed.
 - **The badge follows the capture** (`SRC-54`), with the orchestrator's next report (within about 30
   seconds): a failed capture makes the connector "unhealthy"; a running one puts back "healthy" only if the
   capture is what changed it, so a failed connection test or load stays. A connection test that passes does

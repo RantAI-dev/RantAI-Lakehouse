@@ -259,7 +259,9 @@ fn unknown_longest(
 
 /// The text of the alert for a crossing, in fixed words: the connector, the
 /// worst table, its lag in whole minutes (or since when it is not known) and the
-/// limit. Names, times and numbers only.
+/// limit. Names, times and numbers only. `console_base` is the deployment's
+/// console address (`SRC-71`, QA `LH-SRC-7-09`): with it the link is a full
+/// address, without it the path alone.
 #[must_use]
 pub fn crossed_text(
     connector_name: &str,
@@ -268,7 +270,10 @@ pub fn crossed_text(
     seconds: i64,
     not_known_since: Option<OffsetDateTime>,
     limit_minutes: i32,
+    console_base: Option<&str>,
 ) -> String {
+    let path = format!("/connectors/{connector_id}");
+    let link = lakehouse_alerts::console_link(console_base, &path);
     if let Some(since) = not_known_since {
         let since = since
             .replace_nanosecond(0)
@@ -277,23 +282,30 @@ pub fn crossed_text(
             .unwrap_or_else(|| "an unreadable time".to_owned());
         return format!(
             "Connector {connector_name} ({connector_id}): the lag of change capture of {table} is \
-             not known since {since}, longer than the limit of {limit_minutes} min. View: \
-             /connectors/{connector_id}",
+             not known since {since}, longer than the limit of {limit_minutes} min. View: {link}",
         );
     }
     format!(
         "Connector {connector_name} ({connector_id}): change capture of {table} is {} min behind \
-         the source, over the limit of {limit_minutes} min. View: /connectors/{connector_id}",
+         the source, over the limit of {limit_minutes} min. View: {link}",
         seconds / 60,
     )
 }
 
-/// The text of the alert for "back under".
+/// The text of the alert for "back under". `console_base` as in
+/// [`crossed_text`].
 #[must_use]
-pub fn back_under_text(connector_name: &str, connector_id: &str, limit_minutes: i32) -> String {
+pub fn back_under_text(
+    connector_name: &str,
+    connector_id: &str,
+    limit_minutes: i32,
+    console_base: Option<&str>,
+) -> String {
+    let path = format!("/connectors/{connector_id}");
+    let link = lakehouse_alerts::console_link(console_base, &path);
     format!(
         "Connector {connector_name} ({connector_id}): change capture is back under the limit of \
-         {limit_minutes} min. View: /connectors/{connector_id}",
+         {limit_minutes} min. View: {link}",
     )
 }
 
@@ -472,15 +484,29 @@ mod tests {
     #[test]
     fn the_texts_hold_only_names_and_numbers() {
         assert_eq!(
-            crossed_text("Orders DB", "conn-1", "public.orders", 125, None, 1),
+            crossed_text("Orders DB", "conn-1", "public.orders", 125, None, 1, None),
             "Connector Orders DB (conn-1): change capture of public.orders is 2 min behind the \
              source, over the limit of 1 min. View: /connectors/conn-1"
         );
         assert_eq!(
-            back_under_text("Orders DB", "conn-1", 1),
+            back_under_text("Orders DB", "conn-1", 1, None),
             "Connector Orders DB (conn-1): change capture is back under the limit of 1 min. \
              View: /connectors/conn-1"
         );
+    }
+
+    /// `SRC-71` / `LH-SRC-7-09`: with the console's address the link is a full
+    /// address in all three texts.
+    #[test]
+    fn the_texts_link_by_the_full_address_when_a_base_is_given() {
+        let base = Some("https://lakehouse.example.com");
+        let link = "View: https://lakehouse.example.com/connectors/conn-1";
+        let behind = crossed_text("Orders DB", "conn-1", "public.orders", 125, None, 1, base);
+        let not_known = crossed_text("Orders DB", "conn-1", "t", 1200, Some(at(0)), 15, base);
+        let back = back_under_text("Orders DB", "conn-1", 1, base);
+        for text in [behind, not_known, back] {
+            assert!(text.ends_with(link), "{text}");
+        }
     }
 
     #[test]
@@ -554,7 +580,8 @@ mod tests {
                 "public.orders",
                 1200,
                 Some(at(0)),
-                15
+                15,
+                None
             ),
             "Connector Orders DB (conn-1): the lag of change capture of public.orders is not \
              known since 2023-11-14T22:13:20Z, longer than the limit of 15 min. View: \

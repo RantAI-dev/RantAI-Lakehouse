@@ -1527,6 +1527,25 @@ mod tests {
             .unwrap();
     }
 
+    /// `SRC-72`: Restart capture writes the connector's password file, so the
+    /// connector names a credential the harness can resolve.
+    async fn give_password(pool: &sqlx::PgPool, id: &str) {
+        sqlx::query("UPDATE connector SET secret_ref = 'env:TEST_CDC_PASSWORD' WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// `h` with a resolver that knows `TEST_CDC_PASSWORD` (`SRC-72`).
+    fn with_password(mut h: Harness) -> Harness {
+        h.state.connector_secret_resolver =
+            std::sync::Arc::new(lakehouse_core::secret::EnvSecretResolver::with_map(
+                HashMap::from([("TEST_CDC_PASSWORD".to_owned(), "a-test-password".to_owned())]),
+            ));
+        h
+    }
+
     /// `SRC-4` S2-e: pausing a change-capture connector pauses its Kafka
     /// Connect connector, resuming resumes it, and a worker that refuses the
     /// pause leaves the registry row as it was.
@@ -1672,6 +1691,11 @@ mod tests {
         let batch = connector(&plain, "runs restart one").await;
         let cdc = connector(&plain, "runs restart two").await;
         make_cdc(&pool, &cdc).await;
+        // `SRC-72`: Restart writes the password file before it asks the worker,
+        // so this connector needs a credential that resolves and a directory.
+        give_password(&pool, &cdc).await;
+        let secrets = tempfile::tempdir().unwrap();
+        let secrets_dir = secrets.path().to_str().unwrap();
         let restart = |id: &str| format!("/api/connectors/{id}/change-capture/restart");
 
         let (status, _) = call(&plain, &me, "POST", &restart("conn-nowhere"), None).await;
@@ -1684,13 +1708,34 @@ mod tests {
         assert!(answer.to_string().contains("is not configured"), "{answer}");
 
         // Nothing listens on the discard port.
-        let dead = harness_with(&pool, &[("KAFKA_CONNECT_URL", "http://127.0.0.1:9")]).await;
+        let dead = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", "http://127.0.0.1:9"),
+                    ("CDC_SECRETS_DIR", secrets_dir),
+                ],
+            )
+            .await,
+        );
         let (status, answer) = call(&dead, &me, "POST", &restart(&cdc), None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
         assert!(answer.to_string().contains("not reachable"), "{answer}");
 
         let server = MockServer::start().await;
-        let h = harness_with(&pool, &[("KAFKA_CONNECT_URL", server.uri().as_str())]).await;
+        // The call above wrote the password file before it found the worker
+        // unreachable, so this one finds it unchanged and restarts only what
+        // failed (`SRC-72`).
+        let h = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", server.uri().as_str()),
+                    ("CDC_SECRETS_DIR", secrets_dir),
+                ],
+            )
+            .await,
+        );
         Mock::given(method("POST"))
             .and(path(format!("/connectors/lakehouse-{cdc}/restart")))
             .and(query_param("includeTasks", "true"))
@@ -1711,6 +1756,109 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(audited, 1, "only the accepted restart is on the trail");
+    }
+
+    /// `SRC-72`: Restart capture writes the password file first. With the file
+    /// missing (the host restarted) the worker gets the full restart; with it
+    /// present and unchanged only the failed parts, as before.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn restarting_a_capture_writes_a_missing_password_file_and_restarts_everything(
+        pool: sqlx::PgPool,
+    ) {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let secrets = tempfile::tempdir().unwrap();
+        let h = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", server.uri().as_str()),
+                    ("CDC_SECRETS_DIR", secrets.path().to_str().unwrap()),
+                ],
+            )
+            .await,
+        );
+        let me = user(&[h.tenant]);
+        let id = connector(&h, "runs restart four").await;
+        make_cdc(&pool, &id).await;
+        give_password(&pool, &id).await;
+        let restart = format!("/api/connectors/{id}/change-capture/restart");
+        let restart_path = format!("/connectors/lakehouse-{id}/restart");
+        for only_failed in ["false", "true"] {
+            Mock::given(method("POST"))
+                .and(path(restart_path.clone()))
+                .and(query_param("includeTasks", "true"))
+                .and(query_param("onlyFailed", only_failed))
+                .respond_with(ResponseTemplate::new(202))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        assert!(!secrets.path().join(&id).exists());
+        let (status, answer) = call(&h, &me, "POST", &restart, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            std::fs::read_to_string(secrets.path().join(&id)).unwrap(),
+            "a-test-password",
+            "the file is written before the worker is asked"
+        );
+        // The file is there now and unchanged: only what failed restarts.
+        let (status, answer) = call(&h, &me, "POST", &restart, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// `SRC-72`: a credential that does not resolve answers 422 with the fixed
+    /// sentence, and the worker is not asked to restart anything.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn restarting_a_capture_whose_credential_does_not_resolve_sends_nothing(
+        pool: sqlx::PgPool,
+    ) {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let secrets = tempfile::tempdir().unwrap();
+        let h = with_password(
+            harness_with(
+                &pool,
+                &[
+                    ("KAFKA_CONNECT_URL", server.uri().as_str()),
+                    ("CDC_SECRETS_DIR", secrets.path().to_str().unwrap()),
+                ],
+            )
+            .await,
+        );
+        let me = user(&[h.tenant]);
+        let id = connector(&h, "runs restart five").await;
+        make_cdc(&pool, &id).await;
+        sqlx::query("UPDATE connector SET secret_ref = 'env:TEST_NO_SUCH_PASSWORD' WHERE id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (status, answer) = call(
+            &h,
+            &me,
+            "POST",
+            &format!("/api/connectors/{id}/change-capture/restart"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert!(
+            answer
+                .to_string()
+                .contains("the connector's credential could not be resolved"),
+            "{answer}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "the worker is not asked anything"
+        );
+        assert!(!secrets.path().join(&id).exists());
     }
 
     /// `SRC-68`: a failed capture always says something. An unknown trace gives the one

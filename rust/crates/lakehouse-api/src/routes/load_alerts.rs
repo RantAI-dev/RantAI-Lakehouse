@@ -603,7 +603,9 @@ pub(super) async fn connector_run_event(
     if !handed_over {
         return Ok(skipped("run already recorded; sensor retry ignored"));
     }
-    let link = format!("/connectors/{}", connector.id);
+    // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+    let path = format!("/connectors/{}", connector.id);
+    let link = crate::runtime_settings::console_link(state, &path).await;
     let who = format!("Connector {} ({})", connector.name, connector.id);
     let mut matched = 0;
     match outcome {
@@ -645,7 +647,9 @@ async fn deliver_failure_alerts(
     recorded: &connectors::RunRecord,
     run_id: &str,
 ) -> usize {
-    let link = format!("/connectors/{}", connector.id);
+    // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+    let path = format!("/connectors/{}", connector.id);
+    let link = crate::runtime_settings::console_link(state, &path).await;
     let who = format!("Connector {} ({})", connector.name, connector.id);
     let mut matched = 0;
     let text = format!("{who} run {run_id} failed. View: {link}");
@@ -758,9 +762,12 @@ pub(super) async fn upload_run_failed(
     if !first_seen {
         return Ok(skipped("run already alerted; sensor retry ignored"));
     }
+    // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+    let path = format!("/connectors/upload?id={}", settled.id);
+    let link = crate::runtime_settings::console_link(state, &path).await;
     let text = format!(
-        "File {} (upload {}) failed to load in run {}. View: /connectors/upload?id={}",
-        settled.original_filename, settled.id, req.run_id, settled.id
+        "File {} (upload {}) failed to load in run {}. View: {link}",
+        settled.original_filename, settled.id, req.run_id
     );
     let matched = deliver_with_rules(
         state,
@@ -1039,7 +1046,7 @@ mod tests {
         assert_eq!(resp["matched"], 1);
         let posts = h.posts_to("al-f").await;
         assert_eq!(posts.len(), 1);
-        for needle in ["run-1", CONNECTOR, "/connectors/conn-pg-lakehouse"] {
+        for needle in ["run-1", CONNECTOR, "View: /connectors/conn-pg-lakehouse"] {
             assert!(
                 posts[0].contains(needle),
                 "{needle} missing from {}",
@@ -1060,6 +1067,33 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(instances, 1);
+    }
+
+    /// `SRC-71` / `LH-SRC-7-09`: with `CONSOLE_PUBLIC_URL` set, the alert of a
+    /// failed connector run links by the full address; with it unset the text
+    /// keeps the relative path (the test above reads that case).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_connector_run_alert_links_by_the_full_console_address_when_one_is_set(
+        pool: sqlx::PgPool,
+    ) {
+        let h = harness_with(
+            &pool,
+            &[("al-f", "connector_failure", CONNECTOR)],
+            &[("CONSOLE_PUBLIC_URL", "https://lakehouse.example.com")],
+        )
+        .await;
+        h.knows_run("run-1", Some(CONNECTOR), "FAILURE").await;
+
+        let resp = h.failed("run-1").await;
+        assert_eq!(resp["matched"], 1);
+        let posts = h.posts_to("al-f").await;
+        assert_eq!(posts.len(), 1);
+        let linked = "View: https://lakehouse.example.com/connectors/conn-pg-lakehouse";
+        assert!(
+            posts[0].contains(linked),
+            "{linked} missing from {}",
+            posts[0]
+        );
     }
 
     /// `SRC-17` F1 (D-a): a webhook that answers 500 leaves an alert that is
