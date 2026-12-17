@@ -143,7 +143,25 @@ and says *not verified locally* for each check, per rule 7.
 
 ## Review
 
-(planner fills in)
+Round 1 (planner, Opus, 2026-12-17, head `1be1ad30e`). Read only; CI on PR #863 is the
+build and test run. No open `BLOCKER` or `SHOULD-FIX`; review closed.
+
+- **Nit (accepted).** `docs/CONFIGURATION.md:59`: the default column of
+  `CONSOLE_PUBLIC_URL` still says "unset (the email has no link)"; alerts now carry the
+  bare path when it is unset. Fix with the next docs change.
+- **Nit (pre-existing, not this PR).** `lakehouse-notify` puts alert text in the email's
+  `<pre>` without HTML-escaping it. The saved console address is only checked for an
+  `http(s)://` start, so an admin with `settings:write` could save markup that reaches
+  alert emails; connector names already reach the same `<pre>` unescaped. Candidate
+  backlog item ("escape alert text in email HTML").
+
+Checked and correct: every alert in the plan (connector success/failure/repeated/
+disabled, file failure, CDC lag, both schema-change texts, data quality, the five
+pipeline alerts) builds its link through the helper; the base comes only from server
+config (env or the saved Settings value), never from a request; trailing `/` is trimmed
+and paths start with `/`; text is byte-identical when unset; the `sec11_guard` allowlist
+entry only follows the changed line; DATA-76 prefills `duplicateOf.bronzeTable`, keeps
+the field editable and leaves first uploads unchanged, with tests for both cases.
 
 ## Handoff
 
