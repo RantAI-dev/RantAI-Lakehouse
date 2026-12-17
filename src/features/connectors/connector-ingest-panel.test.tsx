@@ -1219,6 +1219,22 @@ describe("ConnectorIngestPanel run log", () => {
     expect(screen.getByText("The account lacks a permission at the source")).toBeDefined()
   })
 
+  it("shows each Bronze table of one source object on its own attempt row (SRC-70, PR #865 review SHOULD-FIX 1)", async () => {
+    const log = {
+      ...LOG,
+      attempts: [
+        { table: "qa.qa_orders", target: "qa_orders_append", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 100, result: "succeeded", errorClass: null, waitSeconds: null },
+        { table: "qa.qa_orders", target: "qa_orders_replace", attempt: 1, startedAt: "2026-10-12T08:00:03.000Z", endedAt: "2026-10-12T08:00:04.000Z", rowsLoaded: 106, result: "succeeded", errorClass: null, waitSeconds: null },
+      ],
+    }
+    stubFetch(SPEC, { runs: [LOG.run], logs: { "run-log-000001": log } })
+    panel()
+    fireEvent.click(await screen.findByRole("button", { name: "Show log" }))
+    expect(await screen.findByText("qa.qa_orders → qa_orders_append")).toBeDefined()
+    expect(screen.getByText("qa.qa_orders → qa_orders_replace")).toBeDefined()
+    expect(screen.getByTitle("qa.qa_orders → qa_orders_replace")).toBeDefined()
+  })
+
   it("words a run that found the connector signed out as that, not as the provider's refusal (SRC-50)", async () => {
     const log = {
       ...LOG,
