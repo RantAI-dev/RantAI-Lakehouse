@@ -301,6 +301,17 @@ fn limit_phrase(seconds: i64) -> String {
     }
 }
 
+/// The table as an attempt's log line names it: the source object alone, or
+/// `object into target` when the report names a Bronze table (`SRC-70`,
+/// `LH-SRC-10-51`), so the lines of one object's several targets differ.
+fn table_label(table: &str, target: &str) -> String {
+    if target.is_empty() {
+        table.to_owned()
+    } else {
+        format!("{table} into {target}")
+    }
+}
+
 async fn insert_line(
     conn: &mut sqlx::PgConnection,
     run_id: &str,
@@ -415,6 +426,11 @@ pub async fn start_run(
 pub struct AttemptReport<'a> {
     /// The source object's name.
     pub table: &'a str,
+    /// The Bronze table the attempt loaded; `""` when the orchestrator did
+    /// not say (an older one, or a path with no target). `SRC-70`
+    /// (`LH-SRC-10-51`): one object can load several Bronze tables, and each
+    /// is its own attempt with its own log line and rows.
+    pub target: &'a str,
     /// 1 for the first attempt.
     pub attempt: i32,
     /// When the attempt started.
@@ -432,9 +448,9 @@ pub struct AttemptReport<'a> {
 
 /// Record one attempt, write its log lines (the attempt, and the wait before
 /// the next one) and bring the run's totals up to date (`attempts`, and
-/// `rows_loaded` as the rows of the attempts that succeeded). Returns
-/// `false` when this `(run, table, attempt)` was already recorded: the first
-/// report wins and a repeat writes nothing.
+/// `rows_loaded` as the rows of the attempts that succeeded, over every
+/// target). Returns `false` when this `(run, table, target, attempt)` was
+/// already recorded: the first report wins and a repeat writes nothing.
 ///
 /// # Errors
 ///
@@ -461,6 +477,7 @@ pub async fn record_attempt(
     let mut tx = pool.begin().await?;
     lock_run(&mut tx, connector_id, run_id).await?;
     let table = clean(report.table);
+    let target = clean(report.target);
     let result = if report.error_class.is_none() {
         "succeeded"
     } else {
@@ -468,13 +485,14 @@ pub async fn record_attempt(
     };
     let inserted = sqlx::query(
         "INSERT INTO connector_run_attempt \
-           (run_id, table_name, attempt, started_at, ended_at, rows_loaded, result, \
+           (run_id, table_name, target, attempt, started_at, ended_at, rows_loaded, result, \
             error_class, wait_seconds) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         ON CONFLICT (run_id, table_name, attempt) DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (run_id, table_name, target, attempt) DO NOTHING",
     )
     .bind(run_id)
     .bind(&table)
+    .bind(&target)
     .bind(report.attempt)
     .bind(report.started_at)
     .bind(report.ended_at)
@@ -489,14 +507,15 @@ pub async fn record_attempt(
         tx.commit().await?;
         return Ok(false);
     }
+    let label = table_label(&table, &target);
     let seconds = (report.ended_at - report.started_at).whole_seconds().max(0);
     let line = match report.error_class {
         None => format!(
-            "table {table}, attempt {}: loaded {} rows in {seconds} s",
+            "table {label}, attempt {}: loaded {} rows in {seconds} s",
             report.attempt, report.rows
         ),
         Some(class) => format!(
-            "table {table}, attempt {}: failed, {}",
+            "table {label}, attempt {}: failed, {}",
             report.attempt,
             class.phrase()
         ),
@@ -519,7 +538,7 @@ pub async fn record_attempt(
             "retry_wait",
             Some(&table),
             Some(report.attempt),
-            &format!("table {table}: next attempt in {}", wait_phrase(wait)),
+            &format!("table {label}: next attempt in {}", wait_phrase(wait)),
         )
         .await?;
     }
@@ -864,6 +883,9 @@ pub async fn list_runs(
 pub struct AttemptRecord {
     /// The source object's name.
     pub table: String,
+    /// The Bronze table the attempt loaded; empty for a report that named
+    /// none (`SRC-70`).
+    pub target: String,
     /// 1 for the first attempt.
     pub attempt: i32,
     /// When it started.
@@ -883,6 +905,7 @@ pub struct AttemptRecord {
 #[derive(FromRow)]
 struct AttemptRow {
     table_name: String,
+    target: String,
     attempt: i32,
     started_at: OffsetDateTime,
     ended_at: OffsetDateTime,
@@ -924,7 +947,7 @@ struct LineRow {
 pub struct RunLog {
     /// The run.
     pub run: RunSummary,
-    /// Its attempts, by table then attempt.
+    /// Its attempts, by table, target then attempt.
     pub attempts: Vec<AttemptRecord>,
     /// Its lines, in the order they were written.
     pub lines: Vec<LogLine>,
@@ -974,9 +997,10 @@ pub async fn get_run_log(
         return Ok(None);
     };
     let attempts: Vec<AttemptRow> = sqlx::query_as(
-        "SELECT table_name, attempt, started_at, ended_at, rows_loaded, result, error_class, \
-                wait_seconds \
-         FROM connector_run_attempt WHERE run_id = $1 ORDER BY table_name, attempt",
+        "SELECT table_name, target, attempt, started_at, ended_at, rows_loaded, result, \
+                error_class, wait_seconds \
+         FROM connector_run_attempt WHERE run_id = $1 \
+         ORDER BY table_name, target, attempt",
     )
     .bind(run_id)
     .fetch_all(pool)
@@ -994,6 +1018,7 @@ pub async fn get_run_log(
             .into_iter()
             .map(|a| AttemptRecord {
                 table: a.table_name,
+                target: a.target,
                 attempt: a.attempt,
                 started_at: a.started_at.into(),
                 ended_at: a.ended_at.into(),
