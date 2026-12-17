@@ -29,6 +29,10 @@ SFTP makes exactly one connection per run, so a single
 a-different-host case here for `checking_resolver`'s wider net to
 close.
 
+Types (`SRC-74`): the file's cells leave this adapter typed, each column by the
+inference the Table finder's preview uses over every value of the file
+(`adapters/csv_types.py`), not as the text `csv.DictReader` gives.
+
 Host-key trust: `paramiko.SSHClient()` is constructed WITHOUT calling
 `load_system_host_keys()`/`load_host_keys()`. Either call would seed
 the client's host-key cache from `~/.ssh/known_hosts` (or the system
@@ -44,11 +48,12 @@ from __future__ import annotations
 import csv
 import io
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Iterable
 
 import paramiko
 
 from dispar_orchestrate import ssrf_guard
+from dispar_orchestrate.adapters import csv_types
 from dispar_orchestrate.adapters.sql import _validate_hostname
 from dispar_orchestrate.ssrf_guard_sftp import PinnedHostKeyPolicy
 
@@ -67,12 +72,16 @@ CONNECT_TIMEOUT_SECONDS = 30
 
 @dataclass(frozen=True)
 class AdapterBuildResult:
-    sources: dict[str, Iterator[dict]]
+    sources: dict[str, Iterable[dict]]
     resolved: ssrf_guard.ResolvedAddress
 
 
-def _rows_from_csv(raw: bytes) -> Iterator[dict]:
-    yield from csv.DictReader(io.StringIO(raw.decode("utf-8")))
+def _rows_from_csv(raw: bytes) -> csv_types.CsvRows:
+    """The file's rows with each column typed over all its values (`SRC-74`: the
+    inference of the Table finder's preview, `adapters/csv_types.py`), not as the text
+    `csv.DictReader` gives. The bytes are already in memory (read inside `build_source`'s
+    pinned connection); decoding and typing happen when the load asks for the rows."""
+    return csv_types.CsvRows(lambda: csv.DictReader(io.StringIO(raw.decode("utf-8"))))
 
 
 def _connect_kwargs(spec: dict, secrets: dict[str, str]) -> dict[str, Any]:
@@ -153,7 +162,7 @@ def build_source(
 
     _client, sftp = open_session(spec, secrets, resolved)
 
-    sources: dict[str, Iterator[dict]] = {}
+    sources: dict[str, Iterable[dict]] = {}
     base_path = spec["path"].rstrip("/")
     for obj in source_objects:
         raw = sftp.open(f"{base_path}/{obj['name']}").read()

@@ -34,6 +34,11 @@ deployment that wants this connector to reach its own RustFS warehouse
 must set `dial.endpoint` explicitly, going through the same SSRF check as
 any other caller-chosen host.
 
+Types (`SRC-74`): the cells of a CSV leave this adapter typed, each column by the
+inference the Table finder's preview uses over every value of the object(s)
+(`adapters/csv_types.py`), so Bronze gets `bigint`/`double`/`date` and not text
+for what the preview called `integer`/`number`/`date`.
+
 Tier 1 reads `format: "csv"` only. `parquet`/`jsonl`/`xlsx` are shapes
 this adapter does not yet read: `build_source` raises `ValueError` naming
 the unimplemented format rather than silently skipping the object --
@@ -50,6 +55,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from dispar_orchestrate import ssrf_guard
+from dispar_orchestrate.adapters import csv_types
 
 # WS3 plan review Z8: an object-size cap -- this adapter reads a whole
 # object into memory (dlt's csv reader wants a seekable buffer, and
@@ -116,7 +122,7 @@ def build_source(
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         resolved = resolve_checked(parsed.hostname, port)
 
-    def _rows():
+    def _text_rows():
         for obj in source_objects:
             body = get_object(
                 endpoint=endpoint,
@@ -127,4 +133,7 @@ def build_source(
             )
             yield from csv.DictReader(io.StringIO(body.decode("utf-8")))
 
-    return AdapterBuildResult(source=_rows(), resolved=resolved)
+    # SRC-74: the cells leave this adapter typed, by the inference the preview shows
+    # (`csv_types`), not as the text `csv.DictReader` gives. The read stays lazy: it runs
+    # when the load first asks for a row, under the load's pinned resolution.
+    return AdapterBuildResult(source=csv_types.CsvRows(_text_rows), resolved=resolved)
