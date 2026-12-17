@@ -194,7 +194,50 @@ Opened by the planner as People62 after review.
 
 ## Handoff
 
-(developer appends here)
+Developer (non-Opus), branch `fix/src-72-cdc-start-pass`, one commit per task:
+
+- `45c3e0443` Task 1. `cdc_lifecycle.rs`: `provision` split into `prepare`
+  (registry + password file, no worker) and `start_in_worker` (`PUT`, restart);
+  saves unchanged. The start-up pass is now `reconcile_at_start` ->
+  `reconcile_with(state, client, waits)` -> `reconcile_attempt`: the files phase
+  (`write_password_files`) runs once, the worker phase goes over every
+  connector, `TimedOut`/`Rejected`/other non-`Unavailable` errors are logged with
+  the connector id and the pass goes on, only `Unavailable` retries the worker
+  phase (connectors already taken are not sent again). `start_up_waits()` is
+  10, 20, 40 s then 60 s until the sum reaches 600 s; `reconcile_with` takes the
+  waits as a slice so tests use milliseconds. A `Created` file at start restarts
+  its connector. `kafka_connect.rs`: `with_timeouts` is now `pub(crate)` so a
+  test can use a short source-dial time. Three `#[sqlx::test]` + `wiremock`
+  tests in `cdc_lifecycle.rs`.
+- `4425719d5` Task 2. `restart_capture` writes the file (`materialise`) first;
+  `Created`/`Changed` -> `restart`, `Unchanged` -> `restart_failed`; an
+  unresolved credential is 422 via `secret_error` and nothing is sent. The
+  existing test `restarting_a_capture_restarts_only_what_failed_and_says_why_it_cannot`
+  keeps every assertion; only its setup changed (`give_password`,
+  `with_password`, `CDC_SECRETS_DIR`), because the route now needs a resolvable
+  credential. Two new tests in `routes/connector_runs.rs`.
+- `f0418d7ec` Task 3. One bullet in the failed-capture part of
+  `docs/core/features/databases-and-change-capture.md`. BACKLOG not touched.
+
+Commands run:
+
+- `cd rust && cargo fmt --check` -> clean (after `cargo fmt`, which changed only
+  the files above).
+
+*Not verified locally (owner rule: CI only):* `cargo clippy`, `cargo test` /
+`nextest`, doc tests, `Repo lints`. The code was written without compiling, so
+CI is the first compile.
+
+Notes for the reviewer:
+
+- The plan's timeout test ("answers only after a delay longer than the test's
+  source-dial timeout") is built with `KafkaConnectClient::with_timeouts` (300 ms
+  source-dial time) against a mock that delays 3 s, which the client classifies as
+  `TimedOut`.
+- The worker-down test uses a mock that answers 503 twice (`Unavailable`)
+  instead of a closed port, so the same server can start answering. It also
+  records, inside the responder, whether the password file existed at each call.
+- No mismatch with the plan found.
 
 ## Review
 
