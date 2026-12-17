@@ -108,3 +108,91 @@ def test_a_short_row_gives_none_for_the_cell_it_lacks() -> None:
 
 def test_a_file_with_no_rows_gives_no_rows() -> None:
     assert list(csv_types.typed_rows(_rows("a,b\n"))) == []
+
+
+# --- a table that already exists keeps its column types (SRC-74, D4 and D5) ---------------
+
+
+def _bronze(name: str) -> str:
+    return name.lower().replace(" ", "_")
+
+
+def test_a_column_the_table_holds_as_text_takes_the_files_own_text() -> None:
+    text = "order_id,zip,amount\n1,007,1.50\n2,01234,2\n"
+    typed = list(csv_types.typed_rows_for_table(_rows(text), {"order_id": "string", "zip": "string"}, _bronze))
+    assert typed == [
+        {"order_id": "1", "zip": "007", "amount": 1.5},
+        {"order_id": "2", "zip": "01234", "amount": 2.0},
+    ]
+
+
+def test_a_blank_cell_of_a_column_the_table_holds_as_text_stays_an_empty_string() -> None:
+    typed = list(csv_types.typed_rows_for_table(_rows("n,m\n1,a\n,b\n"), {"n": "string"}, _bronze))
+    assert [row["n"] for row in typed] == ["1", ""]
+
+
+def test_a_column_the_table_holds_typed_takes_the_files_values_of_that_type() -> None:
+    held = {"order_id": "long", "amount": "double", "ok": "boolean", "day": "date", "at": "timestamp"}
+    text = "order_id,amount,ok,day,at\n1,2,true,2026-10-15,2026-10-15 09:00:00\n3,4.5,false,2026-10-16,2026-10-16 09:00:00\n"
+    typed = list(csv_types.typed_rows_for_table(_rows(text), held, _bronze))
+    assert typed[0] == {
+        "order_id": 1,
+        "amount": 2.0,
+        "ok": True,
+        "day": date(2026, 10, 15),
+        "at": datetime(2026, 10, 15, 9, 0),
+    }
+    assert type(typed[0]["amount"]) is float, "a whole number written to a double column is a float"
+
+
+def test_a_column_names_are_matched_to_the_table_by_their_bronze_spelling() -> None:
+    typed = list(csv_types.typed_rows_for_table(_rows("Order Id\n007\n"), {"order_id": "string"}, _bronze))
+    assert typed == [{"Order Id": "007"}]
+
+
+def test_a_decimal_in_a_column_the_table_holds_as_bigint_fails_naming_the_column_and_the_types() -> None:
+    import pytest
+
+    with pytest.raises(csv_types.ColumnTypeMismatch) as failure:
+        csv_types.typed_rows_for_table(_rows("order_id\n1\n2.5\n"), {"order_id": "long"}, _bronze)
+    assert failure.value.column == "order_id"
+    assert "long" in str(failure.value) and "number" in str(failure.value)
+
+
+def test_a_mismatch_is_raised_when_the_rows_are_prepared_not_when_the_first_one_is_read() -> None:
+    import pytest
+
+    with pytest.raises(csv_types.ColumnTypeMismatch):
+        csv_types.typed_rows_for_table(_rows("day\nsoon\n"), {"day": "date"}, _bronze)
+
+
+def test_a_mismatch_message_never_carries_a_cell_value() -> None:
+    import pytest
+
+    with pytest.raises(csv_types.ColumnTypeMismatch) as failure:
+        csv_types.typed_rows_for_table(_rows("qty\n1\nsecret-cell-value\n"), {"qty": "long"}, _bronze)
+    assert "secret-cell-value" not in str(failure.value)
+
+
+def test_a_column_blank_in_every_row_fits_a_typed_column_as_nulls() -> None:
+    typed = list(csv_types.typed_rows_for_table(_rows("n,qty\n1,\n2,\n"), {"qty": "long"}, _bronze))
+    assert [row["qty"] for row in typed] == [None, None]
+
+
+def test_a_column_the_table_does_not_have_yet_is_typed_by_the_file() -> None:
+    typed = list(csv_types.typed_rows_for_table(_rows("n,extra\n1,5\n"), {"n": "long"}, _bronze))
+    assert typed == [{"n": 1, "extra": 5}]
+
+
+def test_csv_rows_read_the_file_when_asked_and_once_for_a_table_check() -> None:
+    reads = []
+
+    def read():
+        reads.append(1)
+        return _rows("n\n1\n")
+
+    source = csv_types.CsvRows(read)
+    assert reads == []
+    assert list(source) == [{"n": 1}]
+    assert list(source.for_table({"n": "string"}, _bronze)) == [{"n": "1"}]
+    assert len(reads) == 2
