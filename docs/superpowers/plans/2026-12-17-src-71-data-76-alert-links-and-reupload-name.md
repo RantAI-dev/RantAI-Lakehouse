@@ -163,6 +163,8 @@ and paths start with `/`; text is byte-identical when unset; the `sec11_guard` a
 entry only follows the changed line; DATA-76 prefills `duplicateOf.bronzeTable`, keeps
 the field editable and leaves first uploads unchanged, with tests for both cases.
 
+Staging retest (planner, 2026-12-17, build `e43a0c72`, after merge as #863): `LH-SRC-7-09` Pass (alert of run `8a5b3159` links to the full connector address, which opens); `LH-DATA-9-08` Pass (re-upload starts with `qa9_08_reup_1217`). Found during it: `DATA-77`.
+
 ## Handoff
 
 Developer: Sonnet 5.5, 2026-12-17. Branch `fix/group-d-alert-link-reupload-name`, base `9995e3087`.
