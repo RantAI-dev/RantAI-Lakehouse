@@ -523,6 +523,8 @@ describe("the Catalog while a new sort or filter loads (UX-11, LH-UX-8-02)", () 
     expect(await screen.findByText("Updating results…")).toBeTruthy()
     expect(screen.getByTestId("catalog-results").getAttribute("aria-busy")).toBe("true")
     expect(screen.getByText("Orders Silver")).toBeTruthy()
+    // UX-12 (LH-UX-8-01): the footer says nothing final about the old rows.
+    expect(screen.queryByText(/End of list/) === null).toBe(true)
 
     release()
     // A boolean, not the element: a failed `toBeNull` prints the whole DOM node.
@@ -530,5 +532,6 @@ describe("the Catalog while a new sort or filter loads (UX-11, LH-UX-8-02)", () 
       timeout: 10000,
     })
     expect(screen.getByTestId("catalog-results").getAttribute("aria-busy")).toBe("false")
+    expect(screen.getByText(/End of list/)).toBeTruthy()
   }, 30000)
 })
