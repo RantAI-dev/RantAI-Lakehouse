@@ -214,3 +214,14 @@ nothing regenerated.
    tests in `lakehouse-store/tests/connector_run.rs` and the `loaded<'a>(..)` signature
    (99 columns).
 
+
+### Round 1 fixes
+
+Developer: Sonnet. *Not verified locally (CI verifies).*
+
+- `a5caa7358` SRC-70 fix(console): the attempt row names its Bronze table. SHOULD-FIX 1:
+  the row and its `title` read `<table> → <target>` when the target is not empty, and are
+  unchanged with an empty one. New test in `connector-ingest-panel.test.tsx` with two
+  targets of `qa.qa_orders` (`qa_orders_append`, `qa_orders_replace`).
+- `22caf55a6` SRC-70 docs(migration): 0175 header says an older API loses attempt reports.
+  SHOULD-FIX 2: one sentence added to the why-header; comment only, no SQL changed.
