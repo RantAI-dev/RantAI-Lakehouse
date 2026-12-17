@@ -241,4 +241,30 @@ Notes for the reviewer:
 
 ## Review
 
-(planner appends here)
+### Round 1 (planner, 2026-12-17, head `24a228f80`)
+
+No `BLOCKER`, no `SHOULD-FIX`.
+
+- Decisions 1–4: `prepare` (registry plus file) and `start_in_worker` (`PUT`,
+  restart) split `provision` without changing a save. A save passes
+  `restart_created = false`, as before. `reconcile_attempt` writes the files
+  once (`pending` stays `None` only until the files phase succeeded), sends each
+  connector, and carries on past any error but `Unavailable`. Connectors the
+  worker took are not sent again on a retry. Waits are 10, 20, 40, then 60 s up
+  to 610 s, given as a slice so the tests use milliseconds.
+- Decision 5: `restart_capture` writes the file before the worker call.
+  `Created`/`Changed` send the full restart, `Unchanged` sends `onlyFailed=true`,
+  and an unresolved credential answers 422 through `secret_error` with nothing
+  sent.
+- Rule 2: the setup of the existing test
+  `restarting_a_capture_restarts_only_what_failed_and_says_why_it_cannot` gained
+  a resolvable credential and a secrets directory, which the new behaviour
+  needs. None of its assertions changed; the commit body says why.
+- Signatures checked against the tree: `EnvSecretResolver::with_map`,
+  `Config::from_map`, `AppState::connector_secret_resolver`,
+  `CreateConnectorInput`, `classify_http_status` (503 gives `Unavailable`, which
+  the boot test relies on), and `tempfile` and `wiremock` in the crate's
+  dev-dependencies.
+- `cd rust && cargo fmt --check`: clean (planner, this head). Clippy and tests:
+  *not verified locally* (owner rule: GitHub CI only); CI on the PR is the
+  check.
