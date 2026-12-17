@@ -111,7 +111,7 @@ read Iceberg tables from a second tool (operator).
 | --- | --- | --- | --- |
 | 1 | As Platform Admin, open the Build menu | No "Exports" item | |
 | 2 | Open the Gold table in Data | The publish switch is shown, off | |
-| 3 | Open a Silver or raw table | No publish switch | |
+| 3 | Open a raw (Bronze) table | No publish switch. A Silver table has its own switch since `DATA-4` (`silver-publish.md`); QA `LH-DATA-1-01` retest 2026-12-17 | |
 | 4 | Switch publishing on; reload | Switch stays on; status "Never published" | |
 | 5 | Press "Publish now" | Completes; a time and snapshot ID appear | |
 | 6 | (operator) Read the table from a second tool; count rows with the latest export time | Equals the row count shown in the console | |
