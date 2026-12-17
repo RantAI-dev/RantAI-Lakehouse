@@ -99,6 +99,8 @@ from dispar_orchestrate.adapters import oracle as oracle_adapter
 from dispar_orchestrate.adapters import rest as rest_adapter
 from dispar_orchestrate.adapters import saas as saas_adapter
 from dispar_orchestrate.adapters import sftp as sftp_adapter
+# `SRC-74`: the one inference of the preview and of a CSV load lives in the adapters' helper.
+from dispar_orchestrate.adapters.csv_types import infer_text_type
 from dispar_orchestrate.ingest_factory import (
     IngestFactoryConfig,
     _fetch_one_connector,
@@ -393,46 +395,6 @@ class Glob:
 
 
 # --- inferring a type from a sample (decision D6) --------------------------------
-
-_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
-_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?")
-
-
-def infer_text_type(values: Iterable[str]) -> str:
-    """The narrowest type every non-blank text value fits (a CSV cell)."""
-    cells = [v.strip() for v in values if v is not None and v.strip()]
-    if not cells:
-        return "string"
-
-    def fits(test: Callable[[str], bool]) -> bool:
-        return all(test(cell) for cell in cells)
-
-    def is_int(cell: str) -> bool:
-        try:
-            int(cell)
-        except ValueError:
-            return False
-        return True
-
-    def is_number(cell: str) -> bool:
-        try:
-            number = float(cell)
-        except ValueError:
-            return False
-        return number == number and number not in (float("inf"), float("-inf"))
-
-    if fits(is_int):
-        return "integer"
-    if fits(is_number):
-        return "number"
-    if fits(lambda cell: cell.lower() in ("true", "false")):
-        return "boolean"
-    if fits(lambda cell: bool(_DATE.fullmatch(cell))):
-        return "date"
-    if fits(lambda cell: bool(_STAMP.fullmatch(cell))):
-        return "timestamp"
-    return "string"
-
 
 _BSON_NAMES = {"ObjectId": "string", "Decimal128": "decimal", "Binary": "binary", "Int64": "integer"}
 
