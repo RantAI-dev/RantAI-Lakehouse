@@ -1928,7 +1928,7 @@ function RunLog({ connectorId, runId, followKey }: { connectorId: string; runId:
           {attempts.length > 0 ? (
             <ul className="divide-y divide-border rounded-md border border-border">
               {attempts.map((a) => (
-                <li key={`${a.table}-${a.attempt}`} className="space-y-0.5 px-3 py-1.5">
+                <li key={`${a.table}-${a.target}-${a.attempt}`} className="space-y-0.5 px-3 py-1.5">
                   <div className="flex items-center gap-2">
                     <span className="min-w-0 flex-1 truncate font-mono text-xs" title={a.table}>
                       {a.table}

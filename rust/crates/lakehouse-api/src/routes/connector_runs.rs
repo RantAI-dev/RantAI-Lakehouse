@@ -679,6 +679,12 @@ pub async fn report_start(
 pub struct AttemptBody {
     /// The source object's name.
     table: String,
+    /// The Bronze table the attempt loaded. Absent from an older
+    /// orchestrator, which is stored as no target (`SRC-70`,
+    /// `LH-SRC-10-51`): one object can load several Bronze tables, each its
+    /// own attempt.
+    #[serde(default)]
+    target: Option<String>,
     /// 1 for the first attempt.
     attempt: i32,
     /// When the attempt started, RFC 3339.
@@ -698,7 +704,7 @@ pub struct AttemptBody {
 
 /// `POST /api/connectors/{id}/run-reports/{runId}/attempts` -- one attempt at
 /// one table ended (`SRC-11` decisions D1, D2, D5). The first report of a
-/// `(run, table, attempt)` is stored and writes its log lines; a repeat
+/// `(run, table, target, attempt)` is stored and writes its log lines; a repeat
 /// answers `recorded: false`.
 ///
 /// # Errors
@@ -717,6 +723,12 @@ pub async fn report_attempt(
     require_orchestrator(&principal)?;
     let req: AttemptBody = parse_body(&body)?;
     check_name("table", &req.table, MAX_TABLE_LEN)?;
+    // An absent or empty target is the old, target-less report (`SRC-70`); a
+    // present one is checked like the table name.
+    let target = req.target.as_deref().unwrap_or("");
+    if !target.is_empty() {
+        check_name("target", target, MAX_TABLE_LEN)?;
+    }
     if !(1..=MAX_ATTEMPT).contains(&req.attempt) {
         return Err(ApiError::BadRequest(format!("attempt is 1 to {MAX_ATTEMPT}")).into());
     }
@@ -744,6 +756,7 @@ pub async fn report_attempt(
         &run_id,
         &AttemptReport {
             table: &req.table,
+            target,
             attempt: req.attempt,
             started_at,
             ended_at,
@@ -1970,5 +1983,57 @@ mod tests {
         assert_eq!(runs[1]["runId"], "run-c");
         assert_eq!(runs[1]["trigger"], "clear");
         assert_eq!(runs[1]["table"], "public.orders");
+    }
+
+    /// `SRC-70` (`LH-SRC-10-51`): two attempt reports for one object with
+    /// different targets are both recorded, the log has a line for each, and
+    /// the run's rows are their sum; a report without a target still works.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn two_targets_of_one_object_are_both_recorded_in_the_run_log(pool: sqlx::PgPool) {
+        let h = harness(&pool).await;
+        let id = connector(&h, "runs targets").await;
+        let me = user(&[h.tenant]);
+        let (status, _) = report(
+            &h,
+            &id,
+            "",
+            json!({ "runId": "run-t", "trigger": "schedule", "startedAt": T0 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (target, rows) in [("qa_append", 106), ("qa_replace", 100)] {
+            let (status, answer) = report(
+                &h,
+                &id,
+                "/run-t/attempts",
+                json!({
+                    "table": "qa.qa_orders", "target": target, "attempt": 1,
+                    "startedAt": T0, "endedAt": T1, "rowsLoaded": rows
+                }),
+            )
+            .await;
+            assert_eq!(
+                (status, &answer["recorded"]),
+                (StatusCode::OK, &json!(true)),
+                "{target}"
+            );
+        }
+        let uri = format!("/api/connectors/{id}/runs/run-t/log");
+        let (status, log) = call(&h, &me, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{log}");
+        assert_eq!(log["attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(log["attempts"][0]["target"], "qa_append");
+        assert_eq!(log["attempts"][1]["target"], "qa_replace");
+        assert_eq!(log["run"]["rowsLoaded"], 206);
+        let texts: Vec<&str> = log["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["event"] == "attempt")
+            .map(|l| l["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("table qa.qa_orders into qa_append"));
+        assert!(texts[1].contains("table qa.qa_orders into qa_replace"));
     }
 }

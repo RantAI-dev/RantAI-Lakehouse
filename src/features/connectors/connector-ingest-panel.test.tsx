@@ -1171,9 +1171,9 @@ describe("ConnectorIngestPanel run log", () => {
   const LOG = {
     run: record({ runId: "run-log-000001", status: "succeeded", attempts: 3 }),
     attempts: [
-      { table: "public.orders", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "unreachable", waitSeconds: 60 },
-      { table: "public.orders", attempt: 2, startedAt: "2026-10-12T08:01:05.000Z", endedAt: "2026-10-12T08:01:06.000Z", rowsLoaded: 0, result: "failed", errorClass: "sign_in_refused", waitSeconds: null },
-      { table: "public.customers", attempt: 1, startedAt: "2026-10-12T08:01:10.000Z", endedAt: "2026-10-12T08:01:20.000Z", rowsLoaded: 1200, result: "succeeded", errorClass: null, waitSeconds: null },
+      { table: "public.orders", target: "", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "unreachable", waitSeconds: 60 },
+      { table: "public.orders", target: "", attempt: 2, startedAt: "2026-10-12T08:01:05.000Z", endedAt: "2026-10-12T08:01:06.000Z", rowsLoaded: 0, result: "failed", errorClass: "sign_in_refused", waitSeconds: null },
+      { table: "public.customers", target: "", attempt: 1, startedAt: "2026-10-12T08:01:10.000Z", endedAt: "2026-10-12T08:01:20.000Z", rowsLoaded: 1200, result: "succeeded", errorClass: null, waitSeconds: null },
     ],
     lines: [
       { at: "2026-10-12T08:00:00.000Z", event: "run_started", table: null, attempt: null, text: "Run started by the schedule" },
@@ -1207,8 +1207,8 @@ describe("ConnectorIngestPanel run log", () => {
     const log = {
       ...LOG,
       attempts: [
-        { table: "tickets", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "rate_limited", waitSeconds: null },
-        { table: "owners", attempt: 1, startedAt: "2026-10-12T08:01:05.000Z", endedAt: "2026-10-12T08:01:06.000Z", rowsLoaded: 0, result: "failed", errorClass: "permission_missing", waitSeconds: null },
+        { table: "tickets", target: "", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "rate_limited", waitSeconds: null },
+        { table: "owners", target: "", attempt: 1, startedAt: "2026-10-12T08:01:05.000Z", endedAt: "2026-10-12T08:01:06.000Z", rowsLoaded: 0, result: "failed", errorClass: "permission_missing", waitSeconds: null },
       ],
     }
     stubFetch(SPEC, { runs: [LOG.run], logs: { "run-log-000001": log } })
@@ -1223,7 +1223,7 @@ describe("ConnectorIngestPanel run log", () => {
     const log = {
       ...LOG,
       attempts: [
-        { table: "tickets", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "not_signed_in", waitSeconds: null },
+        { table: "tickets", target: "", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "not_signed_in", waitSeconds: null },
       ],
     }
     stubFetch(SPEC, { runs: [LOG.run], logs: { "run-log-000001": log } })
@@ -1276,6 +1276,7 @@ describe("ConnectorIngestPanel run log follows its run (SRC-46, QA LH-SRC-6-43)"
   const ID = "run-live-00001"
   const attempt = (n: number, result: string) => ({
     table: "orders",
+    target: "",
     attempt: n,
     startedAt: "2026-11-19T08:00:01.000Z",
     endedAt: "2026-11-19T08:00:02.000Z",
