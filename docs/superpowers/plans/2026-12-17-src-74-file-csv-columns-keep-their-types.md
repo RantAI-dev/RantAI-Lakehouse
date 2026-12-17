@@ -118,4 +118,57 @@ handoff says *not verified locally* for each check.
 
 ## Handoff
 
-(developer fills in)
+Developer: Sonnet. Branch `fix/src-74-file-csv-types`, base `origin/main` `e43a0c725`. One slice.
+
+### Commits
+
+- `84bc11af8` SRC-74 fix(ingest): one CSV type inference for the preview and the load (Task 1)
+- `2df24df54` SRC-74 fix(ingest): the S3 and SFTP adapters hand the load typed CSV cells (Task 2)
+- `228f5d265` SRC-74 fix(ingest): an existing table keeps its types, a value that does not fit fails (Task 3)
+
+### How each decision was built
+
+- **D1.** `adapters/csv_types.py` owns `infer_text_type` (moved from `discover.py`, which imports it back
+  under the same name, so there is one inference; the helper cannot live in `discover.py` because that
+  module imports the adapters). `typed_rows` types each column over every value of the file(s).
+  `files.py` and `sftp.py` return `csv_types.CsvRows`, a lazy iterable, so the S3 read still happens
+  when the load first asks for rows, inside the load's pinned resolution.
+- **D2.** `csv_types._convert`: `int`, `float`, `bool`, `date`, `datetime` (UTC with an offset, naive
+  without); a blank cell of a typed column is `None`, of a `string` column stays `""`.
+- **D3.** Money stays `number` (`float`, `double`); no decimal.
+- **D4.** `sink.held_column_types` reads the table's Iceberg column types; `ingest_factory._load` passes
+  them to `CsvRows.for_table`. A column the table holds as `string` gets the file's ORIGINAL text, not a
+  typed value cast back (a cast back would turn `007` into `7`).
+- **D5.** Own path, not the `SRC-8` one: for `files` and `sftp` the schema observation runs after the
+  load and holds nothing back, so it cannot stop a load. `csv_types.ColumnTypeMismatch` (column and the
+  two types, never a value) is raised when the rows are prepared, before `load_via_sink` writes or clears
+  anything; `_run_one_object` records it `rejected` (added to its fixed-message `except`). Tests:
+  `test_adapters_csv_types.py` (pure rules), `test_ingest_factory.py` (wiring, the `rejected` record),
+  `test_sink_src_74_csv_types.py` (loader, local catalog).
+
+### Where the code departs from the plan's wording, or the plan did not say
+
+- The preview's patterns match `2026-13-01` as a `date`, `int()` reads `1_000`, and an `integer` can exceed
+  64 bits. The load keeps such a column as text when a value cannot be read as the inferred type (and when
+  a `timestamp` column mixes values with and without an offset). The preview in those cases still says
+  `date`/`integer`/`timestamp`; `discover.infer_text_type` was not changed (out of scope, D7). A follow-up
+  could make the inference validate by parsing. `1_000` is read as the integer 1000 by both.
+- D4: "find how the sink writes a value whose type differs from the column" was NOT measured (no test
+  runs allowed here). The cast is done before the sink instead, from the original text, so the result does
+  not depend on what `dlt` would do with an `int` in a text column.
+- The whole file is held as text rows before typing (a column's type needs all its values), on top of the
+  bytes already in memory: more than before for a file near the 256 MiB cap. Not measured.
+
+### Commands run
+
+- `python3 -m py_compile` on every changed `.py` file: no output, exit 0.
+- `python3 ops/lint/check_intra_package_imports.py`: `OK: all intra-package dispar_orchestrate imports resolve`.
+- `git status` before each commit: only the files of the task.
+
+### Not verified
+
+- **pytest (no local test runs by owner's rule; CI verifies).** The new and changed tests were never run:
+  `test_adapters_csv_types.py`, `test_adapters_files.py`, `test_adapters_sftp.py`, `test_ingest_factory.py`
+  (three new tests at the end), `test_sink_src_74_csv_types.py` (marker `loader`, runs in
+  `dagster-loader-tests`), and `test_discover.py` (unchanged, depends on the moved function).
+- No cargo, bun, docker. No real Iceberg, SFTP or S3 run; the QA retest below is the planner's.
