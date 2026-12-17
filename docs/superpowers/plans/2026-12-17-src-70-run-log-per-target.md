@@ -106,4 +106,85 @@ four lines, one per table, and the run's rows loaded must be the four tables' su
 
 ## Handoff
 
-(developer fills in)
+Developer: Sonnet. Nothing was built or tested locally (owner rule: no cargo, bun,
+pytest, rustfmt). Every check below is *not verified locally*; CI on PR #865 is the
+verification, including `cargo fmt --check` and `clippy -D warnings`, which were
+only followed by hand.
+
+**Commits**
+
+- `5852dcb86` SRC-70 fix(store): an attempt is keyed by its Bronze table too, so every target's line and rows are kept
+- `0e04e0f47` SRC-70 fix(api): the attempt report carries its Bronze table, and the run log returns it
+- `bc9ea6645` SRC-70 fix(dagster): every attempt report names the Bronze table it loaded
+
+**Files changed**
+
+- Store: `rust/migrations/0175_connector_run_attempt_target.sql` (new),
+  `rust/crates/lakehouse-store/src/connector_run.rs`,
+  `rust/crates/lakehouse-store/tests/connector_run.rs`.
+- API: `rust/crates/lakehouse-api/src/routes/connector_runs.rs` (body, route, one new inline test).
+- Console: `src/services/contracts/connectors.ts`,
+  `src/features/connectors/connector-ingest-panel.tsx`,
+  `src/features/connectors/connector-ingest-panel.test.tsx`.
+- Dagster: `run_reports.py`, `ingest_factory.py`, `cdc_apply.py`, `conftest.py`,
+  `test_run_reports.py`, `test_ingest_run_reports.py`, `test_cdc_apply.py`
+  (all under `dagster/dispar_orchestrate/`).
+
+**What each task did**
+
+- Migration 0175: `ADD COLUMN IF NOT EXISTS target TEXT NOT NULL DEFAULT ''`, then
+  `DROP CONSTRAINT IF EXISTS connector_run_attempt_pkey` and re-add it as
+  `(run_id, table_name, target, attempt)`. `connector_run_attempt_pkey` is the name
+  Postgres gave the unnamed PK of `0072`. The retention DELETE (`started_at < $1`) and
+  the totals subselects do not name the key; the only `ON CONFLICT (run_id, table_name,
+  attempt)` in the repo was in `record_attempt` and is updated. The other
+  `ON CONFLICT (run_id, kind)` hits are unrelated tables.
+- `record_attempt`: `AttemptReport.target`, insert and conflict key, a `table_label`
+  helper for the line text (D3: "table X into T" with a target, today's text without),
+  also used in the retry-wait line. The helper kept the function under 100 lines.
+- Attempts read: `AttemptRecord.target`, ordered by `table_name, target, attempt` (D6).
+- API: `AttemptBody.target: Option<String>` (`#[serde(default)]`); absent or empty is
+  stored as `''`, a non-empty one goes through `check_name` (D2).
+
+**Callers and tests updated**
+
+- `AttemptReport` literals in `lakehouse-store/tests/connector_run.rs`: the `failed`
+  helper, `second`, and the `attempt` in the retention test (`target: ""`). The other
+  test uses build on `..failed(..)`. The only non-test caller is the API route.
+- New store tests: `two_targets_of_one_object_are_two_attempts_and_their_rows_add_up`
+  (two rows, two lines, rows 206, repeat returns `false`) and
+  `an_attempt_without_a_target_keeps_the_old_line_text`.
+- New API test: `two_targets_of_one_object_are_both_recorded_in_the_run_log`.
+- Console fixtures: every run-log attempt literal in `connector-ingest-panel.test.tsx`
+  got `target: ""` (6 object literals and the `attempt()` helper).
+- Dagster: the fake reporter in `conftest.py` takes `target=None` and records `"target"`.
+  Tests that assert its dict read keys, not the whole dict, so none needed a change.
+  The run-log test double `_Reporter` in `test_cdc_apply.py` is generic.
+  New tests: `test_an_attempt_carries_its_bronze_table_only_when_it_has_one`,
+  `test_two_objects_sharing_a_name_report_each_attempt_with_its_own_target`,
+  `test_a_change_capture_attempt_names_the_bronze_table_it_applied_to`.
+
+**D5, CDC path.** `cdc_apply.run_connector` has the Bronze table at hand
+(`ApplyTarget.table`, from the object's `target`), so its three `reporter.attempt` calls
+send `target=target.table`. The `table=` value there stays `target.name` (the object).
+
+**sqlx offline data.** None involved. All `connector_run*` queries are runtime
+`sqlx::query` / `query_as` strings, and the repo has no `.sqlx` directory, so CI needs
+nothing regenerated.
+
+**Deviations and things to look at in review**
+
+1. Plan task 2 said no screen change. The attempts list in `connector-ingest-panel.tsx`
+   used `key={`${a.table}-${a.attempt}`}`, which would be a duplicate React key for two
+   targets of one object. The key now includes `a.target`. The attempt row still
+   displays only `a.table`; the target is visible in the log lines. Showing the target
+   on the attempt row is left to the planner.
+2. The plan's "single-object path at `:1682-1699`" is the Kafka stream path
+   (`_table_label(connector)`, one report per connector, no object). It has no object
+   target, so it sends none (it is stored as `''`).
+3. Layout of the long `reporter.attempt(...)` calls in `cdc_apply.py` follows the
+   file's existing hand style (it has no formatter run on it).
+4. Rust formatting is by hand. The riskiest spots for `cargo fmt --check` are the new
+   tests in `lakehouse-store/tests/connector_run.rs` and the `loaded<'a>(..)` signature
+   (99 columns).
+
