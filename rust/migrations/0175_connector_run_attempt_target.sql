@@ -21,6 +21,12 @@
 -- retention DELETE (`started_at < cutoff`) and the totals' subselects do not
 -- name the key and need no change.
 --
+-- An API older than this migration (a container still running during the
+-- recreation, or a rollback of the API past 0175) has an `ON CONFLICT
+-- (run_id, table_name, attempt)` that no longer matches a unique index, so
+-- its attempt reports fail; migrations here only go forward and the deploy
+-- recreates the API right after `migrate` (PR #865 review SHOULD-FIX 2).
+--
 -- ── Why DROP+ADD the primary key ──────────────────────────────────────
 --
 -- Postgres cannot widen a primary key in place. The old one has the name
