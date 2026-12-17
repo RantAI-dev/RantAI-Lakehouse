@@ -2547,6 +2547,7 @@ pub async fn evaluate_pipeline_late(
     late_source: Option<&dyn LateSource>,
     silence: Option<&dyn SilenceSource>,
     now_seconds: Option<f64>,
+    console_base: Option<&str>,
 ) -> Result<usize, PipelineLateError> {
     let late_decision = late_decision(late_source, pipeline_id, now_seconds).await?;
     // `evaluate_pipeline_late`'s caller (the alerts-route `/api/alerts/run`
@@ -2569,12 +2570,14 @@ pub async fn evaluate_pipeline_late(
         })
         .collect();
 
+    // SRC-71 / LH-SRC-7-09: the full address when one is set.
+    let link = console_link(console_base, &format!("/pipelines/{pipeline_id}"));
     let mut delivered = 0_usize;
     for rule in &rules {
         let text = match late_decision {
             Some(true) => format!(
                 "Pipeline {pipeline_id} has not had a successful run within its late \
-                 threshold. View: /pipelines/{pipeline_id}"
+                 threshold. View: {link}"
             ),
             // `Some(false)` and `None` both skip: a missing SLA, or a
             // successful run within the threshold, is not a "late"
@@ -2695,6 +2698,7 @@ pub async fn evaluate_pipeline_slow(
     run_id: &str,
     is_slow: bool,
     silence: Option<&dyn SilenceSource>,
+    console_base: Option<&str>,
 ) -> Result<usize, ChError> {
     if !is_slow {
         // Reviewer fix #1: the route already deduped each kind before
@@ -2703,10 +2707,13 @@ pub async fn evaluate_pipeline_slow(
         // Skip rather than re-list rules and discover the same answer.
         return Ok(0);
     }
-    let console_link = format!("/pipelines/{pipeline_id}?run={run_id}");
-    let text = format!(
-        "Pipeline {pipeline_id} run {run_id} exceeded its duration SLA. View: {console_link}"
+    // SRC-71 / LH-SRC-7-09: the full address when one is set.
+    let link = console_link(
+        console_base,
+        &format!("/pipelines/{pipeline_id}?run={run_id}"),
     );
+    let text =
+        format!("Pipeline {pipeline_id} run {run_id} exceeded its duration SLA. View: {link}");
     let title_prefix = "🐢 Pipeline slow";
     deliver_one_kind(
         ch,
@@ -2739,14 +2746,19 @@ pub async fn evaluate_pipeline_volume_drop(
     run_id: &str,
     is_volume_drop: bool,
     silence: Option<&dyn SilenceSource>,
+    console_base: Option<&str>,
 ) -> Result<usize, ChError> {
     if !is_volume_drop {
         return Ok(0);
     }
-    let console_link = format!("/pipelines/{pipeline_id}?run={run_id}");
+    // SRC-71 / LH-SRC-7-09: the full address when one is set.
+    let link = console_link(
+        console_base,
+        &format!("/pipelines/{pipeline_id}?run={run_id}"),
+    );
     let text = format!(
         "Pipeline {pipeline_id} run {run_id} processed fewer than half the median \
-         rows of its prior runs. View: {console_link}"
+         rows of its prior runs. View: {link}"
     );
     let title_prefix = "📉 Pipeline volume drop";
     deliver_one_kind(
@@ -2773,6 +2785,11 @@ pub async fn evaluate_pipeline_volume_drop(
 ///
 /// Returns [`ChError`] only if [`list_rules`] itself fails (e.g. `ClickHouse` unreachable).
 // BLD-2 review R3 BLOCKER 1 / decision R14: alert includes reason when provided
+#[allow(
+    clippy::too_many_arguments,
+    reason = "SRC-71 added `console_base` as the ninth parameter; the clippy.toml limit is eight \
+              and a parameter struct for one caller would only move the same fields"
+)]
 pub async fn evaluate_pipeline_behind_target(
     ch: &ChClient,
     http: &WebhookSender,
@@ -2782,13 +2799,15 @@ pub async fn evaluate_pipeline_behind_target(
     target_seconds: Option<i32>,
     reason: Option<&str>,
     silence: Option<&dyn SilenceSource>,
+    console_base: Option<&str>,
 ) -> Result<usize, ChError> {
-    let console_link = format!("/pipelines/{pipeline_id}");
+    // SRC-71 / LH-SRC-7-09: the full address when one is set.
+    let link = console_link(console_base, &format!("/pipelines/{pipeline_id}"));
     let lag_str = lag_seconds.map_or_else(|| "unknown".to_owned(), |s| format!("{s}s"));
     let target_str = target_seconds.map_or_else(|| "unknown".to_owned(), |s| format!("{s}s"));
     let reason_clause = reason.map_or_else(String::new, |r| format!(", reason: {r}"));
     let text = format!(
-        "Pipeline {pipeline_id} is behind its target lag (lag: {lag_str}, target: {target_str}{reason_clause}). View: {console_link}"
+        "Pipeline {pipeline_id} is behind its target lag (lag: {lag_str}, target: {target_str}{reason_clause}). View: {link}"
     );
     let title_prefix = "Pipeline behind target";
     deliver_one_kind(
@@ -3054,6 +3073,23 @@ pub async fn evaluate_connector_event(
     .await
 }
 
+/// Build the console link an alert text ends with (`SRC-71`, QA `LH-SRC-7-09`).
+///
+/// With `Some(base)` the result is `base` (any trailing `/` trimmed) followed by
+/// `path`, which starts with `/`; an email or a webhook message has no page to
+/// resolve a bare path against. With `None` the path is returned unchanged: no
+/// host is invented when the deployment has no public address. `base` must come
+/// from the deployment's own setting, never from a request, so a caller cannot
+/// put a link of their choosing in someone else's alert. `path` is used as it
+/// is, because ids in these paths are server-made.
+#[must_use]
+pub fn console_link(base: Option<&str>, path: &str) -> String {
+    match base {
+        Some(base) => format!("{}{path}", base.trim_end_matches('/')),
+        None => path.to_owned(),
+    }
+}
+
 /// Plan 1e entry point: deliver every enabled [`AlertKind::PipelineFailure`]
 /// rule that scopes `pipeline_id == pipeline_id_argument ||
 /// "*"`, building a body that names the pipeline, the run id, and a relative
@@ -3074,23 +3110,28 @@ pub async fn evaluate_pipeline_failure(
     run_id: &str,
     failed_step_keys: &[String],
     silence: Option<&dyn SilenceSource>,
+    console_base: Option<&str>,
 ) -> Result<usize, ChError> {
     // A failure message is the user's own run id + the orchestrator's
     // failure metadata; never fabricates any other text. `failed_step_keys`
     // is bounded by `run_steps`'s own step count — a typical Dagster job
     // has at most a handful, so the message stays short even for noisy
-    // graphs. The console link is RELATIVE — no `console_base_url`
-    // configuration exists anywhere in this crate or `lakehouse-api`
-    // today, and the route hand-off spec says "use the relative link
-    // exactly as the plan specifies" rather than mint a new config key.
+    // graphs. SRC-71 / LH-SRC-7-09: the console link is the full address
+    // when the caller passes the deployment's `CONSOLE_PUBLIC_URL`
+    // (`console_base`), and stays the relative path when none is set, so
+    // no host is ever invented. The caller reads the base from its own
+    // settings, never from a request.
     let step_keys = if failed_step_keys.is_empty() {
         "(no failed step recorded)".to_owned()
     } else {
         failed_step_keys.join(", ")
     };
-    let console_link = format!("/pipelines/{pipeline_id}?run={run_id}");
+    let link = console_link(
+        console_base,
+        &format!("/pipelines/{pipeline_id}?run={run_id}"),
+    );
     let text = format!(
-        "Pipeline {pipeline_id} run {run_id} failed. Failed steps: {step_keys}. View: {console_link}"
+        "Pipeline {pipeline_id} run {run_id} failed. Failed steps: {step_keys}. View: {link}"
     );
 
     let rules: Vec<AlertRule> = list_rules(ch)
@@ -4807,10 +4848,74 @@ mod tests {
             "run-deadbeef",
             &["bronze_load".to_owned()],
             None,
+            None,
         )
         .await
         .unwrap();
         assert_eq!(matched, 1);
+    }
+
+    /// `SRC-71` / `LH-SRC-7-09`: with a console base the alert's link is a full
+    /// address, and a trailing `/` on the base does not double up.
+    #[tokio::test]
+    async fn evaluate_pipeline_failure_links_by_the_full_address_when_a_base_is_given() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let webhook = format!("{}/hooks/example", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/hooks/example"))
+            .and(body_string_contains(
+                "View: https://lakehouse.example.com/pipelines/pl-orders?run=run-deadbeef",
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pipeline_failure_rule_row_json(
+                    "al_pf3",
+                    "Orders failure",
+                    "pl-orders",
+                    &webhook,
+                )),
+            )
+            .mount(&server)
+            .await;
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+
+        let http = test_webhook_sender();
+        let email = no_smtp_email_sender();
+        let matched = evaluate_pipeline_failure(
+            &ch,
+            &http,
+            &email,
+            "pl-orders",
+            "run-deadbeef",
+            &[],
+            None,
+            Some("https://lakehouse.example.com/"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched, 1);
+    }
+
+    /// `SRC-71`: the helper trims one trailing slash from the base and returns
+    /// the path unchanged when no base is set.
+    #[test]
+    fn console_link_joins_the_base_and_the_path_or_returns_the_path_alone() {
+        assert_eq!(
+            console_link(Some("https://lakehouse.example.com"), "/connectors/c1"),
+            "https://lakehouse.example.com/connectors/c1"
+        );
+        assert_eq!(
+            console_link(Some("https://lakehouse.example.com/"), "/connectors/c1"),
+            "https://lakehouse.example.com/connectors/c1"
+        );
+        assert_eq!(console_link(None, "/connectors/c1"), "/connectors/c1");
     }
 
     /// `evaluate_pipeline_failure` matches `*` rules on every pipeline id,
@@ -4860,10 +4965,18 @@ mod tests {
 
         let http = test_webhook_sender();
         let email = no_smtp_email_sender();
-        let matched =
-            evaluate_pipeline_failure(&ch, &http, &email, "pl-some-other", "run-x", &[], None)
-                .await
-                .unwrap();
+        let matched = evaluate_pipeline_failure(
+            &ch,
+            &http,
+            &email,
+            "pl-some-other",
+            "run-x",
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(matched, 1);
     }
 
@@ -4911,10 +5024,18 @@ mod tests {
 
         let http = test_webhook_sender();
         let email = no_smtp_email_sender();
-        let matched =
-            evaluate_pipeline_failure(&ch, &http, &email, "pl-orders", "run-deadbeef", &[], None)
-                .await
-                .unwrap();
+        let matched = evaluate_pipeline_failure(
+            &ch,
+            &http,
+            &email,
+            "pl-orders",
+            "run-deadbeef",
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             matched, 0,
             "a scoped rule for another pipeline must not fire"
@@ -5062,6 +5183,7 @@ mod tests {
             Some(&source),
             None,
             Some(1_000.0),
+            None,
         )
         .await
         .unwrap();
@@ -5122,6 +5244,7 @@ mod tests {
             Some(&source),
             None,
             Some(1_000.0),
+            None,
         )
         .await
         .unwrap();
@@ -5178,6 +5301,7 @@ mod tests {
             Some(&source),
             None,
             Some(1_000.0),
+            None,
         )
         .await
         .unwrap();
@@ -5242,6 +5366,7 @@ mod tests {
             Some(&source),
             None,
             Some(1_000.0),
+            None,
         )
         .await
         .unwrap();
@@ -5305,6 +5430,7 @@ mod tests {
             Some(&source),
             None,
             Some(1_000.0),
+            None,
         )
         .await
         .unwrap();
@@ -7075,6 +7201,7 @@ mod tests {
             Some(600),
             Some("the last 2 runs for this change failed; the next input change starts again"),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -7221,6 +7348,7 @@ mod tests {
             Some(120),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -7280,6 +7408,7 @@ mod tests {
             Some(120),
             None,
             Some(&AlwaysSilenced),
+            None,
         )
         .await
         .unwrap();

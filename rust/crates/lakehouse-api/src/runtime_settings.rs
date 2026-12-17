@@ -410,6 +410,24 @@ pub async fn email(state: &AppState) -> EffectiveEmail {
     }
 }
 
+/// The deployment's console address for an alert link (`SRC-71`, QA
+/// `LH-SRC-7-09`): the environment's `CONSOLE_PUBLIC_URL`, else the one saved
+/// in the console (Settings, Email), else `None`. Read from the deployment's
+/// own settings and never from a request, so a caller cannot put a link of
+/// their choosing in someone else's alert (same reason as
+/// `report_runner::dashboard_link`). Degrades like [`email`]: a failed store
+/// read falls back to the environment's value.
+pub async fn console_base(state: &AppState) -> Option<String> {
+    email(state).await.console_public_url
+}
+
+/// A console path (starting with `/`) as the address an alert text links to:
+/// [`console_base`] plus `path`, or `path` alone when no address is set, so no
+/// host is invented (`SRC-71`).
+pub async fn console_link(state: &AppState, path: &str) -> String {
+    lakehouse_alerts::console_link(console_base(state).await.as_deref(), path)
+}
+
 /// The effective email settings, with the store's failure reported instead of
 /// hidden behind the environment's values.
 ///

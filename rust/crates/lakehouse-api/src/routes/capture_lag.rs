@@ -302,6 +302,9 @@ async fn evaluate(
     let lags = tables_lag(selected, &stored, running, false, silent, now);
     let limit = store::get_lag_limit(pool, id).await?;
     let name = &detail.connector.name;
+    // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+    let console_base = crate::runtime_settings::console_base(state).await;
+    let console_base = console_base.as_deref();
     match alert_step(limit.open, limit.minutes, &lags, now) {
         LagAlert::Nothing => Ok(()),
         LagAlert::Crossed {
@@ -309,11 +312,19 @@ async fn evaluate(
             seconds,
             not_known_since,
         } => {
-            let text = crossed_text(name, id, &table, seconds, not_known_since, limit.minutes);
+            let text = crossed_text(
+                name,
+                id,
+                &table,
+                seconds,
+                not_known_since,
+                limit.minutes,
+                console_base,
+            );
             announce(state, pool, id, false, &text).await
         }
         LagAlert::BackUnder => {
-            let text = back_under_text(name, id, limit.minutes);
+            let text = back_under_text(name, id, limit.minutes, console_base);
             announce(state, pool, id, true, &text).await
         }
     }

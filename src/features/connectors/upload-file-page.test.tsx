@@ -545,6 +545,43 @@ describe("UploadFilePage, first step", () => {
     expect(notice.textContent).toMatch(/Oct.*2026|2026.*Oct/)
   })
 
+  // `DATA-76` (QA `LH-DATA-9-08`): the notice says which table the earlier upload was
+  // loaded into, so the name field starts with that table, not the file's own name.
+  it("starts the Table step's name with the table of the earlier upload of the same file", async () => {
+    stubFetch({
+      complete: (id) =>
+        json({ ...upload({ id }), duplicateOf: upload({ id: "up-0", bronzeTable: "qa_upload_a" }) }),
+      preview: () => preview(),
+    })
+    render(<UploadFilePage lookupDelayMs={0} />)
+    chooseFile(CSV())
+    await waitFor(() => expect(next().disabled).toBe(false))
+    fireEvent.click(next())
+    await screen.findByLabelText("Encoding")
+    await waitFor(() => expect(next().disabled).toBe(false))
+    fireEvent.click(next())
+
+    await screen.findByLabelText("Table name")
+    expect((screen.getByLabelText("Table name") as HTMLInputElement).value).toBe("qa_upload_a")
+  })
+
+  it("keeps the name made from the file name when the earlier upload has no table", async () => {
+    stubFetch({
+      complete: (id) => json({ ...upload({ id }), duplicateOf: upload({ id: "up-0" }) }),
+      preview: () => preview(),
+    })
+    render(<UploadFilePage lookupDelayMs={0} />)
+    chooseFile(CSV())
+    await waitFor(() => expect(next().disabled).toBe(false))
+    fireEvent.click(next())
+    await screen.findByLabelText("Encoding")
+    await waitFor(() => expect(next().disabled).toBe(false))
+    fireEvent.click(next())
+
+    await screen.findByLabelText("Table name")
+    expect((screen.getByLabelText("Table name") as HTMLInputElement).value).toBe("stock")
+  })
+
   it("lists the other files on the Check step: being sent first, then compared with the first one", async () => {
     let release: (() => void) | null = null
     const held = new Promise<void>((resolve) => {
