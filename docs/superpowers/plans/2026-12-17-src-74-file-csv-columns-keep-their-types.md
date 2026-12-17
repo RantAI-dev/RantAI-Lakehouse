@@ -114,7 +114,14 @@ handoff says *not verified locally* for each check.
 
 ## Review
 
-(planner fills in)
+Round 1 (planner, head `eade5ca12`). No `BLOCKER` or `SHOULD-FIX` is open.
+
+- D1: `infer_text_type` moved to `adapters/csv_types.py` byte for byte, and `discover.py` imports it back, so the preview and the load share one inference. The import graph has no cycle (`check_intra_package_imports.py` passes).
+- D2/D3: the load converts with the standard library, and a column whose values it cannot read stays text. This is stricter than the preview, which never makes the load guess. The preview's looser patterns stay as D7 left them.
+- D4: `sink.held_column_types` returns pyiceberg's type names. A column the table holds as text takes the file's own text, so the QA tables made before this change keep loading unchanged.
+- D5: `ColumnTypeMismatch` is raised by `for_table` before `load_via_sink`, and it is classified in `_run_one_object`. Its message holds the column name and the two type names, never a cell value.
+- Note: a `decimal` column held by a table matches no file type, so such a load fails with `ColumnTypeMismatch` instead of writing a guess. This is acceptable under D7, which leaves decimals out of scope.
+- CI on PR #869, run on `eade5ca12`: every check passes, including `Dagster · unit tests` and `Dagster · loader tests`. Two `G8 (${{ matrix.engine }})` entries are red, but they come from the earlier plan-only run and failed in 0 s before any job started. The same G8 jobs pass on this head.
 
 ## Handoff
 
