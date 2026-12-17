@@ -147,4 +147,57 @@ and says *not verified locally* for each check, per rule 7.
 
 ## Handoff
 
-(developer fills in)
+Developer: Sonnet 5.5, 2026-12-17. Branch `fix/group-d-alert-link-reupload-name`, base `9995e3087`.
+
+**Nothing was built or tested locally (owner rule: no cargo, bun, pytest or prettier on
+this machine). Every check below is *not verified locally*; CI on the PR must verify
+`cargo fmt --check`, `clippy -D warnings`, `cargo nextest`/`cargo test`, `bun run typecheck`,
+`bun run lint`, `bun run test`.** The Rust was written by hand to the 100-column rustfmt
+width; a formatting difference would show as a `cargo fmt --check` failure in CI.
+
+Commits:
+
+1. `a8d02f1f5` SRC-71 fix(alerts): pipeline alert links take the console's full address
+2. `e9af112e7` SRC-71 fix(alerts): connector, file, CDC, schema and quality alerts link by the console's full address
+3. `45b077c39` DATA-76 fix(uploads): a re-upload's Table step starts with the earlier table's name
+
+The workspace does not compile at commit 1 alone (its callers are in commit 2); it is meant
+to be read and verified at the final commit.
+
+Files changed:
+
+- `rust/crates/lakehouse-alerts/src/lib.rs`: new `pub fn console_link(base, path)`; a
+  `console_base: Option<&str>` last parameter on `evaluate_pipeline_late`, `_slow`,
+  `_volume_drop`, `_behind_target`, `_failure`; the stale "no console base URL" comment
+  replaced; all existing tests pass `None`; new tests for the helper and for a delivered
+  body with a base (trailing `/` trimmed).
+- `rust/crates/lakehouse-api/src/runtime_settings.rs`: new `console_base(state)` and
+  `console_link(state, path)` (effective `CONSOLE_PUBLIC_URL`, never from a request).
+- `rust/crates/lakehouse-api/src/routes/load_alerts.rs`: connector success/failure/repeated/
+  disabled links and the upload-failure link; one new route-level test with
+  `CONSOLE_PUBLIC_URL` set; the existing test now asserts `View: /connectors/...` (unset).
+- `rust/crates/lakehouse-api/src/capture_lag.rs`: `crossed_text` and `back_under_text` take
+  `console_base`; tests on `None` plus one with a base.
+- `rust/crates/lakehouse-api/src/routes/capture_lag.rs`: reads the base, passes it.
+- `rust/crates/lakehouse-api/src/routes/schema_changes.rs`: both schema-change texts.
+- `rust/crates/lakehouse-api/src/routes/quality_incidents.rs`: the data-quality link.
+- `rust/crates/lakehouse-api/tests/sec11_guard.rs`: the `ALLOWED` substring for the
+  quality-incident line follows the changed line (a stale entry fails that test).
+- `rust/crates/lakehouse-api/src/routes/alerts.rs`: `evaluate_late_pass` takes
+  `console_base` (ninth parameter, so `#[allow(clippy::too_many_arguments, reason = ...)]`,
+  limit in `clippy.toml` is 8); its three test callers pass `None`.
+- `rust/crates/lakehouse-api/src/routes/authored_pipelines.rs`, `routes/pipelines.rs`: pass
+  the base to `evaluate_pipeline_behind_target`, `_failure`, `_slow`, `_volume_drop`.
+- `src/features/connectors/upload-file-page.tsx`, `upload-file-page.test.tsx`: D6 and two tests.
+
+Callers updated (grep over the whole repo; no callers outside `lakehouse-api` and the
+crate's own tests): `evaluate_pipeline_late` (`routes/alerts.rs` in `evaluate_late_pass`),
+`evaluate_pipeline_behind_target` (`routes/authored_pipelines.rs`), `evaluate_pipeline_failure`,
+`_slow`, `_volume_drop` (`routes/pipelines.rs`), `evaluate_late_pass` (`routes/alerts.rs`,
+one production call, three tests), `crossed_text` / `back_under_text` (`routes/capture_lag.rs`
+and the tests in `capture_lag.rs`), and all `lakehouse-alerts` tests.
+
+Not done / for the reviewer: the docs sentence "the link is relative until the address is set"
+(D2) is not written; no feature page was touched. `report_runner::dashboard_link` untouched (D7).
+Not verified: that `routes/pipelines.rs` callers' `state` is `AppState`-derefable at the new
+`console_base(&state)` call (mirrors the adjacent `runtime_settings::email(&state)` calls).
