@@ -80,7 +80,7 @@ def test_build_source_uses_the_pinned_host_key_policy(monkeypatch):
     )
     assert isinstance(captured["policy"], PinnedHostKeyPolicy)
     assert captured["policy"]._expected == "SHA256:abc"  # pinned to THIS spec's fingerprint, not a default
-    assert list(result.sources["orders"]) == [{"id": "1", "name": "a"}]
+    assert list(result.sources["orders"]) == [{"id": 1, "name": "a"}]
 
 
 def test_build_source_pins_the_connect_call_to_the_resolved_address(monkeypatch):
@@ -285,3 +285,43 @@ def test_the_connection_is_given_thirty_seconds_to_be_answered(monkeypatch):
         resolve_checked=lambda h, p: ResolvedAddress(ip="10.0.0.9", port=p, family=2),
     )
     assert captured["connect_kwargs"]["timeout"] == 30
+
+
+def test_build_source_types_a_qa_orders_shaped_csv_as_the_preview_shows_it(monkeypatch):
+    # SRC-74 (QA LH-SRC-6-46): `order_id` and `amount` loaded as text while the Table
+    # finder's preview showed `integer` and `number`.
+    body = b"order_id,customer,amount\n1,acme,10.50\n2,beta,3\n"
+
+    class _FakeSftp:
+        def open(self, path, mode="r"):
+            return io.BytesIO(body)
+
+    class _FakeClient:
+        def set_missing_host_key_policy(self, policy):
+            pass
+
+        def connect(self, **kwargs):
+            pass
+
+        def open_sftp(self):
+            return _FakeSftp()
+
+    monkeypatch.setattr("dispar_orchestrate.adapters.sftp.paramiko.SSHClient", _FakeClient)
+    result = build_source(
+        {
+            "host": "sftp.invalid",
+            "port": 22,
+            "path": "/export",
+            "auth": {"type": "password"},
+            "hostKeyFingerprint": "SHA256:abc",
+            "fileFormat": "csv",
+        },
+        secrets={"password": "s3cret"},
+        source_objects=[{"name": "qa_orders.csv", "target": "qa_orders"}],
+        resolve_checked=lambda h, p: ResolvedAddress(ip="10.0.0.9", port=p, family=2),
+    )
+    rows = list(result.sources["qa_orders"])
+    assert [type(row["order_id"]) for row in rows] == [int, int]
+    assert [row["amount"] for row in rows] == [10.5, 3.0]
+    assert [type(row["amount"]) for row in rows] == [float, float]
+    assert [row["customer"] for row in rows] == ["acme", "beta"]

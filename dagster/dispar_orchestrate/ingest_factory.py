@@ -183,6 +183,7 @@ from dispar_orchestrate import (
     secret_resolver,
     ssrf_guard,
 )
+from dispar_orchestrate.adapters import csv_types
 from dispar_orchestrate.adapters import dedup as dedup_adapter
 from dispar_orchestrate.adapters import files as files_adapter
 from dispar_orchestrate.adapters import mongodb as mongodb_adapter
@@ -1083,7 +1084,18 @@ def _run_one_object(
             sink_config = sink_adapter.SinkConfig.from_bronze_ingest_config(
                 dlt_pipeline.BronzeIngestConfig.from_env(), author=_run_author(connector_id, run_id)
             )
-            return sink_adapter.load_via_sink(source, obj["target"], sink_config, plan, **drop_kwargs)
+            rows = source
+            if isinstance(source, csv_types.CsvRows):
+                # SRC-74 (decisions D4, D5): a CSV's cells are typed by the preview's inference; a
+                # Bronze table that already exists keeps the types it has. Read here, under the
+                # load's pinned resolution, and checked before the sink writes anything.
+                held = sink_adapter.held_column_types(obj["target"], sink_config)
+                rows = (
+                    source.for_table(held, lambda name: sink_adapter.bronze_column_names([name])[0])
+                    if held
+                    else source
+                )
+            return sink_adapter.load_via_sink(rows, obj["target"], sink_config, plan, **drop_kwargs)
 
         host = _host_of(dial)
         if resolved is not None and host is not None:
@@ -1104,6 +1116,9 @@ def _run_one_object(
         ssrf_guard.SsrfBlocked,
         UnsupportedColumnType,
         UnsupportedLoadMode,
+        # SRC-74 D5: a file whose column does not fit the type the table holds it as. Fixed
+        # message: the column and the two types, never a value.
+        csv_types.ColumnTypeMismatch,
         # SRC-10: a deduplicating load that cannot be done as asked (a row with
         # no key value, too many keys). Fixed message: counts and names only.
         dedup_adapter.DedupRefused,
