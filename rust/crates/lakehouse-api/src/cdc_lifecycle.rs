@@ -27,8 +27,9 @@
 //!
 //! A connector's password reaches the worker as a file the worker reads when a
 //! task starts. Writing the file needs only the store and the resolver, so a
-//! save ([`provision`]) and the start-up pass ([`reconcile_at_start`]) write it
-//! before they talk to the worker. On 2026-12-17 a restart of the staging host
+//! save ([`provision`]), the start-up pass ([`reconcile_at_start`]) and a
+//! person's Restart ([`restart_capture`]) write it before they talk to the
+//! worker. On 2026-12-17 a restart of the staging host
 //! left three files of ten because the pass stopped at the first source that
 //! did not answer; the start-up pass now writes every file first.
 
@@ -243,14 +244,20 @@ async fn restart_if_failed(client: &KafkaConnectClient, id: &str, name: &str) {
     }
 }
 
-/// Start the failed parts of connector `id`'s capture again, for a person
-/// (`SRC-55`).
+/// Start connector `id`'s capture again, for a person (`SRC-55`). The
+/// password file is written first (`SRC-72`): a capture whose file was lost
+/// (the host restarted) fails at task start with a login error, and starting
+/// only the failed parts would fail the same way. A file that was missing or
+/// different restarts the connector and its tasks, as a save does; otherwise
+/// only the failed parts are started again.
 ///
 /// # Errors
 ///
 /// 503 when `Kafka Connect` is not configured, cannot be reached or does not
-/// answer in time, each with its own fixed sentence; 404 when the worker has no
-/// such connector.
+/// answer in time, each with its own fixed sentence; 404 when the registry or
+/// the worker has no such connector; 422 with a fixed sentence when the
+/// connector's credential does not resolve (nothing is sent to the worker);
+/// 503 when the secrets directory is not writable.
 pub async fn restart_capture(state: &AppState, id: &str) -> Result<(), ApiError> {
     let Some(client) = KafkaConnectClient::from_config(&state.config) else {
         return Err(ApiError::Unavailable(
@@ -259,7 +266,21 @@ pub async fn restart_capture(state: &AppState, id: &str) -> Result<(), ApiError>
     };
     let name =
         connect_connector_name(id).map_err(|err| ApiError::Unprocessable(err.to_string()))?;
-    client.restart_failed(&name).await?;
+    let info = connectors::get_connector_dial_info(pool(state)?, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
+    let written = CdcSecretStore::new(&state.config.cdc_secrets_dir)
+        .materialise(
+            state.connector_secret_resolver.as_ref(),
+            id,
+            &info.secret_ref,
+        )
+        .await
+        .map_err(secret_error)?;
+    match written {
+        WriteOutcome::Created | WriteOutcome::Changed => client.restart(&name).await?,
+        WriteOutcome::Unchanged => client.restart_failed(&name).await?,
+    }
     Ok(())
 }
 
