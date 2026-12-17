@@ -289,14 +289,39 @@ fn table_row(namespace: &str, name: &str, summary: Option<&TableSummary>) -> Val
     }
 }
 
+/// `GOV-28`: nulls a list row's `recordCount` and `totalBytes` and marks it
+/// `countsWithheld: "row_filter"`, the list counterpart of
+/// [`withhold_table_counts`]. `fileCount` and the snapshot fields are not
+/// counts of rows and stay.
+fn withhold_row_counts(row: &mut Value) {
+    if let Some(o) = row.as_object_mut() {
+        o.insert("recordCount".to_owned(), Value::Null);
+        o.insert("totalBytes".to_owned(), Value::Null);
+        o.insert("countsWithheld".to_owned(), json!("row_filter"));
+    }
+}
+
+/// `GOV-28`: `withholds` answers, for a `"{namespace}.{name}"` key, whether
+/// the caller is behind a row filter on that table. For such a row
+/// `recordCount` and `totalBytes` are `null` and the row carries
+/// `countsWithheld: "row_filter"`, the same marker and the same fields
+/// `GET /api/lakehouse/tables/{ns}/{table}` withholds (`GOV-27`). The answer
+/// is passed in so this stays pure and assertable without a policy engine.
 fn tables_body(
     namespace: &str,
     idents: &[TableIdent],
     summaries: &HashMap<String, TableSummary>,
+    withholds: impl Fn(&str) -> bool,
 ) -> Value {
     let tables: Vec<Value> = idents
         .iter()
-        .map(|ident| table_row(namespace, ident.name(), summaries.get(ident.name())))
+        .map(|ident| {
+            let mut row = table_row(namespace, ident.name(), summaries.get(ident.name()));
+            if withholds(&format!("{namespace}.{}", ident.name())) {
+                withhold_row_counts(&mut row);
+            }
+            row
+        })
         .collect();
     json!({ "tables": tables })
 }
@@ -739,6 +764,10 @@ pub struct TablesQuery {
 /// `SEC-20`: the listing leaves out the tables the caller's tenant may not
 /// read (see [`leave_out_tables_out_of_reach`]).
 ///
+/// `GOV-28`: for a table the caller is behind a row filter on, `recordCount`
+/// and `totalBytes` are `null` and the row says `countsWithheld: "row_filter"`
+/// (see [`tables_body`]); a failed policy lookup withholds for every row.
+///
 /// # Errors
 /// 400 if `namespace` is missing or not `[a-z0-9_]+`-shaped, 404 if
 /// `warehouse` names anything other than the configured warehouse, if
@@ -797,7 +826,15 @@ pub async fn tables(
     })
     .await;
 
-    Ok(ApiJson(tables_body(&namespace, &idents, &summaries)))
+    // `GOV-28`: read once per request, not per table; a failed lookup
+    // withholds for every row (fail closed, see `RowFilterGuard::withholds`).
+    let guard = crate::routes::catalog::RowFilterGuard::for_principal(&state, &principal).await;
+    Ok(ApiJson(tables_body(
+        &namespace,
+        &idents,
+        &summaries,
+        |key| guard.withholds(Some(key)),
+    )))
 }
 
 /// `GET /api/lakehouse/tables/{ns}/{table}`.
@@ -1429,7 +1466,7 @@ mod tests {
             },
         );
 
-        let body = tables_body("bronze", &idents, &summaries);
+        let body = tables_body("bronze", &idents, &summaries, |_| false);
 
         let rows = body["tables"].as_array().expect("tables array");
         assert_eq!(rows.len(), 2);
@@ -1442,6 +1479,61 @@ mod tests {
         assert_eq!(rows[1]["currentSnapshotId"], Value::Null);
         assert_eq!(rows[1]["fileCount"], Value::Null);
         assert_eq!(rows[1]["lastUpdatedAt"], Value::Null);
+    }
+
+    #[test]
+    fn tables_body_withholds_counts_for_a_row_filtered_table_only() {
+        let idents = vec![
+            ident("silver", "filtered"),
+            ident("silver", "open"),
+            ident("silver", "unloaded"),
+        ];
+        let summary = |name: &str| TableSummary {
+            namespace: "silver".to_owned(),
+            name: name.to_owned(),
+            format_version: 2,
+            current_snapshot_id: Some(7),
+            last_updated_ms: None,
+            stats: TableStats {
+                file_count: Some(3),
+                record_count: Some(20),
+                total_bytes: Some(4096),
+            },
+            column_count: 1,
+        };
+        let mut summaries = HashMap::new();
+        summaries.insert("filtered".to_owned(), summary("filtered"));
+        summaries.insert("open".to_owned(), summary("open"));
+
+        let body = tables_body("silver", &idents, &summaries, |key| {
+            key == "silver.filtered" || key == "silver.unloaded"
+        });
+
+        let rows = body["tables"].as_array().expect("tables array");
+        // `GOV-28`: withheld, with the marker; files and snapshot stay.
+        assert_eq!(rows[0]["recordCount"], Value::Null);
+        assert_eq!(rows[0]["totalBytes"], Value::Null);
+        assert_eq!(rows[0]["countsWithheld"], json!("row_filter"));
+        assert_eq!(rows[0]["fileCount"], json!(3));
+        assert_eq!(rows[0]["currentSnapshotId"], json!("7"));
+        // Not withheld: numbers kept, no marker.
+        assert_eq!(rows[1]["recordCount"], json!(20));
+        assert_eq!(rows[1]["totalBytes"], json!(4096));
+        assert!(rows[1].get("countsWithheld").is_none());
+        // A summary that never loaded stays all-null; the marker is still
+        // honest because the caller is behind the filter.
+        assert_eq!(rows[2]["recordCount"], Value::Null);
+        assert_eq!(rows[2]["countsWithheld"], json!("row_filter"));
+    }
+
+    #[test]
+    fn tables_body_leaves_an_unloaded_table_unchanged_when_nothing_is_withheld() {
+        let idents = vec![ident("silver", "unloaded")];
+        let body = tables_body("silver", &idents, &HashMap::new(), |_| false);
+        let row = &body["tables"][0];
+        assert_eq!(row["recordCount"], Value::Null);
+        assert_eq!(row["totalBytes"], Value::Null);
+        assert!(row.get("countsWithheld").is_none());
     }
 
     /// Iceberg snapshot ids are `i64`, normally random and far above
@@ -1465,7 +1557,7 @@ mod tests {
             },
         );
 
-        let body = tables_body("bronze", &idents, &summaries);
+        let body = tables_body("bronze", &idents, &summaries, |_| false);
 
         assert_eq!(
             body["tables"][0]["currentSnapshotId"],
