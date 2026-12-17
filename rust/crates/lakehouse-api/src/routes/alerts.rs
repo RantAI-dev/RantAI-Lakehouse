@@ -2179,6 +2179,8 @@ pub async fn run(
             // for each one. The helper log line is the visible audit
             // trail for the skip.
             let now_seconds = crate::routes::pipelines::now_unix_seconds();
+            // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+            let console_base = crate::runtime_settings::console_base(&state).await;
             evaluate_late_pass(
                 pg,
                 &state.clickhouse,
@@ -2188,6 +2190,7 @@ pub async fn run(
                 &last_success,
                 silence_source.as_ref().map(|s| s as &dyn SilenceSource),
                 now_seconds,
+                console_base.as_deref(),
             )
             .await?;
         }
@@ -2513,6 +2516,11 @@ fn late_episode_key(pipeline_id: &str, last: Option<LastSuccess>) -> String {
 /// Returns a 500 [`ApiError::Internal`] when the late source propagates a
 /// classified error or a delivery fails; a failed dedupe insert maps
 /// through `From<StoreError> for ApiError`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "SRC-71 added `console_base` as the ninth parameter; the clippy.toml limit is eight \
+              and a parameter struct for one caller and three tests would only move the fields"
+)]
 async fn evaluate_late_pass(
     pg: &PgPool,
     ch: &lakehouse_clickhouse::ChClient,
@@ -2522,6 +2530,7 @@ async fn evaluate_late_pass(
     last_success: &HashMap<String, Option<LastSuccess>>,
     silence_source: Option<&dyn SilenceSource>,
     now_seconds: Option<f64>,
+    console_base: Option<&str>,
 ) -> Result<usize, ApiError> {
     // Reviewer fix #4: when the system clock is unset (an unreachable
     // NTP source on some build hosts), `now_unix_seconds` returns
@@ -2587,6 +2596,7 @@ async fn evaluate_late_pass(
             Some(&late_source as &dyn lakehouse_alerts::LateSource),
             silence_source,
             Some(now),
+            console_base,
         )
         .await
         .map_err(|err| late_error(&err))?;
@@ -3211,6 +3221,7 @@ mod tests {
                 &last_success,
                 None,
                 None, // the broken-clock case under test
+                None,
             )
             .await
             .expect("a skipped pass is not an error");
@@ -3273,6 +3284,7 @@ mod tests {
                 &last_success,
                 None,
                 Some(now),
+                None,
             )
             .await
             .expect("the first pass must succeed");
@@ -3287,6 +3299,7 @@ mod tests {
                 &last_success,
                 None,
                 Some(now),
+                None,
             )
             .await
             .expect("a repeat pass must not error");

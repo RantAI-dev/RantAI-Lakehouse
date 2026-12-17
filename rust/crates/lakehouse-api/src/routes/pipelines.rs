@@ -2849,6 +2849,8 @@ pub async fn run_failed_event(
         .pg
         .as_deref()
         .map(|pg| Box::new(ApiSilenceSource { pg }) as Box<dyn SilenceSource>);
+    // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+    let console_base = crate::runtime_settings::console_base(&state).await;
     let matched = lakehouse_alerts::evaluate_pipeline_failure(
         &state.clickhouse,
         &http,
@@ -2857,6 +2859,7 @@ pub async fn run_failed_event(
         &req.run_id,
         &failed_step_keys,
         silence_source.as_deref().map(|s| s as &dyn SilenceSource),
+        console_base.as_deref(),
     )
     .await
     .map_err(|err| ApiError::Unavailable(upstream_message(err)))?;
@@ -3062,6 +3065,8 @@ pub async fn run_finished_event(
     // `record_pipeline_run_event` BEFORE delivery; a `false` return
     // means the same `(run_id, kind)` pair was already inserted (a
     // sensor retry) and that kind is skipped for this call.
+    // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+    let console_base = crate::runtime_settings::console_base(&state).await;
     let mut matched = 0_usize;
     if slow == Some(true) {
         let first_seen =
@@ -3075,6 +3080,7 @@ pub async fn run_finished_event(
                 &req.run_id,
                 true,
                 silence_source.as_deref().map(|s| s as &dyn SilenceSource),
+                console_base.as_deref(),
             )
             .await
             .map_err(|err| ApiError::Unavailable(upstream_message(err)))?;
@@ -3093,6 +3099,7 @@ pub async fn run_finished_event(
                 &req.run_id,
                 true,
                 silence_source.as_deref().map(|s| s as &dyn SilenceSource),
+                console_base.as_deref(),
             )
             .await
             .map_err(|err| ApiError::Unavailable(upstream_message(err)))?;

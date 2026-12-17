@@ -2577,6 +2577,8 @@ async fn maybe_fire_behind_target_alert(
             Box::new(crate::routes::alerts::ApiSilenceSource { pg })
                 as Box<dyn lakehouse_alerts::SilenceSource>
         });
+    // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
+    let console_base = crate::runtime_settings::console_base(state).await;
     // BLD-2 review R3 BLOCKER 1 / decision R14: pass check's reason to alert
     if let Err(err) = lakehouse_alerts::evaluate_pipeline_behind_target(
         &state.clickhouse,
@@ -2587,6 +2589,7 @@ async fn maybe_fire_behind_target_alert(
         outcome.target_seconds,
         outcome.reason.as_deref(),
         silence_source.as_deref(),
+        console_base.as_deref(),
     )
     .await
     {

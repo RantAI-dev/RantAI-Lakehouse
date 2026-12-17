@@ -199,7 +199,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // `detail()` sentences of `quality_anomaly`); no ClickHouse or other upstream text.
     (
         "quality_incidents.rs",
-        "let text = format!(\"{asset}: {detail}. View: /governance/data-quality\");",
+        "let text = format!(\"{asset}: {detail}. View: {link}\");",
         "asset key and incident detail are written in this repository from counts, percentages and rule names, never upstream error text",
     ),
     (
