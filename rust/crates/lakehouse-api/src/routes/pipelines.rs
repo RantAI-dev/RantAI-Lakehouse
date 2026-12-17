@@ -3048,13 +3048,36 @@ pub async fn run_finished_event(
         // No SLA at all — the alert rule cannot decide.
         None
     };
-    // SEC-10: the sender checks every webhook target and never follows a redirect.
-    let http = state.webhook_sender();
-    let email = EmailSender::new(crate::runtime_settings::email(&state).await.smtp());
     let silence_source: Option<Box<dyn SilenceSource>> = state
         .pg
         .as_deref()
         .map(|pg| Box::new(ApiSilenceSource { pg }) as Box<dyn SilenceSource>);
+    let matched = deliver_finished_alerts(
+        &state,
+        &pipeline_id,
+        &req.run_id,
+        (slow, volume_drop),
+        silence_source.as_deref().map(|s| s as &dyn SilenceSource),
+    )
+    .await?;
+    Ok(ApiJson(json!({ "matched": matched })))
+}
+
+/// The `pipeline_slow` and `pipeline_volume_drop` deliveries of a finished run, split out
+/// of [`run_finished_event`] (`SRC-71`: the base-URL lines pushed it over `too_many_lines`).
+/// `verdicts` is `(slow, volume_drop)`. Returns the number of matched rules.
+async fn deliver_finished_alerts(
+    state: &AppState,
+    pipeline_id: &str,
+    run_id: &str,
+    verdicts: (Option<bool>, Option<bool>),
+    silence: Option<&dyn SilenceSource>,
+) -> ApiResult<usize> {
+    let (slow, volume_drop) = verdicts;
+    let pool = pool(state)?;
+    // SEC-10: the sender checks every webhook target and never follows a redirect.
+    let http = state.webhook_sender();
+    let email = EmailSender::new(crate::runtime_settings::email(state).await.smtp());
     // Reviewer fix #1: per-kind dedupe through `pipeline_run_event`,
     // matching the `run_failed_event` posture for kind `"failure"`.
     // Each kind is independently deduped — a run can be both slow AND
@@ -3066,20 +3089,20 @@ pub async fn run_finished_event(
     // means the same `(run_id, kind)` pair was already inserted (a
     // sensor retry) and that kind is skipped for this call.
     // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
-    let console_base = crate::runtime_settings::console_base(&state).await;
+    let console_base = crate::runtime_settings::console_base(state).await;
     let mut matched = 0_usize;
     if slow == Some(true) {
         let first_seen =
-            pipelines::record_pipeline_run_event(pool, &req.run_id, &pipeline_id, "slow").await?;
+            pipelines::record_pipeline_run_event(pool, run_id, pipeline_id, "slow").await?;
         if first_seen {
             matched += lakehouse_alerts::evaluate_pipeline_slow(
                 &state.clickhouse,
                 &http,
                 &email,
-                &pipeline_id,
-                &req.run_id,
+                pipeline_id,
+                run_id,
                 true,
-                silence_source.as_deref().map(|s| s as &dyn SilenceSource),
+                silence,
                 console_base.as_deref(),
             )
             .await
@@ -3088,24 +3111,23 @@ pub async fn run_finished_event(
     }
     if volume_drop == Some(true) {
         let first_seen =
-            pipelines::record_pipeline_run_event(pool, &req.run_id, &pipeline_id, "volume_drop")
-                .await?;
+            pipelines::record_pipeline_run_event(pool, run_id, pipeline_id, "volume_drop").await?;
         if first_seen {
             matched += lakehouse_alerts::evaluate_pipeline_volume_drop(
                 &state.clickhouse,
                 &http,
                 &email,
-                &pipeline_id,
-                &req.run_id,
+                pipeline_id,
+                run_id,
                 true,
-                silence_source.as_deref().map(|s| s as &dyn SilenceSource),
+                silence,
                 console_base.as_deref(),
             )
             .await
             .map_err(|err| ApiError::Unavailable(upstream_message(err)))?;
         }
     }
-    Ok(ApiJson(json!({ "matched": matched })))
+    Ok(matched)
 }
 
 /// BLD-11 D9 (F6): a bound on how long `Run now` waits for the orchestrator
