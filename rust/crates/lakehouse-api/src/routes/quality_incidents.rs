@@ -104,7 +104,8 @@ async fn deliver_incident_alert(
         return;
     }
     // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
-    let link = crate::runtime_settings::console_link(state, "/governance/data-quality").await;
+    let path = "/governance/data-quality";
+    let link = crate::runtime_settings::console_link(state, path).await;
     let text = format!("{asset}: {detail}. View: {link}");
     crate::routes::load_alerts::deliver_quality_incident_with_rules(
         state, pool, &rules, asset, &text,

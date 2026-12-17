@@ -604,9 +604,8 @@ pub(super) async fn connector_run_event(
         return Ok(skipped("run already recorded; sensor retry ignored"));
     }
     // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
-    let link =
-        crate::runtime_settings::console_link(state, &format!("/connectors/{}", connector.id))
-            .await;
+    let path = format!("/connectors/{}", connector.id);
+    let link = crate::runtime_settings::console_link(state, &path).await;
     let who = format!("Connector {} ({})", connector.name, connector.id);
     let mut matched = 0;
     match outcome {
@@ -649,9 +648,8 @@ async fn deliver_failure_alerts(
     run_id: &str,
 ) -> usize {
     // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
-    let link =
-        crate::runtime_settings::console_link(state, &format!("/connectors/{}", connector.id))
-            .await;
+    let path = format!("/connectors/{}", connector.id);
+    let link = crate::runtime_settings::console_link(state, &path).await;
     let who = format!("Connector {} ({})", connector.name, connector.id);
     let mut matched = 0;
     let text = format!("{who} run {run_id} failed. View: {link}");
@@ -1091,7 +1089,11 @@ mod tests {
         let posts = h.posts_to("al-f").await;
         assert_eq!(posts.len(), 1);
         let linked = "View: https://lakehouse.example.com/connectors/conn-pg-lakehouse";
-        assert!(posts[0].contains(linked), "{linked} missing from {}", posts[0]);
+        assert!(
+            posts[0].contains(linked),
+            "{linked} missing from {}",
+            posts[0]
+        );
     }
 
     /// `SRC-17` F1 (D-a): a webhook that answers 500 leaves an alert that is

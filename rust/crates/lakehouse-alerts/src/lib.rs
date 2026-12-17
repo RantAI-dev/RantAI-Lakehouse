@@ -2708,10 +2708,12 @@ pub async fn evaluate_pipeline_slow(
         return Ok(0);
     }
     // SRC-71 / LH-SRC-7-09: the full address when one is set.
-    let link = console_link(console_base, &format!("/pipelines/{pipeline_id}?run={run_id}"));
-    let text = format!(
-        "Pipeline {pipeline_id} run {run_id} exceeded its duration SLA. View: {link}"
+    let link = console_link(
+        console_base,
+        &format!("/pipelines/{pipeline_id}?run={run_id}"),
     );
+    let text =
+        format!("Pipeline {pipeline_id} run {run_id} exceeded its duration SLA. View: {link}");
     let title_prefix = "🐢 Pipeline slow";
     deliver_one_kind(
         ch,
@@ -2750,7 +2752,10 @@ pub async fn evaluate_pipeline_volume_drop(
         return Ok(0);
     }
     // SRC-71 / LH-SRC-7-09: the full address when one is set.
-    let link = console_link(console_base, &format!("/pipelines/{pipeline_id}?run={run_id}"));
+    let link = console_link(
+        console_base,
+        &format!("/pipelines/{pipeline_id}?run={run_id}"),
+    );
     let text = format!(
         "Pipeline {pipeline_id} run {run_id} processed fewer than half the median \
          rows of its prior runs. View: {link}"
@@ -3121,7 +3126,10 @@ pub async fn evaluate_pipeline_failure(
     } else {
         failed_step_keys.join(", ")
     };
-    let link = console_link(console_base, &format!("/pipelines/{pipeline_id}?run={run_id}"));
+    let link = console_link(
+        console_base,
+        &format!("/pipelines/{pipeline_id}?run={run_id}"),
+    );
     let text = format!(
         "Pipeline {pipeline_id} run {run_id} failed. Failed steps: {step_keys}. View: {link}"
     );

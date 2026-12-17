@@ -560,8 +560,8 @@ async fn announce_tables(
         return;
     }
     // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
-    let link =
-        crate::runtime_settings::console_link(state, &format!("/connectors/{connector_id}")).await;
+    let path = format!("/connectors/{connector_id}");
+    let link = crate::runtime_settings::console_link(state, &path).await;
     let text = format!(
         "Connector {connector_name} ({connector_id}): {new} new table(s) appeared at the source, \
          {} added, {} not added. View: {link}",
@@ -613,8 +613,8 @@ async fn announce(
     }
     let waiting = new.iter().filter(|r| r.change.status == "pending").count();
     // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
-    let link =
-        crate::runtime_settings::console_link(state, &format!("/connectors/{connector_id}")).await;
+    let path = format!("/connectors/{connector_id}");
+    let link = crate::runtime_settings::console_link(state, &path).await;
     let text = format!(
         "Connector {connector_name} ({connector_id}): table {object} changed at the source, \
          {} change(s), {waiting} waiting for a decision. View: {link}",
