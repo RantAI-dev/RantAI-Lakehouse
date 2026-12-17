@@ -169,7 +169,13 @@ function UploadWizard({
       const { duplicateOf, ...stored } = primary.result
       setUpload(stored)
       setDuplicate(duplicateOf ?? null)
-      setTableName(suggestTableName(stored.originalFilename))
+      // `DATA-76` (QA `LH-DATA-9-08`): a file uploaded before starts with the table that
+      // earlier upload was loaded into, the one the notice names; the name made from the
+      // file name is only for a file with no such table. The person can still change it.
+      const earlierTable = duplicateOf?.bronzeTable
+      setTableName(
+        typeof earlierTable === "string" && earlierTable !== "" ? earlierTable : suggestTableName(stored.originalFilename)
+      )
       setNameTyped(false)
       view.reset()
       setAddress(pathname, stored.id)
