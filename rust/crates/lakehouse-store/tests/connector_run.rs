@@ -20,6 +20,7 @@ const S3: &str = "conn-s3-warehouse";
 fn failed(table: &str, attempt: i32, at: OffsetDateTime, wait: Option<i32>) -> AttemptReport<'_> {
     AttemptReport {
         table,
+        target: "",
         attempt,
         started_at: at,
         ended_at: at + Duration::seconds(2),
@@ -54,6 +55,7 @@ async fn a_run_with_two_attempts_keeps_each_attempt_and_its_totals(
     );
     let second = AttemptReport {
         table: "public.orders",
+        target: "",
         attempt: 2,
         started_at: t0 + Duration::seconds(62),
         ended_at: t0 + Duration::seconds(65),
@@ -359,6 +361,7 @@ async fn retention_removes_old_lines_and_attempts_and_keeps_the_runs(
             .unwrap();
         let attempt = AttemptReport {
             table: "t",
+            target: "",
             attempt: 1,
             started_at: at,
             ended_at: at + Duration::seconds(1),
@@ -678,5 +681,92 @@ async fn a_refresh_or_clear_run_keeps_its_table_and_no_other_run_has_one(
     );
     let log = get_run_log(&pool, PG, "run-clear").await.unwrap().unwrap();
     assert_eq!(log.run.table.as_deref(), Some("public.orders"));
+    Ok(())
+}
+
+fn loaded<'a>(table: &'a str, target: &'a str, rows: i64, at: OffsetDateTime) -> AttemptReport<'a> {
+    AttemptReport {
+        table,
+        target,
+        attempt: 1,
+        started_at: at,
+        ended_at: at + Duration::seconds(21),
+        rows,
+        error_class: None,
+        wait_seconds: None,
+    }
+}
+
+/// `SRC-70` (`LH-SRC-10-51`): one source object loaded into two Bronze tables
+/// is two attempts, two log lines naming their tables, and the run's rows
+/// are the sum of both; a repeat of one target's report is still dropped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_targets_of_one_object_are_two_attempts_and_their_rows_add_up(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let t0 = OffsetDateTime::now_utc() - Duration::minutes(5);
+    assert!(
+        start_run(&pool, PG, "run-targets", RunTrigger::Schedule, None, t0)
+            .await
+            .unwrap()
+    );
+    let append = loaded("qa.qa_orders", "qa_src10_append_1106", 106, t0);
+    let replace = loaded("qa.qa_orders", "qa_src10_replace_1106", 100, t0);
+    assert!(
+        record_attempt(&pool, PG, "run-targets", &append)
+            .await
+            .unwrap()
+    );
+    assert!(
+        record_attempt(&pool, PG, "run-targets", &replace)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !record_attempt(&pool, PG, "run-targets", &append)
+            .await
+            .unwrap()
+    );
+    let log = get_run_log(&pool, PG, "run-targets")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(log.attempts.len(), 2);
+    assert_eq!(log.attempts[0].target, "qa_src10_append_1106");
+    assert_eq!(log.attempts[1].target, "qa_src10_replace_1106");
+    assert_eq!(log.run.attempts, 2);
+    assert_eq!(log.run.rows_loaded, 206);
+    let text = log.to_text();
+    let first = "table qa.qa_orders into qa_src10_append_1106, attempt 1: loaded 106 rows";
+    let second = "table qa.qa_orders into qa_src10_replace_1106, attempt 1: loaded 100 rows";
+    assert!(text.contains(first), "{text}");
+    assert!(text.contains(second), "{text}");
+    Ok(())
+}
+
+/// `SRC-70`: a report with no target keeps today's line text and is stored
+/// with an empty target, the meaning every row before `0175` has.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attempt_without_a_target_keeps_the_old_line_text(pool: PgPool) -> sqlx::Result<()> {
+    let t0 = OffsetDateTime::now_utc() - Duration::minutes(5);
+    assert!(
+        start_run(&pool, PG, "run-no-target", RunTrigger::Schedule, None, t0)
+            .await
+            .unwrap()
+    );
+    let report = loaded("public.orders", "", 5, t0);
+    assert!(
+        record_attempt(&pool, PG, "run-no-target", &report)
+            .await
+            .unwrap()
+    );
+    let log = get_run_log(&pool, PG, "run-no-target")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(log.attempts[0].target, "");
+    let text = log.to_text();
+    let want = "table public.orders, attempt 1: loaded 5 rows in 21 s";
+    assert!(text.contains(want), "{text}");
     Ok(())
 }

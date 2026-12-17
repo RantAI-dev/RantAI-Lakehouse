@@ -210,6 +210,17 @@ def test_a_table_that_loaded_reports_its_rows(monkeypatch, reports) -> None:
     assert attempt["started_at"] <= attempt["ended_at"]
 
 
+def test_two_objects_sharing_a_name_report_each_attempt_with_its_own_target(monkeypatch, reports) -> None:
+    # SRC-70 (LH-SRC-10-51): one source object loaded into two Bronze tables.
+    monkeypatch.setattr(f, "_run_one_object", lambda connector, obj, run_id=None: 7)
+    for target in ("qa_append", "qa_replace"):
+        _step(_step_context(), {"id": "conn-1"}, {"name": "qa.qa_orders", "target": target})
+    assert [(r[1]["table"], r[1]["target"]) for r in reports] == [
+        ("qa.qa_orders", "qa_append"),
+        ("qa.qa_orders", "qa_replace"),
+    ]
+
+
 def test_a_failure_that_will_be_retried_reports_its_class_and_the_wait(monkeypatch, reports) -> None:
     def down(connector, obj, run_id=None):
         raise ConnectionRefusedError("db.internal:5432")

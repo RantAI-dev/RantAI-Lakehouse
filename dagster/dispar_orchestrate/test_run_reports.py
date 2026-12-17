@@ -90,6 +90,15 @@ def test_a_successful_attempt_carries_rows_and_no_error_class(api) -> None:
     assert call["json"] == {"table": "shop.orders", "attempt": 1, "startedAt": "a", "endedAt": "b", "rowsLoaded": 42}
 
 
+def test_an_attempt_carries_its_bronze_table_only_when_it_has_one(api) -> None:
+    # SRC-70 (LH-SRC-10-51): the target tells apart two attempts of one object.
+    reporter = _reporter()
+    reporter.attempt(table="qa.qa_orders", attempt=1, started_at="a", ended_at="b", target="qa_append")
+    reporter.attempt(table="qa.qa_orders", attempt=1, started_at="a", ended_at="b")
+    assert api.calls[0]["json"]["target"] == "qa_append"
+    assert "target" not in api.calls[1]["json"]
+
+
 def test_a_failed_attempt_carries_its_class_and_the_wait_before_the_next(api) -> None:
     _reporter().attempt(
         table="t", attempt=2, started_at="a", ended_at="b", error_class="unreachable", wait_seconds=300

@@ -1928,10 +1928,15 @@ function RunLog({ connectorId, runId, followKey }: { connectorId: string; runId:
           {attempts.length > 0 ? (
             <ul className="divide-y divide-border rounded-md border border-border">
               {attempts.map((a) => (
-                <li key={`${a.table}-${a.attempt}`} className="space-y-0.5 px-3 py-1.5">
+                <li key={`${a.table}-${a.target}-${a.attempt}`} className="space-y-0.5 px-3 py-1.5">
                   <div className="flex items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate font-mono text-xs" title={a.table}>
-                      {a.table}
+                    {/* PR #865 review SHOULD-FIX 1: one source object loaded into several Bronze tables
+                        has one row per target, so the row names the target when there is one. */}
+                    <span
+                      className="min-w-0 flex-1 truncate font-mono text-xs"
+                      title={a.target ? `${a.table} → ${a.target}` : a.table}
+                    >
+                      {a.target ? `${a.table} → ${a.target}` : a.table}
                     </span>
                     <span className="shrink-0 text-xs text-muted-foreground">attempt {a.attempt}</span>
                     <span className="shrink-0 text-xs text-muted-foreground">{a.rowsLoaded.toLocaleString()} rows</span>

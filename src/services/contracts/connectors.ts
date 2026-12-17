@@ -1070,6 +1070,8 @@ export type AttemptErrorClass =
 /** One attempt at one table of a run. */
 export type ConnectorRunAttempt = {
   table: string
+  /** The Bronze table the attempt loaded; empty when the report named none (SRC-70). */
+  target: string
   attempt: number
   startedAt: string
   endedAt: string
