@@ -166,3 +166,18 @@ def typed_rows(rows: Iterable[Mapping[str, str | None]]) -> Iterator[dict[str, A
             else:
                 typed[name] = _convert(kind, cell)  # type: ignore[arg-type]
         yield typed
+
+
+class CsvRows:
+    """The rows of a CSV file (or of several files for one table), typed when read.
+
+    `read` returns `csv.DictReader`-shaped text rows and is called only when the rows
+    are first asked for, so an adapter keeps its read where it already was (for the S3
+    adapter, inside the load's pinned resolution). Iterating gives `typed_rows` of
+    them, every call a fresh read."""
+
+    def __init__(self, read: Callable[[], Iterable[Mapping[str, str | None]]]) -> None:
+        self._read = read
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return typed_rows(self._read())
