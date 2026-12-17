@@ -267,7 +267,11 @@ impl KafkaConnectClient {
 
     /// [`Self::new`] with the two request times given, so a test of a slow
     /// answer does not wait the real ones.
-    fn with_timeouts(url: &str, request: Duration, source_dial: Duration) -> Option<Self> {
+    pub(crate) fn with_timeouts(
+        url: &str,
+        request: Duration,
+        source_dial: Duration,
+    ) -> Option<Self> {
         let base = url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             tracing::warn!("KAFKA_CONNECT_URL is not an http(s) address; change capture is off");
