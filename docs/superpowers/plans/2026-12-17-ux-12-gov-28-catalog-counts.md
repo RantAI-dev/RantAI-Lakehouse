@@ -119,3 +119,23 @@ Mismatch with the plan: none.
 ## Review
 
 (planner appends here)
+
+### Review round 1 (planner, 2026-12-17)
+
+Diff `origin/main..fe237d226` read against the plan and `AGENTS.md`.
+
+- Decision 1 (`UX-12`): `isReplacing` is optional, only the Catalog passes
+  it, and the footer keeps the count of the rows on screen. Tests cover the
+  footer alone and the Catalog during and after a reload. OK.
+- Decision 2 (`GOV-28`): one `RowFilterGuard` per request, `withholds` gets
+  the `"{namespace}.{name}"` key (the guard reduces it with `short_key_of`),
+  a failed lookup withholds every row, `tables_body` stays pure. The test
+  struct literals match `TableSummary`/`TableStats` on this base
+  (`column_count`, `Option<u64>` stats), and every caller of `tables_body`
+  was updated. OK.
+- Decision 3: no console reader of the list's counts; checked the four
+  `listTables` callers named in the handoff. OK.
+
+No `BLOCKER`, no `SHOULD-FIX`. Rust is not compiled on this machine (owner
+rule): the PR's CI run is the compile and test check; the PR is opened
+ready, not draft, so the Rust jobs run (`OPS-38`).
