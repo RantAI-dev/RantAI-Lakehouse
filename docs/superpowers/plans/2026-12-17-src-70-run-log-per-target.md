@@ -105,7 +105,7 @@ four lines, one per table, and the run's rows loaded must be the four tables' su
 Round 1 (planner, Opus, 2026-12-17, head `2498c13b1`). Read only; CI on PR #865 is the
 build and test run (owner rule: no cargo, bun or pytest on this machine).
 
-- **SHOULD-FIX 1 (open).** `src/features/connectors/connector-ingest-panel.tsx:1931-1935`:
+- **SHOULD-FIX 1 (fixed in `a5caa7358`).** `src/features/connectors/connector-ingest-panel.tsx:1931-1935`:
   the attempt row still shows only `a.table` (text and `title`). For `LH-SRC-10-51`
   (`qa.qa_orders` into four Bronze tables) the list shows four rows that all read
   `qa.qa_orders · attempt 1`, which is the confusion SRC-70 is for. Handoff deviation 1
@@ -113,7 +113,7 @@ build and test run (owner rule: no cargo, bun or pytest on this machine).
   `<table> → <target>` (and the same in `title`); with an empty target it stays as it is.
   Add a console test with two targets of one source object that asserts both rows and
   their targets.
-- **SHOULD-FIX 2 (open).** `rust/migrations/0175_connector_run_attempt_target.sql`: after
+- **SHOULD-FIX 2 (fixed in `22caf55a6`).** `rust/migrations/0175_connector_run_attempt_target.sql`: after
   0175 the old API's `ON CONFLICT (run_id, table_name, attempt)` matches no unique index,
   so an API older than this branch (a container still up during recreation, or a rollback
   past 0175) answers 500 to every attempt report and those runs lose their attempt rows.
@@ -129,6 +129,11 @@ writer (`ingest_factory.py` per object, the Kafka path without a target, `cdc_ap
 is covered and an older orchestrator without `target` still works; rows loaded sums per
 target with no double count; retention is unaffected; `AttemptRecord` camelCase matches
 `ConnectorRunAttempt.target`; no route changed; no test weakened.
+
+Round 2 (planner, 2026-12-17, head `14086c28f`): both fixes read. The attempt row and
+its `title` show `<table> → <target>` only for a non-empty target, and the new console
+test covers two targets of one object; the 0175 header change is comment only. No open
+`BLOCKER` or `SHOULD-FIX`. Review closed; CI on the PR verifies the build and tests.
 
 ## Handoff
 
