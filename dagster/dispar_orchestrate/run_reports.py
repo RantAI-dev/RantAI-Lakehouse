@@ -101,9 +101,14 @@ class RunReporter:
         rows_loaded: int = 0,
         error_class: str | None = None,
         wait_seconds: int | None = None,
+        target: str | None = None,
     ) -> bool:
         """One attempt at one table ended. `error_class` absent means it
-        succeeded; `wait_seconds` only for a failure that will be retried."""
+        succeeded; `wait_seconds` only for a failure that will be retried.
+        `target` is the Bronze table it loaded, sent only when set (SRC-70,
+        LH-SRC-10-51): one source object can load several Bronze tables, and
+        the API keeps one attempt and one log line per target. Without it the
+        API stores no target, which is what an older caller meant."""
         payload: dict[str, Any] = {
             "table": table[:256],
             "attempt": attempt,
@@ -111,6 +116,8 @@ class RunReporter:
             "endedAt": ended_at,
             "rowsLoaded": max(0, rows_loaded),
         }
+        if target:
+            payload["target"] = target[:256]
         if error_class is not None:
             payload["errorClass"] = error_class
             if wait_seconds is not None:

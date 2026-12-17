@@ -521,6 +521,15 @@ def test_an_unexpected_failure_is_reported_and_raised_for_the_retry_policy(run_e
     assert last.kinds() == ["attempt", "end"]  # the policy's last attempt ends the run failed
 
 
+def test_a_change_capture_attempt_names_the_bronze_table_it_applied_to(run_env, monkeypatch) -> None:
+    # SRC-70 (LH-SRC-10-51): the CDC path has one target per object and sends it too.
+    monkeypatch.setattr(cdc_apply, "apply_table", lambda *a, **k: cdc_apply.TableResult(cdc_apply.CAUGHT_UP, 3))
+    reporter = _Reporter()
+    cdc_apply.run_connector(_context(), _connector(_object()), reporter, config=CdcConfig("kafka:9092"))
+    (_, _, attempt) = reporter.calls[0]
+    assert (attempt["table"], attempt["target"]) == ("public.orders", "orders")
+
+
 def test_a_pending_schema_decision_pauses_the_run_and_says_so(run_env, monkeypatch) -> None:
     monkeypatch.setattr(cdc_apply, "apply_table", lambda *a, **k: cdc_apply.TableResult(cdc_apply.WAITING, 0))
     reporter = _Reporter()

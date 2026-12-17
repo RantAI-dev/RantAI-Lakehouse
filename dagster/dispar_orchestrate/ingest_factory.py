@@ -1749,6 +1749,9 @@ def _report_attempt(
     table = obj["name"]
     reporter.attempt(
         table=table,
+        # SRC-70 (LH-SRC-10-51): two objects of one connector can share a `name`
+        # and load different Bronze tables; the target tells their attempts apart.
+        target=obj.get("target"),
         attempt=attempt,
         started_at=started_at,
         ended_at=run_reports.now(),

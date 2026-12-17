@@ -857,7 +857,8 @@ def run_connector(
                 # A refusal would be answered the same way again: no retry (slice 0: the
                 # default retry policy hid one for 13 minutes). Fixed texts, no row values.
                 reporter.attempt(
-                    table=target.name, attempt=attempt, started_at=started_at, ended_at=run_reports.now(),
+                    table=target.name, target=target.table, attempt=attempt, started_at=started_at,
+                    ended_at=run_reports.now(),
                     error_class=ingest_errors.classify(exc).error_class,
                 )
                 reporter.end("failed", "table_failed")
@@ -865,14 +866,16 @@ def run_connector(
             except Exception as exc:  # noqa: BLE001 -- reported, then re-raised for the retry policy
                 final = attempt > DEFAULT_RETRY_POLICY.max_retries
                 reporter.attempt(
-                    table=target.name, attempt=attempt, started_at=started_at, ended_at=run_reports.now(),
+                    table=target.name, target=target.table, attempt=attempt, started_at=started_at,
+                    ended_at=run_reports.now(),
                     error_class=ingest_errors.classify(exc).error_class,
                 )
                 if final:
                     reporter.end("failed", "table_failed")
                 raise
             reporter.attempt(
-                table=target.name, attempt=attempt, started_at=started_at, ended_at=run_reports.now(),
+                table=target.name, target=target.table, attempt=attempt, started_at=started_at,
+                ended_at=run_reports.now(),
                 rows_loaded=result.events,
             )
             if result.outcome == WAITING:

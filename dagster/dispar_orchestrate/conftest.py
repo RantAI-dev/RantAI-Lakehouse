@@ -31,7 +31,7 @@ class RecordingReporter:
         return True
 
     def attempt(
-        self, *, table, attempt, started_at, ended_at, rows_loaded=0, error_class=None, wait_seconds=None
+        self, *, table, attempt, started_at, ended_at, rows_loaded=0, error_class=None, wait_seconds=None, target=None
     ) -> bool:
         # The real signature, spelled out: a keyword the ops send that
         # `RunReporter.attempt` does not take must fail here too.
@@ -40,6 +40,7 @@ class RecordingReporter:
                 "attempt",
                 {
                     "table": table,
+                    "target": target,
                     "attempt": attempt,
                     "started_at": started_at,
                     "ended_at": ended_at,
