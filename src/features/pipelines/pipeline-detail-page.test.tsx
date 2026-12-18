@@ -306,6 +306,38 @@ describe("the pipeline page's run state (BLD-8)", () => {
     expect(callout.textContent).not.toContain("authored pipeline '")
     expect(screen.getByRole("button", { name: /show errors in the log/i })).toBeTruthy()
   }, 20_000)
+
+  // BLD-35: BLD-26 logs the sanitized, bounded engine message in
+  // `_format_op_error`; the banner must show it (without the pipeline id)
+  // rather than the generic fallback.
+  it("shows the sanitized failed-during reason in the failed-run banner", async () => {
+    stubApi({
+      status: () => "failed",
+      logLines: [
+        {
+          ts: 1,
+          level: "ERROR",
+          stepKey: "authored_pl_connector_1",
+          message:
+            "authored pipeline 'pl-connector-1' failed during prepare (HTTPError): ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure",
+        },
+      ],
+    })
+    renderPage()
+
+    const callout = await screen.findByRole("note", undefined, { timeout: 8000 })
+    await waitFor(
+      () =>
+        expect(callout.textContent).toContain(
+          "The pipeline failed during prepare: ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure"
+        ),
+      { timeout: 8000 }
+    )
+    expect(callout.textContent).not.toContain("The run failed; see the run log.")
+    expect(callout.textContent).not.toContain("pl-connector-1")
+    expect(callout.textContent).not.toContain("authored pipeline")
+    expect(screen.getByRole("button", { name: /show errors in the log/i })).toBeTruthy()
+  }, 20_000)
 })
 
 // BLD-11 F2/D3: the target lag is the trigger when one is set, whatever the

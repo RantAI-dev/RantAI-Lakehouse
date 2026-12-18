@@ -102,9 +102,11 @@ export function failureLines(lines: readonly LogLine[], max = 3): LogLine[] {
 // `authored pipeline '<id>' config rejected:` / `... refused:` / `... not
 // published:`. A bare `refused:` also matched upstream text such as a
 // driver's "Connection refused: ..." and showed it as the reason. BLD-35:
-// BLD-17's publish refusal (`not published: <fixed D6 sentence>`) is our
-// own sentence and must reach the banner like the other two.
+// BLD-17's publish refusal (`not published: <fixed D6 sentence>`) and
+// BLD-26's sanitized `failed during <phase> (<ExcType>): <detail>` line
+// are our own sentences and must reach the banner too.
 const OUR_REASON = /authored pipeline '[^']*' (config rejected:|refused:|not published:)\s*([\s\S]*)$/
+const OUR_FAILED_DURING = /authored pipeline '[^']*' failed during ([a-z][a-z-]*) \(([A-Za-z_][A-Za-z0-9_.]*)\):\s*([\s\S]*)$/
 
 /** Strips the `Failure(description="…")` wrapper Dagster adds when it logs a Failure. */
 function unwrapFailureDescription(message: string, text: string): string {
@@ -120,13 +122,23 @@ export function classifiedFailureReason(lines: readonly LogLine[]): string | nul
   const candidates = specific.length > 0 ? specific : errors
   for (const line of candidates) {
     const match = OUR_REASON.exec(line.message)
-    if (!match) continue
-    const text = unwrapFailureDescription(line.message, match[2] ?? "").trim()
-    if (!match[1] || text === "") continue
-    // A `not published:` line already carries the API's own fixed sentence
-    // ("silver.orders was not published: …"); keep it as written. The other
-    // two are reasons inside the engine's fixed prefix, so keep their label.
-    return match[1] === "not published:" ? text : `${match[1]} ${text}`
+    if (match) {
+      const text = unwrapFailureDescription(line.message, match[2] ?? "").trim()
+      if (!match[1] || text === "") continue
+      // A `not published:` line already carries the API's own fixed sentence
+      // ("silver.orders was not published: …"); keep it as written. The other
+      // two are reasons inside the engine's fixed prefix, so keep their label.
+      return match[1] === "not published:" ? text : `${match[1]} ${text}`
+    }
+    const failed = OUR_FAILED_DURING.exec(line.message)
+    if (failed) {
+      const [, phase, , rawDetail] = failed
+      const detail = unwrapFailureDescription(line.message, rawDetail ?? "").trim()
+      if (!phase || detail === "") continue
+      // BLD-35: keep the pipeline id out and present the already-sanitized
+      // engine detail under one readable prefix.
+      return `The pipeline failed during ${phase}: ${detail}`
+    }
   }
   return null
 }

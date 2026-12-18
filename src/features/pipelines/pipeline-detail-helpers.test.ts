@@ -195,15 +195,31 @@ describe("the classified failure reason (BLD-8 decision 6)", () => {
     ).toBe(reason)
   })
 
-  test("does not show the BLD-26 failed-during detail as the banner reason", () => {
-    const lines = [
+  test("shows BLD-26's sanitized failed-during detail under a readable prefix without the pipeline id", () => {
+    const raw =
+      "authored pipeline 'pl-x' failed during prepare (HTTPError): ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure"
+    expect(
+      classifiedFailureReason([line("ERROR", raw, "authored_pl_x")])
+    ).toBe(
+      "The pipeline failed during prepare: ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure"
+    )
+    // The same line wrapped in a Dagster Failure keeps the detail and drops the wrapper.
+    expect(
+      classifiedFailureReason([
+        line("ERROR", `Failure(description="${raw}")`, "authored_pl_x"),
+      ])
+    ).toBe(
+      "The pipeline failed during prepare: ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure"
+    )
+    const compiled = classifiedFailureReason([
       line(
         "ERROR",
-        "authored pipeline 'pl-x' failed during prepare (HTTPError): ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure",
+        "authored pipeline 'pl-x' failed during compile (ConnectionError): compile socket reset",
         "authored_pl_x"
       ),
-    ]
-    expect(classifiedFailureReason(lines)).toBeNull()
+    ])
+    expect(compiled).toBe("The pipeline failed during compile: compile socket reset")
+    expect(compiled).not.toContain("pl-x")
   })
 
   test("finds the classified line past several upstream errors and retries", () => {
