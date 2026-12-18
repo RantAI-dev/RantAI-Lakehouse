@@ -10,6 +10,7 @@ import {
   isAutoDisablePause,
   loadModeProblem,
   lockedColumns,
+  NO_SCHEDULED_RUNS_WHILE_PAUSED,
   REST_OLD_OBJECT_NOTE,
   targetProblem,
 } from "./connector-ingest-panel"
@@ -412,6 +413,7 @@ describe("ConnectorIngestPanel layout", () => {
           rowsLoaded: 7,
           attempts: 1,
           endReason: "completed",
+          heldTables: 0,
         },
       ],
     }
@@ -884,6 +886,7 @@ function record(extra: Record<string, unknown> = {}) {
     rowsLoaded: 100,
     attempts: 1,
     endReason: "completed",
+    heldTables: 0,
     ...extra,
   }
 }
@@ -1101,6 +1104,21 @@ describe("ConnectorIngestPanel runs from the run record", () => {
     expect(await screen.findAllByText("Every table was loaded.")).toHaveLength(1)
     expect(screen.getByText("At least one table could not be loaded.")).toBeDefined()
     expect(screen.getByText("The connector was paused, so nothing was loaded.")).toBeDefined()
+  })
+
+  // SRC-75 D2 (QA TC-1698, LH-SRC-3-09 finding 4): a completed run with a held table did not load every table.
+  it("says how many tables a completed run held for a schema decision, and keeps the plain line without one", async () => {
+    stubFetch(SPEC, {
+      runs: [
+        record({ runId: "run-held-0001", heldTables: 1 }),
+        record({ runId: "run-held-0002", heldTables: 2 }),
+        record({ runId: "run-full-0003", heldTables: 0 }),
+      ],
+    })
+    panel()
+    expect(await screen.findByText("Loaded, except 1 table waiting for a schema decision.")).toBeDefined()
+    expect(screen.getByText("Loaded, except 2 tables waiting for a schema decision.")).toBeDefined()
+    expect(screen.getAllByText("Every table was loaded.")).toHaveLength(1)
   })
 
   // SRC-39 (QA TC-1702): a run the time limit stopped says so, in plain words.
@@ -1440,6 +1458,32 @@ describe("ConnectorIngestPanel resume", () => {
     panel()
     await screen.findByText(`Paused: ${AUTO}`)
     expect((screen.getByRole("button", { name: "Run now" }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  // SRC-75 D6 (QA LH-SRC-3-09 finding 3): the scheduler skips a paused connector. The spec here still carries a
+  // next run, as an older API would send it: the pause decides what is said.
+  it("says no scheduled runs while paused, in place of the next run", async () => {
+    stubFetch({
+      ...SPEC,
+      sourceObjects: [{ name: "public.orders", target: "northwind_orders" }],
+      scheduleCron: "0 2 * * *",
+      nextRunAt: "2026-10-01T02:00:00Z",
+    })
+    panel()
+    expect(await screen.findByText(NO_SCHEDULED_RUNS_WHILE_PAUSED)).toBeDefined()
+    expect(screen.queryByText(/Next run/)).toBeNull()
+  })
+
+  it("says when the schedule next runs once the connector is not paused", async () => {
+    stubFetch({
+      ...SPEC,
+      sourceObjects: [{ name: "public.orders", target: "northwind_orders" }],
+      scheduleCron: "0 2 * * *",
+      nextRunAt: "2026-10-01T02:00:00Z",
+    })
+    panel({ pausedReason: null })
+    expect(await screen.findByText(/Next run/)).toBeDefined()
+    expect(screen.queryByText(NO_SCHEDULED_RUNS_WHILE_PAUSED)).toBeNull()
   })
 })
 

@@ -938,6 +938,11 @@ function IngestEditor({
         cron ? (
           <p className="text-xs text-muted-foreground">Runs on this schedule within a minute of saving.</p>
         ) : null
+      ) : pausedReason && savedCron ? (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <CalendarClockIcon className="size-3.5 shrink-0" />
+          <span>{NO_SCHEDULED_RUNS_WHILE_PAUSED}</span>
+        </p>
       ) : spec.nextRunAt ? (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <CalendarClockIcon className="size-3.5 shrink-0" />
@@ -1440,6 +1445,25 @@ const END_REASON_LABEL: Record<string, string> = {
   other: "The run ended for another reason.",
 }
 
+/**
+ * `SRC-75` D6 (QA `LH-SRC-3-09` finding 3): said in place of "Next run …" while the connector is paused. The
+ * scheduler skips a paused connector, and the API sends no `nextRunAt` for one.
+ */
+export const NO_SCHEDULED_RUNS_WHILE_PAUSED = "No scheduled runs while paused"
+
+/**
+ * What a run's end says (`SRC-11` decision 5). `SRC-75` D2 (QA `TC-1698`, `LH-SRC-3-09` finding 4): a completed run
+ * with tables held for a schema decision loaded the others, not every table, so it says how many were held.
+ */
+export function endReasonLabel(run: Pick<ConnectorRun, "endReason" | "heldTables">): string | null {
+  if (!run.endReason) return null
+  if (run.endReason === "completed" && run.heldTables > 0) {
+    const tables = run.heldTables === 1 ? "1 table" : `${run.heldTables} tables`
+    return `Loaded, except ${tables} waiting for a schema decision.`
+  }
+  return END_REASON_LABEL[run.endReason] ?? run.endReason
+}
+
 /** What an attempt's closed error class says (`SRC-11` decision 2); never the source's own text. */
 const ERROR_CLASS_LABEL: Record<string, string> = {
   unreachable: "The source could not be reached",
@@ -1836,7 +1860,7 @@ function RunCard({
           {noEnd
             ? "This run never reported its end. It may have been stopped before it finished."
             : run.endReason
-              ? (END_REASON_LABEL[run.endReason] ?? run.endReason)
+              ? endReasonLabel(run)
               : run.status === "running"
                 ? "Still going."
                 : null}

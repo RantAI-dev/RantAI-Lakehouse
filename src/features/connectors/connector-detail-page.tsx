@@ -29,7 +29,7 @@ import { formatDateTime, formatRelativeTime } from "@/lib/format"
 import { notifyError, notifyFailure, notifyInfo, notifySuccess } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 import { connectorService } from "@/services"
-import type { ConnectorDetail, ConnectorTestResult } from "@/services/contracts/connectors"
+import type { ConnectorDetail, ConnectorRun, ConnectorTestResult } from "@/services/contracts/connectors"
 import { ConnectorChangeCapturePanel } from "./connector-change-capture-panel"
 import { ConnectorDeleteDialog } from "./connector-delete-dialog"
 import { ReplicationSlotHealth } from "@/features/governance/replication-slot-health"
@@ -233,6 +233,16 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
   })
   // `SRC-46` D2: read the detail again after a run ends, until the run is counted (see the hook).
   const { onRunEnded, lateNote } = useRunCountWait(state.data, state.reload)
+  // `SRC-75` D5: the Schema changes tab reads its list again when a run ends, the same signal that reloads the
+  // connector, so a change the run found is listed beside the pause it caused.
+  const [runEndedKey, setRunEndedKey] = useState(0)
+  const handleRunEnded = useCallback(
+    (run: ConnectorRun) => {
+      onRunEnded(run)
+      setRunEndedKey((k) => k + 1)
+    },
+    [onRunEnded]
+  )
   const [deleteOpen, setDeleteOpen] = useState(false)
   const urlTab = parseTab(searchParams.get("tab"))
   const [tab, setTab] = useState<ConnectorTab>(urlTab)
@@ -336,6 +346,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
     )
   }
   const c = state.data
+  const pausedPill = c.pausedReason ? <Pill tone="warning">Paused: {c.pausedReason}</Pill> : null
   const inUse = c.dependentPipelines.length
   const latest = latestProbe.data?.results[0]
   // A count only where there is something to say: the saved tables once the
@@ -364,9 +375,11 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
         title={c.name}
         titleAccessory={
           <>
-            {signedOut ? <Pill tone="warning">Not signed in</Pill> : <HealthBadge health={c.health} />}
+            {/* `SRC-75` D7 (QA `LH-SRC-3-09` finding 6): while paused, the pause takes the health badge's place.
+                The stored health describes the last runs and is shown again after resume. */}
+            {signedOut ? <Pill tone="warning">Not signed in</Pill> : (pausedPill ?? <HealthBadge health={c.health} />)}
             <Pill tone="neutral">{DIRECTION_LABEL[c.direction]}</Pill>
-            {c.pausedReason ? <Pill tone="warning">Paused: {c.pausedReason}</Pill> : null}
+            {signedOut ? pausedPill : null}
             {c.environment ? <Pill tone="neutral">{c.environment}</Pill> : null}
           </>
         }
@@ -480,7 +493,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
               pausedReason={c.pausedReason}
               waitingTables={waiting.tables}
               onResumed={state.reload}
-              onRunEnded={onRunEnded}
+              onRunEnded={handleRunEnded}
               signInReason={signedOut ? "Sign in on the connector page before running." : null}
             />
           </TabsContent>
@@ -495,6 +508,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
               connectorType={c.type}
               policy={c.schemaChangePolicy}
               pausedReason={c.pausedReason}
+              runEndedKey={runEndedKey}
               onChanged={state.reload}
               onWaiting={onWaiting}
             />
