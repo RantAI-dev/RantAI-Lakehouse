@@ -727,17 +727,23 @@ pub async fn end_timed_out_run(
 /// report yet) and a run that already ended are left alone: nothing is
 /// invented for them.
 ///
+/// A success stays `succeeded`/`completed` when a table was held for a schema
+/// decision (the other tables loaded, and the hold is the policy working), but
+/// its last line says how many were held instead of "all tables were
+/// processed" (`SRC-75` D1, QA `TC-1698`, `LH-SRC-3-09`).
+///
 /// A failure is `table_failed` only when the run reported an attempt that
-/// failed with no wait announced, which is a table's final failure. Without
-/// one the orchestrator stopped the run, not a table, so the reason is
-/// `other` and the last line says what is known: a table was waiting for its
-/// next attempt, or nothing failed (`SRC-73`, QA `LH-SRC-6-53`; the same
-/// honesty as [`settle_cancelled_run`]). The status stays `failed`.
+/// failed with no wait announced, which is a table's final failure; a held
+/// table is not one (`SRC-75` D3). Without one the orchestrator stopped the
+/// run, not a table, so the reason is `other` and the last line says what is
+/// known: a table was waiting for its next attempt, or nothing failed
+/// (`SRC-73`, QA `LH-SRC-6-53`; the same honesty as [`settle_cancelled_run`]).
+/// The status stays `failed`.
 ///
 /// The attempts are read just before the end is written, not under the run's
 /// lock: Dagster has already reported the run as ended, so no attempt of it
-/// is still expected. A late one changes only which `other` line is written,
-/// never the status.
+/// is still expected. A late one changes only which line is written, never
+/// the status.
 ///
 /// # Errors
 ///
@@ -749,72 +755,101 @@ pub async fn settle_run(
     succeeded: bool,
     at: OffsetDateTime,
 ) -> Result<(), StoreError> {
-    let result = if succeeded {
-        end_run(
-            pool,
-            connector_id,
-            run_id,
-            RunStatus::Succeeded,
-            EndReason::Completed,
-            at,
-        )
-        .await
+    let (status, reason, line) = if succeeded {
+        let line = succeeded_end_line(pool, run_id).await?;
+        (RunStatus::Succeeded, EndReason::Completed, line)
     } else {
-        // Both flags in one statement: a final failure (retries used up or a
-        // class that is never retried), and a failed attempt that announced a
-        // wait with no later attempt of the same table and target.
-        let (final_failure, waiting): (bool, bool) = sqlx::query_as(
-            "SELECT \
-               EXISTS (SELECT 1 FROM connector_run_attempt a \
-                        WHERE a.run_id = $1 AND a.result = 'failed' \
-                          AND a.wait_seconds IS NULL), \
-               EXISTS (SELECT 1 FROM connector_run_attempt a \
-                        WHERE a.run_id = $1 AND a.result = 'failed' \
-                          AND a.wait_seconds IS NOT NULL \
-                          AND NOT EXISTS (SELECT 1 FROM connector_run_attempt b \
-                                           WHERE b.run_id = a.run_id \
-                                             AND b.table_name = a.table_name \
-                                             AND b.target = a.target \
-                                             AND b.attempt > a.attempt))",
-        )
-        .bind(run_id)
-        .fetch_one(pool)
-        .await?;
-        let (reason, line) = if final_failure {
-            (
-                EndReason::TableFailed,
-                format!(
-                    "run ended: {}, {}",
-                    RunStatus::Failed.as_str(),
-                    EndReason::TableFailed.phrase()
-                ),
-            )
-        } else {
-            let detail = if waiting {
-                STOPPED_WAITING_PHRASE
-            } else {
-                STOPPED_UNFINISHED_PHRASE
-            };
-            (
-                EndReason::Other,
-                format!("run ended: {}, {detail}", RunStatus::Failed.as_str()),
-            )
-        };
-        end_run_with_line(
-            pool,
-            connector_id,
-            run_id,
-            RunStatus::Failed,
-            reason,
-            at,
-            &line,
-        )
-        .await
+        let (reason, line) = failed_end(pool, run_id).await?;
+        (RunStatus::Failed, reason, line)
     };
-    match result {
+    match end_run_with_line(pool, connector_id, run_id, status, reason, at, &line).await {
         Ok(_) | Err(StoreError::NotFound) => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// The last line of a run that succeeded (`SRC-75` D1): the fixed phrase of
+/// `completed`, or the number of tables whose last attempt was held for a
+/// schema decision. A held table's step succeeds on purpose (`SRC-8` D7), so
+/// the orchestrator's success alone does not mean every table loaded.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failed statement.
+async fn succeeded_end_line(pool: &PgPool, run_id: &str) -> Result<String, StoreError> {
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM connector_run_attempt a \
+          WHERE a.run_id = $1 AND a.error_class = $2 \
+            AND NOT EXISTS (SELECT 1 FROM connector_run_attempt b \
+                             WHERE b.run_id = a.run_id \
+                               AND b.table_name = a.table_name \
+                               AND b.target = a.target \
+                               AND b.attempt > a.attempt)",
+    )
+    .bind(run_id)
+    .bind(ErrorClass::SchemaDecisionPending.as_str())
+    .fetch_one(pool)
+    .await?;
+    let detail = match held {
+        0 => EndReason::Completed.phrase().to_owned(),
+        1 => "1 table held for a schema decision".to_owned(),
+        n => format!("{n} tables held for a schema decision"),
+    };
+    let status = RunStatus::Succeeded.as_str();
+    Ok(format!("run ended: {status}, {detail}"))
+}
+
+/// The reason and last line of a run that failed: `table_failed` when a
+/// table failed for good, otherwise `other` with what is known (`SRC-73`).
+/// A held table is not a failure of the table (`SRC-75` D3): its attempt is
+/// stored as failed with `schema_decision_pending` and no wait, so the final
+/// failure check leaves that class out.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failed statement.
+async fn failed_end(pool: &PgPool, run_id: &str) -> Result<(EndReason, String), StoreError> {
+    // Both flags in one statement: a final failure (retries used up or a
+    // class that is never retried), and a failed attempt that announced a
+    // wait with no later attempt of the same table and target.
+    let (final_failure, waiting): (bool, bool) = sqlx::query_as(
+        "SELECT \
+           EXISTS (SELECT 1 FROM connector_run_attempt a \
+                    WHERE a.run_id = $1 AND a.result = 'failed' \
+                      AND a.wait_seconds IS NULL \
+                      AND a.error_class IS DISTINCT FROM $2), \
+           EXISTS (SELECT 1 FROM connector_run_attempt a \
+                    WHERE a.run_id = $1 AND a.result = 'failed' \
+                      AND a.wait_seconds IS NOT NULL \
+                      AND NOT EXISTS (SELECT 1 FROM connector_run_attempt b \
+                                       WHERE b.run_id = a.run_id \
+                                         AND b.table_name = a.table_name \
+                                         AND b.target = a.target \
+                                         AND b.attempt > a.attempt))",
+    )
+    .bind(run_id)
+    .bind(ErrorClass::SchemaDecisionPending.as_str())
+    .fetch_one(pool)
+    .await?;
+    if final_failure {
+        return Ok((
+            EndReason::TableFailed,
+            format!(
+                "run ended: {}, {}",
+                RunStatus::Failed.as_str(),
+                EndReason::TableFailed.phrase()
+            ),
+        ));
+    }
+    let detail = if waiting {
+        STOPPED_WAITING_PHRASE
+    } else {
+        STOPPED_UNFINISHED_PHRASE
+    };
+    Ok((
+        EndReason::Other,
+        format!("run ended: {}, {detail}", RunStatus::Failed.as_str()),
+    ))
 }
 
 /// Settle a run that is still `running` and that the orchestrator ended as
