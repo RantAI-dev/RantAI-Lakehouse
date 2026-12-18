@@ -2095,3 +2095,48 @@ describe("BLD-27 pipeline editor UX hygiene (LH-BLD-1-02/03/04/05/08)", () => {
     expect((screen.getByPlaceholderText("orders_events") as HTMLInputElement).value).toBe("secret_orders")
   })
 })
+
+// WEB-27: the Create Pipeline editor at 768 px and 320 px. The real layout
+// is checked in the browser; these pin the responsive classes that make the
+// narrow layout stack instead of overlapping or overflowing.
+describe("WEB-27 narrow layout of the pipeline editor", () => {
+  it("stacks the rail above the pane below desktop and wraps the tabs", async () => {
+    renderEditor()
+    const nav = screen.getByRole("navigation", { name: "Pipeline parts" })
+    const shell = nav.parentElement
+    expect(shell?.className).toContain("lg:grid-cols-[15rem_minmax(0,1fr)]")
+    expect(shell?.className).not.toContain("md:grid-cols")
+    expect(shell?.className).toContain("overflow-hidden")
+    expect(screen.getByRole("tablist").className).toContain("flex-wrap")
+    expect(nav.className).toContain("lg:border-r")
+    expect(nav.className).not.toContain("md:border-r")
+  })
+
+  it("stacks a Filter condition row until desktop and keeps its controls shrinkable", async () => {
+    renderEditor()
+    fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_raw" } })
+    await screen.findByText("updated_at")
+    fireEvent.click(screen.getByRole("button", { name: /^Filter$/ }))
+    await screen.findByText("Step 1 · Filter")
+    fireEvent.click(screen.getByRole("button", { name: /add a condition/i }))
+    const column = await screen.findByRole("combobox", { name: "Column" })
+    const row = column.closest("div.grid") as HTMLElement
+    expect(row.className).toContain("lg:grid-cols-[minmax(0,1fr)_6.5rem_minmax(0,1fr)_auto]")
+    expect(row.className).not.toContain("sm:grid-cols")
+    expect(row.className).toContain("min-w-0")
+    // The row's fields and the step header must be able to shrink and wrap.
+    expect(row.querySelectorAll(".min-w-0").length).toBeGreaterThan(0)
+    const header = screen.getByText("Step 1 · Filter").parentElement?.parentElement
+    expect(header?.className).toContain("flex-wrap")
+  })
+
+  it("truncates a long input name and keeps it titled in the input pane", async () => {
+    const longName = "orders_raw_" + "x".repeat(30)
+    renderEditor(existing({ definition: { ...existing().definition!, inputs: [{ name: longName, zone: "bronze", table: "orders_raw" }] } }))
+    const pane = await screen.findByRole("region", { name: new RegExp(`^Input ${longName}`) })
+    const name = within(pane).getByText(longName)
+    expect(name.className).toContain("truncate")
+    expect(name.getAttribute("title")).toBe(longName)
+    expect(pane.querySelector(".flex-wrap")).not.toBeNull()
+  })
+})

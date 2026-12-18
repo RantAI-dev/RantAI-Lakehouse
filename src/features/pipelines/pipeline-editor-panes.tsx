@@ -96,7 +96,7 @@ function NameField({
   invalid?: Invalid
 }) {
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       {/* UX-1-R8: `nameProblem` refuses a blank input/step name, so every
           call site of this field is a required name. */}
       <Label htmlFor={id} required>Name in this pipeline</Label>
@@ -219,11 +219,13 @@ export function InputPane({
     !fromConnector || (connector !== null && !connector.failed && connector.targets !== null && connector.targets.length > 0)
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex items-start justify-between gap-3">
-        <div>
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
           <p className="font-mono text-[11px] uppercase tracking-[0.14em] text-muted-foreground">Input {index + 1}</p>
-          <p className="font-mono text-sm font-semibold">{input.name || "Unnamed input"}</p>
+          <p className="truncate font-mono text-sm font-semibold" title={input.name || undefined}>
+            {input.name || "Unnamed input"}
+          </p>
         </div>
         {canRemove ? (
           <Button type="button" variant="ghost" size="sm" onClick={onRemove}>
@@ -232,9 +234,9 @@ export function InputPane({
           </Button>
         ) : null}
       </div>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         {fromConnector ? (
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <Label htmlFor={`input-zone-${input.id}`}>Zone</Label>
             {/* BLD-7 decision 5: shown, not editable. A connector loads into
                 Bronze, so that is the only zone it can feed (`DEC-15`). */}
@@ -258,7 +260,7 @@ export function InputPane({
             describedBy={tie(invalid, "zone")["aria-describedby"]}
           />
         )}
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           {/* R1-S10: the label names a control only while there is one; while
               the connector's tables are read there is a sentence instead. */}
           {/* UX-1-R8: an input's table is required whether typed or picked
@@ -316,12 +318,12 @@ export function InputPane({
             </>
           )}
         </div>
-        <div className="sm:col-span-2">
+        <div className="min-w-0 sm:col-span-2">
           <NameField id={`input-name-${input.id}`} value={input.name} onChange={onRename} invalid={invalid} />
           <p className="mt-1 text-xs text-muted-foreground">Steps read this table by this name.</p>
         </div>
       </div>
-      <div className="space-y-1.5">
+      <div className="min-w-0 space-y-1.5">
         <p className="text-sm font-medium">Columns</p>
         <ColumnList columns={columns} inaccessible={inaccessible} />
       </div>
@@ -346,8 +348,8 @@ function StepHeader({
 }) {
   const label = step.name || `step ${index + 1}`
   return (
-    <div className="flex items-start justify-between gap-3">
-      <div>
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="min-w-0">
         <p className="font-mono text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
           Step {index + 1} ·{" "}
           {
@@ -366,9 +368,11 @@ function StepHeader({
                       : step.stored.kind
           }
         </p>
-        <p className="font-mono text-sm font-semibold">{step.name || "Unnamed step"}</p>
+        <p className="truncate font-mono text-sm font-semibold" title={step.name || undefined}>
+          {step.name || "Unnamed step"}
+        </p>
       </div>
-      <div className="flex items-center gap-1">
+      <div className="flex max-w-full flex-wrap items-center gap-1">
         <Button type="button" variant="ghost" size="icon-sm" aria-label={`Move ${label} up`} disabled={index === 0} onClick={() => onMove(-1)}>
           <ArrowUpIcon aria-hidden />
         </Button>
@@ -435,12 +439,12 @@ export function TransformStepPane({
   publish?: React.ReactNode
 }) {
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
       {publish}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           {/* UX-1-R8: a transform step must read an input or an earlier step
               (`editorProblems` field `reads`). */}
           <Label htmlFor={`step-reads-${step.id}`} required>Reads</Label>
@@ -529,7 +533,7 @@ export function SqlStepPane({
   const length = step.sql.length
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
       {publish}
       <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
@@ -537,7 +541,7 @@ export function SqlStepPane({
         <div className="flex flex-wrap items-center justify-between gap-2">
           {/* UX-1-R8: an empty SELECT is refused by `editorProblems` field
               `sql`; the required state goes on CodeMirror's textbox. */}
-          <p className="flex items-center gap-1.5 text-sm font-medium" id={`step-sql-label-${step.id}`}>
+          <p className="flex min-w-0 items-center gap-1.5 text-sm font-medium" id={`step-sql-label-${step.id}`}>
             SQL <RequiredMarker />
           </p>
           <Button type="button" variant="outline" size="sm" onClick={() => onSql(formatSql(step.sql))}>
@@ -547,7 +551,7 @@ export function SqlStepPane({
         </div>
         {/* BLD-27 (LH-BLD-1-05): show the exact alias syntax (`FROM <alias>`)
             so users reference inputs by their alias rather than `zone.table`. */}
-        <p className="text-xs text-muted-foreground">
+        <p className="min-w-0 whitespace-pre-wrap break-words text-xs text-muted-foreground">
           One <span className="font-mono">SELECT</span>.{" "}
           {readable.length === 0 ? (
             "No input has a name yet."
@@ -569,6 +573,7 @@ export function SqlStepPane({
         </p>
         <div
           role="group"
+          className="min-w-0"
           aria-labelledby={`step-sql-label-${step.id}`}
           aria-describedby={[tie(invalid, "sql")["aria-describedby"], hint ? hintId : undefined].filter(Boolean).join(" ") || undefined}
         >
@@ -629,7 +634,7 @@ function ReadSideField({
   onChange: (next: StepRead) => void
 }) {
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <Label htmlFor={id} required={required}>{label}</Label>
       <SelectField
         id={id}
@@ -689,22 +694,27 @@ function ConditionRows({
   const setRow = (i: number, patch: Partial<PipelineStepCondition>) =>
     onChange(conditions.map((row, j) => (j === i ? { ...row, ...patch } : row)))
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex min-w-0 flex-col gap-2">
       <p className="text-sm font-medium">{label}</p>
       {conditions.map((row, i) => {
         const refusedHere = failed.field === field && failed.row === i
         return (
-          <div key={i} className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-[minmax(0,1fr)_6.5rem_minmax(0,1fr)_auto]">
-            <ColumnField
-              id={`${id}-column-${i}`}
-              label="Column"
-              required
-              value={row.column}
-              onChange={(column) => setRow(i, { column })}
-              columns={columns}
-              placeholder="column"
-            />
-            <div className="space-y-1.5">
+          <div
+            key={i}
+            className="grid min-w-0 gap-2 rounded-md border border-border p-2 lg:grid-cols-[minmax(0,1fr)_6.5rem_minmax(0,1fr)_auto]"
+          >
+            <div className="min-w-0">
+              <ColumnField
+                id={`${id}-column-${i}`}
+                label="Column"
+                required
+                value={row.column}
+                onChange={(column) => setRow(i, { column })}
+                columns={columns}
+                placeholder="column"
+              />
+            </div>
+            <div className="min-w-0 space-y-1.5">
               {i === 0 ? <Label htmlFor={`${id}-operator-${i}`} required>Is</Label> : null}
               <SelectField
                 id={`${id}-operator-${i}`}
@@ -719,7 +729,7 @@ function ConditionRows({
                 aria-describedby={[describedBy, refusedHere ? `${id}-failed-${i}` : undefined].filter(Boolean).join(" ") || undefined}
               />
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               {i === 0 ? (
                 <Label htmlFor={`${id}-value-${i}`}>
                   Value <span className="text-muted-foreground">(compared as text)</span>
@@ -730,7 +740,7 @@ function ConditionRows({
                 aria-label={i === 0 ? undefined : "Value"}
                 value={row.value}
                 onChange={(e) => setRow(i, { value: e.target.value })}
-                className="font-mono"
+                className="min-w-0 font-mono"
                 spellCheck={false}
               />
             </div>
@@ -738,7 +748,7 @@ function ConditionRows({
               <Trash2Icon aria-hidden />
             </Button>
             {refusedHere && failed.message ? (
-              <p id={`${id}-failed-${i}`} role="alert" className="text-xs text-destructive sm:col-span-4">
+              <p id={`${id}-failed-${i}`} role="alert" className="min-w-0 break-words text-xs text-destructive lg:col-span-4">
                 {failed.message}
               </p>
             ) : null}
@@ -874,12 +884,12 @@ export function JoinStepPane({
     onChange({ columns: step.columns.map((out, j) => (j === i ? { ...out, name } : out)) })
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
       {publish}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           <Label htmlFor={`step-join-type-${step.id}`}>Join type</Label>
           <SelectField
             id={`step-join-type-${step.id}`}
@@ -905,7 +915,7 @@ export function JoinStepPane({
           ) : null}
         </div>
       </div>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         <ReadSideField
           id={`step-left-${step.id}`}
           label="Left"
@@ -1026,7 +1036,7 @@ export function JoinStepPane({
           <div key={`${out.side}-${out.column}-${i}`} className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-[5rem_minmax(0,1fr)_minmax(0,1fr)_auto]">
             <p className="self-center font-mono text-xs text-muted-foreground">{out.side}</p>
             <p className="self-center font-mono text-sm">{out.column}</p>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label htmlFor={`step-out-name-${step.id}-${i}`}>Output name</Label>
               <Input
                 id={`step-out-name-${step.id}-${i}`}
@@ -1135,10 +1145,10 @@ export function AggregateStepPane({
   const readId = "id" in step.reads ? step.reads.id : null
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
       {publish}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
         <ReadSideField
           id={`step-reads-${step.id}`}
@@ -1220,7 +1230,7 @@ export function AggregateStepPane({
         <p className="text-sm font-medium">Measures</p>
         {step.measures.map((measure, i) => (
           <div key={i} className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-[minmax(0,8rem)_minmax(0,1fr)_minmax(0,1fr)_auto]">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               {i === 0 ? <Label htmlFor={`step-measure-function-${step.id}-${i}`}>Function</Label> : null}
               <SelectField
                 id={`step-measure-function-${step.id}-${i}`}
@@ -1241,7 +1251,7 @@ export function AggregateStepPane({
               columns={columnNames.length === 0 ? null : columnNames}
               placeholder={measure.function === "count" ? "empty counts rows" : "column"}
             />
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               {i === 0 ? (
                 <Label htmlFor={`step-measure-name-${step.id}-${i}`} required>
                   Name
@@ -1289,7 +1299,7 @@ export function AggregateStepPane({
       </div>
       <div>
         <div className="mb-2 grid gap-2 sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)]">
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <Label htmlFor={`step-having-match-${step.id}`}>Only keep groups where</Label>
             <SelectField
               id={`step-having-match-${step.id}`}
@@ -1370,10 +1380,10 @@ export function FilterStepPane({
   const columnNames = offered.columns.map((column) => column.name)
   const readId = "id" in step.reads ? step.reads.id : null
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
       {publish}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         <NameField id={`step-name-${step.id}`} value={step.name} onChange={onRename} invalid={invalid} />
         <ReadSideField
           id={`step-reads-${step.id}`}
@@ -1412,7 +1422,7 @@ export function FilterStepPane({
         </p>
       ) : null}
       <div className="grid gap-2 sm:grid-cols-[minmax(0,10rem)]">
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           <Label htmlFor={`step-match-${step.id}`}>Keep rows where</Label>
           <SelectField
             id={`step-match-${step.id}`}
@@ -1537,9 +1547,9 @@ export function PublishSection({
 }) {
   const title = "Publish this step as a table"
   return (
-    <section aria-label={title} className="flex flex-col gap-3 rounded-lg border border-border px-3 py-2">
-      <div className="flex items-center justify-between gap-3">
-        <div>
+    <section aria-label={title} className="flex min-w-0 flex-col gap-3 rounded-lg border border-border px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <p className="text-sm font-medium">{title}</p>
           <p className="text-xs text-muted-foreground">
             Other pipelines can read it. Every run rebuilds it in full, with the output; nobody is granted it
@@ -1556,7 +1566,7 @@ export function PublishSection({
       </div>
       {entry === null && !canTurnOn && offReason ? <p className="text-xs text-muted-foreground">{offReason}</p> : null}
       {entry !== null ? (
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid min-w-0 gap-3 sm:grid-cols-2">
           <ZoneField
             id={`step-publish-zone-${stepId}`}
             label="Published zone"
@@ -1567,7 +1577,7 @@ export function PublishSection({
             zoneLabels={zoneLabels}
             describedBy={tie(invalid, "publish-zone")["aria-describedby"]}
           />
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <Label htmlFor={`step-publish-table-${stepId}`} required>
               Published table
             </Label>
@@ -1626,7 +1636,7 @@ export function UnknownStepPane({
   const stored = step.kind === "unknown" ? step.stored : null
   const kind = step.kind === "unknown" ? step.stored.kind : step.kind
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <StepHeader step={step} index={index} count={count} onMove={onMove} onRemove={onRemove} />
       {publish}
       <p className="text-sm text-muted-foreground">
@@ -1698,12 +1708,12 @@ export function OutputPane({
   onPlainCopy: (on: boolean) => void
 }) {
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <div>
         <p className="font-mono text-[11px] uppercase tracking-[0.14em] text-muted-foreground">Output</p>
         <p className="text-sm">{writtenFrom}</p>
       </div>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
         {/* The zone is one of the output medallion zones (Silver or Gold);
             Bronze is an input only, and the table stays free text because
             this pipeline creates it. */}
@@ -1717,7 +1727,7 @@ export function OutputPane({
           zoneLabels={zoneLabels}
           describedBy={tie(invalid, "output-zone")["aria-describedby"]}
         />
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           {/* UX-1-R8: both output fields are required by `editorProblems`. */}
           <Label htmlFor="pipeline-target-table" required>Output table</Label>
           <Input
@@ -1731,8 +1741,8 @@ export function OutputPane({
         </div>
       </div>
       <p className="text-sm text-muted-foreground">Every run rebuilds this table.</p>
-      <div className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
+        <div className="min-w-0">
           <p className="text-sm font-medium">Copy the input as it is</p>
           <p className="text-xs text-muted-foreground">No step: each run copies the input table unchanged.</p>
         </div>

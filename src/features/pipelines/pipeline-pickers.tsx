@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { cn } from "@/lib/utils"
 import {
   Select,
   SelectContent,
@@ -81,7 +82,7 @@ export function ZoneField({
 }) {
   if (zones === null) {
     return (
-      <div className="space-y-1.5">
+      <div className="min-w-0 space-y-1.5">
         <Label htmlFor={id} required={required}>{label}</Label>
         <Input
           id={id}
@@ -108,7 +109,7 @@ export function ZoneField({
     choices.map((zone) => [zone, zone === value && held !== null ? held : (zoneLabels?.[zone] ?? zone)])
   )
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <Label htmlFor={id} required={required}>{label}</Label>
       <Select items={labels} value={value} onValueChange={(next) => onChange(next ?? "")}>
         <SelectTrigger
@@ -163,7 +164,7 @@ export function ColumnField({
 }) {
   if (columns === null || columns.length === 0) {
     return (
-      <div className={className ?? "space-y-1.5"}>
+      <div className={cn("min-w-0", className ?? "space-y-1.5")}>
         <Label htmlFor={id} required={required}>{label}</Label>
         <Input
           id={id}
@@ -182,7 +183,7 @@ export function ColumnField({
     choices.map((column) => [column, column === value && held !== null ? held : column])
   )
   return (
-    <div className={className ?? "space-y-1.5"}>
+    <div className={cn("min-w-0", className ?? "space-y-1.5")}>
       <Label htmlFor={id} required={required}>{label}</Label>
       <Select items={labels} value={value} onValueChange={(next) => onChange(next ?? "")}>
         <SelectTrigger id={id} aria-label={label} aria-required={required} className="w-full">
@@ -239,7 +240,7 @@ export function ColumnsField({
   ) : null
   if (columns === null || columns.length === 0) {
     return (
-      <div className={className ?? "space-y-1.5"}>
+      <div className={cn("min-w-0", className ?? "space-y-1.5")}>
         <Label required={required}>{label}</Label>
         <Input
           aria-label={label}
@@ -259,7 +260,7 @@ export function ColumnsField({
     label: missing.includes(column) ? `${column} (not in this table)` : column,
   }))
   return (
-    <div className={className ?? "space-y-1.5"}>
+    <div className={cn("min-w-0", className ?? "space-y-1.5")}>
       <Label required={required}>{label}</Label>
       <Faceted
         multiple

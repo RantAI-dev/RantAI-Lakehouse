@@ -898,10 +898,10 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   const result = results[itemKey]
   const thisRun = ran?.item === itemKey
   const previewPane = (
-    <section aria-label="Preview" className="flex min-h-72 flex-col gap-3 border-t border-border px-5 py-4">
+    <section aria-label="Preview" className="flex min-w-0 min-h-72 flex-col gap-3 border-t border-border px-5 py-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p className="text-sm font-medium">Preview of {currentBody?.upTo ?? "this item"}</p>
+        <div className="min-w-0">
+          <p className="break-words text-sm font-medium">Preview of {currentBody?.upTo ?? "this item"}</p>
           <p className="text-xs text-muted-foreground">
             First 100 rows, as you may see them.
             {readsAsOther
@@ -965,7 +965,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
             stale={result.key !== currentKey}
             staleText=" These are the rows from before your last edit."
             noRowsText="It returned no rows."
-            className="max-h-80"
+            className="min-w-0 max-h-80"
           />
           {result.data.truncated ? (
             <p className="text-xs text-muted-foreground">There are more rows; the preview shows the first 100.</p>
@@ -996,7 +996,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
       error={saveError && !errorItem ? saveError : null}
       onSubmit={() => void handleSubmit()}
       onCancel={() => router.push(backHref)}
-      className="max-w-6xl"
+      className="min-w-0 max-w-6xl"
     >
       {inputs.map((input) => (
         <InputColumnsReader
@@ -1007,8 +1007,8 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           onColumns={reportColumns}
         />
       ))}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div className="space-y-1.5">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <div className="min-w-0 space-y-1.5">
           {/* On edit the name is a fixed, disabled value that cannot be
               cleared, so it is not starred; on create a blank name is refused. */}
           <Label htmlFor="pipeline-name" required={!existing}>Pipeline name</Label>
@@ -1026,16 +1026,17 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
       </div>
       <Tabs
         value={tab}
+        className="min-w-0"
         onValueChange={(next) => setTab(next === "settings" ? "settings" : next === "text" ? "text" : "build")}
       >
-        <TabsList variant="line" className="gap-4 border-b border-border pb-1">
+        <TabsList variant="line" className="max-w-full flex-wrap gap-4 border-b border-border pb-1">
           <TabsTrigger value="build">Build</TabsTrigger>
           <TabsTrigger value="settings">Schedule and settings</TabsTrigger>
           <TabsTrigger value="text">Text</TabsTrigger>
         </TabsList>
-        <TabsContent value="build" className="mt-3">
-          <div className="grid min-h-[32rem] overflow-hidden rounded-xl border border-border md:grid-cols-[15rem_minmax(0,1fr)]">
-            <nav aria-label="Pipeline parts" className="flex min-h-0 flex-col gap-4 border-b border-border bg-muted/30 p-3 md:border-r md:border-b-0">
+        <TabsContent value="build" className="mt-3 min-w-0">
+          <div className="grid min-h-[32rem] min-w-0 overflow-hidden rounded-xl border border-border lg:grid-cols-[15rem_minmax(0,1fr)]">
+            <nav aria-label="Pipeline parts" className="flex min-h-0 min-w-0 flex-col gap-4 border-b border-border bg-muted/30 p-3 lg:border-r lg:border-b-0">
               <RailGroup title={`Inputs · ${editor.inputs.length} of ${hasConnector ? 1 : MAX_INPUTS}`}>
                 {inputs.map((input) => (
                   <RailItem
@@ -1132,15 +1133,15 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
               </RailGroup>
             </nav>
             <div className="flex min-h-0 min-w-0 flex-col">
-              <section aria-label={paneTitle} className="px-5 py-4">
+              <section aria-label={paneTitle} className="min-w-0 px-5 py-4">
                 {pane}
               </section>
               {previewPane}
             </div>
           </div>
         </TabsContent>
-        <TabsContent value="settings" className="mt-3">
-          <div className="grid gap-4">
+        <TabsContent value="settings" className="mt-3 min-w-0">
+          <div className="grid min-w-0 gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="pipeline-description">Description</Label>
               {/* Stored and shown on the pipeline's page. */}
@@ -1315,7 +1316,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
             ) : null}
           </div>
         </TabsContent>
-        <TabsContent value="text" className="mt-3">
+        <TabsContent value="text" className="mt-3 min-w-0">
           <PipelineTextTab
             text={textDraft ?? currentText}
             pending={textPending}
