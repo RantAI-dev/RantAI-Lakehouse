@@ -777,19 +777,15 @@ pub async fn settle_run(
 ///
 /// [`StoreError::Database`] on a failed statement.
 async fn succeeded_end_line(pool: &PgPool, run_id: &str) -> Result<String, StoreError> {
-    let held: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM connector_run_attempt a \
-          WHERE a.run_id = $1 AND a.error_class = $2 \
-            AND NOT EXISTS (SELECT 1 FROM connector_run_attempt b \
-                             WHERE b.run_id = a.run_id \
-                               AND b.table_name = a.table_name \
-                               AND b.target = a.target \
-                               AND b.attempt > a.attempt)",
-    )
-    .bind(run_id)
-    .bind(ErrorClass::SchemaDecisionPending.as_str())
-    .fetch_one(pool)
-    .await?;
+    // The count the run list shows (`RUN_COLUMNS`), so the last line and the
+    // console's label can never disagree. A run with no record counts none.
+    let sql = format!("SELECT {RUN_COLUMNS} FROM connector_run WHERE run_id = $1");
+    // safe: only the constant `RUN_COLUMNS` is formatted in; values are bound.
+    let row: Option<RunRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await?;
+    let held = row.map_or(0, |row| row.held_tables);
     let detail = match held {
         0 => EndReason::Completed.phrase().to_owned(),
         1 => "1 table held for a schema decision".to_owned(),
@@ -914,9 +910,23 @@ struct RunRow {
     rows_loaded: i64,
     attempts: i32,
     end_reason: Option<String>,
+    held_tables: i64,
 }
 
-const RUN_COLUMNS: &str = "run_id, trigger_kind, table_name, status, started_at, ended_at, rows_loaded, attempts, end_reason";
+/// The run's columns, and `held_tables`: how many of its tables' last attempt
+/// was held for a schema decision (`SRC-75` D2), counted as
+/// [`succeeded_end_line`] counts them. The run list only has the run rows, so
+/// the console cannot tell a held table from its attempts without this.
+const RUN_COLUMNS: &str = "run_id, trigger_kind, table_name, status, started_at, ended_at, \
+     rows_loaded, attempts, end_reason, \
+     (SELECT count(*) FROM connector_run_attempt a \
+       WHERE a.run_id = connector_run.run_id \
+         AND a.error_class = 'schema_decision_pending' \
+         AND NOT EXISTS (SELECT 1 FROM connector_run_attempt b \
+                          WHERE b.run_id = a.run_id \
+                            AND b.table_name = a.table_name \
+                            AND b.target = a.target \
+                            AND b.attempt > a.attempt)) AS held_tables";
 
 /// One run in the history (`SRC-11` decision D7). Mirrors the console's
 /// `ConnectorRun`.
@@ -945,6 +955,10 @@ pub struct RunSummary {
     pub attempts: i32,
     /// Why the run ended, one of the fixed words; `null` while it runs.
     pub end_reason: Option<String>,
+    /// Tables whose last attempt was held for a schema decision (`SRC-75`
+    /// D2). A run that ended `completed` with held tables loaded every other
+    /// table, not every table; the console says so.
+    pub held_tables: i64,
 }
 
 impl From<RunRow> for RunSummary {
@@ -962,6 +976,7 @@ impl From<RunRow> for RunSummary {
             rows_loaded: row.rows_loaded,
             attempts: row.attempts,
             end_reason: row.end_reason,
+            held_tables: row.held_tables,
         }
     }
 }

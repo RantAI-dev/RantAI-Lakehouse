@@ -697,6 +697,17 @@ async fn a_succeeded_run_with_a_held_table_says_so_in_its_last_line(
         line,
         "run ended: succeeded, 2 tables held for a schema decision"
     );
+    // `SRC-75` D2: the run list carries the same count for the console.
+    let held: Vec<(String, i64)> = list_runs(&pool, PG, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|run| (run.run_id, run.held_tables))
+        .collect();
+    assert_eq!(
+        held,
+        [("run-held-2".to_owned(), 2), ("run-held".to_owned(), 1)]
+    );
     Ok(())
 }
 
@@ -719,6 +730,8 @@ async fn a_succeeded_run_without_a_held_table_says_all_tables_were_processed(
         ("succeeded", "completed")
     );
     assert_eq!(line, "run ended: succeeded, all tables were processed");
+    let runs = list_runs(&pool, PG, 1).await.unwrap();
+    assert_eq!(runs[0].held_tables, 0);
     Ok(())
 }
 

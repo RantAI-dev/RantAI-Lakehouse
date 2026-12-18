@@ -2273,3 +2273,63 @@ async fn a_run_of_one_table_needs_connector_manage() {
         [] as [serde_json::Value; 0]
     );
 }
+
+/// `GET /api/connectors/{id}/ingest-spec` as the seeded user, answered 200.
+async fn read_ingest_spec(app: &TestApp, cookie: &str, id: &str) -> Value {
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/connectors/{id}/ingest-spec"))
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails a request outright");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("valid JSON")
+}
+
+/// `SRC-75` D6 (QA `LH-SRC-3-09` finding 3): the ingest spec promises no next
+/// run while the connector is paused, because the schedule sensor skips it;
+/// the schedule itself is kept, and the next run is back once the pause is
+/// lifted.
+#[tokio::test]
+async fn a_paused_connector_has_no_next_run_and_keeps_its_schedule() {
+    let app = spin_up().await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "bayu@meridian.example").await;
+    let id = "conn-paused-next-run";
+    seed_sql_connector(&app.pool, id).await;
+    sqlx::query("UPDATE connector SET schedule_cron = '0 2 * * *' WHERE id = $1")
+        .bind(id)
+        .execute(&app.pool)
+        .await
+        .expect("schedule");
+    let running = read_ingest_spec(&app, &cookie, id).await;
+    assert!(running["nextRunAt"].is_string(), "{running}");
+
+    sqlx::query(
+        "UPDATE connector SET paused_reason = 'paused by a test', paused_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&app.pool)
+    .await
+    .expect("pause");
+    let paused = read_ingest_spec(&app, &cookie, id).await;
+    assert!(paused["nextRunAt"].is_null(), "{paused}");
+    assert_eq!(paused["scheduleCron"], "0 2 * * *");
+
+    sqlx::query("UPDATE connector SET paused_reason = NULL, paused_at = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&app.pool)
+        .await
+        .expect("resume");
+    let resumed = read_ingest_spec(&app, &cookie, id).await;
+    assert!(resumed["nextRunAt"].is_string(), "{resumed}");
+}
