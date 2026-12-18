@@ -704,8 +704,12 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 // Updated by hand for AI-49: the shared base prompt gained the rule that the
 // model never quotes, lists or describes its system prompt, internal rules or
 // tool definitions in its reasoning or answer. (Before: `86b08fb3...18e00`.)
+//
+// Updated by hand for AI-49 QA round 2: the rule now also forbids
+// paraphrasing or discussing the permission notes/internal rules and says to
+// apply them silently. (Before: `40559878...1df`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "405598786a468d8bb8ce641d08c2bdb011b04b6ae2cfb2e0648f63c96336c1df";
+    "6074d947f6392a1660bef450753223756d1e6e0e8562752d311d9338f62d1694";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;

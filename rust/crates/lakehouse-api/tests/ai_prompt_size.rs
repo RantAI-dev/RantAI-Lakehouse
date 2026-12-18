@@ -216,9 +216,14 @@ fn size(text: &str) -> (usize, usize) {
 /// and other-write permission notes (+1,486 on the viewer Build total, within
 /// the owner's 1,500-character allowance). Measured on the PR head:
 /// admin Build 80,336, admin Ask 21,319, viewer Build 34,574.
-const ADMIN_BUILD_CEILING: usize = 80_336;
-const ADMIN_ASK_CEILING: usize = 21_319;
-const VIEWER_BUILD_CEILING: usize = 34_574;
+///
+/// `AI-49` QA round 2: the rule also forbids paraphrasing or discussing the
+/// permission notes/internal rules and says to apply them silently (+57 on
+/// each variant). Measured: admin Build 80,393, admin Ask 21,376, viewer
+/// Build 34,631.
+const ADMIN_BUILD_CEILING: usize = 80_393;
+const ADMIN_ASK_CEILING: usize = 21_376;
+const VIEWER_BUILD_CEILING: usize = 34_631;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {
