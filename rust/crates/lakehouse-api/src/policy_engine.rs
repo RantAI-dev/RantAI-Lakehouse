@@ -129,7 +129,22 @@ pub fn condition_names_role(conditions: Option<&str>, role: &str) -> bool {
 /// about which of the two it was.
 #[must_use]
 pub fn table_not_available_message(table: &str) -> String {
-    format!("Table not found or not available to your organisation: {table}")
+    format!("{TABLE_NOT_AVAILABLE_PREFIX}{table}")
+}
+
+/// `GOV-7` / `SEC-20` fixed prefix, shared with
+/// [`is_table_not_available_message`] so the pipeline builder can recognise
+/// the gate's table refusal and answer its honest authoring sentence
+/// (BLD-34(b)) without parroting or re-deriving the message.
+pub(crate) const TABLE_NOT_AVAILABLE_PREFIX: &str =
+    "Table not found or not available to your organisation: ";
+
+/// Whether `message` is the gate's/rewrite's hidden-table sentence.
+#[must_use]
+pub(crate) fn is_table_not_available_message(message: &str) -> bool {
+    message
+        .strip_prefix(TABLE_NOT_AVAILABLE_PREFIX)
+        .is_some_and(|table| !table.is_empty())
 }
 
 /// The one sentence a statement that lists objects without naming one table

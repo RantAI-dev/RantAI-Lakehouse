@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::routes::authored_pipelines::{
-    catalog_db, definition_message, gate_refusal_as_unprocessable,
+    EnforcementRefusal, catalog_db, definition_message, pipeline_refusal_rejection,
 };
 use crate::routes::query::{GateActor, StatementGate};
 use crate::routes::support::placeholders_for;
@@ -125,7 +125,15 @@ pub async fn preview(
         catalog_db(&state),
     )
     .map_err(|err| ApiError::BadRequest(definition_message(&err)))?;
-    let rewritten = rewrite_as_caller(&state, &principal, &headers, &compiled).await?;
+    let rewritten = rewrite_as_caller(
+        &state,
+        &principal,
+        &headers,
+        &compiled,
+        &body.inputs,
+        &body.steps,
+    )
+    .await?;
     let columns = crate::routes::support::describe_columns(&state.clickhouse, &rewritten)
         .await
         .map_err(|err| preview_failure(&err))?;
@@ -212,8 +220,10 @@ fn preview_failure(err: &lakehouse_clickhouse::ChError) -> ApiError {
 ///
 /// A refusal is a 422 with the fixed sentence the gate or the rewrite wrote:
 /// the preview's contract has one status for "an access rule refuses this",
-/// as the save path does (D9). An outage keeps its own status
-/// ([`gate_refusal_as_unprocessable`]).
+/// as the save path does (D9). BLD-34(b): the pipeline builder's hidden-table
+/// refusal uses the same honest sentence as save, through
+/// [`pipeline_refusal_rejection`]; every other surface keeps its `SEC-20`/
+/// `GOV-7` wording. An outage keeps its own status.
 ///
 /// # Errors
 ///
@@ -223,11 +233,17 @@ async fn rewrite_as_caller(
     principal: &Principal,
     headers: &HeaderMap,
     sql: &str,
+    inputs: &[PipelineInput],
+    steps: &[PipelineStep],
 ) -> Result<String, ApiError> {
-    StatementGate::clickhouse(state, GateActor::Caller { principal, headers })
+    if let Err(err) = StatementGate::clickhouse(state, GateActor::Caller { principal, headers })
         .check(sql)
         .await
-        .map_err(gate_refusal_as_unprocessable)?;
+    {
+        return Err(
+            pipeline_refusal_rejection(inputs, steps, EnforcementRefusal::Gate(err), None).0,
+        );
+    }
     let obligations = crate::policy_engine::PolicyEngineObligations::from_state(state);
     crate::policy_engine::rewrite_sql_for_roles(
         sql,
@@ -238,7 +254,15 @@ async fn rewrite_as_caller(
         &obligations,
     )
     .await
-    .map_err(|err| ApiError::Unprocessable(crate::policy_engine::enforcement_error_message(&err)))
+    .map_err(|err| {
+        pipeline_refusal_rejection(
+            inputs,
+            steps,
+            EnforcementRefusal::Rewrite(Box::new(err)),
+            None,
+        )
+        .0
+    })
 }
 
 /// D16's wrapper: `SELECT * FROM (<rewritten>) AS step LIMIT 101`, one row
