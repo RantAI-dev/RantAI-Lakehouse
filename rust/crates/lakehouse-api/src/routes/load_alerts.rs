@@ -233,7 +233,9 @@ fn ran_at_least(start: Option<f64>, end: Option<f64>, limit_seconds: u32) -> boo
 /// run list (`SRC-43` D12): a run that ended as `FAILURE` or `CANCELED` and
 /// ran for its limit or longer closes as `failed` with `timed_out` and a last
 /// line that names the limit; otherwise `SUCCESS` closes as succeeded and
-/// `FAILURE` as a failed table, and a `CANCELED` run that was stopped before
+/// `FAILURE` as a failed table when a table reported its final failure and
+/// as `other` when none did (`SRC-73`, QA `LH-SRC-6-53`; `settle_run` reads
+/// the attempts), and a `CANCELED` run that was stopped before
 /// its limit (by something other than "Run now", which cancels only a run
 /// already past its limit and so closes as `timed_out`) closes as failed with
 /// the reason `other`. Every close changes only a record that still says
@@ -2109,10 +2111,14 @@ mod tests {
         assert_eq!(streak(&pool).await, ("degraded".to_owned(), 1));
     }
 
-    /// A failed run inside the limit keeps "a table failed".
+    /// A failed run inside the limit keeps "a table failed" when a table
+    /// reported its final failure (`SRC-73` D1): the test seeds that attempt,
+    /// because the reason now comes from the attempts the run reported.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_failed_run_inside_the_limit_still_ends_as_a_failed_table(pool: sqlx::PgPool) {
-        use lakehouse_store::connector_run::{RunTrigger, list_runs, start_run};
+        use lakehouse_store::connector_run::{
+            AttemptReport, ErrorClass, RunTrigger, list_runs, record_attempt, start_run,
+        };
         let h = harness(&pool, &[("al-t", "connector_failure", CONNECTOR)]).await;
         let now = OffsetDateTime::now_utc();
         start_run(
@@ -2125,11 +2131,70 @@ mod tests {
         )
         .await
         .unwrap();
+        let final_failure = AttemptReport {
+            table: "orders",
+            target: "",
+            attempt: 1,
+            started_at: now,
+            ended_at: now + time::Duration::seconds(2),
+            rows: 0,
+            error_class: Some(ErrorClass::Unreachable),
+            wait_seconds: None,
+        };
+        record_attempt(&pool, CONNECTOR, "run-short", &final_failure)
+            .await
+            .unwrap();
         h.knows_run("run-short", Some(CONNECTOR), "FAILURE").await;
         h.failed("run-short").await;
 
         let runs = list_runs(&pool, CONNECTOR, 50).await.unwrap();
         assert_eq!(runs[0].end_reason.as_deref(), Some("table_failed"));
+    }
+
+    /// `SRC-73` (QA `LH-SRC-6-53`): a `FAILURE` for a run whose only failed
+    /// attempt announced a retry wait is the orchestrator's stop, not a
+    /// table's. The record ends as `other`, yet the run still counts in the
+    /// streak and fires `connector_failure`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_run_stopped_during_a_retry_wait_ends_as_other_and_still_counts(
+        pool: sqlx::PgPool,
+    ) {
+        use lakehouse_store::connector_run::{
+            AttemptReport, ErrorClass, RunTrigger, list_runs, record_attempt, start_run,
+        };
+        let h = harness(&pool, &[("al-t", "connector_failure", CONNECTOR)]).await;
+        let now = OffsetDateTime::now_utc();
+        start_run(
+            &pool,
+            CONNECTOR,
+            "run-waiting",
+            RunTrigger::Schedule,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let waiting = AttemptReport {
+            table: "orders",
+            target: "",
+            attempt: 1,
+            started_at: now,
+            ended_at: now + time::Duration::seconds(2),
+            rows: 0,
+            error_class: Some(ErrorClass::Unreachable),
+            wait_seconds: Some(60),
+        };
+        record_attempt(&pool, CONNECTOR, "run-waiting", &waiting)
+            .await
+            .unwrap();
+        h.knows_run("run-waiting", Some(CONNECTOR), "FAILURE").await;
+        h.failed("run-waiting").await;
+
+        let runs = list_runs(&pool, CONNECTOR, 50).await.unwrap();
+        assert_eq!(runs[0].status, "failed");
+        assert_eq!(runs[0].end_reason.as_deref(), Some("other"));
+        assert_eq!(streak(&pool).await, ("degraded".to_owned(), 1));
+        assert_eq!(h.posts_to("al-t").await.len(), 1);
     }
 
     /// A time the orchestrator did not give is never read as "past the
