@@ -189,3 +189,33 @@ Not verified:
 ## Review
 
 (planner appends here)
+
+## Review
+
+Planner (Claude Opus), 2026-12-18, on `e1af76a9b`.
+
+- **Diff against the plan.**
+  - Task 1 moves `ensure_tenant_columns` to directly after the `bi_folder`
+    CREATE, with the `BI-86` reason at the call site.
+  - The handoff's audit lists all 26 ALTERs with the CREATE each one depends
+    on; none now runs before its table.
+  - Task 2 adds a full-sentence test on a real empty ClickHouse
+    (`lakehouse_test_support::clickhouse::start()`). It checks the twelve BI
+    tables, checks `tenant_id` on `bi_folder`, `bi_board` and `bi_chart`, and
+    runs the bootstrap a second time.
+  - The dev-dependency adds no cycle.
+- **Fails before, passes after.** The handoff quotes the test failing with
+  `UNKNOWN_TABLE: bi_folder` with the old order, and passing with the fix.
+- **On a real fresh install.** The private dev stack (fresh ClickHouse
+  volume) ran this branch:
+  - `GET /api/dashboard/boards` answered 200 on both consoles, where it had
+    answered 500 before.
+  - `console` now holds all 17 tables.
+  - The API log has no `UNKNOWN_TABLE`.
+  - Creating, reading and deleting a dashboard all answered 200.
+- **Note, not blocking.** The test compares the set of `console` tables
+  exactly. That holds because each `start()` is a new container. If the
+  ClickHouse harness ever becomes reusable across tests, compare a subset
+  instead.
+
+No open `BLOCKER` or `SHOULD-FIX`.
