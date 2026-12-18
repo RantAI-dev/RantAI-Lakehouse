@@ -231,4 +231,24 @@ Notes:
 
 ## Review
 
-(planner appends here)
+### Round 1 (planner, 2026-12-18, head before this entry `7a82fa8a4`)
+
+No `BLOCKER`, no `SHOULD-FIX`.
+
+- `settle_run` matches D1, D2 and D5. Both flags come from one statement,
+  and the "no later attempt" check compares `(table_name, target)`.
+  `target` is `NOT NULL DEFAULT ''` (migration `0175`), so the equality
+  holds for reports without a target.
+- `query_as` into `(bool, bool)`: `EXISTS` is never null, and sqlx
+  implements `FromRow` for tuples. Checked by reading, not compiled.
+- The signatures the tests use were checked against this branch:
+  `failed(..)`, `AttemptReport`, `ErrorClass::Unreachable`,
+  `get_run_log -> Result<Option<RunLog>>`, `RunSummary.end_reason`,
+  `h.posts_to`, and `streak`.
+- Accepted deviation: the store tests assert the two line texts as
+  literals. That pins the words a user reads, as the `SRC-43` cancelled-run
+  test already does. It is better than what the plan asked.
+- `close_run_record` gets a doc-comment update only, and its code is
+  unchanged, as planned.
+- Verification: no cargo on this VM (owner rule). The workspace run is CI's
+  `test` job on the PR.
