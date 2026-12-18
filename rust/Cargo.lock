@@ -2860,6 +2860,7 @@ dependencies = [
  "indexmap 2.14.2",
  "lakehouse-clickhouse",
  "lakehouse-core",
+ "lakehouse-test-support",
  "rand 0.10.4",
  "serde",
  "serde_json",
