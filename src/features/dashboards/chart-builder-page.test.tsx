@@ -187,6 +187,15 @@ describe("the chart builder page (WEB-7 D2/D4/D6)", () => {
     expect(screen.queryByRole("heading", { level: 1 })).toBeNull()
   })
 
+  it("keeps the view-level refusal even when the role holds dashboard:write", async () => {
+    stubPage("view")
+    permissions = ["dashboard:read", "dashboard:write"]
+    render(<ChartBuilderPage boardId="b1" />)
+
+    expect(await screen.findByText("You don't have access")).toBeDefined()
+    expect(screen.queryByRole("heading", { level: 1 })).toBeNull()
+  })
+
   it("fills the form from the chart the edit address names", async () => {
     stubPage("edit", { id: "c1", title: "Saved", board: "b1", def: DRAFT })
     render(<ChartBuilderPage boardId="b1" chartId="c1" />)

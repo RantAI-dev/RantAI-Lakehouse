@@ -940,8 +940,15 @@ export function DashboardPage({ boardId }: { boardId: string }) {
     [charts, layout, tabs],
   );
   // BI-19 B2: the dashboard's own level decides what is offered; the server
-  // checks every write against the same level.
-  const { canEdit: canWrite, canManage } = offerFor(data?.access?.level, hasPermission("dashboard:write"));
+  // checks every write against the same level. SEC-111: the level must belong
+  // to the board on screen — a payload left from the previous board (or a
+  // board still loading) offers nothing until this board's level arrives, and
+  // a level that drops to view closes edit mode at once.
+  const loadedBoard = data && (data.board === undefined || data.board === board) ? data : null;
+  const { canEdit: canWrite, canManage } = loadedBoard
+    ? offerFor(loadedBoard.access?.level, hasPermission("dashboard:write"))
+    : { canEdit: false, canManage: false };
+  React.useEffect(() => { if (!canWrite) setEdit(false); }, [canWrite]);
   const selectTab = React.useCallback((id: string) => {
     const qs = withTabParam(window.location.search, tabs, id);
     router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
@@ -1403,7 +1410,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
   // (kept in the address, never saved) was theirs before and stays reachable.
   const canAddFilter = edit || !canWrite;
   const hasFilterRow = showFilterBar || grainedCharts.length > 0 || paramControls.length > 0 || Object.keys(paramRefusals).length > 0
-    || (edit && hasPermission("dashboard:write"));
+    || (edit && canWrite);
 
   // BI-19 owner QA 2026-10-28, QA-1: a board that never loaded (for the caller, "dashboard not
   // found") shows the error and nothing that acts on the board: no star, menu, comments or
@@ -1538,7 +1545,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
                   onExportPdf={exportPdf}
                   onDownloadPdf={() => setPdfOpen(true)}
                   onExportFile={() => void downloadFile()}
-                  onSaveTemplate={hasPermission("dashboard:write") ? () => setTemplateOpen(true) : undefined}
+                  onSaveTemplate={canWrite ? () => setTemplateOpen(true) : undefined}
                   onSubscriptions={() => setSubsOpen(true)}
                   pdfSupported={data?.pdfSupported === true}
                   canDownload={canDownload}
@@ -1584,7 +1591,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
                 onReset={resetRow}
               />
               {/* BI-61 T5: which parameters the row shows is an edit-mode choice, beside "+ Filter". */}
-              {edit && hasPermission("dashboard:write") ? (
+              {edit && canWrite ? (
                 <button type="button" onClick={() => setParamsOpen(true)}
                   className={cn("inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-3 text-sm font-medium text-primary hover:bg-primary/10 active:scale-[0.97] dark:text-sky-300", EASE, FOCUS)}>
                   <SlidersHorizontal className="size-3.5" aria-hidden /> Parameters
@@ -1660,8 +1667,8 @@ export function DashboardPage({ boardId }: { boardId: string }) {
         ) : (
           <>
             <DashboardGrid
-              items={items} layout={shownLayout} editable={edit && !phoneEdit} onLayoutChange={persistLayout}
-              tabs={tabs} tab={selTab} phone={phone} phoneEdit={edit && phoneEdit} onPhoneChange={persistPhone}
+              items={items} layout={shownLayout} editable={edit && canWrite && !phoneEdit} onLayoutChange={persistLayout}
+              tabs={tabs} tab={selTab} phone={phone} phoneEdit={edit && canWrite && phoneEdit} onPhoneChange={persistPhone}
               foldKey={board}
               look="soft"
             />
@@ -1708,7 +1715,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
         <ParamDialog
           open
           onOpenChange={setParamsOpen}
-          canWrite={hasPermission("dashboard:write")}
+          canWrite={canWrite}
           shown={paramControls.map((c) => c.param.name)}
           onToggleShown={(name, on) => void toggleShownParam(name, on)}
           onChanged={() => void load()}
@@ -1795,7 +1802,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
         <FreshnessDialog open={freshOpen} onOpenChange={setFreshOpen} rule={data?.boardCacheRule} effective={data?.cacheRule}
           saving={savingFresh} error={freshError} onSave={(r) => void saveFreshness(r)} />
       ) : null}
-      {!isDefault && hasPermission("dashboard:write") ? (
+      {!isDefault && canWrite ? (
         <SaveTemplateDialog open={templateOpen} onOpenChange={setTemplateOpen} board={board} boardName={dashName} />
       ) : null}
       {renameOpen ? (

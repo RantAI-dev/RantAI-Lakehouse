@@ -1044,6 +1044,90 @@ async fn put_specs(router: &axum::Router, cookie: &str, body: &Value) -> StatusC
     .0
 }
 
+/// `SEC-111`: a narrow role on another person's restricted dashboard sees
+/// `access.level: "view"` even when its role holds `dashboard:write`, and the
+/// board-level edits (layout, add/edit/delete chart) are refused with 403.
+#[tokio::test]
+async fn narrow_role_on_another_persons_dashboard_sees_view_only_and_writes_are_refused() {
+    let (router, pool, _ch) = app().await;
+    let narrow = create_principal_with_permissions(&pool, "dashboard:read, dashboard:write").await;
+    let owner = create_principal_with_permissions(&pool, "dashboard:read, dashboard:write").await;
+    replace_item(
+        &pool,
+        "board",
+        "b_secret",
+        &[view_for(narrow), rule_for(owner, "manage")],
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_user(&pool, narrow).await;
+
+    let (status, payload) = get(&router, &cookie, "/api/dashboard?board=b_secret").await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["access"]["level"], json!("view"), "{payload}");
+
+    for (method, uri, body) in [
+        (
+            "PUT",
+            "/api/dashboard/boards",
+            Some(json!({
+                "id": "b_secret",
+                "layout": { "c_secret": { "x": 0, "y": 0, "w": 6, "h": 4 } },
+            })),
+        ),
+        (
+            "POST",
+            "/api/dashboard/specs",
+            Some(json!({ "title": "Added", "kind": "bar", "mart": "mart_x", "board": "b_secret" })),
+        ),
+        (
+            "PUT",
+            "/api/dashboard/specs",
+            Some(chart_body("c_secret", "b_secret")),
+        ),
+        ("DELETE", "/api/dashboard/specs?id=c_secret", None),
+    ] {
+        let (status, body) = send(&router, &cookie, method, uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+    }
+}
+
+/// `SEC-111`: a role with only `dashboard:read` (view everywhere) gets
+/// `access.level: "view"` on a dashboard and its edit/add-chart requests are
+/// refused at the board level.
+#[tokio::test]
+async fn view_only_role_sees_view_level_and_edit_requests_are_refused() {
+    let (router, pool, _ch) = app().await;
+    let viewer = create_principal_with_permissions(&pool, "dashboard:read").await;
+    let cookie = session_cookie_for_user(&pool, viewer).await;
+
+    let (status, payload) = get(&router, &cookie, "/api/dashboard?board=b1").await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["access"]["level"], json!("view"), "{payload}");
+
+    let (status, body) = send(
+        &router,
+        &cookie,
+        "PUT",
+        "/api/dashboard/boards",
+        Some(json!({ "id": "b1", "name": "Renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = send(
+        &router,
+        &cookie,
+        "POST",
+        "/api/dashboard/specs",
+        Some(json!({ "title": "Added", "kind": "bar", "mart": "mart_x", "board": "b1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
 /// B2-3: a folder move needs `manage` on the folder and `edit` on the
 /// destination (feature B7); a rename needs `edit` on the folder.
 #[tokio::test]

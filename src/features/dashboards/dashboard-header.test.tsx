@@ -16,7 +16,7 @@ mock.module("next/navigation", () => ({
   }),
 }))
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterAll, afterEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { TableProviders } from "@/components/app-shell/table-providers"
 import { AuthProvider } from "@/features/auth/auth-provider"
@@ -93,6 +93,125 @@ describe("the dashboard header (BI-61 T1)", () => {
     await screen.findByText("Quarterly Sales")
     await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.getAttribute("aria-label")))
       .toEqual(["Dashboard settings"]))
+  })
+
+  it("offers no Edit layout or Add chart on a view-level board even when the role holds dashboard:write", async () => {
+    mount({ permissions: ["dashboard:read", "dashboard:write"], level: "view" })
+    await screen.findByText("Quarterly Sales")
+    await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.getAttribute("aria-label")))
+      .toEqual(["Dashboard settings"]))
+    expect(screen.queryByRole("button", { name: "Edit layout" })).toBeNull()
+    expect(screen.queryByText("Add chart")).toBeNull()
+  })
+
+  it("offers edit controls at an edit level without dashboard:write, and no Share", async () => {
+    mount({ permissions: ["dashboard:read"], level: "edit" })
+    await screen.findByText("Quarterly Sales")
+    fireEvent.click(await screen.findByRole("button", { name: "Edit layout" }))
+    await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.textContent?.trim()))
+      .toEqual(["Add chart", "Done"]))
+    expect(screen.getByRole("button", { name: "Parameters" })).toBeTruthy()
+    expect(screen.getByRole("button", { name: "Edit phone layout" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Share" })).toBeNull()
+  })
+
+  it("does not offer edit controls before the board's own access level has arrived", async () => {
+    let release: (value: Response) => void = () => {}
+    const pending = new Promise<Response>((resolve) => { release = resolve })
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) {
+        return Promise.resolve(json({ id: "u1", name: "Rina", email: null, roles: [], permissions: ["dashboard:read", "dashboard:write"], tenants: [] }))
+      }
+      if (path.startsWith("/api/dashboard?")) return pending
+      if (path.includes("/api/dashboard/boards")) return Promise.resolve(json({ boards: [] }))
+      if (path.includes("/api/dashboard/folders")) return Promise.resolve(json({ folders: [] }))
+      if (path.includes("/api/dashboard/shortcuts")) return Promise.resolve(json({ favourites: [], recent: [] }))
+      if (path.includes("/api/dashboard/comments")) return Promise.resolve(json({ comments: [], truncated: false }))
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    render(
+      <AuthProvider>
+        <TableProviders>
+          <DashboardPage boardId="b_1" />
+        </TableProviders>
+      </AuthProvider>,
+    )
+
+    await screen.findByLabelText("Dashboard settings")
+    await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.getAttribute("aria-label")))
+      .toEqual(["Dashboard settings"]))
+    expect(screen.queryByRole("button", { name: "Edit layout" })).toBeNull()
+    expect(screen.queryByText("Add chart")).toBeNull()
+
+    await act(async () => {
+      release(json({
+        board: "b_1", boards: [{ id: "b_1", name: "Quarterly Sales" }],
+        charts: [], kpis: [], filterColumns: [], results: {}, layout: {}, access: { level: "view" },
+      }))
+    })
+    await screen.findByText("Quarterly Sales")
+    await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.getAttribute("aria-label")))
+      .toEqual(["Dashboard settings"]))
+    expect(screen.queryByRole("button", { name: "Edit layout" })).toBeNull()
+    expect(screen.queryByText("Add chart")).toBeNull()
+  })
+
+  it("closes edit mode when switching to another person's view-only board", async () => {
+    let releaseB2: (value: Response) => void = () => {}
+    const pendingB2 = new Promise<Response>((resolve) => { releaseB2 = resolve })
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) {
+        return Promise.resolve(json({ id: "u1", name: "Rina", email: null, roles: [], permissions: ["dashboard:read", "dashboard:write"], tenants: [] }))
+      }
+      if (path.startsWith("/api/dashboard?")) {
+        if (path.includes("board=b_1")) {
+          return Promise.resolve(json({
+            board: "b_1", boards: [{ id: "b_1", name: "Mine" }, { id: "b_2", name: "Board Two" }],
+            charts: [], kpis: [], filterColumns: [], results: {}, layout: {}, access: { level: "edit" },
+          }))
+        }
+        return pendingB2
+      }
+      if (path.includes("/api/dashboard/boards")) {
+        return Promise.resolve(json({ boards: [{ id: "b_1", name: "Mine" }, { id: "b_2", name: "Board Two" }] }))
+      }
+      if (path.includes("/api/dashboard/folders")) return Promise.resolve(json({ folders: [] }))
+      if (path.includes("/api/dashboard/shortcuts")) return Promise.resolve(json({ favourites: [], recent: [] }))
+      if (path.includes("/api/dashboard/comments")) return Promise.resolve(json({ comments: [], truncated: false }))
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    const tree = (boardId: string) => (
+      <AuthProvider>
+        <TableProviders>
+          <DashboardPage boardId={boardId} />
+        </TableProviders>
+      </AuthProvider>
+    )
+    const view = render(tree("b_1"))
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit layout" }))
+    await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.textContent?.trim()))
+      .toEqual(["Add chart", "Done"]))
+
+    view.rerender(tree("b_2"))
+    await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.getAttribute("aria-label")))
+      .toEqual(["Dashboard settings"]))
+    expect(screen.queryByRole("button", { name: "Edit layout" })).toBeNull()
+    expect(screen.queryByText("Add chart")).toBeNull()
+    expect(screen.queryByText(/Drag tiles to move/)).toBeNull()
+
+    await act(async () => {
+      releaseB2(json({
+        board: "b_2", boards: [{ id: "b_1", name: "Mine" }, { id: "b_2", name: "Board Two" }],
+        charts: [], kpis: [], filterColumns: [], results: {}, layout: {}, access: { level: "view" },
+      }))
+    })
+    await screen.findByText("Board Two")
+    await waitFor(() => expect(within(actions()).getAllByRole("button").map((b) => b.getAttribute("aria-label")))
+      .toEqual(["Dashboard settings"]))
+    expect(screen.queryByRole("button", { name: "Edit layout" })).toBeNull()
   })
 
   it("names the folder in the breadcrumb, and the owner and the comments in the facts line, with no second time", async () => {

@@ -289,6 +289,7 @@ describe("ShareDialog: embed publisher coverage guard (SEC-90)", () => {
     expect(screen.queryByText(/EMBED_SECRET/)).toBeNull()
     expect(screen.queryByLabelText("Sample token")).toBeNull()
     expect(screen.queryByText("Withdraw all embed tokens")).toBeNull()
+    expect(screen.queryByText("Sites allowed to show embeds")).toBeNull()
     const toggle = screen.getByLabelText("Signed embedding") as HTMLButtonElement
     expect(toggle.getAttribute("aria-disabled") === "true" || toggle.disabled).toBe(true)
   })
@@ -314,6 +315,9 @@ describe("ShareDialog: embed publisher coverage guard (SEC-90)", () => {
     await screen.findByText(COVERAGE_REASON)
     expect(screen.queryByLabelText("Sample token")).toBeNull()
     expect(screen.getByText("Withdraw tokens")).toBeDefined()
+    // SEC-111: the narrower manager is not offered the allowed-sites editor
+    // on an already-enabled board (the server refuses the write too).
+    expect(screen.queryByText("Sites allowed to show embeds")).toBeNull()
 
     fireEvent.click(screen.getByText("Withdraw all embed tokens"))
     fireEvent.click(await screen.findByText("Withdraw all"))
