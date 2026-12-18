@@ -1070,6 +1070,60 @@ mod tests {
         );
     }
 
+    /// `SRC-80`: a connector resumed four minutes ago, whose last change and
+    /// heartbeat are three hours old, is behind by about four minutes: the pause
+    /// is not lag. No alert opens, and no webhook is sent.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_resumed_capture_is_behind_by_the_time_since_the_resume_and_raises_no_alert(
+        pool: sqlx::PgPool,
+    ) {
+        let h = harness(&pool, true).await;
+        let id = cdc_connector(&h, "lag resumed").await;
+        let me = user(&[h.tenant]);
+        let long_ago = OffsetDateTime::now_utc() - time::Duration::hours(3);
+        store::record_last_change(&pool, &id, "public.orders", long_ago)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE connector SET capture_heartbeat_at = now() - interval '3 hours', \
+             capture_resumed_at = now() - interval '4 minutes' WHERE id = $1",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (status, answer) = post(
+            &h,
+            &id,
+            json!({ "tables": [{ "table": "public.orders", "backlog": 0 }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        let (status, answer) = call(
+            &h,
+            &me,
+            "GET",
+            &format!("/api/connectors/{id}/change-capture"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let orders = answer["lag"]["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["table"] == "public.orders")
+            .unwrap()
+            .clone();
+        assert_eq!(orders["status"], "behind", "{answer}");
+        let seconds = orders["seconds"].as_i64().unwrap();
+        assert!((240..=300).contains(&seconds), "{seconds}");
+        assert!(!open_flag(&pool, &id).await);
+        assert!(deliveries(&h).await.is_empty());
+    }
+
     /// The lag limit takes a whole number from 1 to 1440, is audited, is a
     /// change-capture connector's only, and another tenant's user sees none.
     #[sqlx::test(migrations = "../../migrations")]
