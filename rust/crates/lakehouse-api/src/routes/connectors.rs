@@ -3286,9 +3286,29 @@ pub async fn ingest_spec_get(
     let spec = connectors::get_ingest_spec(pool(&state)?, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
+    ingest_spec_response(&state, &id, spec).await
+}
+
+/// The answer to a read or a save of a connector's ingest spec: the spec with
+/// `nextRunAt`, which is `null` while the connector is paused (`SRC-75` D6).
+///
+/// # Errors
+///
+/// 503/500 as the store reports, reading whether the connector is paused.
+async fn ingest_spec_response(
+    state: &AppState,
+    id: &str,
+    spec: connectors::IngestSpec,
+) -> ApiResult<ApiJson<IngestSpecResponse>> {
+    // An id that is gone by now reads as not paused: the spec was just read
+    // or written, so the connector's own 404 is not this read's to give.
+    let paused = schema_change::is_paused(pool(state)?, id)
+        .await?
+        .unwrap_or(false);
     Ok(ApiJson(IngestSpecResponse::new(
         spec,
         time::OffsetDateTime::now_utc(),
+        paused,
     )))
 }
 
@@ -3301,18 +3321,20 @@ pub struct IngestSpecResponse {
     #[serde(flatten)]
     spec: connectors::IngestSpec,
     /// The next time the schedule sensor launches this connector (UTC,
-    /// [`crate::next_run::next_run_at`]); `null` with no schedule, and for
-    /// `cdc`, which streams on its own.
+    /// [`crate::next_run::next_run_at`]); `null` with no schedule, for
+    /// `cdc`, which streams on its own, and while the connector is paused,
+    /// because the schedule sensor skips a paused connector (`is_due`;
+    /// `SRC-75` D6, QA `LH-SRC-3-09` finding 3).
     #[serde(with = "time::serde::rfc3339::option")]
     next_run_at: Option<time::OffsetDateTime>,
 }
 
 impl IngestSpecResponse {
-    fn new(spec: connectors::IngestSpec, now: time::OffsetDateTime) -> Self {
+    fn new(spec: connectors::IngestSpec, now: time::OffsetDateTime, paused: bool) -> Self {
         let next_run_at = spec
             .schedule_cron
             .as_deref()
-            .filter(|_| spec.adapter.as_deref() != Some("cdc"))
+            .filter(|_| !paused && spec.adapter.as_deref() != Some("cdc"))
             .and_then(|cron| crate::next_run::next_run_at(cron, now));
         Self { spec, next_run_at }
     }
@@ -3878,10 +3900,7 @@ async fn save_ingest_spec(
         return match saved {
             Ok(spec) => {
                 record_spec_save(&state, principal.as_ref(), &id, repoint).await;
-                Ok(ApiJson(IngestSpecResponse::new(
-                    spec,
-                    time::OffsetDateTime::now_utc(),
-                )))
+                ingest_spec_response(&state, &id, spec).await
             }
             Err(lakehouse_store::StoreError::NotFound) => {
                 Err(ApiError::NotFound(format!("Connector {id} not found")).into())
@@ -4022,10 +4041,7 @@ async fn save_with_credentials(
         "executed",
     );
     audit_coverage::record_best_effort(state, event).await;
-    Ok(ApiJson(IngestSpecResponse::new(
-        spec,
-        time::OffsetDateTime::now_utc(),
-    )))
+    ingest_spec_response(state, id, spec).await
 }
 
 /// `POST /api/connectors/{id}/ingest/run`'s response for a `cdc`-adapter
@@ -6322,18 +6338,20 @@ mod tests {
     #[test]
     fn ingest_spec_response_adds_the_next_run() {
         let now = time::macros::datetime!(2026 - 09 - 30 01:30:00 UTC);
-        let body =
-            serde_json::to_value(IngestSpecResponse::new(spec("sql", Some("0 2 * * *")), now))
-                .unwrap();
-        assert_eq!(body["nextRunAt"], "2026-09-30T02:00:00Z");
-        assert_eq!(body["scheduleCron"], "0 2 * * *");
-        assert_eq!(body["adapter"], "sql");
-        let manual = serde_json::to_value(IngestSpecResponse::new(spec("sql", None), now)).unwrap();
-        assert!(manual["nextRunAt"].is_null());
-        let cdc =
-            serde_json::to_value(IngestSpecResponse::new(spec("cdc", Some("0 2 * * *")), now))
-                .unwrap();
-        assert!(cdc["nextRunAt"].is_null());
+        let body = |adapter: &str, cron: Option<&str>, paused: bool| {
+            serde_json::to_value(IngestSpecResponse::new(spec(adapter, cron), now, paused)).unwrap()
+        };
+        let scheduled = body("sql", Some("0 2 * * *"), false);
+        assert_eq!(scheduled["nextRunAt"], "2026-09-30T02:00:00Z");
+        assert_eq!(scheduled["scheduleCron"], "0 2 * * *");
+        assert_eq!(scheduled["adapter"], "sql");
+        assert!(body("sql", None, false)["nextRunAt"].is_null());
+        assert!(body("cdc", Some("0 2 * * *"), false)["nextRunAt"].is_null());
+        // `SRC-75` D6: the scheduler skips a paused connector, so no next run
+        // is promised; the schedule itself is still there.
+        let paused = body("sql", Some("0 2 * * *"), true);
+        assert!(paused["nextRunAt"].is_null());
+        assert_eq!(paused["scheduleCron"], "0 2 * * *");
     }
     // ── SRC-12 part B: a credential can be a reference ───────────────────
 

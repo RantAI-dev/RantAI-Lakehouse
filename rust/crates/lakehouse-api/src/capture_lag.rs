@@ -13,9 +13,17 @@
 //! A capture that lost its source keeps `running` and writes nothing, so its
 //! topics are empty like those of a quiet source. `Debezium`'s heartbeat tells
 //! them apart: when the last one is older than [`HEARTBEAT_STALE`]
-//! ([`Silence`]), a table is behind by the time since its last applied change or
-//! that heartbeat, whichever is later, and is not "up to date". A connector
-//! with no heartbeat yet is judged as before.
+//! ([`Silence`]), a table is behind by the time since the later of its last
+//! applied change and the silence's start (the last heartbeat, or the last
+//! resume when that is later), and is not "up to date". A connector with no
+//! heartbeat yet is judged as before.
+//!
+//! # A pause is not lag (`SRC-80`)
+//!
+//! No number counts time before the connector's last resume: every time a lag
+//! is counted from, and the time of a "not known since", is floored at it.
+//! Without that floor a capture resumed after a long pause read as behind by
+//! the whole pause (a pause of 2 h 18 min raised a false alert).
 //!
 //! # The five answers ([`TableLag`])
 //!
@@ -85,7 +93,8 @@ pub enum TableLag {
     NotKnownYet,
     /// The newest backlog report is older than [`STALE_AFTER`].
     NotKnownSince {
-        /// When the newest backlog report was made.
+        /// When the newest backlog report was made, or the last resume when
+        /// that is later (`SRC-80`: a pause is not time unknown).
         since: OffsetDateTime,
     },
     /// Backlog 0 while `Kafka Connect` was running.
@@ -99,13 +108,15 @@ pub enum TableLag {
 
 /// One table's lag at `now`. `running` is whether `Kafka Connect` says the
 /// connector runs; `paused_by_person` whether a person paused it; `silent` the
-/// capture's [`silence`].
+/// capture's [`silence`]; `resumed_at` the connector's last resume, before which
+/// no number or "not known since" counts (`SRC-80`).
 #[must_use]
 pub fn table_lag(
     table: Option<&CaptureTable>,
     running: bool,
     paused_by_person: bool,
     silent: Option<Silence>,
+    resumed_at: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> TableLag {
     if paused_by_person {
@@ -118,12 +129,17 @@ pub fn table_lag(
         return TableLag::NotKnownYet;
     };
     if now - observed_at > STALE_AFTER {
-        return TableLag::NotKnownSince { since: observed_at };
+        // `SRC-80`: staleness is judged on the report, but the time counted
+        // from is not before the resume.
+        let since = resumed_at.map_or(observed_at, |resumed| resumed.max(observed_at));
+        return TableLag::NotKnownSince { since };
     }
     if let Some(silent) = silent {
-        let anchor = table.last_source_ts.map_or(silent.heartbeat_at, |changed| {
-            changed.max(silent.heartbeat_at)
-        });
+        // `SRC-80`: from the silence's start (the heartbeat, or the resume when
+        // later), not from the heartbeat: the heartbeat can predate a pause.
+        let anchor = table
+            .last_source_ts
+            .map_or(silent.since, |changed| changed.max(silent.since));
         return behind(anchor, now);
     }
     if running && table.backlog == Some(0) {
@@ -135,6 +151,9 @@ pub fn table_lag(
         (Some(only), None) | (None, Some(only)) => only,
         (None, None) => return TableLag::NotKnownYet,
     };
+    // `SRC-80`: a table resumed and then stopped before a new "caught up" must
+    // not read behind by the whole pause.
+    let anchor = resumed_at.map_or(anchor, |resumed| anchor.max(resumed));
     behind(anchor, now)
 }
 
@@ -153,13 +172,14 @@ pub fn tables_lag(
     running: bool,
     paused_by_person: bool,
     silent: Option<Silence>,
+    resumed_at: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Vec<(String, TableLag)> {
     selected
         .iter()
         .map(|name| {
             let row = stored.iter().find(|row| &row.table_name == name);
-            let lag = table_lag(row, running, paused_by_person, silent, now);
+            let lag = table_lag(row, running, paused_by_person, silent, resumed_at, now);
             (name.clone(), lag)
         })
         .collect()
@@ -338,7 +358,7 @@ mod tests {
     fn a_paused_connector_has_no_number() {
         let r = row(Some(0), Some(0), Some(5), Some(10));
         assert_eq!(
-            table_lag(Some(&r), true, true, None, at(20)),
+            table_lag(Some(&r), true, true, None, None, at(20)),
             TableLag::Paused
         );
     }
@@ -346,13 +366,13 @@ mod tests {
     #[test]
     fn a_table_nobody_reported_is_not_known_yet() {
         assert_eq!(
-            table_lag(None, true, false, None, at(0)),
+            table_lag(None, true, false, None, None, at(0)),
             TableLag::NotKnownYet
         );
         // A last-change report alone proves nobody is looking at the backlog.
         let r = row(Some(0), None, None, None);
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(5)),
+            table_lag(Some(&r), true, false, None, None, at(5)),
             TableLag::NotKnownYet
         );
     }
@@ -361,7 +381,7 @@ mod tests {
     fn a_backlog_report_with_no_time_to_count_from_is_not_known_yet() {
         let r = row(None, None, Some(7), Some(0));
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(10)),
+            table_lag(Some(&r), true, false, None, None, at(10)),
             TableLag::NotKnownYet
         );
     }
@@ -370,12 +390,12 @@ mod tests {
     fn an_old_report_is_not_known_since_its_time_whatever_it_said() {
         let r = row(Some(0), Some(0), Some(0), Some(0));
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(121)),
+            table_lag(Some(&r), true, false, None, None, at(121)),
             TableLag::NotKnownSince { since: at(0) }
         );
         // Exactly two minutes is still current.
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(120)),
+            table_lag(Some(&r), true, false, None, None, at(120)),
             TableLag::UpToDate
         );
     }
@@ -384,13 +404,13 @@ mod tests {
     fn an_empty_topic_is_up_to_date_only_while_kafka_connect_runs() {
         let r = row(None, Some(50), Some(0), Some(50));
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(60)),
+            table_lag(Some(&r), true, false, None, None, at(60)),
             TableLag::UpToDate
         );
         // Stopped: nothing reaches the topic either, so 0 proves nothing; the
         // lag counts from the last moment the table was known up to date.
         assert_eq!(
-            table_lag(Some(&r), false, false, None, at(100)),
+            table_lag(Some(&r), false, false, None, None, at(100)),
             TableLag::Behind { seconds: 50 }
         );
     }
@@ -401,13 +421,13 @@ mod tests {
         // is applied: the later time, 1000, is the anchor.
         let r = row(Some(900), Some(1000), Some(3), Some(1010));
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(1030)),
+            table_lag(Some(&r), true, false, None, None, at(1030)),
             TableLag::Behind { seconds: 30 }
         );
         // The last change is later than the last caught-up time.
         let r = row(Some(1020), Some(1000), Some(3), Some(1025));
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(1030)),
+            table_lag(Some(&r), true, false, None, None, at(1030)),
             TableLag::Behind { seconds: 10 }
         );
     }
@@ -416,7 +436,7 @@ mod tests {
     fn a_change_time_in_the_future_never_gives_a_negative_lag() {
         let r = row(Some(500), None, Some(1), Some(100));
         assert_eq!(
-            table_lag(Some(&r), true, false, None, at(110)),
+            table_lag(Some(&r), true, false, None, None, at(110)),
             TableLag::Behind { seconds: 0 }
         );
     }
@@ -513,7 +533,7 @@ mod tests {
     fn tables_with_no_stored_row_are_not_known_yet() {
         let stored = vec![row(Some(0), Some(0), Some(0), Some(0))];
         let selected = vec!["public.orders".to_owned(), "public.items".to_owned()];
-        let l = tables_lag(&selected, &stored, true, false, None, at(10));
+        let l = tables_lag(&selected, &stored, true, false, None, None, at(10));
         assert_eq!(l[0].1, TableLag::UpToDate);
         assert_eq!(l[1].1, TableLag::NotKnownYet);
     }
@@ -525,14 +545,65 @@ mod tests {
         let r = row(Some(100), Some(500), Some(0), Some(500));
         let silent = silence(Some(at(300)), None, at(500));
         assert_eq!(
-            table_lag(Some(&r), true, false, silent, at(500)),
+            table_lag(Some(&r), true, false, silent, None, at(500)),
             TableLag::Behind { seconds: 200 }
         );
         let fresh = silence(Some(at(400)), None, at(500));
         assert_eq!(fresh, None);
         assert_eq!(
-            table_lag(Some(&r), true, false, fresh, at(500)),
+            table_lag(Some(&r), true, false, fresh, None, at(500)),
             TableLag::UpToDate
+        );
+    }
+
+    /// `SRC-80`, the QA case: heartbeat and last change before a pause, resumed
+    /// three minutes ago. The pause is not lag, so no alert.
+    #[test]
+    fn a_silent_capture_resumed_after_a_pause_counts_from_the_resume() {
+        let r = row(Some(0), Some(0), Some(0), Some(9_400));
+        let resumed = Some(at(9_000));
+        let silent = silence(Some(at(0)), resumed, at(9_400));
+        assert!(silent.is_some());
+        let lag = table_lag(Some(&r), true, false, silent, resumed, at(9_400));
+        assert_eq!(lag, TableLag::Behind { seconds: 400 });
+        let l = lags(&[("public.orders", lag)]);
+        assert_eq!(alert_step(false, 15, &l, at(9_400)), LagAlert::Nothing);
+    }
+
+    #[test]
+    fn a_stopped_table_resumed_after_a_pause_is_behind_from_the_resume() {
+        let r = row(Some(0), Some(0), Some(0), Some(9_090));
+        assert_eq!(
+            table_lag(Some(&r), false, false, None, Some(at(9_000)), at(9_100)),
+            TableLag::Behind { seconds: 100 }
+        );
+    }
+
+    #[test]
+    fn a_report_unknown_since_before_the_resume_counts_from_the_resume() {
+        let r = row(Some(0), Some(0), Some(0), Some(0));
+        let resumed = Some(at(9_000));
+        let lag = table_lag(Some(&r), true, false, None, resumed, at(9_300));
+        assert_eq!(lag, TableLag::NotKnownSince { since: at(9_000) });
+        let l = lags(&[("public.orders", lag)]);
+        assert_eq!(
+            alert_step(false, 1, &l, at(9_300)),
+            LagAlert::Crossed {
+                table: "public.orders".to_owned(),
+                seconds: 300,
+                not_known_since: Some(at(9_000))
+            }
+        );
+    }
+
+    #[test]
+    fn a_change_after_the_resume_still_counts_from_that_change() {
+        let r = row(Some(9_200), Some(0), Some(0), Some(9_490));
+        let resumed = Some(at(9_000));
+        let silent = silence(Some(at(0)), resumed, at(9_500));
+        assert_eq!(
+            table_lag(Some(&r), true, false, silent, resumed, at(9_500)),
+            TableLag::Behind { seconds: 300 }
         );
     }
 

@@ -69,6 +69,7 @@ function run(runId: string, status: ConnectorRun["status"], startedAt: string, e
     rowsLoaded: 10,
     attempts: 1,
     endReason: status === "running" ? null : "completed",
+    heldTables: 0,
     ...extra,
   }
 }

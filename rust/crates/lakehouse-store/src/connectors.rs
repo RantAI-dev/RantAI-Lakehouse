@@ -1819,10 +1819,23 @@ pub struct RunHealth {
 /// time only moves forward: `GREATEST` keeps an older report of the same
 /// outcome from moving `last_run_success_at`/`last_run_failure_at` back.
 ///
+/// # A failure that ended after the pause (`SRC-76`)
+///
+/// A failure whose run ended at or after the connector's `paused_at`
+/// (`paused_at IS NOT NULL AND paused_at <= $3`) changes neither
+/// `failure_streak` nor `health`, like a late report. The auto-pause is written
+/// when the run sensor counts the failure that reaches the threshold, some time
+/// after the orchestrator ended that run; a Run now accepted in that gap used to
+/// add 31 and 32 to a streak whose pause reason says 30 (QA `LH-SRC-11-06`).
+/// The run is still recorded (`last_run_failure_at` moves) and its alert rules
+/// still apply; resume sets the streak to 0, and a success after it resets it
+/// as before. The failure that writes the pause is counted, because the pause
+/// is written after this statement, in the same transaction.
+///
 /// The third column says whether this report counted, which is what keeps a
-/// late failure from pausing the connector (`SRC-11` D3 in
-/// [`record_run_once`]). In Postgres every right-hand side of `SET` reads the
-/// row's old values, so all the `CASE`s above judge one snapshot; `RETURNING`
+/// late failure, or one after the pause, from pausing the connector (`SRC-11`
+/// D3 in [`record_run_once`]). In Postgres every right-hand side of `SET` reads
+/// the row's old values, so all the `CASE`s above judge one snapshot; `RETURNING`
 /// reads the new row, where this statement leaves the other outcome's
 /// timestamp untouched, so it judges the same snapshot.
 const RECORD_RUN_SQL: &str = "UPDATE connector SET \
@@ -1834,21 +1847,26 @@ const RECORD_RUN_SQL: &str = "UPDATE connector SET \
                    WHEN $2 AND last_run_failure_at > $3 THEN failure_streak \
                    WHEN $2 THEN 0 \
                    WHEN last_run_success_at > $3 THEN failure_streak \
+                   WHEN paused_at IS NOT NULL AND paused_at <= $3 THEN failure_streak \
                    ELSE failure_streak + 1 END, \
                  health = CASE \
                    WHEN $2 AND last_run_failure_at > $3 THEN health \
                    WHEN $2 THEN 'healthy' \
                    WHEN last_run_success_at > $3 THEN health \
+                   WHEN paused_at IS NOT NULL AND paused_at <= $3 THEN health \
                    WHEN failure_streak + 1 >= $4 THEN 'unhealthy' \
                    ELSE 'degraded' END, \
                  capture_marked_unhealthy = CASE \
                    WHEN $2 AND last_run_failure_at > $3 THEN capture_marked_unhealthy \
                    WHEN NOT $2 AND last_run_success_at > $3 THEN capture_marked_unhealthy \
+                   WHEN NOT $2 AND paused_at IS NOT NULL AND paused_at <= $3 \
+                     THEN capture_marked_unhealthy \
                    ELSE FALSE END \
                WHERE id = $1 \
                RETURNING health, failure_streak, \
                  CASE WHEN $2 THEN last_run_failure_at IS NULL OR last_run_failure_at <= $3 \
-                      ELSE last_run_success_at IS NULL OR last_run_success_at <= $3 END";
+                      ELSE (last_run_success_at IS NULL OR last_run_success_at <= $3) \
+                        AND (paused_at IS NULL OR paused_at > $3) END";
 
 /// What [`record_run_once`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1862,7 +1880,9 @@ pub struct RunRecord {
     /// kept the streak, and a late report (`SRC-32` review round 1,
     /// BLOCKER 1), whose run ended before the state the connector's streak
     /// describes, so it must not raise "3 in a row" for failures it did not
-    /// produce. A late success is `None` for the same reason.
+    /// produce. A late success is `None` for the same reason, and so is a
+    /// failure that ended after the connector was paused (`SRC-76`), which
+    /// leaves the streak where the pause found it.
     pub failure_streak: Option<i32>,
     /// `true` when THIS run's failure paused the connector (`SRC-11` D3): the
     /// streak reached the auto-disable threshold and nothing had paused the

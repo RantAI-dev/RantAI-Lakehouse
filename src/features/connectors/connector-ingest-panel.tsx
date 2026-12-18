@@ -12,6 +12,7 @@ import {
   TableIcon,
   XIcon,
 } from "lucide-react"
+import { ConfirmActionDialog } from "@/components/patterns/confirm-action-dialog"
 import { ErrorState, LoadingSkeleton } from "@/components/patterns/page-states"
 import { SelectField } from "@/components/patterns/select-field"
 import { SectionCard } from "@/components/patterns/section-card"
@@ -360,6 +361,7 @@ export function ConnectorIngestPanel({
   pausedReason = null,
   waitingTables,
   onResumed,
+  onPaused,
   onRunEnded,
   signInReason = null,
 }: {
@@ -374,6 +376,11 @@ export function ConnectorIngestPanel({
   onTableCount?: (count: number) => void
   /** Called after Resume lifted a pause (`SRC-11`), so the page reloads the connector and the pause goes. */
   onResumed?: () => void
+  /**
+   * Called after Pause paused the connector (`SRC-75` D8), so the page reloads it and the pause shows. The Pause
+   * button is offered only where this is given: a page that cannot show the pause would leave the button there.
+   */
+  onPaused?: () => void
   /** Called once when a run the panel was watching is over (`SRC-46`), with the run as the list returned it. */
   onRunEnded?: (run: ConnectorRun) => void
   /** Why the connector is paused (`SRC-8`); the API refuses a run meanwhile. */
@@ -418,6 +425,7 @@ export function ConnectorIngestPanel({
       pausedReason={pausedReason}
       waitingTables={waitingTables}
       onResumed={onResumed}
+      onPaused={onPaused}
       onRunEnded={onRunEnded}
       signInReason={signInReason}
     />
@@ -433,6 +441,7 @@ function IngestEditor({
   pausedReason,
   waitingTables,
   onResumed,
+  onPaused,
   onRunEnded,
   signInReason,
 }: {
@@ -444,6 +453,7 @@ function IngestEditor({
   pausedReason: string | null
   waitingTables?: ReadonlySet<string>
   onResumed?: () => void
+  onPaused?: () => void
   onRunEnded?: (run: ConnectorRun) => void
   signInReason: string | null
 }) {
@@ -938,6 +948,11 @@ function IngestEditor({
         cron ? (
           <p className="text-xs text-muted-foreground">Runs on this schedule within a minute of saving.</p>
         ) : null
+      ) : pausedReason && savedCron ? (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <CalendarClockIcon className="size-3.5 shrink-0" />
+          <span>{NO_SCHEDULED_RUNS_WHILE_PAUSED}</span>
+        </p>
       ) : spec.nextRunAt ? (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <CalendarClockIcon className="size-3.5 shrink-0" />
@@ -974,6 +989,9 @@ function IngestEditor({
     </>
   )
 
+  // `SRC-75` D8: a connector that captures changes keeps its own Pause on the Change capture tab (the same
+  // predicate as the page's: the spec may say "cdc" in either field).
+  const capturesChanges = isCdc || spec.ingestMode === "cdc"
   const runs = (
     <IngestRuns
       layout={layout}
@@ -981,6 +999,7 @@ function IngestEditor({
       state={runState}
       pausedReason={pausedReason}
       onResumed={onResumed}
+      onPaused={capturesChanges ? undefined : onPaused}
       resumeOnCaptureTab={isCdc}
       blockedReason={
         pausedReason
@@ -1440,6 +1459,25 @@ const END_REASON_LABEL: Record<string, string> = {
   other: "The run ended for another reason.",
 }
 
+/**
+ * `SRC-75` D6 (QA `LH-SRC-3-09` finding 3): said in place of "Next run …" while the connector is paused. The
+ * scheduler skips a paused connector, and the API sends no `nextRunAt` for one.
+ */
+export const NO_SCHEDULED_RUNS_WHILE_PAUSED = "No scheduled runs while paused"
+
+/**
+ * What a run's end says (`SRC-11` decision 5). `SRC-75` D2 (QA `TC-1698`, `LH-SRC-3-09` finding 4): a completed run
+ * with tables held for a schema decision loaded the others, not every table, so it says how many were held.
+ */
+export function endReasonLabel(run: Pick<ConnectorRun, "endReason" | "heldTables">): string | null {
+  if (!run.endReason) return null
+  if (run.endReason === "completed" && run.heldTables > 0) {
+    const tables = run.heldTables === 1 ? "1 table" : `${run.heldTables} tables`
+    return `Loaded, except ${tables} waiting for a schema decision.`
+  }
+  return END_REASON_LABEL[run.endReason] ?? run.endReason
+}
+
 /** What an attempt's closed error class says (`SRC-11` decision 2); never the source's own text. */
 const ERROR_CLASS_LABEL: Record<string, string> = {
   unreachable: "The source could not be reached",
@@ -1588,6 +1626,7 @@ function IngestRuns({
   blockedReason,
   pausedReason,
   onResumed,
+  onPaused,
   resumeOnCaptureTab = false,
 }: {
   layout: "page" | "embedded"
@@ -1596,6 +1635,8 @@ function IngestRuns({
   blockedReason: string | null
   pausedReason: string | null
   onResumed?: () => void
+  /** Offers Pause next to Run now while the connector is not paused (`SRC-75` D8); absent, no Pause is offered. */
+  onPaused?: () => void
   /** A change-capture connector is paused and resumed on the Change capture tab (`SRC-4` S4-g), not here. */
   resumeOnCaptureTab?: boolean
 }) {
@@ -1626,6 +1667,15 @@ function IngestRuns({
       {runNow.status === "pending" ? "Starting…" : "Run now"}
     </Button>
   )
+  const actions =
+    onPaused && !pausedReason ? (
+      <div className="flex items-center gap-2">
+        <PauseButton connectorId={connectorId} onPaused={onPaused} />
+        {runNowButton}
+      </div>
+    ) : (
+      runNowButton
+    )
 
   const body = (
     <>
@@ -1693,7 +1743,7 @@ function IngestRuns({
 
   if (layout === "page") {
     return (
-      <SectionCard size="sm" title="Runs" action={runNowButton}>
+      <SectionCard size="sm" title="Runs" action={actions}>
         <div className="space-y-3">{body}</div>
       </SectionCard>
     )
@@ -1703,10 +1753,60 @@ function IngestRuns({
     <div className="space-y-3 border-t border-border pt-4">
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs font-medium text-muted-foreground">Runs</p>
-        {runNowButton}
+        {actions}
       </div>
       {body}
     </div>
+  )
+}
+
+/** `SRC-75` D8: what the Pause button asks before it pauses a connector. */
+export const PAUSE_CONFIRM_TITLE = "Pause this connector?"
+export const PAUSE_CONFIRM_TEXT = "Scheduled runs and Run now stop until you resume it."
+
+/**
+ * Pause for a connector that does not capture changes (`SRC-75` D8, QA `LH-SRC-3-09` finding 1): the API's pause
+ * works for every type, but only the Change capture tab offered it. Asks first, then calls the same
+ * `pauseConnector` and tells the page, which reloads the connector; the pause note then offers Resume.
+ */
+function PauseButton({ connectorId, onPaused }: { connectorId: string; onPaused: () => void }) {
+  const [asked, setAsked] = React.useState(false)
+  const pause = useServiceAction(async (signal) => {
+    const result = await connectorService.pauseConnector(connectorId, signal)
+    if (!signal.aborted) notifySuccess("Paused; no run starts until you resume it")
+    return result
+  })
+  const close = () => {
+    setAsked(false)
+    pause.reset()
+  }
+  async function confirm() {
+    if (await pause.run()) {
+      close()
+      onPaused()
+    }
+  }
+  return (
+    <>
+      <Button type="button" size="sm" variant="outline" onClick={() => setAsked(true)}>
+        Pause
+      </Button>
+      {asked ? (
+        <ConfirmActionDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) close()
+          }}
+          title={PAUSE_CONFIRM_TITLE}
+          description={PAUSE_CONFIRM_TEXT}
+          confirmLabel="Pause"
+          confirming={pause.status === "pending"}
+          onConfirm={() => void confirm()}
+        >
+          {pause.status === "error" ? <p className="text-sm text-destructive">{pause.error.message}</p> : null}
+        </ConfirmActionDialog>
+      ) : null}
+    </>
   )
 }
 
@@ -1836,7 +1936,7 @@ function RunCard({
           {noEnd
             ? "This run never reported its end. It may have been stopped before it finished."
             : run.endReason
-              ? (END_REASON_LABEL[run.endReason] ?? run.endReason)
+              ? endReasonLabel(run)
               : run.status === "running"
                 ? "Still going."
                 : null}

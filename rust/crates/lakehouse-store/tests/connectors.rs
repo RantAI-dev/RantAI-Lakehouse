@@ -2305,6 +2305,72 @@ async fn the_nth_failed_run_pauses_the_connector_once(pool: PgPool) -> sqlx::Res
     Ok(())
 }
 
+/// `SRC-76` (QA `LH-SRC-11-06`): a failure whose run ended at or after the
+/// connector's pause changes neither the streak nor the health, and reports no
+/// streak of its own; it is still recorded. A failure that ended before the
+/// pause still counts, and a success after resume resets the streak as before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failure_that_ended_after_the_pause_leaves_the_streak_alone(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let id = "conn-pg-lakehouse";
+    let paused_at = time::OffsetDateTime::now_utc();
+    let before = paused_at - time::Duration::minutes(5);
+    let after = paused_at + time::Duration::minutes(1);
+    for run in ["run-1", "run-2"] {
+        record_run_once(&pool, run, id, "failure", false, before, 30)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE connector SET paused_reason = $2, paused_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind("Paused by a test")
+        .bind(paused_at)
+        .execute(&pool)
+        .await?;
+    let paused = get_connector(&pool, id).await.unwrap().unwrap().connector;
+    assert_eq!(
+        (paused.failure_streak, paused.health.as_str()),
+        (2, "degraded")
+    );
+
+    // A run that ended at the pause, and one after it: neither counts.
+    for (run, end) in [("run-at", paused_at), ("run-after", after)] {
+        let r = record_run_once(&pool, run, id, "failure", false, end, 3)
+            .await
+            .unwrap();
+        assert!(r.first_seen, "{run}: the run is recorded");
+        assert_eq!(r.failure_streak, None, "{run}: it counted no failure");
+        assert!(!r.auto_disabled, "{run}");
+    }
+    let c = get_connector(&pool, id).await.unwrap().unwrap().connector;
+    assert_eq!(
+        (c.failure_streak, c.health.as_str()),
+        (2, "degraded"),
+        "the streak and health are where the pause found them"
+    );
+    assert!(c.last_run_failure_at.is_some(), "the runs are recorded");
+
+    // A failure that ended before the pause, reported late, still counts.
+    let late = record_run_once(&pool, "run-3", id, "failure", false, before, 30)
+        .await
+        .unwrap();
+    assert_eq!(late.failure_streak, Some(3));
+    let c = get_connector(&pool, id).await.unwrap().unwrap().connector;
+    assert_eq!((c.failure_streak, c.health.as_str()), (3, "unhealthy"));
+
+    // Resume sets the count to 0; a failure after it counts from there.
+    sqlx::query("UPDATE connector SET paused_reason = NULL, paused_at = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    let next = record_run_once(&pool, "run-4", id, "failure", false, after, 30)
+        .await
+        .unwrap();
+    assert_eq!(next.failure_streak, Some(4), "no pause: it counts");
+    Ok(())
+}
+
 /// `SRC-11` D3: a success resets the count, so failures before it do not add
 /// to those after it, and a success never lifts a pause.
 #[sqlx::test(migrations = "../../migrations")]
@@ -2375,7 +2441,10 @@ async fn resume_leaves_a_schema_change_pause_alone(pool: PgPool) -> sqlx::Result
         .bind(SCHEMA_CHANGE_PAUSE_REASON)
         .execute(&pool)
         .await?;
-    let at = time::OffsetDateTime::now_utc();
+    // `SRC-76`: a failure that ended after the pause no longer counts, so
+    // these runs end before it; they are reported while it is in place, which
+    // is what this test is about (the reason is kept, the streak not reset).
+    let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(5);
     for run in ["run-1", "run-2", "run-3"] {
         let r = record_run_once(&pool, run, id, "failure", false, at, 3)
             .await
