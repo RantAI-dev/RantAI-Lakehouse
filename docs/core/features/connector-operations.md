@@ -51,7 +51,9 @@ run, and column choice is unverified. Checked in the code on 2026-10-13
 From the spec: anything not in the Target table. In particular:
 
 - A retry setting per connector. One policy for every connector.
-- Pausing a healthy connector by hand (decision 4 adds Resume only).
+- Pausing a healthy connector by hand (decision 4 adds Resume only). Changed
+  by `SRC-75`: a connector that does not capture changes has a Pause button
+  next to Run now, behind a confirmation; Resume lifts that pause.
 - Running a failed run again by hand from the connector page: "Run now"
   already does it.
 - Change-capture (CDC) connectors: they stream and have no runs (`SRC-4`).
@@ -98,6 +100,13 @@ others are beyond the spec. The planner's recommendation is the Default.
 - A column left out of a table that is replaced on every load is removed from
   that table at the next load; ticked again, it comes back from the load after.
 - Logs older than 30 days are gone.
+- While a connector is paused, its page, the Sources list and the home Sources
+  card say "Paused" where the health was, and the schedule says "No scheduled
+  runs while paused"; the stored health comes back on resume (`SRC-75`).
+- A failed run that ended at or after the connector was paused does not add to
+  the count of failed runs in a row, so the count stays at the number in the
+  pause reason; the run is still recorded and its failure alert is still sent
+  (`SRC-76`, QA `LH-SRC-11-06`).
 - A load that needs more than 6 hours is stopped unless `INGEST_RUN_MAX_RUNTIME_SECONDS` is raised.
 - A run's status changes when the orchestrator reports the end of the run, which can be minutes after the last table's rows are counted. The report is the run-status sensor's: it is evaluated at most every 30 seconds (`minimum_interval_seconds` of `pipeline_run_finished_sensor`), handles at most 5 ended runs of all jobs per evaluation (`DAGSTER_RUN_STATUS_SENSOR_PROCESS_LIMIT`), and waits its turn behind the other sensors (`sensors.use_threads` in `dagster/dagster.yaml` is off). Which of these made the five to six minutes QA saw (`LH-SRC-6-16`) was not measured.
 - A run whose end was never recorded is closed when its connector's run list is

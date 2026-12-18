@@ -16,7 +16,13 @@ import type {
   ConnectorProbeResult,
   ConnectorRun,
 } from "@/services/contracts/connectors"
-import { runLimitMillis, runStatusLabel, runStatusTone, scheduleLabel } from "./connector-ingest-panel"
+import {
+  NO_SCHEDULED_RUNS_WHILE_PAUSED,
+  runLimitMillis,
+  runStatusLabel,
+  runStatusTone,
+  scheduleLabel,
+} from "./connector-ingest-panel"
 import { connectionReviewItems } from "./connector-review"
 import { failureStreakLabel } from "./connectors-columns"
 
@@ -158,9 +164,12 @@ export function ConnectorOverview({
         <HealthTile
           label="Schedule"
           hint={
-            spec.status === "success" && adapter && adapter !== "cdc" && spec.data.nextRunAt
-              ? `Next ${formatDateTime(spec.data.nextRunAt)} (${formatTimeUntil(spec.data.nextRunAt)})`
-              : specGapHint
+            // `SRC-75` D6: a paused connector is skipped by the scheduler, whatever its schedule says.
+            spec.status === "success" && adapter && adapter !== "cdc" && detail.pausedReason && spec.data.scheduleCron
+              ? NO_SCHEDULED_RUNS_WHILE_PAUSED
+              : spec.status === "success" && adapter && adapter !== "cdc" && spec.data.nextRunAt
+                ? `Next ${formatDateTime(spec.data.nextRunAt)} (${formatTimeUntil(spec.data.nextRunAt)})`
+                : specGapHint
           }
           onClick={() => onOpenTab("ingest")}
         >

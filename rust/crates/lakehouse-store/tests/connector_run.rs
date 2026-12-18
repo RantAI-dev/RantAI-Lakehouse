@@ -632,6 +632,131 @@ async fn a_later_final_failure_wins_over_an_earlier_retry_wait(pool: PgPool) -> 
     Ok(())
 }
 
+/// `SRC-75`: an attempt held for a schema decision. Its step succeeds on
+/// purpose (`SRC-8` D7); the attempt is stored as failed with no wait.
+fn held(table: &str, at: OffsetDateTime) -> AttemptReport<'_> {
+    AttemptReport {
+        error_class: Some(ErrorClass::SchemaDecisionPending),
+        ..failed(table, 1, at, None)
+    }
+}
+
+/// `SRC-75`: settle a succeeded run from the orchestrator and return its
+/// recorded status, reason and last log line.
+async fn settled_success(pool: &PgPool, run: &str, t0: OffsetDateTime) -> (String, String, String) {
+    settle_run(pool, PG, run, true, t0 + Duration::minutes(5))
+        .await
+        .unwrap();
+    let log = get_run_log(pool, PG, run).await.unwrap().unwrap();
+    let last = log.lines.last().unwrap();
+    assert_eq!(last.event, "run_ended", "the end is the last line");
+    (
+        log.run.status.clone(),
+        log.run.end_reason.clone().unwrap(),
+        last.text.clone(),
+    )
+}
+
+/// `SRC-75` D1 (QA `TC-1698`, `LH-SRC-3-09`): a run that succeeded while a
+/// table was held stays `succeeded`/`completed`, and its last line says the
+/// table was held instead of "all tables were processed".
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_succeeded_run_with_a_held_table_says_so_in_its_last_line(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let t0 = OffsetDateTime::now_utc() - Duration::minutes(10);
+    start_run(&pool, PG, "run-held", RunTrigger::Schedule, None, t0)
+        .await
+        .unwrap();
+    record_attempt(&pool, PG, "run-held", &loaded("companies", "", 5, t0))
+        .await
+        .unwrap();
+    record_attempt(&pool, PG, "run-held", &held("contacts", t0))
+        .await
+        .unwrap();
+    let (status, reason, line) = settled_success(&pool, "run-held", t0).await;
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("succeeded", "completed")
+    );
+    assert_eq!(
+        line,
+        "run ended: succeeded, 1 table held for a schema decision"
+    );
+
+    start_run(&pool, PG, "run-held-2", RunTrigger::Schedule, None, t0)
+        .await
+        .unwrap();
+    for table in ["contacts", "deals"] {
+        record_attempt(&pool, PG, "run-held-2", &held(table, t0))
+            .await
+            .unwrap();
+    }
+    let (_, _, line) = settled_success(&pool, "run-held-2", t0).await;
+    assert_eq!(
+        line,
+        "run ended: succeeded, 2 tables held for a schema decision"
+    );
+    // `SRC-75` D2: the run list carries the same count for the console.
+    let held: Vec<(String, i64)> = list_runs(&pool, PG, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|run| (run.run_id, run.held_tables))
+        .collect();
+    assert_eq!(
+        held,
+        [("run-held-2".to_owned(), 2), ("run-held".to_owned(), 1)]
+    );
+    Ok(())
+}
+
+/// `SRC-75` D1: a run that succeeded with no held table keeps the fixed
+/// phrase of `completed`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_succeeded_run_without_a_held_table_says_all_tables_were_processed(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let t0 = OffsetDateTime::now_utc() - Duration::minutes(10);
+    start_run(&pool, PG, "run-ok", RunTrigger::Schedule, None, t0)
+        .await
+        .unwrap();
+    record_attempt(&pool, PG, "run-ok", &loaded("orders", "", 5, t0))
+        .await
+        .unwrap();
+    let (status, reason, line) = settled_success(&pool, "run-ok", t0).await;
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("succeeded", "completed")
+    );
+    assert_eq!(line, "run ended: succeeded, all tables were processed");
+    let runs = list_runs(&pool, PG, 1).await.unwrap();
+    assert_eq!(runs[0].held_tables, 0);
+    Ok(())
+}
+
+/// `SRC-75` D3: a held table is not a table that failed, so a failed run
+/// whose only failed attempt is held does not settle as `table_failed`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_run_whose_only_failed_attempt_is_held_is_not_table_failed(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let t0 = OffsetDateTime::now_utc() - Duration::minutes(10);
+    start_run(&pool, PG, "run-held-fail", RunTrigger::Schedule, None, t0)
+        .await
+        .unwrap();
+    record_attempt(&pool, PG, "run-held-fail", &held("contacts", t0))
+        .await
+        .unwrap();
+    let (reason, line) = settled_failure(&pool, "run-held-fail", t0).await;
+    assert_eq!(reason, "other");
+    assert_eq!(
+        line,
+        "run ended: failed, the run stopped before every table finished; no table failed"
+    );
+    Ok(())
+}
+
 /// `SRC-43` (#485 review, round 2 (R2)): a run the orchestrator ended as
 /// cancelled, before its limit, is settled as `failed` with the reason
 /// `other`. The record has no word for cancelled and `table_failed` would

@@ -256,6 +256,8 @@ describe("ConnectorsPage paused connectors", () => {
     renderPage()
     const row = (await screen.findByRole("link", { name: "db demo" })).closest("tr") as HTMLElement
     expect(within(row).getByText(`Paused: ${reason}`)).toBeDefined()
+    // SRC-75 D7: the pause takes the health badge's place in the Health column.
+    expect(within(row).queryByText("Healthy")).toBeNull()
     const other = screen.getByRole("link", { name: "events" }).closest("tr") as HTMLElement
     expect(within(other).queryByText(/Paused/)).toBeNull()
   })

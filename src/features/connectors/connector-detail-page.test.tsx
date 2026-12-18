@@ -345,6 +345,8 @@ describe("ConnectorDetailPage", () => {
         "Paused: A schema change at the source is waiting for approval."
       )
     ).toBeDefined()
+    // SRC-75 D7 (QA LH-SRC-3-09 finding 6): the pause takes the health badge's place; "Healthy" is not claimed.
+    expect(within(title.parentElement as HTMLElement).queryByText("Healthy")).toBeNull()
     // The ingest spec has no tables, so the paused reason must win over "Save at least one table".
     expect(await screen.findByText("Paused: A schema change at the source is waiting for approval.", { selector: "p" })).toBeDefined()
     expect((screen.getByRole("button", { name: "Run now" }) as HTMLButtonElement).disabled).toBe(true)
@@ -912,6 +914,7 @@ describe("ConnectorDetailPage after a run ends", () => {
       rowsLoaded: 0,
       attempts: 4,
       endReason: world.ended ? "table_failed" : null,
+      heldTables: 0,
     })
     const stub = stubFetch({
       "GET /api/connectors/conn-a/runs": () => json({ runs: [run()] }),
