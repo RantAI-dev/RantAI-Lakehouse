@@ -1251,6 +1251,33 @@ describe("the chosen mode is remembered (AI-21 follow-up)", () => {
     expect(copilot!.mode).toBe("ask");
   });
 
+  it("hides every build suggestion for a read-only role while Ask suggestions stay (AI-49)", () => {
+    window.localStorage.setItem(MODE_KEY, "build");
+    render(
+      <CopilotProvider canBuild={false} hasPermission={() => false}>
+        <Harness />
+      </CopilotProvider>,
+    );
+
+    expect(copilot!.mode).toBe("ask");
+    expect(copilot!.pageContext.suggest.build).toEqual([]);
+    expect(copilot!.pageContext.suggest.ask.length).toBeGreaterThan(0);
+  });
+
+  it("drops a build suggestion the role's permissions cannot perform (AI-49)", () => {
+    window.localStorage.setItem(MODE_KEY, "build");
+    render(
+      <CopilotProvider canBuild={true} hasPermission={(p) => p === "dashboard:write"}>
+        <Harness />
+      </CopilotProvider>,
+    );
+
+    expect(copilot!.mode).toBe("build");
+    expect(copilot!.pageContext.suggest.build.length).toBeGreaterThan(0);
+    // On this dashboards page every remaining build suggestion is a chart/board write.
+    expect(copilot!.pageContext.suggest.build).toContain("Create a chart of revenue by channel");
+  });
+
   it("stays in Ask when the person cannot build and picks Build (AI-21 follow-up, decision 3)", () => {
     renderFresh(false);
 

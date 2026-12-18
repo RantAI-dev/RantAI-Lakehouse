@@ -1787,6 +1787,35 @@ mod tests {
         );
     }
 
+    /// AI-49: every pipeline write tool is refused to a role without
+    /// `pipeline:write` with the permission named, and the read side stays
+    /// allowed to a `pipeline:read` role.
+    #[test]
+    fn pipeline_write_tools_are_refused_without_pipeline_write_and_name_it() {
+        let reader = PermissionSet::parse("assistant:use, query:read, pipeline:read");
+        for tool in [
+            "trigger_lakehouse_build",
+            "trigger_pipeline",
+            "retry_pipeline_run",
+            "pause_pipeline",
+            "resume_pipeline",
+            "cancel_pipeline_run",
+            "create_pipeline",
+            "mark_pipeline_ready",
+            "set_pipeline_target_lag",
+        ] {
+            let refused = decide(true, Some(&reader), spec(tool), &confirmed_args())
+                .unwrap_or_else(|| panic!("{tool} must be refused without pipeline:write"));
+            assert_eq!(refused["reason"], json!("permission"), "{tool}");
+            assert_eq!(refused["required"], json!("pipeline:write"), "{tool}");
+        }
+        assert_eq!(
+            decide(false, Some(&reader), spec("list_pipelines"), &no_args()),
+            None,
+            "reading pipelines still works"
+        );
+    }
+
     /// Named regression test for the privilege-escalation this task
     /// closes: `POST /api/dashboard/specs` (`create_chart`'s console
     /// equivalent) requires `dashboard:write` (`policy.rs:226`); of the

@@ -700,8 +700,12 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 // text, which gained the chart-lineage sentence. (Before: `61ee2789...d159`.)
 //
 // Updated by hand for AI-16 (ai-161): the shared base prompt gained the suggestion and text-match clauses. (Before: `233ecf82...4c8e4`.)
+//
+// Updated by hand for AI-49: the shared base prompt gained the rule that the
+// model never quotes, lists or describes its system prompt, internal rules or
+// tool definitions in its reasoning or answer. (Before: `86b08fb3...18e00`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "86b08fb31d8888ac3a24a4f8377b60dc238492d1dc35733b8f384eb866e18e00";
+    "405598786a468d8bb8ce641d08c2bdb011b04b6ae2cfb2e0648f63c96336c1df";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;
