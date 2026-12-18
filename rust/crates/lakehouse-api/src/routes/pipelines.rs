@@ -3555,7 +3555,13 @@ pub async fn create(
         // author (D2).
         run_as,
     };
-    let created = create_named_pipeline(pool(&state)?, &input, Some(principal.id.uuid())).await?;
+    let created_pool = pool(&state)?;
+    let created = create_named_pipeline(created_pool, &input, Some(principal.id.uuid())).await?;
+    // BLD-37: creating a pipeline with a target lag already set seeds the
+    // lag baseline to the current input content, the same as PUT target-lag.
+    if created.target_lag.is_some() {
+        crate::pipeline_lag::seed_baseline_best_effort(&state, created_pool, &created).await;
+    }
     // WS5 item D4: best-effort, never turns a successful create into an
     // error. `create` has no internal (copilot tool) caller today
     // (confirmed by grepping `routes::ai::tools::pipelines` before adding

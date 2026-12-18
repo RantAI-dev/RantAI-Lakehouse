@@ -2968,6 +2968,18 @@ class TestDependencySensorTagsAReupload:
         assert len(tenanted_out) == 1 and isinstance(tenanted_out[0], SkipReason)
         assert "BLD-14" in tenanted_out[0].skip_message
 
+    def test_a_load_with_run_downstream_off_does_not_trigger_a_dependency_pipeline(self) -> None:
+        """BLD-37: the upload Review-step option `false` stamps
+        `lakehouse/run-downstream=false` on the `file_ingest_job` run; the
+        dependency sensor must not treat that load as a trigger either."""
+        load = self._load_run()
+        load.tags = {authored_factory.RUN_DOWNSTREAM_TAG: "false"}
+        instance = _StubInstance({"file_ingest_job": [load], "authored__pl_down_1": []})
+        untenanted = {**self._pipeline("pl-down-1", ["file_ingest_job"]), "tenantId": None}
+        out, _, _ = _eval_dep_sensor([untenanted], instance)
+        assert len(out) == 1 and isinstance(out[0], SkipReason), out
+        assert "file_ingest_job" in out[0].skip_message
+
     def test_a_run_after_another_pipeline_carries_no_reupload_tags(self) -> None:
         upstream = _FakeDagsterRun(
             job_name="authored__pl_up_a",

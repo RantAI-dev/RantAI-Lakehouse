@@ -387,6 +387,16 @@ async fn the_page_reads_the_newest_step_with_the_cause_name() {
     assert_eq!(body["last"]["reason"], "upstream_failed");
     assert_eq!(body["last"]["causePipelineId"], cause_id);
     assert_eq!(body["last"]["causePipelineName"], cause.name);
+    // DATA-78 / BLD-37: the page's note formats `recordedAt` as a date; the
+    // API must send RFC 3339 so `formatDateTime` does not render an em dash.
+    let recorded_at = body["last"]["recordedAt"]
+        .as_str()
+        .expect("recordedAt is an RFC 3339 string");
+    assert!(
+        time::OffsetDateTime::parse(recorded_at, &time::format_description::well_known::Rfc3339)
+            .is_ok(),
+        "recordedAt must parse as RFC 3339: {recorded_at:?}"
+    );
 }
 
 /// Another tenant's id and an unknown id are the same 404 on the page read.
