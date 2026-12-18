@@ -189,7 +189,45 @@ failed".
 
 ## Handoff
 
-(developer appends here)
+### Slice 1 (developer)
+
+Commits on `fix/src-73-honest-run-end` (base `bb88857cf`, plan commit `35d38e4dc`):
+
+- `a43c3c73b` SRC-73 fix(store): settle_run picks the failure reason from the attempts (T1)
+- `e3e687e3e` SRC-73 test(api): the tests follow the reason picked from the attempts (T2)
+- `877cc33d7` SRC-73 docs: changelog line for the honest run end (T3)
+
+Files: `rust/crates/lakehouse-store/src/connector_run.rs`,
+`rust/crates/lakehouse-store/tests/connector_run.rs`,
+`rust/crates/lakehouse-api/src/routes/load_alerts.rs`,
+`rust/crates/lakehouse-api/tests/ingest_run.rs`, `CHANGELOG.md`.
+
+Commands run:
+
+- `rustfmt --edition 2024 --check` on the four Rust files (only my hunks
+  differed; two test hunks were reformatted by `rustfmt --edition 2024` on
+  the store files). Clean after.
+- `cd rust && cargo fmt --check`: no output (clean).
+- `git status` before each commit: only the files above.
+
+*Not verified, CI only (owner rule):* `cargo clippy`, `cargo test`, and every
+new or changed `sqlx::test`. No cargo build or test was run on this machine.
+
+Notes:
+
+- The two new line texts are consts `STOPPED_WAITING_PHRASE` and
+  `STOPPED_UNFINISHED_PHRASE` next to `EndReason::phrase`. The `table_failed`
+  line is still built from `EndReason::TableFailed.phrase()`. The store tests
+  assert the full stored text through `get_run_log`, as the existing
+  cancelled-run test does.
+- `close_run_record` code is unchanged; I only updated its doc comment to
+  name the new mapping.
+- `settle_run` now runs one `query_as::<(bool, bool)>` (inferred from the
+  annotated tuple) before `end_run_with_line`; the query is a string
+  literal, so no `AssertSqlSafe`. Not compiled: this is the call I am least
+  sure of (`sqlx::query_as` with a tuple of `bool`, as at lines 356/396 of
+  the same file, which use tuples of `String`).
+- No plan mismatch found.
 
 ## Review
 
