@@ -1093,13 +1093,6 @@ async fn ensure_bi_table_uncached(ch: &ChClient) -> Result<(), ChError> {
         None,
     )
     .await?;
-    // `SEC-96` (QA `LH-ADM-18-04`): the tenant that owns a dashboard, a chart,
-    // a folder or a SQL source. `''` is a row written before the column
-    // existed: nobody recorded which tenant wrote it, so it is read as the
-    // shared catalog's own (the tenant `CATALOG_TENANT_ID` names) and by
-    // nobody else. The constant default is stable for old rows, as for the
-    // other `ADD COLUMN IF NOT EXISTS` statements here.
-    ensure_tenant_columns(ch).await?;
     ensure_board_state_columns(ch).await?;
     // SEC-12 (PR #105 review SHOULD-FIX 1): embed access state is stored in
     // an append-only event table instead of the `bi_board` row. Because
@@ -1132,6 +1125,14 @@ async fn ensure_bi_table_uncached(ch: &ChClient) -> Result<(), ChError> {
         None,
     )
     .await?;
+    // `SEC-96` (QA `LH-ADM-18-04`): the tenant that owns a dashboard, a chart,
+    // a folder or a SQL source. `''` is a row written before the column
+    // existed: nobody recorded which tenant wrote it, so it is read as the
+    // shared catalog's own (the tenant `CATALOG_TENANT_ID` names) and by
+    // nobody else. The constant default is stable for old rows, as for the
+    // other `ADD COLUMN IF NOT EXISTS` statements here.
+    // BI-86: it must follow every CREATE it ALTERs (`bi_folder` is created just above).
+    ensure_tenant_columns(ch).await?;
     // Dashboard SQL sources (`crate::sources`). Same versioned-insert shape
     // as the two tables above: every save is an INSERT, `created_at` is the
     // version, a delete is an `is_deleted = 1` tombstone.
