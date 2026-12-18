@@ -114,6 +114,16 @@ impl FakeCh {
             .cloned()
             .collect()
     }
+
+    fn embed_event_writes(&self) -> Vec<String> {
+        self.writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("INSERT INTO console.bi_board_embed_event"))
+            .cloned()
+            .collect()
+    }
 }
 
 fn board_row(id: &str, embed_enabled: bool) -> Value {
@@ -517,6 +527,36 @@ async fn put_board_embed(
     )
 }
 
+async fn put_board_origins(
+    app: &TestApp,
+    cookie: &str,
+    board: &str,
+    origins: &[&str],
+) -> (StatusCode, Value) {
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/dashboard/boards")
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(Body::from(
+                    json!({ "id": board, "embedOrigins": origins }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 async fn call_enable_embed(app: &TestApp, cookie: &str, board: &str) -> Value {
     let resp = app
         .router
@@ -781,8 +821,34 @@ async fn narrow_manager_with_column_mask_cannot_mint_sample_token_or_enable_embe
     )
     .await;
 
-    // 4. Disabling embedding (`embed: false`) stays permitted.
+    // 4. Editing the allowed sites of an already-enabled board is another
+    // publication path: refused with the same fixed sentence and no write.
     fake.set_embed_enabled(BOARD_SALES, true);
+    let (status, body) =
+        put_board_origins(&app, &masked_cookie, BOARD_SALES, &["https://app.example"]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        json!(
+            "permission_denied: Signed embeds read as the Dashboard Viewer role, which does not apply your account's column masks or row filters on this dashboard."
+        ),
+        "{body}"
+    );
+    assert_no_leak(
+        body["error"].as_str().unwrap_or_default(),
+        &[
+            "customer_email_secret",
+            "internal-email-mask-policy",
+            "sales_mart",
+        ],
+    );
+    assert!(
+        fake.embed_event_writes().is_empty(),
+        "refused origin edit must not persist: {:?}",
+        fake.embed_event_writes()
+    );
+
+    // 5. Disabling embedding (`embed: false`) stays permitted.
     let (status, body) = put_board_embed(&app, &masked_cookie, BOARD_SALES, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(fake.board_writes().len(), 1);
@@ -940,8 +1006,35 @@ async fn narrow_manager_with_row_filter_cannot_publish_or_approve_embed() {
         "narrow approver replay must not enable embed: {decided}"
     );
 
-    // 6. Disabling embedding (`embed: false`) still works for Regional Manager.
+    // 6. Editing the allowed sites of an already-enabled board is refused for
+    // the row-filtered manager too, with the fixed non-leaking sentence.
     fake.set_embed_enabled(BOARD_SALES, true);
+    let (status, body) = put_board_origins(
+        &app,
+        &filtered_cookie,
+        BOARD_SALES,
+        &["https://app.example"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        json!(
+            "permission_denied: Signed embeds read as the Dashboard Viewer role, which does not apply your account's column masks or row filters on this dashboard."
+        ),
+        "{body}"
+    );
+    assert_no_leak(
+        body["error"].as_str().unwrap_or_default(),
+        &["Bali", "regional-row-filter-policy", "sales_mart"],
+    );
+    assert!(
+        fake.embed_event_writes().is_empty(),
+        "refused origin edit must not persist: {:?}",
+        fake.embed_event_writes()
+    );
+
+    // 7. Disabling embedding (`embed: false`) still works for Regional Manager.
     let (status, body) = put_board_embed(&app, &filtered_cookie, BOARD_SALES, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(fake.board_writes().len(), 1);
@@ -1007,8 +1100,27 @@ async fn narrow_manager_outside_catalog_tenant_cannot_publish_embed() {
     // 1–3. All 3 embed-publishing surfaces refuse cleanly without minting or writing.
     assert_embed_refused(&app, &fake, &other_cookie, BOARD_SALES, &["sales_mart"]).await;
 
-    // 4. Disabling embedding (`embed: false`) stays permitted.
+    // 4. Editing the allowed sites of an already-enabled board is also
+    // refused for a manager outside the board's tenant reach.
     fake.set_embed_enabled(BOARD_SALES, true);
+    let (status, body) =
+        put_board_origins(&app, &other_cookie, BOARD_SALES, &["https://app.example"]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        json!(
+            "permission_denied: Signed embeds read data outside your organisation's reach on this dashboard."
+        ),
+        "{body}"
+    );
+    assert_no_leak(body["error"].as_str().unwrap_or_default(), &["sales_mart"]);
+    assert!(
+        fake.embed_event_writes().is_empty(),
+        "refused origin edit must not persist: {:?}",
+        fake.embed_event_writes()
+    );
+
+    // 5. Disabling embedding (`embed: false`) stays permitted.
     let (status, body) = put_board_embed(&app, &other_cookie, BOARD_SALES, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(fake.board_writes().len(), 1);
@@ -1098,6 +1210,17 @@ async fn unrestricted_manager_and_admin_can_mint_sample_token_and_enable_embed()
     let (status, body) = put_board_embed(&app, &manager_cookie, BOARD_SALES, true).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(fake.board_writes().len(), 1);
+
+    // A covering manager can still edit the allowed sites of the enabled board.
+    let (status, body) =
+        put_board_origins(&app, &manager_cookie, BOARD_SALES, &["https://app.example"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["embedOrigins"],
+        json!(["https://app.example"]),
+        "{body}"
+    );
+    assert_eq!(fake.embed_event_writes().len(), 1);
 
     // Assistant enable_embed queues an approval and succeeds when admin approves.
     fake.set_embed_enabled(BOARD_SALES, false);
