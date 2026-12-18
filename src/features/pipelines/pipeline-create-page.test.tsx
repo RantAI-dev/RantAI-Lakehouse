@@ -30,7 +30,8 @@ mock.module("next/navigation", () => ({
 }))
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
+import { toast } from "sonner"
 import { currentCompletions, startCompletion } from "@codemirror/autocomplete"
 import { EditorView } from "@codemirror/view"
 import { chooseOption } from "@/components/patterns/select-field.testing"
@@ -989,6 +990,33 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "SELECT 1" } })
     })
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+  })
+
+  it("formats the create-failure toast description with 1-based labels (BLD-34)", async () => {
+    saveAnswer = {
+      status: 422,
+      body: { error: "inputs[0]: Table not found or not available to your organisation: bronze.orders" },
+    }
+    const errorToast = spyOn(toast, "error").mockImplementation(() => 1)
+    try {
+      renderEditor()
+      await fillNewPipeline()
+      const create = saveButton(/create pipeline/i)
+      await waitFor(() => expect(create.disabled).toBe(false))
+      fireEvent.click(create)
+
+      await waitFor(() => expect(errorToast).toHaveBeenCalled())
+      expect(errorToast.mock.calls[0]?.[0]).toBe("Failed to create pipeline")
+      const description = (errorToast.mock.calls[0]?.[1] as { description?: string } | undefined)?.description
+      expect(description).toBe(
+        "Input 1: Table not found or not available to your organisation: bronze.orders Check the input before sending it again."
+      )
+      expect((await screen.findByRole("alert")).textContent).toBe(
+        "Input 1: Table not found or not available to your organisation: bronze.orders"
+      )
+    } finally {
+      errorToast.mockRestore()
+    }
   })
 
   it("previews the selected input, and marks the preview stale after an edit", async () => {

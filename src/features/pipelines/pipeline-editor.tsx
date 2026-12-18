@@ -470,7 +470,10 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                 ...(textTargetLag !== null ? { targetLag: textTargetLag } : {}),
               },
               signal
-            )
+            ),
+      // BLD-34: the toast repeats the 1-based label the pane shows, not the
+      // wire `inputs[i]`/`steps[i]` path (the API sentence itself is unchanged).
+      displayErrorMessage
     )
   )
   function saveBody() {
