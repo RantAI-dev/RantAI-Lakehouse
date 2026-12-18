@@ -111,7 +111,16 @@ Backlog `SRC-75` (P2) and `SRC-76` (P3). Planner: Opus, 2026-12-18. Base: `origi
 
 ## Review
 
-(planner fills in)
+Round 1 (planner, head `84300a532`). No `BLOCKER` or `SHOULD-FIX` is open.
+
+- D9 (`SRC-76`): the new `CASE` arm in `RECORD_RUN_SQL` sits after the late-report arms, so a late report keeps its SRC-32 behaviour. The `counted` column now also excludes a failure after the pause, so such a failure can neither re-pause the connector nor raise "N in a row". The failure that writes the pause still counts, because the pause is written after the statement.
+  - The developer changed one existing test, `resume_leaves_a_schema_change_pause_alone`, so its runs end before the pause. Its purpose is unchanged and the commit says why.
+- D1/D2: `succeeded_end_line` reads `held_tables` through `RUN_COLUMNS`, so the log line and the console label use one count. The count is taken over each table's last attempt, so a table held and then loaded by a retry is not counted. The `format!` only formats the constant column list.
+- D3: `error_class IS DISTINCT FROM 'schema_decision_pending'` is bound, not formatted.
+- D5: the list is reloaded during render via `useService`'s `reload` (a state bump). The fetch stays in the hook's effect, so this is not a side effect in render.
+- D6: `ingest_spec_response` reads pause with `schema_change::is_paused` for GET and both save paths. An id that is gone reads as not paused, and the comment at the site says so.
+- D8: the Pause button is hidden for change capture (it keeps its own) and while already paused. It is offered only where `onPaused` is given.
+- Left for later, as the developer reported: a run with only an `unsupported` table still says "all tables were processed" (the store treats that class as a failure); the overview's Health tile still shows the stored health while paused. Neither is in the QA findings.
 
 ## Handoff
 
