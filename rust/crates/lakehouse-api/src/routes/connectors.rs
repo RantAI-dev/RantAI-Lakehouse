@@ -6339,8 +6339,7 @@ mod tests {
     fn ingest_spec_response_adds_the_next_run() {
         let now = time::macros::datetime!(2026 - 09 - 30 01:30:00 UTC);
         let body = |adapter: &str, cron: Option<&str>, paused: bool| {
-            serde_json::to_value(IngestSpecResponse::new(spec(adapter, cron), now, paused))
-                .unwrap()
+            serde_json::to_value(IngestSpecResponse::new(spec(adapter, cron), now, paused)).unwrap()
         };
         let scheduled = body("sql", Some("0 2 * * *"), false);
         assert_eq!(scheduled["nextRunAt"], "2026-09-30T02:00:00Z");
