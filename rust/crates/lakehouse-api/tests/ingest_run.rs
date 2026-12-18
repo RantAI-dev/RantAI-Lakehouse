@@ -1129,6 +1129,28 @@ async fn a_record_left_running_after_its_run_succeeded_or_failed_is_closed_as_th
         .await
         .expect("a record of the run");
     }
+    // SRC-73 (QA `LH-SRC-6-53`): a failed run is `table_failed` only when it
+    // reported a table's final failure, so `run-lost` reports one. The test
+    // changes because the mapping changed (the reason comes from the
+    // attempts), not to get green.
+    let now_utc = time::OffsetDateTime::now_utc();
+    lakehouse_store::connector_run::record_attempt(
+        &app.pool,
+        "conn-ingest-open-times",
+        "run-lost",
+        &lakehouse_store::connector_run::AttemptReport {
+            table: "orders",
+            target: "",
+            attempt: 1,
+            started_at: now_utc - time::Duration::minutes(9),
+            ended_at: now_utc - time::Duration::minutes(8),
+            rows: 0,
+            error_class: Some(lakehouse_store::connector_run::ErrorClass::Unreachable),
+            wait_seconds: None,
+        },
+    )
+    .await
+    .expect("the final failed attempt of the run");
 
     let (status, listed) = get_runs(&app, &cookie, "conn-ingest-open-times").await;
     assert_eq!(status, StatusCode::OK, "{listed}");
