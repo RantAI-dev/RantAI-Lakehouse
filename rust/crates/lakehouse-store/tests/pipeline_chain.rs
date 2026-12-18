@@ -101,6 +101,27 @@ async fn the_newest_record_is_the_one_read(pool: PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// `DATA-78` (`BLD-37`): `recordedAt` is serialized as an RFC 3339 string the
+/// console can parse, not a shape `formatDateTime` turns into an em dash.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recorded_at_serializes_as_rfc3339(pool: PgPool) -> sqlx::Result<()> {
+    pipeline(&pool, "pl-gold", "gold-orders", None).await;
+    record_chain_step(&pool, &step("root-1", "pl-gold", "started"))
+        .await
+        .unwrap();
+    let last = latest_chain_step(&pool, "pl-gold")
+        .await
+        .unwrap()
+        .expect("a row");
+    let json = serde_json::to_value(&last).expect("serialize the chain step");
+    let text = json["recordedAt"].as_str().expect("recordedAt is a string");
+    assert!(
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).is_ok(),
+        "recordedAt must be RFC 3339, got {text:?}"
+    );
+    Ok(())
+}
+
 /// A cause in another tenant still keeps its id in the record, but its name
 /// is not revealed to the reader (section 3).
 #[sqlx::test(migrations = "../../migrations")]

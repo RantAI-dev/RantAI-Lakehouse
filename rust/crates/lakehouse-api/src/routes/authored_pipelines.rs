@@ -2866,6 +2866,9 @@ pub async fn apply_set_target_lag(
     let updated = pipelines::set_target_lag(pool, pipeline_id, target_lag)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {pipeline_id} not found")))?;
+    // BLD-37: a new/changed lag starts from the inputs' current content, so
+    // unchanged inputs read `met` with no run; a later change still runs.
+    crate::pipeline_lag::seed_baseline_best_effort(state, pool, &updated).await;
     // BLD-2 review R1 SHOULD-FIX 13: audit action name pipeline.target_lag.set
     record_pipeline_audit(
         state,

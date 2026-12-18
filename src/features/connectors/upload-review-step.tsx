@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import { Button } from "@/components/ui/button"
+import { SwitchRow } from "@/components/patterns/form-fields"
 import { MetadataList, type MetadataItem } from "@/components/patterns/metadata-list"
 import { trinoBronzeName } from "@/lib/asset-query"
 import { formatBytes, formatDateTime, formatNumber } from "@/lib/format"
@@ -39,10 +40,12 @@ function Wrapped({ children, mono = false }: { readonly children: React.ReactNod
 /**
  * Step 4: the three groups (the file, how it is read, the table) as one
  * framed summary with one label size and one value size, then one sentence
- * saying what "Load" does with exactly these settings, then the API's refusal
- * of the load when there is one. The sentence only repeats what is chosen on
- * the earlier steps; the load itself (replace or add, text columns) is the
- * API's, as the Table step already says.
+ * saying what "Load" does with exactly these settings, the `BLD-37` switch
+ * that decides whether the load runs the downstream pipelines (ON by default,
+ * preserving the existing cascade), then the API's refusal of the load when
+ * there is one. The sentence only repeats what is chosen on the earlier
+ * steps; the load itself (replace or add, text columns) is the API's, as the
+ * Table step already says.
  */
 export function UploadReviewStep({
   upload,
@@ -56,6 +59,8 @@ export function UploadReviewStep({
   onBackToCheck,
   error,
   otherFiles,
+  runDownstream,
+  onRunDownstreamChange,
 }: {
   readonly upload: Upload
   readonly view: UploadPreviewView
@@ -75,6 +80,9 @@ export function UploadReviewStep({
   readonly error: React.ComponentProps<typeof Refusal>["error"] | null
   /** The names of the files loaded with the first (`DATA-17` slice 5); empty for a load of one file. */
   readonly otherFiles: readonly string[]
+  /** Whether this load runs the downstream pipelines (`BLD-37`); ON by default. */
+  readonly runDownstream: boolean
+  readonly onRunDownstreamChange: (on: boolean) => void
 }) {
   const { settled } = view
   const using = settled?.using
@@ -188,6 +196,12 @@ export function UploadReviewStep({
           ]}
         />
       </div>
+      <SwitchRow
+        label="Run downstream pipelines after this load"
+        hint="Pipelines built on this table run once it loads. Turn this off to load the data without running them."
+        checked={runDownstream}
+        onCheckedChange={onRunDownstreamChange}
+      />
       <p className="text-sm text-muted-foreground">
         Load reads{" "}
         {several ? (

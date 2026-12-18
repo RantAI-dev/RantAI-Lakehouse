@@ -509,6 +509,84 @@ pub async fn inputs_of(
     inputs_of_conn(&mut conn, pipeline).await
 }
 
+/// Seed the lag-state baseline to the pipeline's current input tokens when
+/// its target lag is set or changed (`BLD-37`). Without this, a freshly set
+/// lag had `consumed_tokens = None`, which the check treats as "never
+/// consumed" and immediately requests a run even though no input changed.
+/// After seeding, unchanged inputs compare equal to `consumed_tokens` and the
+/// check answers `met` with no run; a later real change still requests a run
+/// under the configured lag. Returns `true` when a baseline row was written.
+///
+/// The write clears any outstanding request/retry state: changing the lag is
+/// a new measurement baseline, not a retry of an older change. Token reads
+/// that fail (a source not readable yet, or not present) write nothing and
+/// return `false`; setting a lag must not fail because a source table is not
+/// readable yet. `consumed_at` stays `None` because no run consumed this
+/// baseline — it is the current content, not a successful run.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when looking up inputs or writing the state row
+/// fails. A [`TokenError`] is logged and treated as "no baseline seeded".
+pub async fn seed_lag_baseline(
+    pool: &PgPool,
+    reader: &impl LagTokenReader,
+    pipeline: &Pipeline,
+    now: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let Some(inputs) = inputs_of(pool, pipeline).await? else {
+        return Ok(false);
+    };
+    let tokens = match reader.tokens(&inputs).await {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            tracing::warn!(
+                pipeline = %pipeline.id,
+                reason = err.reason(),
+                "target lag: baseline not seeded because an input could not be read"
+            );
+            return Ok(false);
+        }
+    };
+    let update = LagStateUpdate {
+        pipeline_id: pipeline.id.clone(),
+        tenant_id: pipeline.tenant_id,
+        consumed_tokens: Some(tokens_to_json(&tokens)),
+        consumed_at: None,
+        pending_since: None,
+        requested_run_key: None,
+        requested_tokens: None,
+        requested_at: None,
+        request_attempt: 0,
+        last_check_at: now,
+        last_status: LagStatus::Met.as_str().to_owned(),
+        behind_streak: 0,
+    };
+    pipelines::upsert_lag_state(pool, &update).await?;
+    Ok(true)
+}
+
+/// [`seed_lag_baseline`] against the process's real token reader, logging a
+/// failure instead of turning a successful lag write into an error
+/// (`BLD-37`). Called by the routes that set/change a pipeline's target lag.
+pub(crate) async fn seed_baseline_best_effort(
+    state: &crate::state::AppState,
+    pool: &PgPool,
+    pipeline: &Pipeline,
+) {
+    if pipeline.target_lag.is_none() {
+        return;
+    }
+    let reader = StateTokenReader { state };
+    if let Err(err) = seed_lag_baseline(pool, &reader, pipeline, OffsetDateTime::now_utc()).await {
+        tracing::warn!(
+            %err,
+            pipeline = %pipeline.id,
+            "target lag: baseline could not be seeded after setting/changing the lag"
+        );
+    }
+}
+
 /// `lag:<pipeline id>:<hash>:<attempt>` — the run key a requested run
 /// carries, so the next check can find it (plan D5 step 6). The hash is over
 /// the canonical token map, so the same change at the same attempt always
@@ -2859,6 +2937,84 @@ mod tests {
         assert_eq!(outcome.lag_seconds, None, "nothing is pending");
         assert_eq!(outcome.target_seconds, Some(600));
         assert_eq!(outcome.behind_streak, 0);
+    }
+
+    /// `BLD-37`: seeding the baseline when a target lag is set compares the
+    /// current input tokens with themselves on the next check, so an
+    /// unchanged input answers `met` and requests no run.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn setting_target_lag_seeds_unchanged_inputs_as_met_without_a_run(pool: PgPool) {
+        let pipeline = seed_pipeline(&pool, "pl-x", 10).await;
+        let now = at(1_000);
+        let reader = FakeTokens::new().with("bronze.orders", "iceberg:7");
+        let seeded = seed_lag_baseline(&pool, &reader, &pipeline, now)
+            .await
+            .expect("seeding the baseline succeeds");
+        assert!(seeded, "the readable input seeds a baseline row");
+        let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+            .await
+            .expect("read the lag state")
+            .expect("a baseline row exists");
+        assert_eq!(
+            stored.consumed_tokens,
+            Some(tokens_to_json(&tokens_of(&[(
+                "bronze.orders",
+                "iceberg:7"
+            )])))
+        );
+        assert_eq!(stored.last_status.as_deref(), Some("met"));
+        assert_eq!(stored.requested_run_key, None);
+        assert_eq!(stored.consumed_at, None, "no run consumed this baseline");
+
+        let (dagster, _server) = dagster_with(&job_name("pl-x"), None, &[]).await;
+        let outcome = run_lag_check(
+            &pool,
+            &dagster,
+            &reader,
+            &pipeline,
+            &[source_input()],
+            now + time::Duration::seconds(30),
+        )
+        .await
+        .expect("the check succeeds");
+        assert_eq!(outcome.decision, Decision::Wait);
+        assert_eq!(outcome.run_key, None);
+        assert_eq!(outcome.status, LagStatus::Met);
+        assert_eq!(outcome.lag_seconds, None);
+    }
+
+    /// `BLD-37`: after the baseline is seeded, a later real input change still
+    /// requests a run within the configured lag.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_real_input_change_after_the_seeded_baseline_requests_a_run(pool: PgPool) {
+        let pipeline = seed_pipeline(&pool, "pl-x", 10).await;
+        let now = at(1_000);
+        let baseline = FakeTokens::new().with("bronze.orders", "iceberg:7");
+        assert!(
+            seed_lag_baseline(&pool, &baseline, &pipeline, now)
+                .await
+                .expect("seed baseline succeeds")
+        );
+        let changed = FakeTokens::new().with("bronze.orders", "iceberg:8");
+        let (dagster, _server) = dagster_with(&job_name("pl-x"), None, &[]).await;
+        let outcome = run_lag_check(
+            &pool,
+            &dagster,
+            &changed,
+            &pipeline,
+            &[source_input()],
+            now + time::Duration::seconds(30),
+        )
+        .await
+        .expect("the check succeeds");
+        assert_eq!(outcome.decision, Decision::Run);
+        let key = outcome.run_key.expect("a run key for the change");
+        assert!(key.starts_with("lag:pl-x:"), "{key}");
+        let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+            .await
+            .expect("read the lag state")
+            .expect("a row exists");
+        assert_eq!(stored.requested_run_key.as_deref(), Some(key.as_str()));
     }
 
     /// A change requests a run once; the next check, while that run is

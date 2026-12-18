@@ -53,7 +53,10 @@ pub struct ChainStepView {
     pub cause_pipeline_id: Option<String>,
     /// The cause's name, null when it was deleted or is in another tenant.
     pub cause_pipeline_name: Option<String>,
-    /// When the step was recorded.
+    /// When the step was recorded, RFC 3339 in JSON (`DATA-78`). The explicit
+    /// serializer pins the wire shape the console's `formatDateTime` parses;
+    /// `time`'s bare `OffsetDateTime` serde default is not RFC 3339.
+    #[serde(with = "time::serde::rfc3339")]
     pub recorded_at: OffsetDateTime,
 }
 

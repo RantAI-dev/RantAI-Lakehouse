@@ -260,6 +260,15 @@ pub(super) const SETTLE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// (`dagster/dispar_orchestrate/file_ingest.py`).
 pub(super) const FILE_INGEST_JOB: &str = "file_ingest_job";
 
+/// The run tag `file_ingest_job` carries for whether its load runs the
+/// downstream pipelines (`BLD-37`). Shared byte-for-byte with
+/// `dagster/dispar_orchestrate/authored_factory.py`'s `RUN_DOWNSTREAM_TAG`;
+/// the chain and dependency sensors read it off the root run, so no stored
+/// flag or schema change is needed. `"false"` turns the cascade off for this
+/// load only; `"true"` (and an absent tag from older runs) leaves today's
+/// cascade on.
+pub const RUN_DOWNSTREAM_TAG: &str = "lakehouse/run-downstream";
+
 /// The longest raw table name accepted, in characters. The console's rule has
 /// no bound; this one keeps a name that is a path segment of the table's
 /// object keys well inside S3's 1,024-byte key limit.
@@ -296,6 +305,7 @@ const BODY_NOT_AN_OBJECT: &str = "The request body must be a JSON object.";
 /// console must say the same one; it does not exist yet.
 const TABLE_NAME_RULE: &str = "Table names start with a lower-case letter and use lower-case letters and digits joined by single underscores, with at most 128 characters.";
 const MODE_RULE: &str = "mode must be replace or append.";
+const RUN_DOWNSTREAM_RULE: &str = "runDownstream must be true or false.";
 const ALSO_UPLOADS_RULE: &str =
     "alsoUploads must be a list of at most 9 upload ids, each used once, none of them this upload.";
 /// The sentence a `folderId` that is neither text nor null gets. One sentence for
@@ -2508,6 +2518,10 @@ struct IngestRequest {
     /// ([`effective_folder`]); [`folders::FolderRef::Null`]: `folderId: null`,
     /// "no folder" chosen on purpose.
     folder_id: folders::FolderRef,
+    /// Whether the load runs the pipelines downstream of the uploaded table
+    /// (`BLD-37`). Defaults to true (the existing cascade); the run tag
+    /// [`RUN_DOWNSTREAM_TAG`] carries it to the orchestrator's sensors.
+    run_downstream: bool,
 }
 
 /// Why a raw table name is refused, or `None` (review finding C1).
@@ -2564,7 +2578,8 @@ fn text_field<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str,
 /// Validate the body of `POST /api/uploads/{id}/ingest`: `bronzeTable`,
 /// `mode` (optional, `replace` by default), `encoding`, `delimiter`,
 /// `headerRow` and, optional, `sheet`, `columns` with `onBadValue`, `alsoUploads`
-/// (`DATA-17` slice 5) and `folderId` (`DATA-35`). All are checked; the load uses exactly what was confirmed
+/// (`DATA-17` slice 5), `folderId` (`DATA-35`) and `runDownstream` (`BLD-37`,
+/// default true). All are checked; the load uses exactly what was confirmed
 /// and nothing is guessed (ADR 0014, decision 3).
 ///
 /// For a `conversion` (a workbook or a Parquet file) the dialect is not the
@@ -2633,6 +2648,11 @@ fn parse_ingest_request(
         Some(Value::String(id)) if !id.is_empty() => folders::FolderRef::Id(id.clone()),
         Some(_) => return Err(bad(FOLDER_ID_RULE)),
     };
+    let run_downstream = match fields.get("runDownstream") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad(RUN_DOWNSTREAM_RULE)),
+    };
     Ok(IngestRequest {
         table: table.to_owned(),
         mode,
@@ -2643,6 +2663,7 @@ fn parse_ingest_request(
         columns,
         also_uploads,
         folder_id,
+        run_downstream,
     })
 }
 
@@ -2946,9 +2967,17 @@ async fn launch(
 ) -> Result<String, ApiError> {
     let failure = match state
         .dagster
-        .launch_run_with_config(
+        .launch_run_with_config_and_tags(
             FILE_INGEST_JOB,
             &run_config(&claimed.id, request, load_keys, kind, author),
+            &[(
+                RUN_DOWNSTREAM_TAG,
+                if request.run_downstream {
+                    "true"
+                } else {
+                    "false"
+                },
+            )],
         )
         .await
     {
@@ -4144,6 +4173,23 @@ mod tests {
     }
 
     #[test]
+    fn run_downstream_defaults_on_and_accepts_only_a_boolean() {
+        let read = |value: Value| parse_ingest_request(&body(&value), None, None);
+        assert!(read(valid()).unwrap().run_downstream, "default is on");
+        let mut off = valid();
+        off["runDownstream"] = json!(false);
+        assert!(!read(off).unwrap().run_downstream);
+        let mut on = valid();
+        on["runDownstream"] = json!(true);
+        assert!(read(on).unwrap().run_downstream);
+        for bad in [json!("false"), json!(0), json!([])] {
+            let mut with = valid();
+            with["runDownstream"] = bad;
+            assert_eq!(read(with).unwrap_err().to_string(), RUN_DOWNSTREAM_RULE);
+        }
+    }
+
+    #[test]
     fn a_complete_body_is_accepted_and_mode_defaults_to_replace() {
         let request = parse_ingest_request(&body(&valid()), None, None).unwrap();
         assert_eq!(
@@ -4158,6 +4204,7 @@ mod tests {
                 columns: None,
                 also_uploads: Vec::new(),
                 folder_id: folders::FolderRef::Absent,
+                run_downstream: true,
             }
         );
         let mut full = valid();
