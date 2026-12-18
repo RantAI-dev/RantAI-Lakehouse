@@ -1185,7 +1185,9 @@ async fn creating_a_pipeline_whose_output_table_is_taken_is_409() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
 
-    // Different pipeline name, same (case-different) output table.
+    // Different pipeline name, same (case-different) output table. BLD-33
+    // closes the target zone to exact `silver`/`serving`, so the zone is
+    // lowercase here; the table's case still proves the BLD-20 normalization.
     let (status, refused) = send(
         &router,
         request(
@@ -1195,7 +1197,7 @@ async fn creating_a_pipeline_whose_output_table_is_taken_is_409() {
             Some(GROUP_TENANT),
             Some(body_with_target(
                 "bld20-create-b",
-                "Silver",
+                "silver",
                 "Shared_Output",
             )),
         ),

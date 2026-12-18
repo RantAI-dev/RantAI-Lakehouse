@@ -8963,7 +8963,9 @@ mod tests {
         use crate::state::AppState;
 
         use super::super::*;
-        use super::fixture_user_principal;
+        use super::{
+            fixture_admin_no_tenant_principal, fixture_member_principal, fixture_user_principal,
+        };
 
         fn database_url_for(pool: &sqlx::PgPool) -> String {
             let options = pool.connect_options();
@@ -9154,7 +9156,7 @@ mod tests {
             );
             let (_, ApiJson(created)) = create(
                 State(state_for(&pool)),
-                Extension(super::fixture_user_principal()),
+                Extension(fixture_admin_no_tenant_principal()),
                 HeaderMap::new(),
                 body,
             )
@@ -9191,7 +9193,7 @@ mod tests {
             );
             let err = create(
                 State(state.clone()),
-                Extension(fixture_user_principal()),
+                Extension(fixture_member_principal()),
                 HeaderMap::new(),
                 body,
             )
@@ -9222,7 +9224,7 @@ mod tests {
             );
             let err = create(
                 State(state),
-                Extension(fixture_user_principal()),
+                Extension(fixture_member_principal()),
                 HeaderMap::new(),
                 body,
             )
