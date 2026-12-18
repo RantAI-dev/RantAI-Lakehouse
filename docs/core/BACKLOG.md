@@ -706,7 +706,6 @@ estimate (S, M, L), which the base has no field for.
 | `BLD-37` | Task | The upload form has no option to run downstream pipelines, and `GET /reupload-chain` stays `{"last": null}` because the chain runs through the lag sensor; a pipeline also got a lag run right after its target lag was set, with no change to its input | Build | P3 | Todo |  | QA `LH-BLD-15-07` (retest, Minor) |
 | `GOV-29` | Task | `GOV-27` follow-up: the chart builder's data-source picker ("mart_wisman · 720") and the assistant's answer give a mart's row count before the caller's row filter (the role sees 660) | Governance | P3 | Todo |  | QA `LH-GOV-7-02`, `LH-GOV-7-04` (2026-12-16, Minor) |
 | `RPT-4` | Task | Report subscription history says "0 recipients" when one is active and shows raw UTC times (`2026-11-19 8:22:19.679267 +00:00:00`). The retest also saw six failures in a row leave `consecutiveFailures` at 0 with no pause and no notice to the owner; check the failure class against `DEC-18` with mail set up before treating that as a bug | Dashboards | P3 | Todo |  | QA `LH-RPT-1-06` (retest 2026-11-19) |
-| `OPS-47` | Task | `OPS-43` follow-up: staging still runs from the CI runner's checkout, so its compose files change with every CI checkout; only `LAKEHOUSE_API_IMAGE` is pinned in `.env` (console and Dagster use `:local`, so a manual restart can start an old image); `docs/OPERATIONS.md` has no full staging restart procedure | Operations | P3 | Todo |  | QA `LH-EXTRA-11` (retest 2026-12-16, Minor) |
 
 ## Dependencies
 
@@ -1152,6 +1151,7 @@ rejected** with the date.
 
 | ID | Item | Outcome | Date |
 | --- | --- | --- | --- |
+| `OPS-47` | Staging runs from the CI runner's checkout; only the API image pinned in `.env`; no full restart procedure (QA `LH-EXTRA-11`) | Rejected by the product owner: not needed | 2026-12-18 |
 | `PM-1` | Customer-facing product name | Decided: RantAI Lakehouse | 2026-10-02 |
 | `DEC-7` | Write-back from dashboards (buttons and forms that change data) | Rejected: we are a lakehouse, not an ERP | 2026-10-06 |
 | `BI-12` | Curated datasets (models) inside BI | Rejected: Gold tables in the lakehouse are the curated datasets | 2026-10-06 |
