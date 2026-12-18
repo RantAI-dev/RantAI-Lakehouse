@@ -82,33 +82,51 @@ export function failureLines(lines: readonly LogLine[], max = 3): LogLine[] {
  *
  * A failed authored run's log carries two kinds of error text. Ours: the
  * descriptions this product's own code raised -- `authored_factory`'s
- * `Failure("authored pipeline ... config rejected: <reason>")` and the
- * enforcement refusal `Failure("... refused: <reason>")`. Their `<reason>`
- * is a constant written here (`BRONZE_TARGET_REFUSED_REASON`,
- * `CONNECTOR_SOURCE_NOT_BRONZE_REASON`, the policy engine's fixed
- * message), so it is safe to show and is the one thing that tells the
- * author what to fix. Everything else in the log is upstream text
- * (ClickHouse, `requests`, a Python traceback), which the API never puts
- * in a response (`AGENTS.md` principle 4) and the page must not present as
- * the reason either.
+ * `authored pipeline ... config rejected: <reason>`, the enforcement
+ * refusal `... refused: <reason>`, and the publish refusal `... not
+ * published: <D6 sentence>` (BLD-17 / BLD-35). Their `<reason>` is fixed
+ * text written in this repository (`BRONZE_TARGET_REFUSED_REASON`,
+ * `CONNECTOR_SOURCE_NOT_BRONZE_REASON`, the policy engine's fixed message,
+ * `pipeline_publish.rs`'s D6 sentences), so it is safe to show and is the
+ * one thing that tells the author what to fix. Everything else in the log
+ * -- including BLD-26's sanitized `failed during` detail -- is upstream
+ * text (ClickHouse, `requests`, a Python traceback), which the API never
+ * puts in a response (`AGENTS.md` principle 4) and the page must not
+ * present as the reason either.
  *
  * Returns the classified sentence (from the marker to the end of that
  * line, so the pipeline id in front of it is dropped) or `null` when the
  * log holds none -- the caller then says "The run failed; see the run log".
  */
 // PR review (BLD-7, SHOULD-FIX 2): anchored to the factory's own prefix,
-// `authored pipeline '<id>' config rejected:` / `... refused:`. A bare
-// `refused:` also matched upstream text such as a driver's "Connection
-// refused: ..." and showed it as the reason.
-const OUR_REASON = /authored pipeline '[^']*' (config rejected:|refused:)\s*([^"]*)/
+// `authored pipeline '<id>' config rejected:` / `... refused:` / `... not
+// published:`. A bare `refused:` also matched upstream text such as a
+// driver's "Connection refused: ..." and showed it as the reason. BLD-35:
+// BLD-17's publish refusal (`not published: <fixed D6 sentence>`) is our
+// own sentence and must reach the banner like the other two.
+const OUR_REASON = /authored pipeline '[^']*' (config rejected:|refused:|not published:)\s*([\s\S]*)$/
+
+/** Strips the `Failure(description="…")` wrapper Dagster adds when it logs a Failure. */
+function unwrapFailureDescription(message: string, text: string): string {
+  const unwrapped = message.trimStart().startsWith("Failure(description=\"")
+  const trimmed = text.trim()
+  const stripped = unwrapped && trimmed.endsWith("\")") ? trimmed.slice(0, -2) : trimmed
+  return stripped.replace(/\\"/g, '"')
+}
 
 export function classifiedFailureReason(lines: readonly LogLine[]): string | null {
-  for (const line of failureLines(lines, 6)) {
+  const errors = lines.filter((l) => levelRank(l.level) >= 3 && l.message.trim() !== "")
+  const specific = errors.filter((l) => !GENERIC_FAILURE.test(l.message))
+  const candidates = specific.length > 0 ? specific : errors
+  for (const line of candidates) {
     const match = OUR_REASON.exec(line.message)
-    // `Failure(description="…")` puts the description in a quoted string,
-    // so the capture stops at the closing quote rather than carrying it.
-    const reason = `${match?.[1] ?? ""} ${match?.[2] ?? ""}`.trim()
-    if (match?.[1] && match[2]?.trim()) return reason
+    if (!match) continue
+    const text = unwrapFailureDescription(line.message, match[2] ?? "").trim()
+    if (!match[1] || text === "") continue
+    // A `not published:` line already carries the API's own fixed sentence
+    // ("silver.orders was not published: …"); keep it as written. The other
+    // two are reasons inside the engine's fixed prefix, so keep their label.
+    return match[1] === "not published:" ? text : `${match[1]} ${text}`
   }
   return null
 }

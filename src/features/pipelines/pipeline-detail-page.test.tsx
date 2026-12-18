@@ -280,6 +280,32 @@ describe("the pipeline page's run state (BLD-8)", () => {
     expect(callout.textContent).not.toContain("Code: 60")
     expect(screen.getByRole("button", { name: /show errors in the log/i })).toBeTruthy()
   }, 20_000)
+
+  // BLD-35 (LH-BLD-15-03 retest): the BLD-17 publish refusal is our own
+  // fixed sentence and was already in the log; the banner now classifies it
+  // instead of falling back to "see the run log".
+  it("shows the classified not-published sentence in the failed-run banner", async () => {
+    const reason =
+      "silver.northwind_orders was not published: quality rule \"rows_filled\" failed (3; expected 100). It keeps its last version."
+    stubApi({
+      status: () => "failed",
+      logLines: [
+        {
+          ts: 1,
+          level: "ERROR",
+          stepKey: "authored_pl_connector_1",
+          message: `authored pipeline 'pl-connector-1' not published: ${reason}`,
+        },
+      ],
+    })
+    renderPage()
+
+    const callout = await screen.findByRole("note", undefined, { timeout: 8000 })
+    await waitFor(() => expect(callout.textContent).toContain(reason), { timeout: 8000 })
+    expect(callout.textContent).not.toContain("The run failed; see the run log.")
+    expect(callout.textContent).not.toContain("authored pipeline '")
+    expect(screen.getByRole("button", { name: /show errors in the log/i })).toBeTruthy()
+  }, 20_000)
 })
 
 // BLD-11 F2/D3: the target lag is the trigger when one is set, whatever the

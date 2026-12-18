@@ -175,6 +175,51 @@ describe("the classified failure reason (BLD-8 decision 6)", () => {
     expect(classifiedFailureReason(upstream)).toBeNull()
   })
 
+  // BLD-35: BLD-26's logged ClickHouse detail is still upstream text and
+  // must not be shown in the banner (BLD-8's rule), while our own
+  // `not published:` refusal from BLD-17 is classified and shown.
+  test("shows the API's fixed not-published sentence, raw or inside a Failure wrapper", () => {
+    const reason = "silver.orders was not published: quality rule \"rows_filled\" failed (3; expected 100). It keeps its last version."
+    expect(classifiedFailureReason([line("ERROR", `authored pipeline 'pl-x' not published: ${reason}`, "authored_pl_x")])).toBe(
+      reason
+    )
+    // The wrapper can hold the rule name's own quotes unescaped.
+    expect(
+      classifiedFailureReason([
+        line(
+          "ERROR",
+          `Failure(description="authored pipeline 'pl-x' not published: ${reason}")`,
+          "authored_pl_x"
+        ),
+      ])
+    ).toBe(reason)
+  })
+
+  test("does not show the BLD-26 failed-during detail as the banner reason", () => {
+    const lines = [
+      line(
+        "ERROR",
+        "authored pipeline 'pl-x' failed during prepare (HTTPError): ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure",
+        "authored_pl_x"
+      ),
+    ]
+    expect(classifiedFailureReason(lines)).toBeNull()
+  })
+
+  test("finds the classified line past several upstream errors and retries", () => {
+    const noise = Array.from({ length: 8 }, (_, i) =>
+      line("ERROR", `clickhouse: Code: ${i}. DB::Exception: upstream ${i}`, "authored_pl_x")
+    )
+    const reason =
+      "config rejected: this pipeline names a connector but its source zone is not bronze: a pipeline made from a connector reads one of that connector's Bronze tables. Edit the pipeline: choose bronze and one of the connector's tables, or clear its connector."
+    expect(
+      classifiedFailureReason([
+        ...noise,
+        line("ERROR", `authored pipeline 'pl-x' ${reason}`, "authored_pl_x"),
+      ])
+    ).toBe(reason)
+  })
+
   test("is null when the log has no error at all", () => {
     expect(classifiedFailureReason([])).toBeNull()
     expect(classifiedFailureReason([line("INFO", "started")])).toBeNull()
