@@ -3565,13 +3565,7 @@ pub async fn create(
         // author (D2).
         run_as: author_id(&principal),
     };
-    let created_pool = pool(&state)?;
-    let created = create_named_pipeline(created_pool, &input, Some(principal.id.uuid())).await?;
-    // BLD-37: creating a pipeline with a target lag already set seeds the
-    // lag baseline to the current input content, the same as PUT target-lag.
-    if created.target_lag.is_some() {
-        crate::pipeline_lag::seed_baseline_best_effort(&state, created_pool, &created).await;
-    }
+    let created = create_named_pipeline(&state, &input, Some(principal.id.uuid())).await?;
     // WS5 item D4: best-effort, never turns a successful create into an
     // error. `create` has no internal (copilot tool) caller today
     // (confirmed by grepping `routes::ai::tools::pipelines` before adding
@@ -3623,19 +3617,36 @@ pub(crate) async fn require_connector_in_tenant(
 /// `create_pipeline`, so the create is captured in history without a separate
 /// route-side write, and `generate` writes its own audit row
 /// (`pipeline.generate`, `GOV-1 review`).
+///
+/// BLD-37: when the created pipeline already has a target lag, the lag
+/// baseline is seeded to the current input content, the same as PUT
+/// target-lag, so the first freshness check does not request a run for an
+/// unchanged input.
+///
+/// # Errors
+///
+/// Returns the store error mapped for the route: `409` on a duplicate name
+/// and the usual classified API error for anything else.
 async fn create_named_pipeline(
-    pool: &PgPool,
+    state: &AppState,
     input: &CreatePipelineInput,
     changed_by: Option<Uuid>,
 ) -> Result<pipelines::Pipeline, ApiError> {
-    match pipelines::create_pipeline(pool, input, changed_by).await {
-        Ok(created) => Ok(created),
-        Err(StoreError::Conflict) => Err(ApiError::Conflict(format!(
-            "a pipeline named \"{}\" already exists — pick a different name",
-            input.name
-        ))),
-        Err(err) => Err(err.into()),
+    let pool = pool(state)?;
+    let created = match pipelines::create_pipeline(pool, input, changed_by).await {
+        Ok(created) => created,
+        Err(StoreError::Conflict) => {
+            return Err(ApiError::Conflict(format!(
+                "a pipeline named \"{}\" already exists — pick a different name",
+                input.name
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if created.target_lag.is_some() {
+        crate::pipeline_lag::seed_baseline_best_effort(state, pool, &created).await;
     }
+    Ok(created)
 }
 
 /// The `POST /api/pipelines/generate` body. Mirrors `GeneratePipelineInput`.
@@ -3951,7 +3962,7 @@ pub async fn generate(
         // author is the human who asked, exactly as in `create`.
         run_as: author_id(&principal),
     };
-    let created = create_named_pipeline(pool(&state)?, &input, Some(principal.id.uuid())).await?;
+    let created = create_named_pipeline(&state, &input, Some(principal.id.uuid())).await?;
     // `GOV-1 review`: the route authors a pipeline, so it is on the audit
     // trail like `create`, under its own action so that a pipeline a model
     // drafted can be told from one a person wrote. The row names the
