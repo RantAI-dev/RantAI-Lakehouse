@@ -83,7 +83,108 @@ that `GET /api/dashboard/boards` answers 200 and the missing tables exist.
 
 ## Handoff
 
-(developer appends here)
+### Slice 1 (developer), 2026-12-18
+
+Branch `fix/bi-86-fresh-install-bi-tables`, base `be6faeb40` (plan commit on
+`91715b03a`).
+
+Commits, in task order:
+
+- `13ad13ccd` fix(BI-86): run tenant column ALTERs after the bi_folder CREATE (Task 1)
+- `0499d81dc` test(BI-86): prove the BI bootstrap on an empty ClickHouse (Task 2)
+
+Commands, run in `/home/shiro/rantai/wt-bi86/rust` with
+`CARGO_TARGET_DIR=/home/shiro/rantai/cargo-target` exported and the existing
+`~/.cargo/config.toml` unchanged (no `RUSTC_WRAPPER`/`RUSTFLAGS` override, no
+`cargo clean`):
+
+- Task 1, commit `13ad13ccd`:
+  - `cargo fmt --check && cargo clippy -p lakehouse-bi --all-targets -- -D warnings`
+    — pass, 0 warnings.
+  - `cargo test -p lakehouse-bi` — unit: 684 passed, 0 failed, 4 ignored
+    (688 total); `specs_match_typescript`: 1 passed, 0 failed; doc-tests:
+    0 passed, 0 failed. (The Task 2 test was not in the tree yet.)
+- Task 2, commit `0499d81dc`:
+  - Before the fix (temporarily restored the old `ensure_tenant_columns`
+    call position, keeping the test and dev-dependency):
+    `cargo test -p lakehouse-bi the_bi_bootstrap_creates_every_table_on_an_empty_clickhouse_and_is_idempotent -- --nocapture`
+    — 0 passed, 1 failed:
+    ```
+    thread 'store::tests::the_bi_bootstrap_creates_every_table_on_an_empty_clickhouse_and_is_idempotent' (642983) panicked at crates/lakehouse-bi/src/store.rs:6214:14:
+    the bootstrap succeeds on an empty ClickHouse: Server("Code: 60. DB::Exception: Could not find table: bi_folder. (UNKNOWN_TABLE) (version 26.8.36.3 (official build))")
+    test store::tests::the_bi_bootstrap_creates_every_table_on_an_empty_clickhouse_and_is_idempotent ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 688 filtered out
+    ```
+  - With the fix, same filtered command — 1 passed, 0 failed.
+  - Final scoped checks: `cargo fmt --check` — clean (after `cargo fmt`);
+    `cargo clippy -p lakehouse-bi --all-targets -- -D warnings` — pass,
+    0 warnings; `cargo test -p lakehouse-bi` — unit: 685 passed, 0 failed,
+    4 ignored; `specs_match_typescript`: 1 passed, 0 failed; doc-tests:
+    0 passed, 0 failed.
+- `git status` before each commit showed only the touched files:
+  `rust/crates/lakehouse-bi/src/store.rs`, then `rust/Cargo.lock`,
+  `rust/crates/lakehouse-bi/Cargo.toml` and
+  `rust/crates/lakehouse-bi/src/store.rs`.
+
+Dependency cycle: none. `lakehouse-test-support` depends only on
+`testcontainers`, `testcontainers-modules`, `ctor`, `sqlx`, `tokio` and
+`tracing`; it has no path dependency on `lakehouse-bi` (or any other
+workspace crate).
+
+ALTER audit (every `ALTER` reached by `ensure_bi_table_uncached`, including
+its helpers, with the line of the `CREATE` it depends on; line numbers in
+`rust/crates/lakehouse-bi/src/store.rs` at `0499d81dc`):
+
+| ALTER line | Helper / call site | Table and column | CREATE line |
+| --- | --- | --- | --- |
+| 1043 | `ensure_bi_table_uncached` | `bi_chart.board` | 1030 `CREATE TABLE console.bi_chart` |
+| 1056 | `ensure_bi_table_uncached` | `bi_board.layout_json` | 1048 `CREATE TABLE console.bi_board` |
+| 1061 | `ensure_bi_table_uncached` | `bi_board.filters_json` | 1048 |
+| 1066 | `ensure_bi_table_uncached` | `bi_board.public_token` | 1048 |
+| 1071 | `ensure_bi_table_uncached` | `bi_board.embed_enabled` | 1048 |
+| 1080 | `ensure_bi_table_uncached` | `bi_board.description` | 1048 |
+| 1087 | `ensure_bi_table_uncached` | `bi_board.folder_id` | 1048 |
+| 1092 | `ensure_bi_table_uncached` | `bi_board.created_by` | 1048 |
+| 771 | `ensure_board_state_columns` | `bi_board.refresh_seconds` | 1048 |
+| 778 | `ensure_board_state_columns` | `bi_board.grain` | 1048 |
+| 785 | `ensure_board_state_columns` | `bi_board.params_json` | 1048 |
+| 794 | `ensure_board_state_columns` | `bi_board.tabs_json` | 1048 |
+| 799 | `ensure_board_state_columns` | `bi_board.phone_layout_json` | 1048 |
+| 810 | `ensure_board_state_columns` (loop `theme`, `font`) | `bi_board.theme`, `bi_board.font` | 1048 |
+| 821 | `ensure_board_state_columns` | `bi_board.cache_json` | 1048 |
+| 1172 | `ensure_tenant_columns` (loop) | `bi_board.tenant_id` | 1048 |
+| 1172 | `ensure_tenant_columns` (loop) | `bi_chart.tenant_id` | 1030 |
+| 1172 | `ensure_tenant_columns` (loop) | `bi_folder.tenant_id` | 1120 `CREATE TABLE console.bi_folder` |
+| 1192 | `ensure_organise_tables` | `bi_board.owner_id` | 1048 |
+| 1201 | `ensure_organise_tables` | `bi_board.deleted_at` | 1048 |
+| 1206 | `ensure_organise_tables` | `bi_board.deleted_by` | 1048 |
+| 1211 | `ensure_organise_tables` | `bi_chart.deleted_at` | 1030 |
+| 1216 | `ensure_organise_tables` | `bi_chart.deleted_by` | 1030 |
+| 1223 | `ensure_organise_tables` | `bi_chart.deleted_with` | 1030 |
+| 1228 | `ensure_organise_tables` | `bi_folder.owner_id` | 1120 |
+| 1247 | `ensure_organise_tables` | `bi_board_version.label` | 1236 `CREATE TABLE console.bi_board_version` (inside the same helper, just above) |
+
+Ordering after Task 1: `ensure_board_state_columns(ch)` at 1096 touches only
+`bi_board` (CREATE at 1048, already executed); `ensure_tenant_columns(ch)` at
+1135 sits directly after the `bi_folder` CREATE at 1120; `ensure_field_tables`
+at 1148 has no ALTER (its CREATEs are at 966, 978, 989, 1000, 1012);
+`ensure_organise_tables` at 1149 follows every target CREATE it owns
+(`bi_board` 1048, `bi_chart` 1030, `bi_folder` 1120, and its own
+`bi_board_version` 1236 before ALTER 1247); `copy_legacy_embed_state` at 1155
+has no ALTER (its INSERT targets `bi_board_embed_event`, CREATE at 1110,
+after every column is in place). `bi_source` (CREATE at 1140) and
+`bi_user_item` (CREATE at 1253) have no ALTER.
+
+Not verified:
+
+- Full workspace verification (`cargo clippy/test --workspace`, TypeScript
+  `typecheck`/`lint`/`test`, Python lints, Dagster `pytest`, compose
+  `config`): not run, because the task rules scoped checks to
+  `lakehouse-bi` only and this slice touches only that crate and
+  `Cargo.lock`/`Cargo.toml`; CI runs the full workspace block.
+- The reviewer's private dev-stack check (`GET /api/dashboard/boards`
+  returns 200 and the missing tables exist): not run here; it is the
+  reviewer's step and needs the private stack.
 
 ## Review
 
