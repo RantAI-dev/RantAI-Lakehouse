@@ -896,6 +896,10 @@ fn sales_board_fake() -> FakeCh {
 /// or the assistant, and cannot approve another manager's `enable_embed`
 /// request to bypass the coverage guard.
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one sequential SEC-111 coverage scenario over the same fixture; splitting it would duplicate the setup"
+)]
 async fn narrow_manager_with_row_filter_cannot_publish_or_approve_embed() {
     let fake = sales_board_fake();
     let (app, _ch) = spin_up(fake.clone()).await;
