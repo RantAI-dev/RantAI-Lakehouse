@@ -115,4 +115,100 @@ Backlog `SRC-75` (P2) and `SRC-76` (P3). Planner: Opus, 2026-12-18. Base: `origi
 
 ## Handoff
 
-(developer appends)
+### Slice 1 (the whole PR), developer, 2026-12-18
+
+Branch `fix/src-75-held-table-honest-run`, base `7aa52ebc8` (the plan commit on `c1a94341c`). Anchors re-checked
+before each edit; all matched the plan except where noted under "Mismatches".
+
+Commits, in plan order:
+
+| Task | Commit | Subject |
+| --- | --- | --- |
+| 1 | `d35cd75b4` | SRC-76 fix(store): a failure that ended after the pause leaves the streak alone |
+| 2 | `470eaf3cb` | SRC-75 fix(store): a succeeded run says when a table was held |
+| 3 | `569353526` | SRC-75 fix(api): no next run while paused, and the run list counts held tables |
+| 4 | `e27995479` | SRC-75 fix(console): a held table, a paused schedule and a paused header are shown as they are |
+| 5 | `2f58b28b0` | SRC-75 feat(console): Pause for a connector that does not capture changes |
+| 6 | `39e56aedc` | SRC-75, SRC-76 docs: what Pause does, the held-table end, and the count after a pause |
+| fix | `a665aae76` | SRC-75 fix(api): rustfmt layout of the next-run test closure (CI `Rust · fmt` diff of run 50226705709) |
+
+How each decision went:
+
+- **D1.** `settle_run` split into `succeeded_end_line` and `failed_end`. A success with held tables writes
+  `run ended: succeeded, 1 table held for a schema decision` / `N tables held ...`; status and reason stay
+  `succeeded`/`completed`. Only `schema_decision_pending` counts: the store treats `unsupported` as an ordinary
+  failure class, so it is left out (see "Observed, not changed").
+- **D2.** The new-field way: the run list (`GET .../runs`) carries no attempts, and the per-run log is fetched only
+  when "Show log" is opened, so the existing data cannot tell. `RunSummary` gains `heldTables` (always present,
+  `i64`), computed in `RUN_COLUMNS` as the tables whose last attempt is `schema_decision_pending`; the D1 end line
+  reads the same column, so the two cannot disagree. Console: `endReasonLabel` says "Loaded, except N table(s)
+  waiting for a schema decision." for `completed` with `heldTables > 0`.
+- **D3.** `failed_end`'s final-failure check adds `AND a.error_class IS DISTINCT FROM 'schema_decision_pending'`
+  (bound).
+- **D4.** Policy line replaced with the plan's text, word for word.
+- **D5.** `ConnectorSchemaChangesPanel` takes `runEndedKey`; the page bumps it in a wrapper around `onRunEnded`.
+  The panel reloads its list when `pausedReason` or `runEndedKey` changes, by the render-time comparison the page
+  already uses for `?tab=` (no effect, no polling).
+- **D6.** API: `IngestSpecResponse::new(spec, now, paused)`; one helper `ingest_spec_response` reads the pause with
+  the existing `schema_change::is_paused` for the GET and both save paths. Console: "No scheduled runs while
+  paused" in the schedule form (when a schedule is saved) and in the overview's Schedule tile hint.
+- **D7.** Header, Sources list Health column and home Sources card show the pause in the health badge's place.
+  The header and list reuse the existing "Paused: <reason>" warning pill (moved into the badge's slot, so it is not
+  shown twice); the home card says "Paused" with an amber dot. Stored health untouched.
+- **D8.** `PauseButton` next to Run now, confirm "Pause this connector?" / "Scheduled runs and Run now stop until
+  you resume it.", calls `pauseConnector`, then `onPaused` (the page passes `state.reload`). Hidden while paused,
+  for a connector that captures changes (`adapter` or `ingestMode` is `cdc`, the page's predicate), and where the
+  caller passes no `onPaused` (the create wizard's panel, which cannot show a pause). No API change.
+- **D9.** `RECORD_RUN_SQL`: a failure with `paused_at IS NOT NULL AND paused_at <= $3` leaves `failure_streak`,
+  `health` and `capture_marked_unhealthy` as they were, and its "counted" column is false, so it reports no streak
+  (no repeated-failure alert) and cannot pause again. The run is still recorded and `connector_failure` still goes.
+- **D10.** No assistant change.
+
+Tests added or changed:
+
+- Store: `a_failure_that_ended_after_the_pause_leaves_the_streak_alone` (connectors); in connector_run
+  `a_succeeded_run_with_a_held_table_says_so_in_its_last_line` (also checks `heldTables` in the list),
+  `a_succeeded_run_without_a_held_table_says_all_tables_were_processed`,
+  `a_failed_run_whose_only_failed_attempt_is_held_is_not_table_failed`.
+  `resume_leaves_a_schema_change_pause_alone` changed: its failures were recorded after the pause and asserted to
+  count; they now end before the pause, which keeps what the test is about (rule 2: said in the commit).
+- API: unit test `ingest_spec_response_adds_the_next_run` gains the paused case; integration test
+  `ingest_run::a_paused_connector_has_no_next_run_and_keeps_its_schedule`; `connector_runs` route test asserts
+  `heldTables` is 0. No route added, so `route_auth` untouched.
+- Console: held label (ingest panel), schedule line paused/not paused, Pause button (5 cases), header and list
+  show no "Healthy" while paused, schema list reloads on pause change and run end. Run fixtures gain
+  `heldTables: 0`.
+
+Commands run on this machine (owner's rule: no cargo, bun, pytest or docker here):
+
+```
+$ python3 ops/lint/check_intra_package_imports.py
+OK: all intra-package dispar_orchestrate imports resolve
+```
+
+CI, as seen before this entry:
+
+- Run 50226705709 (head `569353526`): `Rust · fmt` failed on one hunk (the test closure in `routes/connectors.rs`),
+  fixed in `a665aae76`.
+- Run 50227444291 (head `a665aae76`): `Repo lints` success, `Rust · fmt` success,
+  `Frontend · Lint · Typecheck · Test · Build` success. Rust clippy, build and test were **skipped** because the PR
+  is a draft (`heavy` is false for drafts in `ci.yml`).
+
+*Not verified:* cargo fmt/clippy/test, bun typecheck/lint/test (no local runs by owner's rule; CI verifies). In
+particular Rust clippy and the store/API tests have not run anywhere yet: they run once the PR leaves draft.
+
+Mismatches against the plan:
+
+- Plan cause A cites `connector_run.rs:752-760` for the success branch and `:766-769` for `final_failure`; both
+  matched at `c1a94341c`. No plan decision was wrong against the code.
+- D2 needed the new field (the plan allowed either way).
+
+Observed, not changed (out of scope, for the planner):
+
+- `unsupported` (a Google Sheet a source cannot load) also succeeds its step on purpose (`ingest_factory.py`
+  around `held = {...}`) and is stored as a failed attempt; a succeeded run with only such a table still ends
+  "all tables were processed", and a failed run with one still reads `table_failed`.
+- The overview's Health tile still shows the stored health while paused; D7 named the header, the list and the
+  home card only.
+- The run's last line gives the count of held tables, not their names; the line before it ("table X: held back,
+  it waits for a schema decision") names each one.
