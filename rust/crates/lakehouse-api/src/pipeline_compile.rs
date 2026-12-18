@@ -50,7 +50,8 @@
 //! 2. Every name is an `Ident` of at most 48 characters (D2), not starting
 //!    with `__`, and unique across inputs and steps without regard to case.
 //! 3. Every zone and table is an `Ident` (F2: the API checks the names it
-//!    stores, instead of leaving it to the orchestrator at run time). A
+//!    stores, instead of leaving it to the orchestrator at run time). An
+//!    input zone is one of `bronze`, `silver` or `serving` (BLD-33); a
 //!    legacy `gold` zone is read as `serving` (BLD-19): Gold marts live in
 //!    the `serving` database the catalog lists.
 //! 4. A `transform` step reads an input or an earlier step, and each of its
@@ -108,22 +109,28 @@ pub const MAX_NAME_CHARS: usize = 48;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionError {
     path: String,
-    message: &'static str,
+    message: String,
 }
 
 impl DefinitionError {
     /// BLD-16: `pub(crate)` so `pipeline_forms` refuses with the same two
     /// fields (path + fixed text) instead of growing a second constructor
-    /// the routes would have to understand as well.
-    pub(crate) fn at(path: String, message: &'static str) -> Self {
-        Self { path, message }
+    /// the routes would have to understand as well. BLD-34: the message is
+    /// owned because a SQL step reading an input's underlying table names
+    /// the matching input to use (`this step reads orders_raw; read it by
+    /// its input name orders`) with fixed, code-written text only.
+    pub(crate) fn at(path: String, message: impl Into<String>) -> Self {
+        Self {
+            path,
+            message: message.into(),
+        }
     }
 
-    fn input(index: usize, message: &'static str) -> Self {
+    fn input(index: usize, message: impl Into<String>) -> Self {
         Self::at(format!("inputs[{index}]"), message)
     }
 
-    fn step(index: usize, message: &'static str) -> Self {
+    fn step(index: usize, message: impl Into<String>) -> Self {
         Self::at(format!("steps[{index}]"), message)
     }
 
@@ -136,8 +143,8 @@ impl DefinitionError {
 
     /// The fixed explanation, without the path prefix.
     #[must_use]
-    pub fn message(&self) -> &'static str {
-        self.message
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -162,6 +169,11 @@ pub(crate) const INVALID_NAME: &str = "a name must be letters, digits and unders
 const DUPLICATE_NAME: &str = "this name is already used by another input or step";
 const INVALID_TABLE: &str =
     "a zone and a table must be plain names (letters, digits and underscores)";
+/// BLD-33: the closed set of input zones. `gold` reaches this set only after
+/// [`canonical_clickhouse_zone`] has folded it into `serving`; the sentence
+/// names the allowed choices and never echoes the caller's value.
+pub(crate) const INPUT_ZONE_REFUSED: &str =
+    "an input zone must be bronze, silver or serving (Gold)";
 const READS_NOT_INPUT: &str = "this step reads a table that is not an input; add it under Inputs";
 const READS_LATER_STEP: &str = "this step reads a step that comes after it; reorder the steps";
 const TRANSFORM_REFUSED: &str = "this transform is not in the supported grammar";
@@ -523,9 +535,17 @@ fn validate(
     }
 
     // F2: the API checks the zone and table names it stores.
+    // BLD-33: the input zone is held to the same closed set the write routes
+    // apply, with the legacy `gold` spelling folded to `serving` (BLD-19).
     for (index, input) in inputs.iter().enumerate() {
         if Ident::new(input.zone.clone()).is_err() || Ident::new(input.table.clone()).is_err() {
             return Err(DefinitionError::input(index, INVALID_TABLE));
+        }
+        if !matches!(
+            canonical_clickhouse_zone(&input.zone),
+            "bronze" | "silver" | "serving"
+        ) {
+            return Err(DefinitionError::input(index, INPUT_ZONE_REFUSED));
         }
     }
 
@@ -750,6 +770,17 @@ fn name_parts(name: &sqlparser::ast::ObjectName) -> Option<Vec<String>> {
         .collect()
 }
 
+/// BLD-34: the message a SQL step gets when it reads a declared input's
+/// underlying table under the table's real name instead of the input's
+/// pipeline name. Names the table and the input to use; both are the caller's
+/// own identifiers checked against the definition, never engine text.
+fn reads_not_input_message(input: &PipelineInput, table: &str) -> String {
+    format!(
+        "this step reads {table}; read it by its input name {}",
+        input.name
+    )
+}
+
 /// D6: the names one SQL step reads, each resolved against the inputs and the
 /// steps before it.
 ///
@@ -757,8 +788,10 @@ fn name_parts(name: &sqlparser::ast::ObjectName) -> Option<Vec<String>> {
 /// included, against an input, an earlier step, or a `WITH` name the step
 /// itself declares (also as written). A name with more than one part
 /// (`zone.table`) is refused even when it names an input, and a bare name that
-/// names a LATER step is refused with its own sentence. Anything else is not a
-/// table the pipeline reads.
+/// names a LATER step is refused with its own sentence. BLD-34: a read that
+/// matches a declared input's underlying table (bare `orders_raw` or its
+/// qualified `silver.orders_raw`) names the input to use instead of the
+/// generic "add it under Inputs" sentence.
 fn check_step_tables(
     sql: &str,
     index: usize,
@@ -782,25 +815,38 @@ fn check_step_tables(
         let Some(parts) = name_parts(name) else {
             return Err(DefinitionError::step(index, READS_NOT_INPUT));
         };
-        let [table] = parts.as_slice() else {
-            // D6a: a step reads an input by its name in the pipeline.
-            return Err(DefinitionError::step(index, READS_NOT_INPUT));
+        let (table, qualified_zone) = match parts.as_slice() {
+            [table] => (table.as_str(), None),
+            [zone, table] => (table.as_str(), Some(zone.as_str())),
+            _ => {
+                // D6a: a step reads an input by its name in the pipeline.
+                return Err(DefinitionError::step(index, READS_NOT_INPUT));
+            }
         };
-        if inputs.iter().any(|input| &input.name == table)
-            || steps[..index].iter().any(|step| step.name() == table)
-            || reads.with_names.iter().any(|with| with == table)
+        if qualified_zone.is_none()
+            && (inputs.iter().any(|input| input.name == table)
+                || steps[..index].iter().any(|step| step.name() == table)
+                || reads.with_names.iter().any(|with| with == table))
         {
             continue;
         }
-        let later = steps[index + 1..].iter().any(|step| step.name() == table);
-        return Err(DefinitionError::step(
-            index,
-            if later {
-                READS_LATER_STEP
-            } else {
-                READS_NOT_INPUT
-            },
-        ));
+        let later =
+            qualified_zone.is_none() && steps[index + 1..].iter().any(|step| step.name() == table);
+        if later {
+            return Err(DefinitionError::step(index, READS_LATER_STEP));
+        }
+        if let Some(input) = inputs.iter().find(|input| {
+            input.table == table
+                && qualified_zone.is_none_or(|zone| {
+                    canonical_clickhouse_zone(&input.zone) == canonical_clickhouse_zone(zone)
+                })
+        }) {
+            return Err(DefinitionError::step(
+                index,
+                reads_not_input_message(input, table),
+            ));
+        }
+        return Err(DefinitionError::step(index, READS_NOT_INPUT));
     }
     Ok(())
 }
@@ -1487,6 +1533,24 @@ mod tests {
         assert_eq!(err.message(), super::INVALID_TABLE);
     }
 
+    /// BLD-33: the compiler enforces the same closed input-zone set as the
+    /// write routes, folding legacy `gold` to `serving` first and refusing
+    /// any other value with the shared fixed sentence.
+    #[test]
+    fn an_input_zone_outside_the_closed_set_is_refused_at_its_input() {
+        for zone in ["bronze", "silver", "serving", "gold"] {
+            let inputs = vec![input("orders", zone, "orders")];
+            validate_and_compile(&inputs, &[], None, Some("icecat_api"))
+                .unwrap_or_else(|err| panic!("zone {zone} must compile: {err}"));
+        }
+        for zone in ["lake", "Bronze", "warehouse"] {
+            let inputs = vec![input("orders", zone, "orders")];
+            let err = refusal(&inputs, &[]);
+            assert_eq!(err.path(), "inputs[0]", "zone {zone}");
+            assert_eq!(err.message(), super::INPUT_ZONE_REFUSED, "zone {zone}");
+        }
+    }
+
     #[test]
     fn an_unsafe_zone_or_table_is_refused_at_its_input() {
         let inputs = vec![input("orders", "silver", "orders; DROP TABLE x")];
@@ -1552,11 +1616,16 @@ mod tests {
     fn a_read_that_differs_only_in_case_is_refused() {
         // R1-B6 / D6a: an input named `SECRET`; `FROM secret` must not be
         // taken as that input — ClickHouse would look up `secret` as a table.
+        // BLD-34: that table IS the declared input's underlying table, so the
+        // refusal names the input to read instead.
         let inputs = vec![input("SECRET", "silver", "secret")];
         let steps = vec![sql_step("copied", "SELECT * FROM secret")];
         let err = refusal(&inputs, &steps);
         assert_eq!(err.path(), "steps[0]");
-        assert_eq!(err.message(), super::READS_NOT_INPUT);
+        assert_eq!(
+            err.message(),
+            "this step reads secret; read it by its input name SECRET"
+        );
     }
 
     #[test]
@@ -1631,10 +1700,41 @@ mod tests {
     #[test]
     fn a_qualified_name_in_a_sql_step_is_refused_even_when_it_is_an_input() {
         // D6a: a step reads an input by its name in the pipeline.
+        // BLD-34: a qualified read of the input's underlying table names the
+        // input to use instead of the generic sentence.
         let inputs = vec![input("orders", "silver", "orders")];
         let steps = vec![sql_step("copied", "SELECT * FROM silver.orders")];
         let err = refusal(&inputs, &steps);
         assert_eq!(err.path(), "steps[0]");
+        assert_eq!(
+            err.message(),
+            "this step reads orders; read it by its input name orders"
+        );
+    }
+
+    /// BLD-34: a SQL step reading a declared input's underlying table under
+    /// its real table name (bare or qualified) is told which input name to
+    /// use, like the ticket's `orders_raw` -> `orders` example. An unrelated
+    /// table keeps the generic "add it under Inputs" sentence.
+    #[test]
+    fn a_sql_step_reading_an_inputs_real_table_names_the_input_to_use() {
+        let inputs = vec![input("orders", "silver", "orders_raw")];
+        for sql in [
+            "SELECT * FROM orders_raw",
+            "SELECT * FROM silver.orders_raw",
+        ] {
+            let steps = vec![sql_step("copied", sql)];
+            let err = refusal(&inputs, &steps);
+            assert_eq!(err.path(), "steps[0]", "{sql}");
+            assert_eq!(
+                err.message(),
+                "this step reads orders_raw; read it by its input name orders",
+                "{sql}"
+            );
+        }
+        // A different table is still the generic sentence.
+        let steps = vec![sql_step("other", "SELECT * FROM other_raw")];
+        let err = refusal(&inputs, &steps);
         assert_eq!(err.message(), super::READS_NOT_INPUT);
     }
 

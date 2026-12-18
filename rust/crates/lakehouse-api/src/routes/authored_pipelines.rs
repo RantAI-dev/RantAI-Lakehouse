@@ -53,8 +53,10 @@
 //! same sentence whichever route they used. The name rule (BLD-21) runs on
 //! all four save routes: create, generate, update and restore. The zone rule
 //! and the per-table upstream rule keep their three call sites (create,
-//! update and restore). The zone rule refuses a `bronze` TARGET: Bronze is
-//! written by ingestion and by nothing else. The name rule applies
+//! update and restore). BLD-33: a TARGET zone is only `silver` or `serving`
+//! (`bronze` keeps its fixed refusal; `gold` is normalised to `serving` by
+//! BLD-19 before this check), and an INPUT zone is only `bronze`, `silver`
+//! or `serving` (legacy `gold` normalised to `serving`). The name rule applies
 //! `crate::pipeline_compile::valid_name` — the compiler's rule for inputs
 //! and steps — to the output table: a rule that holds on one field and not
 //! another would let a pipeline save cleanly and fail on its next run. The
@@ -496,17 +498,27 @@ pub async fn collect_authored_depends_on(
 pub const BRONZE_TARGET_REFUSED: &str =
     "a pipeline cannot write to bronze; bronze is written by ingestion";
 
-/// Whether `target_zone` is a zone a pipeline may write to.
+/// BLD-33: the one refusal an unknown target zone gets on every save. The
+/// sentence names the allowed choices and never echoes the caller's raw
+/// value (AGENTS.md principle 4).
+pub const TARGET_ZONE_REFUSED: &str = "a pipeline target zone must be silver or serving (Gold)";
+
+/// BLD-33: the one refusal an unknown input zone gets on every save. It is
+/// shared with the compiler so the route and the stored-row check answer the
+/// same sentence.
+pub(crate) const INPUT_ZONE_REFUSED: &str = crate::pipeline_compile::INPUT_ZONE_REFUSED;
+
+/// Whether `target_zone` is a zone a pipeline may write to (BLD-33).
 ///
-/// One rule — `bronze` is not one — and it is the same rule the
-/// orchestrator's op applies, so a stored pipeline that predates this
-/// refusal (or that arrives from a client the assistant never
-/// validated) fails loudly at run time instead of writing somewhere
-/// meaningless. `silver`, `serving`, `lake`, and anything else the store's
-/// column accepts is left alone here: narrowing the set is the catalog's
-/// job, not this route's.
+/// The closed set is `silver` and `serving` (shown as Gold). `bronze` keeps
+/// its own fixed refusal because Bronze is written by ingestion and by
+/// nothing else (BLD-3 / D4). Any other value — including `gold` when it
+/// reaches this validator unnormalised, and arbitrary text — is refused with
+/// [`TARGET_ZONE_REFUSED`], which names the allowed choices and never the
+/// caller's value. A stored pipeline that predates the refusal fails loudly
+/// here and at run time instead of writing somewhere meaningless.
 ///
-/// BLD-19: the legacy `gold` spelling is NOT a fourth writable zone. Every
+/// BLD-19: the legacy `gold` spelling is NOT a third writable zone. Every
 /// caller runs [`canonical_clickhouse_zone`] before this check, so a client
 /// or a stored version that says `gold` is validated and written as
 /// `serving` — the `ClickHouse` database the catalog lists and lineage
@@ -515,12 +527,16 @@ pub const BRONZE_TARGET_REFUSED: &str =
 /// # Errors
 ///
 /// [`ApiRejection`] (the route maps it to 400) carrying
-/// [`BRONZE_TARGET_REFUSED`] verbatim when `target_zone` is `bronze`.
+/// [`BRONZE_TARGET_REFUSED`] verbatim when `target_zone` is `bronze`, or
+/// [`TARGET_ZONE_REFUSED`] for any value outside `silver`/`serving`.
 pub fn validate_target_zone(target_zone: &str) -> Result<(), ApiRejection> {
     if target_zone == "bronze" {
         return Err(ApiError::BadRequest(BRONZE_TARGET_REFUSED.to_owned()).into());
     }
-    Ok(())
+    if matches!(target_zone, "silver" | "serving") {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(TARGET_ZONE_REFUSED.to_owned()).into())
 }
 
 /// BLD-21: the one refusal an invalid output table name gets on every
@@ -1342,10 +1358,13 @@ pub const LEGACY_FORM_CANNOT_EDIT: &str = "This pipeline has inputs and steps th
 /// so a legacy `gold.foo` input compiles to and is stored as
 /// `serving.foo` — the name the catalog and lineage use. A `bronze` input
 /// is untouched: that zone has its own read path in the compiler.
+/// BLD-33: the input zone is then held to the closed set `bronze`, `silver`
+/// and `serving`; anything else is refused naming `inputs[i]`.
 ///
 /// # Errors
 ///
-/// [`ApiRejection`] (400) when the body sends both forms, or neither.
+/// [`ApiRejection`] (400) when the body sends both forms, neither, or an
+/// input zone outside the closed set.
 pub(crate) fn definition_form(
     inputs: Option<Vec<lakehouse_store::pipelines::PipelineInput>>,
     steps: Option<Vec<lakehouse_store::pipelines::PipelineStep>>,
@@ -1361,6 +1380,7 @@ pub(crate) fn definition_form(
     if has_new {
         let mut inputs = inputs.unwrap_or_default();
         canonicalize_input_zones(&mut inputs);
+        validate_input_zones(&inputs)?;
         return Ok(DefinitionForm {
             inputs,
             steps: steps.unwrap_or_default(),
@@ -1381,6 +1401,7 @@ pub(crate) fn definition_form(
     }
     let zone = canonical_clickhouse_zone(zone);
     let (inputs, steps) = pipelines::legacy_definition(zone, table, transforms);
+    validate_input_zones(&inputs)?;
     Ok(DefinitionForm {
         inputs,
         steps,
@@ -1398,18 +1419,48 @@ pub(crate) fn canonicalize_input_zones(inputs: &mut [lakehouse_store::pipelines:
     }
 }
 
+/// BLD-33: refuse any input zone outside the closed set `bronze`, `silver`,
+/// `serving` (with legacy `gold` already folded into `serving` by
+/// [`canonicalize_input_zones`]). The refusal keeps the console's
+/// `inputs[i]` prefix and never echoes the caller's value.
+///
+/// # Errors
+///
+/// [`ApiRejection`] (400) carrying `inputs[i]: <fixed sentence>`.
+pub(crate) fn validate_input_zones(
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+) -> Result<(), ApiRejection> {
+    for (index, input) in inputs.iter().enumerate() {
+        if !matches!(
+            canonical_clickhouse_zone(&input.zone),
+            "bronze" | "silver" | "serving"
+        ) {
+            return Err(
+                ApiError::BadRequest(format!("inputs[{index}]: {INPUT_ZONE_REFUSED}")).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// BLD-19: the inputs and steps a version snapshot replays, with Gold input
 /// zones normalised at the same boundary as every other write path. Kept out
 /// of `restore_version` so that route stays within the line budget.
+/// BLD-33: the restored input zones are also held to the closed set, so an
+/// old row with an unknown zone cannot be replayed into a runnable pipeline.
 fn canonical_snapshot_definition(
     snapshot: &lakehouse_store::pipelines::PipelineDefinitionSnapshot,
-) -> (
-    Vec<lakehouse_store::pipelines::PipelineInput>,
-    Vec<lakehouse_store::pipelines::PipelineStep>,
-) {
+) -> Result<
+    (
+        Vec<lakehouse_store::pipelines::PipelineInput>,
+        Vec<lakehouse_store::pipelines::PipelineStep>,
+    ),
+    ApiRejection,
+> {
     let (mut inputs, steps) = pipelines::snapshot_definition(snapshot);
     canonicalize_input_zones(&mut inputs);
-    (inputs, steps)
+    validate_input_zones(&inputs)?;
+    Ok((inputs, steps))
 }
 
 /// The editable row an `update` writes, from the body it read and the shape
@@ -1500,16 +1551,20 @@ fn legacy_form_over_stored(
         |step| step.name().to_owned(),
     );
     let transforms = form.legacy_transforms.clone().unwrap_or_default();
+    let inputs = vec![lakehouse_store::pipelines::PipelineInput {
+        name: input_name.clone(),
+        // BLD-19: this path rebuilds the input from the RAW body zone,
+        // bypassing `definition_form`'s normalisation. A legacy `gold`
+        // source must still be stored as `serving`, the Gold database
+        // the catalog and lineage name.
+        zone: canonical_clickhouse_zone(zone).to_owned(),
+        table: table.to_owned(),
+    }];
+    // BLD-33: the raw body zone was canonicalised just above; hold it to the
+    // same closed input-zone set every other write path applies.
+    validate_input_zones(&inputs)?;
     Ok(DefinitionForm {
-        inputs: vec![lakehouse_store::pipelines::PipelineInput {
-            name: input_name.clone(),
-            // BLD-19: this path rebuilds the input from the RAW body zone,
-            // bypassing `definition_form`'s normalisation. A legacy `gold`
-            // source must still be stored as `serving`, the Gold database
-            // the catalog and lineage name.
-            zone: canonical_clickhouse_zone(zone).to_owned(),
-            table: table.to_owned(),
-        }],
+        inputs,
         steps: if transforms.is_empty() {
             Vec::new()
         } else {
@@ -1646,16 +1701,68 @@ pub(crate) enum EnforcementRefusal {
     Rewrite(Box<crate::policy_engine::EnforcementError>),
 }
 
-impl EnforcementRefusal {
-    /// The refusal as the error the caller must answer with, unchanged — the
-    /// path an outage takes on the save route (R1-S1), and the gate's own
-    /// status on the run route.
-    fn into_api_error(self) -> ApiError {
-        match self {
-            Self::Gate(err) => err,
-            Self::Rewrite(err) => ApiError::Unprocessable(
-                crate::policy_engine::enforcement_error_message(err.as_ref()),
-            ),
+// The conversion to the route's answer lives in `pipeline_refusal_rejection`
+// (save/preview) and `gate_refusal_as_unprocessable` (orchestrator compile),
+// so the outage/refusal split has one owner per route contract.
+
+/// BLD-34(b) / BLD-1 AC8: the honest sentence the pipeline builder answers
+/// when the person authoring it may not read one of its tables.
+///
+/// The authoring routes are not a data read: the caller already named the
+/// table in their own definition, and AC8 asks for an honest refusal. The
+/// general `SEC-20`/`GOV-7` "Table not found or not available..." wording
+/// still applies everywhere else (Query Studio, dashboards, embeds, alerts,
+/// the orchestrator compile route), where the missing-vs-hidden ambiguity is
+/// part of the non-disclosure rule. Keeping the change at the pipeline
+/// builder site leaves those routes and their tests untouched.
+pub(crate) const PIPELINE_TABLE_NOT_READABLE: &str =
+    "you may not read this table; ask an administrator for read access";
+
+/// Turn a pipeline builder's gate/rewrite refusal into the route's 422: names
+/// the input or step at fault (`inputs[i]`/`steps[i]`, or `published[i]` when
+/// forced), maps a hidden table to [`PIPELINE_TABLE_NOT_READABLE`] (BLD-34),
+/// and keeps every other fixed sentence as it was.
+pub(crate) fn pipeline_refusal_rejection(
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    steps: &[lakehouse_store::pipelines::PipelineStep],
+    refusal: EnforcementRefusal,
+    forced_path: Option<&str>,
+) -> ApiRejection {
+    match refusal {
+        EnforcementRefusal::Gate(err) => {
+            let Some(original) = gate_message(&err) else {
+                // Not a refusal: an outage keeps its own status (R1-S1).
+                return ApiRejection(err);
+            };
+            let path = forced_path.map_or_else(
+                || refusal_path(inputs, steps, None, &original),
+                str::to_owned,
+            );
+            let message = if crate::policy_engine::is_table_not_available_message(&original) {
+                PIPELINE_TABLE_NOT_READABLE.to_owned()
+            } else {
+                original
+            };
+            ApiRejection(ApiError::Unprocessable(format!("{path}: {message}")))
+        }
+        EnforcementRefusal::Rewrite(err) => {
+            let table = match err.as_ref() {
+                crate::policy_engine::EnforcementError::TableNotReadable(table) => {
+                    Some(table.as_str())
+                }
+                _ => None,
+            };
+            let original = crate::policy_engine::enforcement_error_message(err.as_ref());
+            let path = forced_path.map_or_else(
+                || refusal_path(inputs, steps, table, &original),
+                str::to_owned,
+            );
+            let message = if table.is_some() {
+                PIPELINE_TABLE_NOT_READABLE.to_owned()
+            } else {
+                original
+            };
+            ApiRejection(ApiError::Unprocessable(format!("{path}: {message}")))
         }
     }
 }
@@ -1762,6 +1869,24 @@ fn gate_message(err: &ApiError) -> Option<String> {
     }
 }
 
+/// BLD-36: how the `DESCRIBE` schema probe treats a table `ClickHouse` does
+/// not know (`60` `UNKNOWN_TABLE` / `81` `UNKNOWN_DATABASE`).
+///
+/// A chained pipeline may be authored as a draft before its upstream's
+/// output table has materialized (BLD-25), so `create`/`update`/`restore`
+/// keep that allowance on a save. `generate` and `draft -> ready` are
+/// different: an LLM draft must not store a nonexistent table, and a stored
+/// draft must never be promoted to `ready` while its compiled SQL names an
+/// unknown column or table (BLD-36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableProbePolicy {
+    /// `60`/`81` is logged and skipped so a draft can name an upstream output
+    /// that has not run yet.
+    AllowUnmaterialized,
+    /// `60`/`81` is refused like every other `ClickHouse` statement error.
+    RequireMaterialized,
+}
+
 /// `BLD-25` (QA `LH-BLD-15-06`): probe the rewritten pipeline SQL against
 /// `ClickHouse` using the shared [`crate::routes::support::describe_columns`]
 /// `DESCRIBE (SELECT * FROM (...))` helper — the exact probe
@@ -1777,9 +1902,11 @@ fn gate_message(err: &ApiError) -> Option<String> {
 ///   type mismatch): refused with `422` using
 ///   [`upstream_error::ch_failure_for_console`] (fixed sentence + reference,
 ///   never raw engine text, `SEC-11`) and the D7 step/input path.
-/// - `60` (`UNKNOWN_TABLE`) / `81` (`UNKNOWN_DATABASE`): skipped so chained
-///   pipelines whose upstream output table has not materialized yet can still
-///   be authored and marked `ready`.
+/// - `60` (`UNKNOWN_TABLE`) / `81` (`UNKNOWN_DATABASE`): skipped only under
+///   [`TableProbePolicy::AllowUnmaterialized`], so chained drafts can be
+///   authored before their upstream has run; refused under
+///   [`TableProbePolicy::RequireMaterialized`] (BLD-36 `generate` and
+///   `draft -> ready`).
 /// - Transport / cancelled / non-statement errors (e.g. offline test harness
 ///   where `ClickHouse` is unreachable or mocked without `DESCRIBE`): logged
 ///   at `debug` and skipped honestly so offline suites keep working.
@@ -1789,6 +1916,7 @@ async fn validate_compiled_schema(
     steps: &[lakehouse_store::pipelines::PipelineStep],
     rewritten: &str,
     path: Option<&str>,
+    policy: TableProbePolicy,
 ) -> Result<(), ApiRejection> {
     let Err(err) = crate::routes::support::describe_columns(&state.clickhouse, rewritten).await
     else {
@@ -1797,7 +1925,9 @@ async fn validate_compiled_schema(
     if let lakehouse_clickhouse::ChError::Server(ref text) = err
         && upstream_error::is_statement_error(text)
     {
-        if matches!(err.server_code(), Some(60 | 81)) {
+        if matches!(err.server_code(), Some(60 | 81))
+            && policy == TableProbePolicy::AllowUnmaterialized
+        {
             tracing::debug!(
                 code = err.server_code(),
                 "pipeline schema check skipped: referenced table is not yet materialized in ClickHouse"
@@ -1843,6 +1973,7 @@ pub(crate) async fn save_check_compiled(
     steps: &[lakehouse_store::pipelines::PipelineStep],
     compiled: &str,
     path: Option<&str>,
+    policy: TableProbePolicy,
 ) -> Result<(), ApiRejection> {
     let actor = pipeline_actor(crate::routes::pipelines::pool(state)?, run_as).await?;
     let PipelineActor::Author(author) = actor else {
@@ -1851,35 +1982,10 @@ pub(crate) async fn save_check_compiled(
     let rewritten = match check_and_rewrite(state, &author, tenant_id, compiled).await {
         Ok(rewritten) => rewritten,
         Err(refusal) => {
-            let (table, message) = match &refusal {
-                EnforcementRefusal::Gate(err) => {
-                    let Some(message) = gate_message(err) else {
-                        // Not a refusal: an outage keeps its own status (R1-S1).
-                        return Err(refusal.into_api_error().into());
-                    };
-                    (None, message)
-                }
-                EnforcementRefusal::Rewrite(err) => {
-                    let table = match err.as_ref() {
-                        crate::policy_engine::EnforcementError::TableNotReadable(table) => {
-                            Some(table.as_str())
-                        }
-                        _ => None,
-                    };
-                    (
-                        table,
-                        crate::policy_engine::enforcement_error_message(err.as_ref()),
-                    )
-                }
-            };
-            let path = path.map_or_else(
-                || refusal_path(inputs, steps, table, &message),
-                str::to_owned,
-            );
-            return Err(ApiError::Unprocessable(format!("{path}: {message}")).into());
+            return Err(pipeline_refusal_rejection(inputs, steps, refusal, path));
         }
     };
-    validate_compiled_schema(state, inputs, steps, &rewritten, path).await
+    validate_compiled_schema(state, inputs, steps, &rewritten, path, policy).await
 }
 
 /// The upstream half of a creation: refuse `depends_on` entries that are not
@@ -1934,6 +2040,7 @@ pub(crate) async fn compile_and_save_check(
     inputs: &[lakehouse_store::pipelines::PipelineInput],
     steps: &[lakehouse_store::pipelines::PipelineStep],
     target: (&str, &str),
+    policy: TableProbePolicy,
 ) -> Result<String, ApiRejection> {
     let compiled = crate::pipeline_compile::validate_and_compile(
         inputs,
@@ -1942,7 +2049,10 @@ pub(crate) async fn compile_and_save_check(
         catalog_db(state),
     )
     .map_err(|err| definition_rejection(&err))?;
-    save_check_compiled(state, tenant_id, run_as, inputs, steps, &compiled, None).await?;
+    save_check_compiled(
+        state, tenant_id, run_as, inputs, steps, &compiled, None, policy,
+    )
+    .await?;
     Ok(compiled)
 }
 
@@ -1988,6 +2098,7 @@ pub(crate) async fn check_published_definition(
     steps: &[lakehouse_store::pipelines::PipelineStep],
     target: (&str, &str),
     published: &[PublishedStep],
+    policy: TableProbePolicy,
 ) -> Result<Vec<PublishedStep>, ApiRejection> {
     let mut canonical: Vec<PublishedStep> = Vec::with_capacity(published.len());
     for (index, entry) in published.iter().enumerate() {
@@ -2017,6 +2128,7 @@ pub(crate) async fn check_published_definition(
             steps,
             statement,
             Some(&format!("published[{index}]")),
+            policy,
         )
         .await?;
     }
@@ -2045,11 +2157,13 @@ pub(crate) async fn check_new_pipeline_definition(
     target: (&str, &str),
     published: &[PublishedStep],
     on_column_change: Option<&str>,
+    policy: TableProbePolicy,
 ) -> Result<(Vec<PublishedStep>, String), ApiRejection> {
-    let published =
-        check_published_definition(state, tenant_id, run_as, inputs, steps, target, published)
-            .await?;
-    compile_and_save_check(state, tenant_id, run_as, inputs, steps, target).await?;
+    let published = check_published_definition(
+        state, tenant_id, run_as, inputs, steps, target, published, policy,
+    )
+    .await?;
+    compile_and_save_check(state, tenant_id, run_as, inputs, steps, target, policy).await?;
     let choice = parse_on_column_change(
         on_column_change.unwrap_or(lakehouse_store::pipelines::OnColumnChange::Add.as_str()),
     )?;
@@ -2090,6 +2204,7 @@ pub(crate) async fn check_edited_definition(
         steps,
         (&target.0, &target.1),
         &effective,
+        TableProbePolicy::AllowUnmaterialized,
     )
     .await?;
     compile_and_save_check(
@@ -2099,6 +2214,7 @@ pub(crate) async fn check_edited_definition(
         inputs,
         steps,
         (&target.0, &target.1),
+        TableProbePolicy::AllowUnmaterialized,
     )
     .await?;
     if body.published.is_some() {
@@ -3542,7 +3658,7 @@ pub async fn restore_version(
     // BLD-1 part 1 / D13: the inputs and steps this version held. A snapshot
     // written before the shape existed is turned into it by D3's rule, so a
     // restore of an old version reproduces what that version's pipeline was.
-    let (restored_inputs, restored_steps) = canonical_snapshot_definition(&snapshot);
+    let (restored_inputs, restored_steps) = canonical_snapshot_definition(&snapshot)?;
     let first = first_of(&restored_inputs)?;
     // DATA-19 / D2 + BLD-4 / D2: the snapshot is replayed whole, so its
     // `depends_on` is checked against its own source zone on every restore
@@ -3613,6 +3729,7 @@ pub async fn restore_version(
         (&snapshot.target_zone, &snapshot.target_table),
         &snapshot.published,
         Some(&snapshot.on_column_change),
+        TableProbePolicy::AllowUnmaterialized,
     )
     .await?;
     // Rebuild an `UpdatePipelineInput` from the snapshot. `name` and
@@ -5081,11 +5198,14 @@ mod tests {
         }
     }
 
-    /// BLD-3 / D4: the pure rule, and the message every refusal carries
-    /// (the orchestrator's op fails a stored pre-refusal pipeline with
-    /// this same wording).
+    /// BLD-3 / D4 + BLD-33: the pure rule, and the messages every refusal
+    /// carries (the orchestrator's op fails a stored pre-refusal pipeline
+    /// with this same Bronze wording). Only `silver` and `serving` are
+    /// accepted; `bronze` keeps its fixed refusal, and every other value
+    /// (including an unnormalised `gold`) gets the one fixed sentence that
+    /// names the allowed choices and never echoes the caller's value.
     #[test]
-    fn validate_target_zone_refuses_bronze_and_nothing_else() {
+    fn validate_target_zone_accepts_only_silver_and_serving() {
         assert_eq!(
             validate_target_zone("bronze").unwrap_err().0.to_string(),
             BRONZE_TARGET_REFUSED
@@ -5094,9 +5214,67 @@ mod tests {
             BRONZE_TARGET_REFUSED,
             "a pipeline cannot write to bronze; bronze is written by ingestion"
         );
-        for zone in ["silver", "gold", "serving", "lake", "Bronze"] {
-            validate_target_zone(zone).expect("a ClickHouse zone stays writable");
+        for zone in ["silver", "serving"] {
+            validate_target_zone(zone).expect("silver and serving are the writable zones");
         }
+        for zone in ["gold", "lake", "Bronze", "", "silver; DROP TABLE x"] {
+            let refusal = validate_target_zone(zone)
+                .expect_err("an unknown target zone must be refused")
+                .0
+                .to_string();
+            assert_eq!(refusal, TARGET_ZONE_REFUSED, "zone {zone:?}");
+            assert!(
+                !refusal.contains(zone) || zone.is_empty(),
+                "the fixed sentence never echoes the caller's value: {refusal:?}"
+            );
+        }
+        assert_eq!(
+            TARGET_ZONE_REFUSED,
+            "a pipeline target zone must be silver or serving (Gold)"
+        );
+    }
+
+    /// BLD-33: input zones use the same closed set (`bronze`, `silver`,
+    /// `serving`), with legacy `gold` already normalised to `serving` before
+    /// the check. An unknown zone is refused at its `inputs[i]` path with a
+    /// fixed sentence that never echoes the caller's value.
+    #[test]
+    fn validate_input_zones_accepts_only_bronze_silver_and_serving() {
+        use lakehouse_store::pipelines::PipelineInput;
+
+        let input = |zone: &str| PipelineInput {
+            name: "orders".to_owned(),
+            zone: zone.to_owned(),
+            table: "orders".to_owned(),
+        };
+        for zone in ["bronze", "silver", "serving", "gold"] {
+            let inputs = vec![input(zone)];
+            super::validate_input_zones(&inputs)
+                .unwrap_or_else(|_| panic!("zone {zone:?} must be accepted"));
+        }
+        for zone in ["lake", "Bronze", "warehouse", ""] {
+            let mut inputs = vec![input(zone)];
+            super::canonicalize_input_zones(&mut inputs);
+            let refusal = super::validate_input_zones(&inputs)
+                .expect_err("an unknown input zone must be refused")
+                .0
+                .to_string();
+            assert_eq!(
+                refusal,
+                format!("inputs[0]: {INPUT_ZONE_REFUSED}"),
+                "zone {zone:?}"
+            );
+            if !zone.is_empty() {
+                assert!(
+                    !refusal.contains(zone),
+                    "the fixed sentence never echoes the caller's value: {refusal:?}"
+                );
+            }
+        }
+        assert_eq!(
+            INPUT_ZONE_REFUSED,
+            "an input zone must be bronze, silver or serving (Gold)"
+        );
     }
 
     /// BLD-21: the output table is held to the same name rule the compiler
@@ -5171,6 +5349,30 @@ mod tests {
         )
         .expect("the legacy body form with a source zone");
         assert_eq!(legacy.inputs[0].zone, "serving");
+    }
+
+    /// BLD-33: both body forms refuse an input zone outside the closed set,
+    /// keeping the `inputs[0]` path the console maps to the item at fault.
+    #[test]
+    fn definition_form_refuses_an_unknown_input_zone() {
+        let inputs = vec![lakehouse_store::pipelines::PipelineInput {
+            name: "orders".to_owned(),
+            zone: "lake".to_owned(),
+            table: "orders".to_owned(),
+        }];
+        let err = definition_form(Some(inputs), None, None, None, None)
+            .expect_err("lake is not an input zone");
+        assert_eq!(
+            err.0.to_string(),
+            format!("inputs[0]: {INPUT_ZONE_REFUSED}")
+        );
+
+        let legacy = definition_form(None, None, Some("lake"), Some("orders"), None)
+            .expect_err("the legacy form refuses an unknown source zone too");
+        assert_eq!(
+            legacy.0.to_string(),
+            format!("inputs[0]: {INPUT_ZONE_REFUSED}")
+        );
     }
 
     /// BLD-12: the materialization gate refuses every incomplete or
@@ -5703,7 +5905,7 @@ mod tests {
             .await
             .expect("seed the row the update rewrites");
             let body = Bytes::from_static(
-                br#"{"kind":"batch","sourceZone":"silver","sourceTable":"s","targetZone":"gold","targetTable":"t","schedule":"manual","transforms":[]}"#,
+                br#"{"kind":"batch","sourceZone":"gold","sourceTable":"s","targetZone":"gold","targetTable":"t","schedule":"manual","transforms":[]}"#,
             );
             let ApiJson(updated) = update(
                 State(state_for(&pool)),
@@ -5720,16 +5922,25 @@ mod tests {
                 .expect("get_pipeline")
                 .expect("the row still exists");
             assert_eq!(stored.target, "serving.t", "the value Dagster will read");
+            let definition = pipelines::get_definition(&pool, &created.id)
+                .await
+                .expect("get_definition")
+                .expect("the row still exists");
+            assert_eq!(
+                definition.inputs[0].zone, "serving",
+                "a legacy gold input zone is stored as serving too"
+            );
         }
 
         /// BLD-19: a stored version predating the Gold-is-serving rule is
         /// replayed as `serving`, not as an orphan `gold.<table>`.
         #[sqlx::test(migrations = "../../migrations")]
         async fn restore_rewrites_a_legacy_gold_target_to_serving(pool: sqlx::PgPool) {
-            let created =
-                pipelines::create_pipeline(&pool, &pipeline_input("pl-gold-restore", "gold"), None)
-                    .await
-                    .expect("seed the pre-rule row the restore replays");
+            let mut pre_rule = pipeline_input("pl-gold-restore", "gold");
+            pre_rule.source_zone = "gold".to_owned();
+            let created = pipelines::create_pipeline(&pool, &pre_rule, None)
+                .await
+                .expect("seed the pre-rule row the restore replays");
             let ApiJson(restored) = restore_version(
                 State(state_for(&pool)),
                 Extension(unrestricted_principal()),
@@ -5744,6 +5955,70 @@ mod tests {
                 .expect("get_pipeline")
                 .expect("the row still exists");
             assert_eq!(stored.target, "serving.t");
+            let definition = pipelines::get_definition(&pool, &created.id)
+                .await
+                .expect("get_definition")
+                .expect("the row still exists");
+            assert_eq!(
+                definition.inputs[0].zone, "serving",
+                "a stored gold input zone is restored as serving too"
+            );
+        }
+
+        /// BLD-33: an update or restore carrying an input zone outside the
+        /// closed set is refused naming `inputs[0]` and writes nothing.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn update_and_restore_refuse_an_unknown_input_zone(pool: sqlx::PgPool) {
+            let created =
+                pipelines::create_pipeline(&pool, &pipeline_input("pl-bad-zone", "silver"), None)
+                    .await
+                    .expect("seed the row");
+            let body = Bytes::from_static(
+                br#"{"kind":"batch","inputs":[{"name":"orders","zone":"lake","table":"orders"}],"steps":[],"targetZone":"silver","targetTable":"t","schedule":"manual"}"#,
+            );
+            let err = update(
+                State(state_for(&pool)),
+                Extension(unrestricted_principal()),
+                HeaderMap::new(),
+                Path(created.id.clone()),
+                body,
+            )
+            .await
+            .expect_err("an unknown input zone must be refused");
+            assert_eq!(err.0.status(), 400);
+            assert_eq!(
+                err.0.to_string(),
+                format!("inputs[0]: {INPUT_ZONE_REFUSED}")
+            );
+            let unchanged = pipelines::get_pipeline(&pool, &created.id)
+                .await
+                .expect("get_pipeline")
+                .expect("the row still exists");
+            assert_eq!(unchanged.target, "silver.t");
+
+            sqlx::query(
+                "UPDATE pipeline_definition_version \
+                 SET snapshot = jsonb_set(jsonb_set(snapshot, '{sourceZone}', '\"lake\"'), \
+                                          '{inputs}', '[]'::jsonb) \
+                 WHERE pipeline_id = $1 AND version = 1",
+            )
+            .bind(&created.id)
+            .execute(&pool)
+            .await
+            .expect("seed an unknown zone in the stored snapshot");
+            let err = restore_version(
+                State(state_for(&pool)),
+                Extension(unrestricted_principal()),
+                HeaderMap::new(),
+                Path((created.id.clone(), 1)),
+            )
+            .await
+            .expect_err("a snapshot with an unknown input zone must be refused");
+            assert_eq!(err.0.status(), 400);
+            assert_eq!(
+                err.0.to_string(),
+                format!("inputs[0]: {INPUT_ZONE_REFUSED}")
+            );
         }
     }
 

@@ -3143,6 +3143,14 @@ const LAUNCH_JOB_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// into the route deadline and answer a 408 instead of the try-again 409.
 const LAUNCH_JOB_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// BLD-34(c): the fixed sentence a `Run now` gets when the orchestrator has
+/// not loaded a just-ready pipeline's job yet. The operator action (check
+/// that `PIPELINE_RUN_TOKEN` is set for both the API and the Dagster code
+/// location) stays in the log and operator docs, never in the caller's
+/// response.
+const LAUNCH_JOB_NOT_LOADED: &str =
+    "the orchestrator is still loading this pipeline; try again in a minute";
+
 /// Look for a loaded job up to `attempts` times, `interval` apart (BLD-11
 /// D9). A job that appears on a later look is found; exhausting the looks
 /// returns `false` so the caller can refuse with the try-again 409.
@@ -3237,13 +3245,17 @@ async fn authored_launch_target(state: &AppState, id: &str) -> Result<String, Re
         )
         .await
         {
-            return Err(ApiRejection(ApiError::Conflict(
-                "the orchestrator has not loaded this pipeline's job yet; try again in a minute. \
-                 If it never loads, check that PIPELINE_RUN_TOKEN is set for both the API and the \
-                 Dagster code location"
-                    .to_owned(),
-            ))
-            .into_response());
+            // BLD-34(c): the operator detail names the env var in the log and
+            // docs; the caller gets the fixed sentence about the orchestrator
+            // still loading the pipeline.
+            tracing::warn!(
+                pipeline_id = id,
+                "authored launch: job still not loaded after reload; operator: check that \
+                 PIPELINE_RUN_TOKEN is set for both the API and the Dagster code location"
+            );
+            return Err(
+                ApiRejection(ApiError::Conflict(LAUNCH_JOB_NOT_LOADED.to_owned())).into_response(),
+            );
         }
     }
     Ok(authored_pipelines::job_name(id))
@@ -3518,6 +3530,7 @@ pub async fn create(
             (&body.target_zone, &body.target_table),
             &body.published,
             body.on_column_change.as_deref(),
+            authored_pipelines::TableProbePolicy::AllowUnmaterialized,
         )
         .await?;
     let input = CreatePipelineInput {
@@ -3696,8 +3709,28 @@ fn sanitize_generated_target_table(proposed: Option<&str>, fallback_name: &str) 
             "agentic_pipeline_out".to_owned()
         }
     };
+    clean_generated_identifier(proposed, &fallback)
+}
+
+/// BLD-36: the source-table twin of [`sanitize_generated_target_table`]. A
+/// model often answers `sourceTable` with the schema-qualified name it saw
+/// (`"silver.orders"`), which the compiler refuses as an input table name;
+/// clean it to a bare valid identifier or fall back to the instruction's
+/// derived name, so a valid instruction produces a saveable draft.
+fn sanitize_generated_source_table(proposed: Option<&str>, fallback_name: &str) -> String {
+    let fallback = if crate::pipeline_compile::valid_name(fallback_name) {
+        fallback_name.to_owned()
+    } else {
+        "agentic_pipeline".to_owned()
+    };
+    clean_generated_identifier(proposed, &fallback)
+}
+
+/// Normalize a model-proposed table name into a deterministic, strictly valid
+/// identifier, or return `fallback` when nothing usable remains.
+fn clean_generated_identifier(proposed: Option<&str>, fallback: &str) -> String {
     let Some(raw) = proposed else {
-        return fallback;
+        return fallback.to_owned();
     };
     // Strip any schema/catalog qualifier by taking the last `.`-separated
     // segment, then drop surrounding quotes/backticks and normalize separators.
@@ -3717,7 +3750,7 @@ fn sanitize_generated_target_table(proposed: Option<&str>, fallback_name: &str) 
     }
     let mut cleaned = cleaned.trim_matches('_').to_owned();
     if cleaned.is_empty() {
-        return fallback;
+        return fallback.to_owned();
     }
     if cleaned.starts_with(|c: char| c.is_ascii_digit()) {
         cleaned.insert(0, 'p');
@@ -3730,7 +3763,7 @@ fn sanitize_generated_target_table(proposed: Option<&str>, fallback_name: &str) 
     if crate::pipeline_compile::valid_name(&cleaned) {
         cleaned
     } else {
-        fallback
+        fallback.to_owned()
     }
 }
 
@@ -3790,10 +3823,13 @@ pub async fn generate(
         .filter(|k| PIPELINE_KINDS.contains(&k.as_str()))
         .unwrap_or_else(|| "batch".to_owned());
     let materialization = draft_materialization(draft.as_ref(), &mut kind)?;
-    let source_table = draft
-        .as_ref()
-        .and_then(|d| d.source_table.clone())
-        .unwrap_or_else(|| fallback_name.clone());
+    // BLD-36: clean a schema-qualified or otherwise dirty model-proposed
+    // source table the same way `targetTable` is cleaned, so a valid
+    // instruction yields a draft `create` could have saved.
+    let source_table = sanitize_generated_source_table(
+        draft.as_ref().and_then(|d| d.source_table.as_deref()),
+        &fallback_name,
+    );
     // BLD-25: sanitize whatever `targetTable` the LLM proposed (schema prefix,
     // hyphens, spaces, uppercase, reserved `__`, empty) into a clean identifier
     // with deterministic fallback, then run the exact same `validate_target_table`
@@ -3852,6 +3888,7 @@ pub async fn generate(
             (&database, &target_table),
             &[],
             None,
+            authored_pipelines::TableProbePolicy::RequireMaterialized,
         )
         .await?;
     let input = CreatePipelineInput {
@@ -3985,6 +4022,24 @@ fn draft_materialization(
     crate::routes::authored_pipelines::validate_materialization(kind, None, None, None, None)
 }
 
+/// BLD-36: the draft prompt and the transform grammar must describe the same
+/// contract. The previous prompt asked only for "array of short strings", so
+/// a model could answer with prose or SQL fragments that our own grammar
+/// refused with `malformed transform` on a valid instruction. The exact five
+/// forms below are the ones `transform_grammar::parse_transform` accepts.
+const PIPELINE_DRAFT_SYSTEM_PROMPT: &str = "You draft data pipelines. Reply with ONLY a JSON object, no prose \
+     and no code fence, with the keys: name (short snake_case), kind \
+     (one of batch, incremental), sourceTable (bare table name, no schema prefix), \
+     targetTable (bare table name, no schema prefix), schedule (human readable, e.g. \"Every hour\"), \
+     incrementalColumn (or null; required when kind is incremental), \
+     incrementalStrategy (append or partition_replace, default append), \
+     partitionGranularity (day or month, default day), \
+     lookbackHours (0 to 720, default 0), transforms (array of strings, each EXACTLY one \
+     of these forms and NEVER SQL or prose: \"dedupe(col)\", \"filter(col = 'value')\" \
+     with operator = != < > <= >=, \"rename(old,new)\", \"cast(col,Int64)\" with \
+     String Int32 Int64 Float64 Boolean Date DateTime UUID, or \"select(col1,col2)\"; \
+     use [] when there are no transforms).";
+
 /// Ask the LLM to draft a pipeline for `instruction` against `database`.
 async fn llm_pipeline_draft(
     state: &AppState,
@@ -3995,15 +4050,7 @@ async fn llm_pipeline_draft(
     let messages = vec![
         ChatMessage {
             role: ChatRole::System,
-            content: "You draft data pipelines. Reply with ONLY a JSON object, no prose \
-                      and no code fence, with the keys: name (short snake_case), kind \
-                      (one of batch, incremental), sourceTable, \
-                      targetTable, schedule (human readable, e.g. \"Every hour\"), \
-                      incrementalColumn (or null; required when kind is incremental), \
-                      incrementalStrategy (append or partition_replace, default append), \
-                      partitionGranularity (day or month, default day), \
-                      lookbackHours (0 to 720, default 0), transforms (array of short strings)."
-                .to_owned(),
+            content: PIPELINE_DRAFT_SYSTEM_PROMPT.to_owned(),
         },
         ChatMessage {
             role: ChatRole::User,
@@ -4228,6 +4275,7 @@ pub async fn set_status_route(
             &stored.inputs,
             &stored.steps,
             (&stored.target_zone, &stored.target_table),
+            authored_pipelines::TableProbePolicy::RequireMaterialized,
         )
         .await?;
         // BLD-17 S1-T3: the row that becomes runnable must also hold a
@@ -4243,6 +4291,7 @@ pub async fn set_status_route(
             &stored.steps,
             (&stored.target_zone, &stored.target_table),
             &stored.published,
+            authored_pipelines::TableProbePolicy::RequireMaterialized,
         )
         .await?;
         // BLD-17 P9: the stored choice must still be one of the three (the
@@ -6020,6 +6069,57 @@ mod tests {
             crate::pipeline_compile::MAX_NAME_CHARS
         );
         assert!(crate::routes::authored_pipelines::validate_target_table(&cleaned).is_ok());
+    }
+
+    /// BLD-36: the draft prompt names the exact transform grammar the parser
+    /// accepts, so a model answering it produces drafts `create` can save
+    /// instead of a `malformed transform` 400 from our own mismatch.
+    #[test]
+    fn pipeline_draft_prompt_matches_the_transform_grammar() {
+        for form in [
+            "dedupe(col)",
+            "filter(col = 'value')",
+            "rename(old,new)",
+            "cast(col,Int64)",
+            "select(col1,col2)",
+        ] {
+            assert!(
+                PIPELINE_DRAFT_SYSTEM_PROMPT.contains(form),
+                "the draft prompt must name {form}: {PIPELINE_DRAFT_SYSTEM_PROMPT}"
+            );
+            let parsed = crate::transform_grammar::parse_transform(
+                &form
+                    .replace("col1,col2", "a,b")
+                    .replace("col = 'value'", "status = 'active'")
+                    .replace("col", "id")
+                    .replace("old", "a")
+                    .replace("new", "b")
+                    .replace("Int64", "Int64"),
+            );
+            assert!(parsed.is_ok(), "example {form} must parse: {parsed:?}");
+        }
+    }
+
+    /// BLD-36: a schema-qualified `sourceTable` from the model is cleaned
+    /// like `targetTable`, falling back to the derived name when unusable.
+    #[test]
+    fn sanitize_generated_source_table_cleans_schema_qualified_model_output() {
+        assert_eq!(
+            sanitize_generated_source_table(Some("silver.orders"), "daily_sales"),
+            "orders"
+        );
+        assert_eq!(
+            sanitize_generated_source_table(Some("Silver.Daily-Sales"), "daily_sales"),
+            "daily_sales"
+        );
+        assert_eq!(
+            sanitize_generated_source_table(Some("___"), "daily_sales"),
+            "daily_sales"
+        );
+        assert_eq!(
+            sanitize_generated_source_table(None, "daily_sales"),
+            "daily_sales"
+        );
     }
 
     #[test]
@@ -9034,13 +9134,120 @@ mod tests {
                     .expect("query the stored target");
             assert_eq!(row.0, "serving.mart_bld19_gold");
         }
+
+        /// BLD-33: the new inputs/steps form normalises a raw `gold` input
+        /// zone and target zone to `serving` at the create boundary too.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn create_normalizes_gold_inputs_and_target_to_serving(pool: sqlx::PgPool) {
+            let name = format!("create-gold-new-form-{}", uuid::Uuid::new_v4());
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "name": name,
+                    "kind": "batch",
+                    "inputs": [{"name": "orders", "zone": "gold", "table": "orders"}],
+                    "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM orders"}],
+                    "targetZone": "gold",
+                    "targetTable": "mart_bld33_gold_new",
+                    "schedule": "manual",
+                }))
+                .expect("serialize"),
+            );
+            let (_, ApiJson(created)) = create(
+                State(state_for(&pool)),
+                Extension(super::fixture_user_principal()),
+                HeaderMap::new(),
+                body,
+            )
+            .await
+            .expect("a legacy gold input and target must be accepted as serving");
+            assert_eq!(created.target, "serving.mart_bld33_gold_new");
+            let definition = pipelines::get_definition(&pool, &created.id)
+                .await
+                .expect("get_definition")
+                .expect("the row exists");
+            assert_eq!(definition.inputs[0].zone, "serving");
+            assert_eq!(definition.target_zone, "serving");
+        }
+
+        /// BLD-33: an unknown target or input zone is refused with the
+        /// closed-set fixed sentence (and the `inputs[i]` path), and nothing
+        /// is stored.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn create_refuses_unknown_target_and_input_zones(pool: sqlx::PgPool) {
+            let state = state_for(&pool);
+            let bad_target = format!("create-bad-target-{}", uuid::Uuid::new_v4());
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "name": bad_target,
+                    "kind": "batch",
+                    "sourceZone": "silver",
+                    "sourceTable": "orders",
+                    "transforms": [],
+                    "targetZone": "lake",
+                    "targetTable": "mart_bld33_bad_target",
+                    "schedule": "manual",
+                }))
+                .expect("serialize"),
+            );
+            let err = create(
+                State(state.clone()),
+                Extension(fixture_user_principal()),
+                HeaderMap::new(),
+                body,
+            )
+            .await
+            .expect_err("an unknown target zone must be refused");
+            assert_eq!(err.0.status(), 400);
+            assert_eq!(err.0.to_string(), authored_pipelines::TARGET_ZONE_REFUSED);
+            let stored: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM pipeline_definition WHERE name = $1")
+                    .bind(&bad_target)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("query pipeline_definition");
+            assert!(stored.is_none(), "a refused target zone writes nothing");
+
+            let bad_input = format!("create-bad-input-{}", uuid::Uuid::new_v4());
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "name": bad_input,
+                    "kind": "batch",
+                    "inputs": [{"name": "orders", "zone": "lake", "table": "orders"}],
+                    "steps": [{"name": "copied", "kind": "sql", "sql": "SELECT * FROM orders"}],
+                    "targetZone": "silver",
+                    "targetTable": "mart_bld33_bad_input",
+                    "schedule": "manual",
+                }))
+                .expect("serialize"),
+            );
+            let err = create(
+                State(state),
+                Extension(fixture_user_principal()),
+                HeaderMap::new(),
+                body,
+            )
+            .await
+            .expect_err("an unknown input zone must be refused");
+            assert_eq!(err.0.status(), 400);
+            assert_eq!(
+                err.0.to_string(),
+                format!("inputs[0]: {}", authored_pipelines::INPUT_ZONE_REFUSED)
+            );
+            let stored: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM pipeline_definition WHERE name = $1")
+                    .bind(&bad_input)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("query pipeline_definition");
+            assert!(stored.is_none(), "a refused input zone writes nothing");
+        }
     }
 
     /// BLD-13 — `POST /api/pipelines/generate` now runs the same checks
     /// `create` runs. A draft is refused before a row is written, and a
     /// valid one stores the compiled definition, not two empty arrays.
     mod generate_route {
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{body_string_contains, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         use lakehouse_test_support as _;
@@ -9088,6 +9295,17 @@ mod tests {
             catalog_tenant: Option<&str>,
             draft: serde_json::Value,
         ) -> (AppState, MockServer) {
+            state_with_draft_and_clickhouse(pool, catalog_tenant, draft, "http://127.0.0.1:1").await
+        }
+
+        /// The same state with `ClickHouse` pointed at `ch_url`, so a test
+        /// can mount the BLD-25 `DESCRIBE` probe's answer.
+        async fn state_with_draft_and_clickhouse(
+            pool: &sqlx::PgPool,
+            catalog_tenant: Option<&str>,
+            draft: serde_json::Value,
+            ch_url: &str,
+        ) -> (AppState, MockServer) {
             let llm = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
@@ -9102,7 +9320,7 @@ mod tests {
             let mut env = HashMap::new();
             env.insert("DATABASE_URL".to_owned(), database_url_for(pool));
             env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
-            env.insert("CH_URL".to_owned(), "http://127.0.0.1:1".to_owned());
+            env.insert("CH_URL".to_owned(), ch_url.to_owned());
             env.insert("LLM_URL".to_owned(), llm.uri());
             if let Some(catalog_tenant) = catalog_tenant {
                 env.insert("CATALOG_TENANT_ID".to_owned(), catalog_tenant.to_owned());
@@ -9111,6 +9329,53 @@ mod tests {
                 AppState::new(Config::from_map(&env).expect("a valid test Config")),
                 llm,
             )
+        }
+
+        /// The policy rewrite's metadata reads, answered as an empty/no-mask
+        /// catalog so only the `DESCRIBE` probe decides the outcome.
+        async fn mount_rewrite_metadata_ok(ch: &MockServer) {
+            Mock::given(method("POST"))
+                .and(body_string_contains("system.columns"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "meta": [
+                        {"name": "name", "type": "String"},
+                        {"name": "type", "type": "String"},
+                        {"name": "default_kind", "type": "String"},
+                        {"name": "default_expression", "type": "String"}
+                    ],
+                    "data": [
+                        {"name": "id", "type": "UInt64", "default_kind": "", "default_expression": ""},
+                        {"name": "status", "type": "String", "default_kind": "", "default_expression": ""}
+                    ],
+                    "rows": 2,
+                })))
+                .mount(ch)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("system.tables"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "meta": [], "data": [], "rows": 0,
+                })))
+                .mount(ch)
+                .await;
+        }
+
+        /// A ClickHouse mock that answers the policy rewrite's metadata
+        /// reads and a successful `DESCRIBE` with one column.
+        async fn mount_describe_ok(ch: &MockServer) {
+            mount_rewrite_metadata_ok(ch).await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("DESCRIBE"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "meta": [
+                        {"name": "name", "type": "String"},
+                        {"name": "type", "type": "String"}
+                    ],
+                    "data": [{"name": "id", "type": "UInt64"}],
+                    "rows": 1,
+                })))
+                .mount(ch)
+                .await;
         }
 
         fn generate_body(instruction: &str, database: &str) -> Bytes {
@@ -9275,6 +9540,80 @@ mod tests {
             assert_eq!(definition.transforms, vec!["filter(status = 'active')"]);
         }
 
+        /// BLD-19 + BLD-33: a raw `gold` database submitted to `generate`
+        /// stores its input and target as `serving`.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn generate_normalizes_a_legacy_gold_database_to_serving(pool: sqlx::PgPool) {
+            let (state, _llm) = state_with_draft(
+                &pool,
+                Some(SEED_TENANT),
+                json!({
+                    "name": "generated_gold_sales",
+                    "kind": "batch",
+                    "sourceTable": "sales",
+                    "targetTable": "sales_out",
+                    "schedule": "On demand",
+                    "incrementalColumn": null,
+                    "transforms": ["dedupe(id)"],
+                }),
+            )
+            .await;
+
+            let (status, ApiJson(created)) = generate(
+                State(state),
+                Extension(fixture_member_principal()),
+                HeaderMap::new(),
+                generate_body("load the daily sales files", "gold"),
+            )
+            .await
+            .expect("a legacy gold database must be accepted as serving");
+
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(created.target, "serving.sales_out");
+            let definition = pipelines::get_definition(&pool, &created.id)
+                .await
+                .expect("read the stored definition")
+                .expect("the row exists");
+            assert_eq!(definition.inputs[0].zone, "serving");
+            assert_eq!(definition.target_zone, "serving");
+        }
+
+        /// BLD-33: `generate` refuses a database outside the closed set with
+        /// the shared target-zone sentence and stores nothing.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn generate_refuses_an_unknown_database_zone(pool: sqlx::PgPool) {
+            let (state, _llm) = state_with_draft(
+                &pool,
+                Some(SEED_TENANT),
+                json!({
+                    "name": "generated_bad_zone",
+                    "kind": "batch",
+                    "sourceTable": "sales",
+                    "targetTable": "sales_out",
+                    "schedule": "On demand",
+                    "incrementalColumn": null,
+                    "transforms": [],
+                }),
+            )
+            .await;
+
+            let err = generate(
+                State(state),
+                Extension(fixture_member_principal()),
+                HeaderMap::new(),
+                generate_body("load the daily sales files", "lake"),
+            )
+            .await
+            .expect_err("an unknown database zone must be refused");
+
+            assert_eq!(err.0.status(), 400);
+            assert_eq!(err.0.to_string(), authored_pipelines::TARGET_ZONE_REFUSED);
+            assert!(
+                row_named(&pool, "generated_bad_zone").await.is_none(),
+                "a refused generated draft must not be stored"
+            );
+        }
+
         /// `BLD-25`: when the LLM proposes a dirty `targetTable` (schema-prefixed,
         /// hyphenated/uppercase, reserved `__`, or empty), `generate` sanitizes or
         /// falls back to a strictly valid identifier and returns `201` instead of `400`.
@@ -9328,6 +9667,170 @@ mod tests {
                     "dirty targetTable {dirty_target:?}"
                 );
             }
+        }
+
+        /// BLD-36: a realistic model response to a valid instruction (with
+        /// the prompt's exact transform grammar and schema-qualified table
+        /// names) returns 201 with a saveable draft, not a
+        /// `malformed transform` 400 from our own schema/prompt mismatch.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn generate_with_a_realistic_model_response_returns_a_saveable_draft(
+            pool: sqlx::PgPool,
+        ) {
+            let ch = MockServer::start().await;
+            mount_describe_ok(&ch).await;
+            let (state, _llm) = state_with_draft_and_clickhouse(
+                &pool,
+                Some(SEED_TENANT),
+                json!({
+                    "name": "daily_active_sales",
+                    "kind": "batch",
+                    "sourceTable": "silver.sales",
+                    "targetTable": "silver.daily_sales",
+                    "schedule": "Every hour",
+                    "incrementalColumn": null,
+                    "incrementalStrategy": "append",
+                    "partitionGranularity": "day",
+                    "lookbackHours": 0,
+                    "transforms": ["dedupe(order_id)", "filter(status = 'active')"],
+                }),
+                &ch.uri(),
+            )
+            .await;
+
+            let (status, ApiJson(created)) = generate(
+                State(state),
+                Extension(fixture_member_principal()),
+                HeaderMap::new(),
+                generate_body("take active orders, one per order_id, hourly", "silver"),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("valid instruction must return 201: {err:?}"));
+
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(created.target, "silver.daily_sales");
+            let definition = pipelines::get_definition(&pool, &created.id)
+                .await
+                .expect("read the stored definition")
+                .expect("the row exists");
+            assert_eq!(definition.inputs[0].table, "sales");
+            assert_eq!(
+                definition.transforms,
+                vec!["dedupe(order_id)", "filter(status = 'active')"]
+            );
+            assert_eq!(definition.steps.len(), 1, "the transform step is stored");
+            assert_eq!(created.schedule, "Every hour");
+        }
+
+        /// BLD-36: an invalid draft naming a column the engine does not have
+        /// is refused with the existing fixed 422 sentence before any row is
+        /// stored.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn generate_refuses_an_unknown_column_before_storing(pool: sqlx::PgPool) {
+            let ch = MockServer::start().await;
+            mount_rewrite_metadata_ok(&ch).await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("DESCRIBE"))
+                .respond_with(ResponseTemplate::new(404).set_body_string(
+                    "Code: 47. DB::Exception: Unknown expression identifier \
+                     `missing_col` in scope. (UNKNOWN_IDENTIFIER)",
+                ))
+                .mount(&ch)
+                .await;
+            let (state, _llm) = state_with_draft_and_clickhouse(
+                &pool,
+                Some(SEED_TENANT),
+                json!({
+                    "name": "bad_column_draft",
+                    "kind": "batch",
+                    "sourceTable": "sales",
+                    "targetTable": "sales_out",
+                    "schedule": "On demand",
+                    "incrementalColumn": null,
+                    "transforms": ["filter(missing_col = 'x')"],
+                }),
+                &ch.uri(),
+            )
+            .await;
+
+            let err = generate(
+                State(state),
+                Extension(fixture_member_principal()),
+                HeaderMap::new(),
+                generate_body("filter missing_col", "silver"),
+            )
+            .await
+            .expect_err("an unknown column must be refused before storing");
+
+            assert_eq!(err.0.status(), 422);
+            let message = err.0.to_string();
+            assert!(
+                message.contains("column that does not exist"),
+                "the fixed missing-column sentence is used: {message:?}"
+            );
+            assert!(
+                !message.contains("DB::Exception") && !message.contains("UNKNOWN_IDENTIFIER"),
+                "SEC-11: raw engine text must never leak: {message:?}"
+            );
+            assert!(
+                row_named(&pool, "bad_column_draft").await.is_none(),
+                "a refused draft must not be stored"
+            );
+        }
+
+        /// BLD-36: an invalid draft naming a table that does not exist (the
+        /// `Code: 60` case BLD-25 used to skip) is refused before storing.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn generate_refuses_an_unknown_table_before_storing(pool: sqlx::PgPool) {
+            let ch = MockServer::start().await;
+            mount_rewrite_metadata_ok(&ch).await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("DESCRIBE"))
+                .respond_with(ResponseTemplate::new(404).set_body_string(
+                    "Code: 60. DB::Exception: Table silver.no_such_table does not exist. \
+                     (UNKNOWN_TABLE)",
+                ))
+                .mount(&ch)
+                .await;
+            let (state, _llm) = state_with_draft_and_clickhouse(
+                &pool,
+                Some(SEED_TENANT),
+                json!({
+                    "name": "bad_table_draft",
+                    "kind": "batch",
+                    "sourceTable": "no_such_table",
+                    "targetTable": "sales_out",
+                    "schedule": "On demand",
+                    "incrementalColumn": null,
+                    "transforms": [],
+                }),
+                &ch.uri(),
+            )
+            .await;
+
+            let err = generate(
+                State(state),
+                Extension(fixture_member_principal()),
+                HeaderMap::new(),
+                generate_body("read the missing table", "silver"),
+            )
+            .await
+            .expect_err("an unknown table must be refused before storing");
+
+            assert_eq!(err.0.status(), 422);
+            let message = err.0.to_string();
+            assert!(
+                message.contains("table that does not exist"),
+                "the fixed missing-table sentence is used: {message:?}"
+            );
+            assert!(
+                !message.contains("DB::Exception") && !message.contains("UNKNOWN_TABLE"),
+                "SEC-11: raw engine text must never leak: {message:?}"
+            );
+            assert!(
+                row_named(&pool, "bad_table_draft").await.is_none(),
+                "a refused draft must not be stored"
+            );
         }
     }
 
@@ -9606,8 +10109,10 @@ mod tests {
             );
         }
 
-        /// BLD-11 D9 (F6): a Run now on a job that never loads answers 409
-        /// with the try-again text, not the old bare token-check sentence.
+        /// BLD-11 D9 (F6) + BLD-34(c): a Run now on a job that never loads
+        /// answers 409 with the fixed try-again sentence, and never exposes
+        /// the `PIPELINE_RUN_TOKEN` environment variable name to the caller
+        /// (the operator detail stays in the log/docs).
         #[sqlx::test(migrations = "../../migrations")]
         async fn run_now_on_a_job_that_never_loads_says_to_try_again(pool: sqlx::PgPool) {
             use wiremock::matchers::{body_string_contains, method};
@@ -9648,6 +10153,14 @@ mod tests {
             assert!(
                 text.contains("try again in a minute"),
                 "the 409 says to try again: {text}"
+            );
+            assert!(
+                !text.contains("PIPELINE_RUN_TOKEN"),
+                "BLD-34(c): the caller must not see the operator env var name: {text}"
+            );
+            assert!(
+                text.contains(LAUNCH_JOB_NOT_LOADED),
+                "the caller gets the fixed still-loading sentence: {text}"
             );
         }
 
@@ -10202,6 +10715,67 @@ mod tests {
             .await
             .expect("valid schema promotes draft to ready");
             assert_eq!(promoted.status, "ready");
+        }
+
+        /// BLD-36: a stored draft whose compiled SQL names a table that does
+        /// not exist (`Code: 60`, which BLD-25 skipped) cannot be promoted to
+        /// `ready`; it answers the fixed 422 sentence and stays a draft.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn ready_rejects_an_unknown_table_via_clickhouse_describe_check(pool: sqlx::PgPool) {
+            use wiremock::matchers::{body_string_contains, method};
+            use wiremock::{Mock, MockServer, ResponseTemplate};
+
+            let offline = state_for(&pool);
+            let draft = create_draft(&offline).await;
+
+            let ch = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("DESCRIBE"))
+                .respond_with(ResponseTemplate::new(404).set_body_string(
+                    "Code: 60. DB::Exception: Table does not exist in scope SELECT * FROM t. \
+                     (UNKNOWN_TABLE)",
+                ))
+                .mount(&ch)
+                .await;
+            let mut env = HashMap::new();
+            env.insert("DATABASE_URL".to_owned(), database_url_for(&pool));
+            env.insert("ICEBERG_QUERY_DB".to_owned(), "icecat_api".to_owned());
+            env.insert("CATALOG_TENANT_ID".to_owned(), SEED_TENANT.to_owned());
+            env.insert("CH_URL".to_owned(), ch.uri());
+            let state = AppState::new(Config::from_map(&env).expect("a valid test Config"));
+
+            let err = set_status_route(
+                State(state),
+                Some(Extension(fixture_unrestricted_principal())),
+                HeaderMap::new(),
+                Path(draft.id.clone()),
+                status_body("ready"),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                err.0.status(),
+                422,
+                "unknown table must return 422: {err:?}"
+            );
+            let message = err.0.to_string();
+            assert!(
+                message.contains("table that does not exist"),
+                "message must classify the missing table: {message:?}"
+            );
+            assert!(
+                !message.contains("DB::Exception") && !message.contains("UNKNOWN_TABLE"),
+                "SEC-11: raw ClickHouse error text must never leak: {message:?}"
+            );
+            let current = pipelines::get_pipeline(&pool, &draft.id)
+                .await
+                .expect("get_pipeline")
+                .expect("row exists");
+            assert_eq!(
+                current.status, "draft",
+                "failed schema check must leave pipeline in draft"
+            );
         }
 
         // ── BLD-18: Pause must stop a target-lag pipeline ───────────────
