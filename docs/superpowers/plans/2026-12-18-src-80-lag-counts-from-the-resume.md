@@ -210,3 +210,19 @@ by hand in rustfmt style. Skipped: nothing from the plan.
 ## Review
 
 (planner appends here)
+
+### Review round 1 (planner, 2026-12-18, head `3866e442a`)
+
+Diff read against D1–D5 and AGENTS.md. No `BLOCKER`, no `SHOULD-FIX`.
+
+- D1a/b/c are each in `table_lag`, and the QA case is a unit test (Behind 400, no alert at 15 min).
+- `NotKnownSince` still tests staleness on `observed_at`; only `since` is floored.
+- `evaluate` takes `(silent, resumed_at)` as one tuple parameter, which keeps it under clippy's
+  argument limit. The comment at the site says why. Accepted as a reading of D3: the pair is
+  exactly what `stored_silence` returns.
+- sqlx test: the helpers (`harness`, `cdc_connector`, `post`, `call`, `open_flag`,
+  `deliveries`) exist in the module. `public.orders` is a selected table, and
+  `record_last_change` upserts. The silence (heartbeat 3 h old, resume 4 min ago) keeps the
+  `backlog: 0` post from recording a caught-up time, so the read is behind by 240–300 s.
+- Line widths are checked by hand (the `read_lag` call is 99 columns).
+- Not verified locally: cargo is never run on this VM (owner rule). CI on the PR is the check.
