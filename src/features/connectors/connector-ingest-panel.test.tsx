@@ -11,6 +11,8 @@ import {
   loadModeProblem,
   lockedColumns,
   NO_SCHEDULED_RUNS_WHILE_PAUSED,
+  PAUSE_CONFIRM_TEXT,
+  PAUSE_CONFIRM_TITLE,
   REST_OLD_OBJECT_NOTE,
   targetProblem,
 } from "./connector-ingest-panel"
@@ -67,6 +69,8 @@ function stubFetch(
     listing?: unknown[]
     onRun?: (body: unknown) => Response
     onResume?: () => Response
+    /** SRC-75 D8: how Pause is answered (the default pauses). */
+    onPause?: () => Response
   } = {}
 ): Call[] {
   const calls: Call[] = []
@@ -88,6 +92,7 @@ function stubFetch(
       return body ? json(body) : json({ error: "not found" }, 404)
     }
     if (url.endsWith("/resume") && method === "POST") return options.onResume ? options.onResume() : json({ resumed: true })
+    if (url.endsWith("/pause") && method === "POST") return options.onPause ? options.onPause() : json({ paused: true })
     // SRC-13: names first (`/discovery/list`), the columns of one object when it is opened (`/discovery/preview`).
     if (url.endsWith("/discovery/list") && method === "POST") {
       return json({
@@ -1484,6 +1489,65 @@ describe("ConnectorIngestPanel resume", () => {
     panel({ pausedReason: null })
     expect(await screen.findByText(/Next run/)).toBeDefined()
     expect(screen.queryByText(NO_SCHEDULED_RUNS_WHILE_PAUSED)).toBeNull()
+  })
+})
+
+/**
+ * SRC-75 D8 (QA LH-SRC-3-09 finding 1): a connector that does not capture changes can be paused from the Runs card,
+ * after a confirmation; one that captures changes keeps its own Pause on the Change capture tab.
+ */
+describe("ConnectorIngestPanel pause", () => {
+  const BATCH = { ...SPEC, sourceObjects: [{ name: "public.orders", target: "northwind_orders" }] }
+  const panel = (props: Partial<React.ComponentProps<typeof ConnectorIngestPanel>> = {}) =>
+    render(<ConnectorIngestPanel connectorId="conn-northwind" connectorName="northwind" layout="page" {...props} />)
+
+  it("offers Pause next to Run now for a batch connector, asks first, posts it and tells the page", async () => {
+    const calls = stubFetch(BATCH)
+    const onPaused = mock(() => {})
+    panel({ onPaused })
+    await screen.findByRole("button", { name: "Run now" })
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(PAUSE_CONFIRM_TITLE)).toBeDefined()
+    expect(within(dialog).getByText(PAUSE_CONFIRM_TEXT)).toBeDefined()
+    // Nothing is paused until the person confirms.
+    expect(calls.some((c) => c.url.endsWith("/pause"))).toBe(false)
+    fireEvent.click(within(dialog).getByRole("button", { name: "Pause" }))
+    await waitFor(() => expect(onPaused).toHaveBeenCalled())
+    const post = calls.find((c) => c.url.endsWith("/api/connectors/conn-northwind/pause"))
+    expect(post?.method).toBe("POST")
+  })
+
+  it("shows the refusal in the dialog and does not tell the page", async () => {
+    stubFetch(BATCH, undefined, { onPause: () => json({ error: "The connector could not be paused." }, 409) })
+    const onPaused = mock(() => {})
+    panel({ onPaused })
+    fireEvent.click(await screen.findByRole("button", { name: "Pause" }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Pause" }))
+    expect(await within(dialog).findByText("The connector could not be paused.")).toBeDefined()
+    expect(onPaused).not.toHaveBeenCalled()
+  })
+
+  it("offers no Pause while the connector is paused", async () => {
+    stubFetch(BATCH)
+    panel({ onPaused: () => {}, pausedReason: "Paused by a person" })
+    await screen.findByRole("button", { name: "Resume" })
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
+  })
+
+  it("offers no Pause for a connector that captures changes, which has its own", async () => {
+    stubFetch({ ...BATCH, adapter: "cdc", ingestMode: "cdc" })
+    panel({ onPaused: () => {} })
+    await screen.findByRole("button", { name: "Run now" })
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
+  })
+
+  it("offers no Pause where the page cannot show the pause", async () => {
+    stubFetch(BATCH)
+    panel()
+    await screen.findByRole("button", { name: "Run now" })
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
   })
 })
 

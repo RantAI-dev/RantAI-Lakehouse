@@ -493,6 +493,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
               pausedReason={c.pausedReason}
               waitingTables={waiting.tables}
               onResumed={state.reload}
+              onPaused={state.reload}
               onRunEnded={handleRunEnded}
               signInReason={signedOut ? "Sign in on the connector page before running." : null}
             />
