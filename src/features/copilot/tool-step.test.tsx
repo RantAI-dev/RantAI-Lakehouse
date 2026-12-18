@@ -361,6 +361,23 @@ describe("set_pipeline_target_lag's confirmed result (AI-50)", () => {
     expect(container.textContent).toContain("Target lag cleared for qa_evan_p2.")
   })
 
+  it("says cleared when the call sent {} to clear and the result has no targetLag field", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "set_pipeline_target_lag",
+          args: { pipeline: "qa_evan_p2", targetLag: {} },
+          ok: true,
+          confirmed: true,
+          result: { id: "pl-1", name: "qa_evan_p2", orchestratorReloaded: false },
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("Target lag cleared for qa_evan_p2.")
+    expect(container.textContent).not.toContain("Target lag updated")
+  })
+
   it("says downstream when the confirmed result is a downstream target", () => {
     const { container } = render(
       <ToolStepCard

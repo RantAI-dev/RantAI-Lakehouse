@@ -355,7 +355,15 @@ function StepBody({ step }: { step: ToolStep }) {
       "the pipeline";
     const targetLag = "targetLag" in res ? res.targetLag : args.targetLag;
     let line: string;
-    if (targetLag === null) {
+    const clears =
+      targetLag === null ||
+      (typeof targetLag === "object" &&
+        targetLag !== null &&
+        (() => {
+          const kind = asObj(targetLag).kind;
+          return kind === undefined || kind === null || (typeof kind === "string" && kind.trim() === "");
+        })());
+    if (clears) {
       line = `Target lag cleared for ${pipeline}.`;
     } else {
       const target = asObj(targetLag);

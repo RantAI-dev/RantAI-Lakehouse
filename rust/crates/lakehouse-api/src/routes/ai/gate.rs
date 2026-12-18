@@ -571,10 +571,13 @@ fn target_lag_summary(args: &Map<String, Value>) -> String {
         .get("pipeline")
         .and_then(Value::as_str)
         .unwrap_or("the pipeline");
-    match args.get("targetLag") {
-        Some(Value::Null) => format!(
+    let clear = || {
+        format!(
             "Clears the target lag of pipeline {pipeline}; it runs only on its schedule and triggers."
-        ),
+        )
+    };
+    match args.get("targetLag") {
+        Some(Value::Null) => clear(),
         Some(Value::Object(target)) => match target.get("kind").and_then(Value::as_str) {
             Some("lag") => match target.get("minutes").and_then(Value::as_i64) {
                 Some(minutes) => format!(
@@ -585,7 +588,9 @@ fn target_lag_summary(args: &Map<String, Value>) -> String {
             Some("downstream") => format!(
                 "Sets pipeline {pipeline} to a downstream target lag: it refreshes when its downstream readers need it."
             ),
-            _ => format!("Sets the target lag of pipeline {pipeline}."),
+            // QA AI-50 retest: the model sends `{}` (or a null/empty kind) to
+            // clear, so an object without a known kind reads as a clear too.
+            _ => clear(),
         },
         _ => format!("Sets or clears the target lag of pipeline {pipeline}."),
     }
@@ -1492,6 +1497,16 @@ mod tests {
             summary,
             "Clears the target lag of pipeline qa_evan_p2; it runs only on its schedule and triggers."
         );
+
+        // QA AI-50 retest: `{}` (or a null/empty kind) means clear too.
+        for empty in [json!({}), json!({ "kind": null }), json!({ "kind": "" })] {
+            args.insert("targetLag".to_owned(), empty);
+            let summary = summary_for(spec("set_pipeline_target_lag"), &args);
+            assert_eq!(
+                summary,
+                "Clears the target lag of pipeline qa_evan_p2; it runs only on its schedule and triggers."
+            );
+        }
     }
 
     /// F2.9 (PR #59 review): `trigger_pipeline` without `runConfig`
