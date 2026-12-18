@@ -37,6 +37,12 @@ export type Msg = {
   chartCreated?: boolean;
   /** The steps the request still has, sent back after the draft is confirmed (`AI-15`). */
   nextStep?: string;
+  /**
+   * A synthetic continuation message the console sends back to the model
+   * (`AI-15`): kept in the conversation and sent as history, never shown as
+   * the person's bubble (`AI-50` QA retest).
+   */
+  internal?: boolean;
   /** Wall time from send to answer, measured in this browser. */
   elapsedMs?: number;
   /** When the message was sent or the answer arrived (ISO). Older saved messages have none. */
@@ -529,6 +535,8 @@ function useCopilotState(
       ...(history ?? messagesRef.current),
       {
         id: newMsgId(), role: "user", content: q, at: new Date().toISOString(),
+        // AI-50: the continuation is model context, not a bubble the person typed.
+        ...(options?.continuation ? { internal: true } : {}),
         // The picks ride along so the bubble can pill their tokens (`AI-26`);
         // the request below sends only `{ kind, key }`, as before.
         ...(options?.mentions?.length ? { mentions: options.mentions } : {}),

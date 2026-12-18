@@ -1569,6 +1569,108 @@ mod t1_3_tests {
         );
     }
 
+    /// AI-50 QA r2: a pipeline passed by id gets its name on the confirmation
+    /// card, scoped to the caller's tenant reach (another tenant sees nothing).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn confirmation_card_names_the_pipeline_by_its_name_for_an_id(pool: PgPool) {
+        let (state, _dagster) = state_with_pg(&pool).await;
+        let tenant = seed_tenant(&pool).await;
+        let created = lakehouse_store::pipelines::create_pipeline(
+            &pool,
+            &lakehouse_store::pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
+                inputs: Vec::new(),
+                steps: Vec::new(),
+                name: "qa-ai50-pipeline".to_owned(),
+                kind: "batch".to_owned(),
+                source_zone: "bronze".to_owned(),
+                source_table: "raw".to_owned(),
+                incremental_column: None,
+                transforms: Vec::new(),
+                fbic_enabled: false,
+                target_zone: "silver".to_owned(),
+                target_table: "qa_ai50_out".to_owned(),
+                schedule: "manual".to_owned(),
+                owner: None,
+                description: None,
+                max_retries: None,
+                tenant_id: Some(tenant),
+                depends_on: Vec::new(),
+                connector_id: None,
+                id: None,
+                target_lag: None,
+                run_as: None,
+            },
+            None,
+        )
+        .await
+        .expect("create the pipeline");
+        let principal = Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: vec![tenant],
+            display_name: "Owner".to_owned(),
+            permissions: PermissionSet::parse("pipeline:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+        let mut args = Map::new();
+        args.insert("pipeline".to_owned(), json!(created.id));
+        args.insert("targetLag".to_owned(), Value::Null);
+        assert_eq!(
+            crate::routes::ai::target_lag_pipeline_display(&state, Some(&principal), &args).await,
+            Some("qa-ai50-pipeline".to_owned())
+        );
+        let refusal = crate::routes::ai::gate::decide_by_name(
+            true,
+            Some(&principal.permissions),
+            "set_pipeline_target_lag",
+            &args,
+            None,
+            None,
+            None,
+        )
+        .expect("a needs_confirmation card");
+        let (card, outcome, _, _) = crate::routes::ai::confirm_outcome(
+            &state,
+            Some(&principal),
+            "set_pipeline_target_lag",
+            &args,
+            refusal,
+        )
+        .await;
+        assert_eq!(outcome, "needs_confirmation");
+        assert_eq!(
+            card["summary"],
+            json!(
+                "Clears the target lag of pipeline qa-ai50-pipeline; it runs only on its schedule and triggers."
+            ),
+            "{card}"
+        );
+        assert!(
+            !card["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&created.id),
+            "the internal id must not be shown: {card}"
+        );
+
+        let other_tenant = seed_tenant(&pool).await;
+        let outsider = Principal {
+            tenant_ids: vec![other_tenant],
+            ..principal
+        };
+        assert_eq!(
+            crate::routes::ai::target_lag_pipeline_display(&state, Some(&outsider), &args).await,
+            None,
+            "another tenant never learns the name"
+        );
+    }
+
     /// BLD-2 review R1 BLOCKER 1: the assistant tool refuses cross-tenant pipelines
     /// by id and by name, returning 404 and leaving state untouched.
     #[sqlx::test(migrations = "../../migrations")]

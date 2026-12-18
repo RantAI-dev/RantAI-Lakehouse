@@ -768,7 +768,7 @@ fn create_chart_layers_part(args: &Map<String, Value>) -> String {
     )
 }
 
-fn summary_for(spec: &ToolSpec, args: &Map<String, Value>) -> String {
+pub(crate) fn summary_for(spec: &ToolSpec, args: &Map<String, Value>) -> String {
     let s = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     match spec.name {
         "trigger_lakehouse_build" => "Rebuilds the lakehouse (Bronze → Silver → Gold).".to_owned(),

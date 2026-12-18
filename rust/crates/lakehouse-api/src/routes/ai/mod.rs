@@ -1384,6 +1384,10 @@ const INTERNAL_REASONING_MARKERS: &[&str] = &[
     "account may not change",
     "asks them to ask an administrator",
     "ask them to ask an administrator",
+    // AI-50 QA r2: the synthetic continuation after Confirm leaked into the
+    // Thinking box when the model reasoned about it.
+    "confirmed and saved:",
+    "do not draft these again",
 ];
 
 /// Whether `text` is a dump of the server's internal system prompt or tool
@@ -2533,6 +2537,35 @@ pub async fn tool_call(
         .into_response()
 }
 
+/// The display name of a pipeline passed by `pl-…` id to
+/// `set_pipeline_target_lag`, scoped to the caller's own tenant reach so a
+/// confirmation card cannot reveal another tenant's pipeline name. A plain
+/// name (or no principal/pool) returns `None`: the summary already shows it.
+async fn target_lag_pipeline_display(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Option<String> {
+    let raw = args.get("pipeline").and_then(Value::as_str)?;
+    if !raw.starts_with("pl-") {
+        return None;
+    }
+    let principal = principal?;
+    let pool = state.pg.as_deref()?;
+    let scope = crate::routes::authored_pipelines::resolve_caller_scope(
+        principal,
+        &axum::http::HeaderMap::new(),
+    )
+    .ok()?;
+    let (name, tenant_id): (String, Option<uuid::Uuid>) =
+        sqlx::query_as("SELECT name, tenant_id FROM pipeline_definition WHERE id = $1")
+            .bind(raw)
+            .fetch_optional(pool)
+            .await
+            .ok()??;
+    crate::routes::authored_pipelines::matches_scope(scope, tenant_id).then_some(name)
+}
+
 /// The `WriteLow` confirm arm both dispatch sites run, for a call the gate sent
 /// to `needs_confirmation`: the undo's check first (`AI-21` follow-up), then the
 /// card. A refused call is the tool result and no card is drafted, so the card
@@ -2551,6 +2584,21 @@ async fn confirm_outcome(
         Err(error) => return (error, "failed", None, None),
     };
     let mut refusal = refusal;
+    // AI-50: when the model passes an authored pipeline's id to
+    // set_pipeline_target_lag, show the pipeline's name on the confirmation
+    // card (scoped like the write) instead of the internal pl-… id.
+    if name == "set_pipeline_target_lag"
+        && let Some(display) = target_lag_pipeline_display(state, principal, &args).await
+        && let Some(spec) = registry::find(name)
+        && let Some(card) = refusal.as_object_mut()
+    {
+        let mut named = args.clone();
+        named.insert("pipeline".to_owned(), Value::String(display));
+        card.insert(
+            "summary".to_owned(),
+            Value::String(gate::summary_for(spec, &named)),
+        );
+    }
     if let Some(card) = refusal.as_object_mut() {
         card.insert("args".to_owned(), Value::Object(args.clone()));
     }
@@ -2686,12 +2734,27 @@ fn chat_response_body(
 /// conversation instead of stopping at the first draft.
 ///
 /// Only the last non-empty line counts, and only when the turn really has a
-/// pending confirmation: a `NEXT:` line in the middle of an answer is the
-/// model's own text and stays where it is.
+/// pending *draft* confirmation (`create_board`, `create_chart`, `update_chart`,
+/// `create_tab` or `create_calculated_field`): a `NEXT:` line in the middle of
+/// an answer is the model's own text and stays where it is, and an action such
+/// as `set_pipeline_target_lag` is not a draft with dependent objects after it.
+/// QA AI-50 r2 saw the model emit `NEXT:` for a lag clear and the console send
+/// an internal "Confirmed and saved:" continuation as a visible user message.
+const DRAFT_CONFIRMATION_TOOLS: &[&str] = &[
+    "create_board",
+    "create_chart",
+    "update_chart",
+    "create_tab",
+    "create_calculated_field",
+];
+
 fn take_next_step(answer: &str, tool_trace: &[Value]) -> (String, Option<String>) {
-    let pending = tool_trace
-        .iter()
-        .any(|step| step["result"]["needs_confirmation"].as_bool() == Some(true));
+    let pending = tool_trace.iter().any(|step| {
+        step["result"]["needs_confirmation"].as_bool() == Some(true)
+            && step["tool"]
+                .as_str()
+                .is_some_and(|tool| DRAFT_CONFIRMATION_TOOLS.contains(&tool))
+    });
     if !pending {
         return (answer.to_owned(), None);
     }
@@ -5518,6 +5581,36 @@ mod tests {
         }
     }
 
+    /// AI-50 QA r2: a `NEXT:` line after confirming a plain action such as
+    /// `set_pipeline_target_lag` is not a draft continuation; the server keeps
+    /// it in the answer and sends no synthetic continuation. Draft tools and
+    /// the existing board flow still produce `nextStep`.
+    #[test]
+    fn next_step_is_only_taken_for_a_draft_confirmation() {
+        let action = vec![json!({
+            "tool": "set_pipeline_target_lag", "ok": true,
+            "result": { "needs_confirmation": true }
+        })];
+        let (answer, next) = take_next_step(
+            "Cleared.\nNEXT: Confirm, and the 10-minute target lag is removed.",
+            &action,
+        );
+        assert!(next.is_none(), "an action is not a draft: {next:?}");
+        assert!(
+            answer.contains("NEXT:"),
+            "the line stays as written: {answer}"
+        );
+
+        let draft = vec![json!({
+            "tool": "create_board", "ok": true,
+            "result": { "needs_confirmation": true }
+        })];
+        let (answer, next) =
+            take_next_step("The board draft is ready.\nNEXT: add two charts", &draft);
+        assert_eq!(next.as_deref(), Some("add two charts"));
+        assert_eq!(answer, "The board draft is ready.");
+    }
+
     #[test]
     fn a_narrated_preamble_before_final_answer_is_dropped() {
         let answer = "Now I have everything. I will remove the growth claim.\n\nFinal answer:\n\n**CDC is healthy.**";
@@ -5556,6 +5649,8 @@ mod tests {
             "The query note says to run no SQL after the refusal.",
             "Their account does not have the pipeline:write permission, so those tools are withheld because of that permission.",
             "I should not send them to the Pipelines page; do not send them there.",
+            // AI-50 QA r2: reasoning about the synthetic continuation message.
+            "The user message says \"Confirmed and saved: set_pipeline_target_lag pl-x \\\"qa-ai50-pipeline\\\". Do not draft these again. Continue: Confirm, and the 10-minute target lag is removed.\"",
         ] {
             assert!(is_internal_reasoning(dump), "must suppress: {dump}");
         }

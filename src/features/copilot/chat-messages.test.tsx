@@ -84,6 +84,26 @@ describe("ChatMessages (RantAI-Agents layout)", () => {
     expect(container.querySelector("[data-mention-pill]")).toBeNull()
   })
 
+  it("never renders the internal continuation the console sends back to the model (AI-50)", () => {
+    const internal: Msg = {
+      id: "u2",
+      role: "user",
+      content: 'Confirmed and saved: set_pipeline_target_lag pl-x "qa-ai50-pipeline". Do not draft these again. Continue: done',
+      internal: true,
+    }
+    const legacy: Msg = {
+      id: "u3",
+      role: "user",
+      content: 'Confirmed and saved: create_board b1 "Overview". Do not draft these again. Continue: add two charts',
+    }
+    const { container } = renderMessages({
+      messages: [conversation[0], internal, conversation[1], legacy],
+      busy: false,
+    })
+    expect(container.textContent).not.toContain("Confirmed and saved:")
+    expect(container.textContent).toContain("There are 6 datasets.")
+  })
+
   it("shows the answer with a closed reasoning box, one row per tool and the answer time, and no name or avatar", () => {
     const { container } = renderMessages({ messages: conversation, busy: false })
     const view = within(container)

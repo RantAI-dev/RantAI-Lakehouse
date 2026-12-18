@@ -361,7 +361,7 @@ describe("the Copilot goes on after the draft is confirmed (AI-15)", () => {
     });
   });
 
-  it("shows the continuation in the chat as a message of the person", async () => {
+  it("keeps the continuation in the conversation for the model but hides it from the chat", async () => {
     renderCopilot();
 
     await act(async () => {
@@ -376,6 +376,7 @@ describe("the Copilot goes on after the draft is confirmed (AI-15)", () => {
     expect(typed.at(-1)?.content).toBe(
       'Confirmed and saved: create_board b1 "Overview". Do not draft these again. Continue: add two charts',
     );
+    expect(typed.at(-1)?.internal).toBe(true);
   });
 
   it("sends nothing when the draft is cancelled", async () => {
