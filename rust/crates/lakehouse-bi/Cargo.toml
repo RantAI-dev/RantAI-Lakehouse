@@ -17,6 +17,7 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+lakehouse-test-support = { path = "../lakehouse-test-support" }
 wiremock = { workspace = true }
 tokio = { workspace = true }
 

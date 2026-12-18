@@ -6203,6 +6203,61 @@ mod tests {
         );
     }
 
+    /// BI-86: a fresh install has no `console` tables, so the bootstrap must
+    /// create every one of them before it ALTERs any, and run again cleanly.
+    #[tokio::test]
+    async fn the_bi_bootstrap_creates_every_table_on_an_empty_clickhouse_and_is_idempotent() {
+        let (url, _container) = lakehouse_test_support::clickhouse::start().await;
+        let ch = client(&url);
+        ensure_bi_table_uncached(&ch)
+            .await
+            .expect("the bootstrap succeeds on an empty ClickHouse");
+
+        let rows = ch
+            .rows("SHOW TABLES FROM console", None)
+            .await
+            .expect("list the console tables");
+        let tables: std::collections::BTreeSet<String> = rows
+            .iter()
+            .map(|row| row_str(row, "name").to_owned())
+            .collect();
+        let expected: std::collections::BTreeSet<String> = [
+            "bi_board",
+            "bi_board_embed_event",
+            "bi_board_version",
+            "bi_chart",
+            "bi_field",
+            "bi_folder",
+            "bi_hierarchy",
+            "bi_metric",
+            "bi_param",
+            "bi_segment",
+            "bi_source",
+            "bi_user_item",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(tables, expected, "the bootstrap creates every BI table");
+
+        for table in ["bi_folder", "bi_board", "bi_chart"] {
+            let columns = ch
+                .rows(&format!("SHOW COLUMNS FROM console.{table}"), None)
+                .await
+                .expect("list the table columns");
+            assert!(
+                columns
+                    .iter()
+                    .any(|row| row_str(row, "field") == "tenant_id"),
+                "console.{table} has tenant_id: {columns:?}"
+            );
+        }
+
+        ensure_bi_table_uncached(&ch)
+            .await
+            .expect("a second bootstrap run is idempotent");
+    }
+
     #[test]
     fn sankey_and_sunburst_need_a_breakdown_and_a_boxplot_one_measure() {
         let cols: std::collections::HashSet<String> = ["region", "channel", "amount", "qty"]
