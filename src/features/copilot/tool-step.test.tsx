@@ -317,3 +317,115 @@ describe("a run_saved_query step shows the values it ran with (QS-5)", () => {
     expect(container.textContent).not.toContain("= ")
   })
 })
+
+describe("set_pipeline_target_lag's confirmed result (AI-50)", () => {
+  it("shows a short line with the pipeline and interval instead of raw JSON", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "set_pipeline_target_lag",
+          args: { pipeline: "qa_evan_p2", targetLag: { kind: "lag", minutes: 10 } },
+          ok: true,
+          confirmed: true,
+          result: {
+            id: "pl-1",
+            name: "qa_evan_p2",
+            targetLag: { kind: "lag", minutes: 10 },
+            orchestratorReloaded: false,
+          },
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain(
+      "Target lag set for qa_evan_p2: at most 10 minutes behind its inputs.",
+    )
+    expect(container.textContent).not.toContain('"orchestratorReloaded"')
+    expect(container.textContent).not.toContain('"targetLag"')
+    expect(screen.getByRole("button", { name: /View raw/i })).toBeTruthy()
+  })
+
+  it("says cleared when the confirmed result has no target lag", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "set_pipeline_target_lag",
+          args: { pipeline: "qa_evan_p2", targetLag: null },
+          ok: true,
+          confirmed: true,
+          result: { id: "pl-1", name: "qa_evan_p2", targetLag: null, orchestratorReloaded: false },
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("Target lag cleared for qa_evan_p2.")
+  })
+
+  it("says downstream when the confirmed result is a downstream target", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "set_pipeline_target_lag",
+          args: { pipeline: "qa_evan_p2", targetLag: { kind: "downstream" } },
+          ok: true,
+          confirmed: true,
+          result: { id: "pl-1", name: "qa_evan_p2", targetLag: { kind: "downstream" } },
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("Target lag set for qa_evan_p2: downstream.")
+  })
+
+  it("keeps View raw available for diagnostics", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "set_pipeline_target_lag",
+          args: { pipeline: "qa_evan_p2", targetLag: { kind: "lag", minutes: 10 } },
+          ok: true,
+          confirmed: true,
+          result: { id: "pl-1", name: "qa_evan_p2", targetLag: { kind: "lag", minutes: 10 } },
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    fireEvent.click(screen.getByRole("button", { name: /View raw/i }))
+    expect(container.textContent).toContain('"targetLag"')
+    expect(container.textContent).toContain('"minutes": 10')
+  })
+
+  it("keeps the plain error line and the approval box for their paths", () => {
+    const { container, rerender } = render(
+      <ToolStepCard
+        step={{
+          tool: "set_pipeline_target_lag",
+          args: { pipeline: "qa_evan_p2", targetLag: { kind: "lag", minutes: 10 } },
+          ok: false,
+          result: { error: "Pipeline qa_evan_p2 not found" },
+        }}
+      />,
+    )
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("Pipeline qa_evan_p2 not found")
+    expect(container.textContent).not.toContain("Target lag set for")
+
+    rerender(
+      <ToolStepCard
+        step={{
+          tool: "set_pipeline_target_lag",
+          args: { pipeline: "qa_evan_p2", targetLag: { kind: "lag", minutes: 10 } },
+          ok: true,
+          result: {
+            needs_approval: true,
+            approval_id: "appr-1",
+            summary: "Waiting for approval.",
+          },
+        }}
+      />,
+    )
+    expect(container.textContent).toContain("Waiting for approval.")
+    expect(container.textContent).toContain("pending approval")
+    expect(container.textContent).not.toContain("Target lag set for")
+  })
+})
