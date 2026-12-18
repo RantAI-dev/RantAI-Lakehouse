@@ -164,7 +164,48 @@ false one.
 
 ## Handoff
 
-(developer appends here)
+### Slice 1 (developer, Sonnet 5.5)
+
+Commits on `fix/src-80-lag-counts-from-resume`, after `1931f8a28`:
+
+1. `SRC-80 fix(api): no lag number counts time before the last resume`. This
+   commit holds tasks 1 and the caller changes of task 2 together: changing
+   the signatures of `table_lag`/`tables_lag` forces the callers to change in
+   the same commit to compile.
+2. `SRC-80 test(api): a resumed capture reads behind from the resume and raises no alert`
+   (task 2's sqlx test).
+3. `SRC-80 docs: ...` (task 3, and this handoff).
+
+What changed, per decision:
+
+- D1a: silent anchor is `max(last_source_ts, silent.since)`.
+- D1b: behind anchor is the later of last change / caught-up, then floored
+  at the resume; a table with neither stays "not known yet".
+- D1c: staleness still tests `observed_at`; `NotKnownSince.since` is
+  `max(observed_at, resumed_at)`.
+- D2: `Silence` unchanged.
+- D3: `table_lag` and `tables_lag` take `resumed_at` before `now`.
+  `stored_silence` returns `(Option<Silence>, Option<OffsetDateTime>)` from its
+  one heartbeat read; `evaluate` takes that pair as one parameter (a plain
+  extra argument would make 8, over clippy's `too_many_arguments` limit of 7);
+  `read_lag` passes `heartbeat.last_resume`. No second query.
+- D4: no migration, no console or contract change.
+- D5: module doc of `capture_lag.rs` ("A silent source" corrected, a section
+  "A pause is not lag" added) and the feature page Limits line.
+
+Tests added (unit, `capture_lag.rs`): the QA case (silent, Behind 400, no
+alert at 15 min); a stopped table resumed (Behind 100); not known since the
+resume (`since` 9 000, crossing with 300 s at a 1-minute limit); a change after
+the resume still counts from the change (Behind 300). Existing tests got `None`
+for the new parameter and nothing else. sqlx test in `routes/capture_lag.rs`:
+`a_resumed_capture_is_behind_by_the_time_since_the_resume_and_raises_no_alert`
+(seeds the heartbeat and last change at -3 h and `capture_resumed_at` at -4 min
+with `UPDATE`, so no earlier post opens an alert).
+
+Verification: cargo not run locally (owner rule); not verified. CI runs
+`cargo test -p lakehouse-api capture_lag`, fmt and clippy. Formatting was done
+by hand in rustfmt style. Skipped: nothing from the plan.
+
 
 ## Review
 

@@ -191,7 +191,9 @@ promise it keeps better than it says:
   may not appear as a second row if both happen within 15 minutes. A connector a person paused
   is not evaluated and shows "Paused", not a number.
 - **A pause is not lag.** After a resume the lag counts from the resume; changes made during the
-  pause show as backlog until they are applied. A source change time in the future is stored as
+  pause show as backlog until they are applied. This holds for a silent capture and for "Not known
+  since" too: no number and no age counts from before the resume (`SRC-80`; a pause of 2 h 18 min
+  once read as 186 min behind and raised a false alert). A source change time in the future is stored as
   now. Kafka Connect not answering counts as "not running": a table is then never "up to date".
 - **Rare ordering.** If delivering an alert fails and the flag cannot be put back, that alert is
   lost; a concurrent post that closes an alert whose delivery then fails can leave the two out of
