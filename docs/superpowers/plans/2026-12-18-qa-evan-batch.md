@@ -290,3 +290,35 @@ and any mismatch against this plan. No developer opens or merges a PR.
 - Revamping any screen; changes stay inside the named fixes.
 - Changing the signed-embed read model away from `Dashboard Viewer`
   (BI-26 D10 stays; `SEC-111` enforces coverage at publication instead).
+
+## Handoff and review
+
+### Track `fix/qa-evan-web-27-bld-34-35` (merged first, commits `3f08948de`..`958ee0470`)
+
+Developer handoff, 2026-12-18:
+- `3f08948de` WEB-27: narrow pipeline editor (rail stacks until desktop,
+  filter condition row stacks until desktop, min-w-0/truncation, wrapped
+  headers/tabs).
+- `526086bd0` BLD-33 console label: Flow/Settings show Full rebuild with
+  no incremental cursor for `kind === "batch"` even with a stale stored
+  cursor.
+- `dc0ab2b52` BLD-34 console: displayed refusals use 1-based `Input N` /
+  `Step N` while wire `inputs[i]`/`steps[i]` targeting stays; stale save
+  refusal clears when the definition changes; columns state is honest
+  (`none`/`loading`/`unavailable`/`ready`) and fields stay free text;
+  left-join help says NULL; `/pipelines/new` HTTP-redirects to
+  `/pipelines/create`.
+- `958ee0470` BLD-35: classify `not published:` reasons (raw and
+  `Failure(description="…")` wrapped), scan past >6 upstream errors, keep
+  upstream `failed during` out of the banner, keep fallback.
+- Developer checks: `bun test src/features/pipelines src/lib/pipeline-editor.test.ts src/lib/pipeline-text.test.ts src/components/app-shell/nav-config.test.ts` -> 434 pass, 0 fail (19 files); eslint on touched files clean; `git diff --check HEAD` clean. `bun run typecheck` had pre-existing missing `@tiptap/*` typings in untouched `src/features/dashboards` files; no errors in touched files. Browser check at 768/320 not run by developer.
+
+Review (orchestrator), after merging into `fix/qa-20261218-evan`:
+- Re-ran the same bun test set on the merged tree: 434 pass, 0 fail (54.34s); eslint on all touched files clean.
+- Diff checked against the decisions: no Rust/dashboards/copilot/upload files touched; `displayErrorMessage` keeps the wire path for `errorTarget`; `saveStale` only clears display, not targeting; start of `cargo`/synthetic errors unchanged.
+- Findings: none blocking. Note for QA: `/pipelines/new` redirect is config-level, verify on the dev server (already asked the gmktec agent to curl it).
+- Not yet tested by owner; track 1 deployed to gmktec branch `fix/qa-20261218-evan` at `958ee0470` and test prompt sent.
+
+Track 2 (`fix/qa-evan-bld-33-34-36`), Track 3 (`fix/qa-evan-bld-37`),
+Track 4 (`fix/qa-evan-ai-49-50`) and Track 5 (`fix/qa-evan-sec-111`)
+handoffs/reviews follow after their merge.
