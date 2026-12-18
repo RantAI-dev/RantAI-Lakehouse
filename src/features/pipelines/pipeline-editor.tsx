@@ -41,6 +41,7 @@ import {
   columnsRead,
   definitionBody,
   definitionChanged,
+  displayErrorMessage,
   droppedPublished,
   editorProblems,
   editorStateFrom,
@@ -107,6 +108,7 @@ import {
   UnknownStepPane,
   type ConnectorSource,
   type FailedRow,
+  type InputColumnsState,
   type Invalid,
 } from "./pipeline-editor-panes"
 import { isSchedulable, PipelineScheduleField } from "./pipeline-schedule-field"
@@ -272,10 +274,17 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   // BLD-27 (LH-BLD-1-08): track table-level access refusals per input so the
   // input pane surfaces an honest refusal instead of "once the table exists".
   const [inputInaccessible, setInputInaccessible] = React.useState<Record<string, string | null>>({})
-  const reportColumns = React.useCallback((id: string, columns: Column[] | null, inaccessible: string | null) => {
-    setInputColumns((prev) => (prev[id] === columns ? prev : { ...prev, [id]: columns }))
-    setInputInaccessible((prev) => (prev[id] === inaccessible ? prev : { ...prev, [id]: inaccessible }))
-  }, [])
+  // BLD-34: whether the input's columns are loading, could not be loaded, or
+  // are ready, so the input pane says the honest state for a chosen table.
+  const [inputColumnsState, setInputColumnsState] = React.useState<Record<string, InputColumnsState>>({})
+  const reportColumns = React.useCallback(
+    (id: string, columns: Column[] | null, inaccessible: string | null, state: InputColumnsState) => {
+      setInputColumns((prev) => (prev[id] === columns ? prev : { ...prev, [id]: columns }))
+      setInputInaccessible((prev) => (prev[id] === inaccessible ? prev : { ...prev, [id]: inaccessible }))
+      setInputColumnsState((prev) => (prev[id] === state ? prev : { ...prev, [id]: state }))
+    },
+    []
+  )
   // Cursor suggestions: the columns already known for the inputs. Free text
   // stays allowed — a column the editor has not read yet is still valid.
   const cursorSuggestions = React.useMemo(
@@ -329,6 +338,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   // through the body that was sent (a preview sends a part of the
   // definition, so `inputs[0]` there may be the editor's third input).
   const previewError = preview.status === "error" ? preview.error.message : null
+  const previewErrorDisplay = previewError ? displayErrorMessage(previewError) : null
   const previewErrorItem = previewError && ran ? errorItemId(ran, errorTarget(previewError)) : null
   // A step's columns are known once it was previewed: they feed the pickers
   // of a form step that reads it.
@@ -391,7 +401,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
       <StepSqlSection
         text={shown ? shown.data : null}
         stale={shown !== null && currentKey !== shown.key}
-        error={ranSql === step.id && stepSql.status === "error" ? stepSql.error.message : null}
+        error={ranSql === step.id && stepSql.status === "error" ? displayErrorMessage(stepSql.error.message) : null}
         pending={ranSql === step.id && stepSql.status === "pending"}
         onShow={() => void showStepSql(step.id)}
         onSwitch={() => setSwitching(step.id)}
@@ -482,28 +492,49 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   const [sent, setSent] = React.useState<{
     inputIds: string[]
     stepIds: string[]
+    /** The body the save sent, so a refusal goes away once the definition changes (BLD-34). */
+    bodyKey: string
     /** Each form step's operations as sent, so a refused one is marked only while they are unchanged (R1-S7). */
     transforms: Record<string, string[]>
     /** BLD-16: each form step's body as sent, so a refused `<field>[j]` row is marked only while the step is unchanged (R1-S7's rule, kept for the form kinds). */
     forms: Record<string, PipelineStep>
   } | null>(null)
+  /** The whole save body plus the materialization fields, for stale-refusal checks (BLD-34). */
+  function saveRequestKey(): string {
+    return JSON.stringify({
+      ...saveBody(),
+      kind,
+      incrementalColumn: kind === "incremental" ? incrementalColumn.trim() : undefined,
+      incrementalStrategy,
+      partitionGranularity,
+      lookbackHours: Number(lookbackHours) || 0,
+      fbicEnabled,
+      connectorId: connectorId.trim() || null,
+    })
+  }
   async function handleSubmit() {
     // The bodies a save sends, once: the step a refusal names is found in
     // them by id, and the row it marks stays marked only while the step's
     // body is still this one.
     const bodies = definitionBody(inputs, editor.steps)
+    const body = saveBody()
     setSent({
       inputIds: inputs.map((input) => input.id),
       stepIds: editor.steps.map((step) => step.id),
+      bodyKey: saveRequestKey(),
       transforms: Object.fromEntries(editor.steps.flatMap((step) => (step.kind === "transform" ? [[step.id, step.transforms]] : []))),
       forms: Object.fromEntries(editor.steps.map((step, index) => [step.id, bodies.steps[index]])),
     })
-    const result = await save.run(saveBody())
+    const result = await save.run(body)
     // Straight to the pipeline's own page, where it can be marked ready and
     // run; the list is one click away.
     if (result) router.push(`/pipelines/${encodeURIComponent(existing?.id ?? result.id)}`)
   }
-  const saveError = save.status === "error" ? save.error.message : null
+  // BLD-34: a stale refusal is cleared when the definition it was for
+  // changes, instead of lingering until the next submit.
+  const saveStale = sent !== null && saveRequestKey() !== sent.bodyKey
+  const saveError = save.status === "error" && !saveStale ? save.error.message : null
+  const saveErrorDisplay = saveError ? displayErrorMessage(saveError) : null
   const saveTarget = saveError ? errorTarget(saveError) : null
   const errorItem = sent ? errorItemId(sent, saveTarget) : null
   // D7: a refusal that names an item selects it, on the Build tab.
@@ -662,7 +693,8 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
   // ── the pane of the selected item ──────────────────────────────────
   const errorMessageId = PANE_REFUSAL_ID
   function problemFor(id: string): React.ReactNode {
-    if (errorItem === id && saveError) return <PaneProblem id={errorMessageId} message={saveError} tone="error" />
+    if (errorItem === id && saveErrorDisplay)
+      return <PaneProblem id={errorMessageId} message={saveErrorDisplay} tone="error" />
     const problem = problems.items[id]
     return problem ? <PaneProblem id={`problem-${id}`} message={problem.message} tone="hint" /> : null
   }
@@ -677,8 +709,8 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
    * that item's pane is open, so the rail now carries its own.
    */
   function railDescription(id: string): string | undefined {
-    if (errorItem === id && saveError) return saveError
-    if (previewErrorItem === id && previewError) return previewError
+    if (errorItem === id && saveErrorDisplay) return saveErrorDisplay
+    if (previewErrorItem === id && previewErrorDisplay) return previewErrorDisplay
     return problems.items[id]?.message
   }
   /**
@@ -688,14 +720,14 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
    * `<field>[j]` row).
    */
   function failedFor(stepId: string): FailedRow {
-    const base = { field: null as string | null, row: null as number | null, message: errorItem === stepId ? saveError : null }
+    const base = { field: null as string | null, row: null as number | null, message: errorItem === stepId ? saveErrorDisplay : null }
     if (sent === null || saveTarget === null || saveTarget.kind !== "step") return base
     if (sent.stepIds[saveTarget.index] !== stepId) return base
     const index = editor.steps.findIndex((step) => step.id === stepId)
     const body = definitionBody(inputs, editor.steps).steps[index]
     const unchanged = JSON.stringify(sent.forms[stepId]) === JSON.stringify(body)
     if (!unchanged) return base
-    return { field: saveTarget.field, row: saveTarget.row, message: errorItem === stepId ? saveError : null }
+    return { field: saveTarget.field, row: saveTarget.row, message: errorItem === stepId ? saveErrorDisplay : null }
   }
 
   /**
@@ -746,6 +778,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
           zoneLabels={ZONE_LABELS}
           columns={inputColumns[input.id] ?? null}
           inaccessible={inputInaccessible[input.id] ?? null}
+          columnsState={inputColumnsState[input.id] ?? (input.table.trim() === "" ? "none" : "loading")}
           problem={problemFor(input.id)}
           invalid={invalidFor(input.id)}
           onRename={(next) => setEditor((prev) => renameItem(prev, input.id, next))}
@@ -792,7 +825,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
                   ? saveTarget.transform
                   : null
               }
-              failedMessage={errorItem === step.id ? saveError : null}
+              failedMessage={errorItem === step.id ? saveErrorDisplay : null}
               failedMessageId={errorMessageId}
               onChange={(patch) => setEditor((prev) => updateStep(prev, step.id, patch))}
             />
@@ -921,10 +954,10 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
         </Button>
       </div>
       {"reason" in request ? <p className="text-xs text-muted-foreground">{request.reason}</p> : null}
-      {thisRun && previewError ? (
-        <div className="flex flex-col gap-1.5">
-          <p role="alert" className="text-sm text-destructive">
-            {previewError}
+      {thisRun && previewErrorDisplay ? (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <p role="alert" className="min-w-0 whitespace-pre-wrap break-words text-sm text-destructive">
+            {previewErrorDisplay}
           </p>
           {ran && ran.key !== currentKey ? (
             // R1-S5: an old refusal is marked as an old answer is.
@@ -971,7 +1004,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
             <p className="text-xs text-muted-foreground">There are more rows; the preview shows the first 100.</p>
           ) : null}
         </div>
-      ) : !(thisRun && previewError) && currentBody ? (
+      ) : !(thisRun && previewErrorDisplay) && currentBody ? (
         <EmptyState className="py-6" title="Not previewed yet" description="Run the preview to see its first rows." />
       ) : null}
     </section>
@@ -993,7 +1026,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
       canSubmit={canSubmit}
       submitting={save.status === "pending"}
       // A refusal that names an item is shown in that item's pane (D7).
-      error={saveError && !errorItem ? saveError : null}
+      error={saveErrorDisplay && !errorItem ? saveErrorDisplay : null}
       onSubmit={() => void handleSubmit()}
       onCancel={() => router.push(backHref)}
       className="min-w-0 max-w-6xl"
@@ -1519,13 +1552,15 @@ function InputColumnsReader({
   id: string
   zone: string
   table: string
-  onColumns: (id: string, columns: Column[] | null, inaccessible: string | null) => void
+  onColumns: (id: string, columns: Column[] | null, inaccessible: string | null, state: InputColumnsState) => void
 }) {
   const quietTable = useQuietValue(table, TABLE_READ_DELAY_MS)
   const catalogNamespace = catalogNamespaceForZone(zone)
-  const columns = useService<{ columns: Column[] | null; inaccessible: string | null }>(
+  const columns = useService<{ columns: Column[] | null; inaccessible: string | null; state: InputColumnsState }>(
     (signal) => {
-      if (quietTable === "") return Promise.resolve({ columns: null, inaccessible: null })
+      if (quietTable.trim() === "") {
+        return Promise.resolve({ columns: null, inaccessible: null, state: "none" as const })
+      }
       if (catalogNamespace !== null) {
         return assetService.getAsset(catalogAssetId(catalogNamespace, quietTable), signal).then((detail) => {
           // The tenant gate answers `200` with `{ supported: false }` and no
@@ -1535,22 +1570,31 @@ function InputColumnsReader({
             return {
               columns: null,
               inaccessible: refusal.reason || "You don't have access to this table.",
+              state: "unavailable" as const,
             }
           }
           const schema: unknown = detail.schema
-          if (!Array.isArray(schema)) return { columns: null, inaccessible: null }
+          if (!Array.isArray(schema)) return { columns: null, inaccessible: null, state: "unavailable" as const }
           const read = schema.map(catalogColumn).filter((column): column is Column => column !== null)
-          return { columns: read.length > 0 ? read : null, inaccessible: null }
+          return {
+            columns: read.length > 0 ? read : null,
+            inaccessible: null,
+            state: read.length > 0 ? ("ready" as const) : ("unavailable" as const),
+          }
         })
       }
       if (zone === BRONZE_ZONE) {
         return lakehouseService.getTableDetail(zone, quietTable, signal).then((detail) => {
-          if (!Array.isArray(detail.schema)) return { columns: null, inaccessible: null }
+          if (!Array.isArray(detail.schema)) return { columns: null, inaccessible: null, state: "unavailable" as const }
           const read = detail.schema.map((field) => ({ name: field.name, type: field.type }))
-          return { columns: read.length > 0 ? read : null, inaccessible: null }
+          return {
+            columns: read.length > 0 ? read : null,
+            inaccessible: null,
+            state: read.length > 0 ? ("ready" as const) : ("unavailable" as const),
+          }
         })
       }
-      return Promise.resolve({ columns: null, inaccessible: null })
+      return Promise.resolve({ columns: null, inaccessible: null, state: "unavailable" as const })
     },
     [catalogNamespace, zone, quietTable]
   )
@@ -1561,9 +1605,17 @@ function InputColumnsReader({
       : columns.status === "error" && columns.error.code === "permission_denied"
         ? columns.error.message
         : null
+  const state: InputColumnsState =
+    quietTable.trim() === ""
+      ? "none"
+      : columns.status === "loading"
+        ? "loading"
+        : columns.status === "error"
+          ? "unavailable"
+          : columns.data.state
   React.useEffect(() => {
-    onColumns(id, ready, inaccessible)
-  }, [id, ready, inaccessible, onColumns])
+    onColumns(id, ready, inaccessible, state)
+  }, [id, ready, inaccessible, state, onColumns])
   return null
 }
 

@@ -319,6 +319,17 @@ describe("WEB-18: no History page", () => {
     expect(fs.existsSync("src/app/copilot/history/page.tsx")).toBe(false)
     expect(ROUTE_ACCESS.some((e) => e.pattern === "/copilot/history")).toBe(false)
   })
+
+  // BLD-34: `/pipelines/new` is an address people and old links still type;
+  // it opens the create page instead of the "Service unavailable" dynamic
+  // pipeline page. Same HTTP redirect as `/copilot/history`, so RouteGuard
+  // never mounts the dynamic route with id `new`.
+  it("keeps /pipelines/new as an HTTP redirect to /pipelines/create", async () => {
+    const { default: nextConfig } = await import("../../../next.config")
+    const redirects = (await nextConfig.redirects?.()) ?? []
+    expect(redirects).toContainEqual({ source: "/pipelines/new", destination: "/pipelines/create", permanent: false })
+    expect(fs.existsSync("src/app/(build)/pipelines/new/page.tsx")).toBe(false)
+  })
 })
 
 describe("BI-44: navigation in a bi-only installation", () => {

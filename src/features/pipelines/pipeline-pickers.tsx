@@ -40,8 +40,14 @@ import {
  * legacy, so opening the picker cannot silently replace it.
  */
 
-/** The line under a column field while the source table is not known. */
-export const COLUMNS_APPEAR_LATER = "Columns appear here once the table exists"
+/**
+ * BLD-34: the honest line under a column field when a chosen table's columns
+ * could not be loaded. It never says the table does not exist: the name was
+ * picked from the list (or typed deliberately), and the fields stay free
+ * text so the person can still fill the step.
+ */
+export const COLUMNS_COULD_NOT_LOAD =
+  "Columns could not be loaded for this table. Type column names in the step fields instead."
 
 /** A stored value the list does not have, marked as such rather than dropped. */
 function heldOption(value: string, offered: readonly string[], suffix: string) {

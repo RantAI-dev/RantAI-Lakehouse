@@ -16,7 +16,7 @@ import {
   type TransformDraft,
 } from "@/lib/transform-draft"
 import { cn } from "@/lib/utils"
-import { COLUMNS_APPEAR_LATER, ColumnField, ColumnsField } from "./pipeline-pickers"
+import { COLUMNS_COULD_NOT_LOAD, ColumnField, ColumnsField } from "./pipeline-pickers"
 
 /**
  * The five operations of a `transform` step: the list of what the step does,
@@ -75,7 +75,7 @@ export function TransformRows({
         still re-validated server-side on save.
       </p>
       {columns === null ? (
-        <p className="mb-2 text-xs text-muted-foreground">{columnsNote ?? COLUMNS_APPEAR_LATER}</p>
+        <p className="mb-2 min-w-0 break-words text-xs text-muted-foreground">{columnsNote ?? COLUMNS_COULD_NOT_LOAD}</p>
       ) : null}
       {transforms.length > 0 ? (
         <ul className="mb-3 space-y-1" aria-label="Operations of this step" aria-describedby={describedBy}>

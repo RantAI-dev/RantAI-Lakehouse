@@ -62,8 +62,12 @@ const nextConfig: NextConfig = {
   // when the client renders the page, and `RouteGuard` (`app-frame.tsx`)
   // renders "You don't have access" instead for an address it has no
   // `ROUTE_ACCESS` entry for, so the redirect never ran.
+  // BLD-34: `/pipelines/new` opens the create page the same way.
   async redirects() {
-    return [{ source: "/copilot/history", destination: "/copilot?open=latest", permanent: false }];
+    return [
+      { source: "/copilot/history", destination: "/copilot?open=latest", permanent: false },
+      { source: "/pipelines/new", destination: "/pipelines/create", permanent: false },
+    ];
   },
 
   // Proxy /api/* to the Rust backend service. Browser URLs stay the same;

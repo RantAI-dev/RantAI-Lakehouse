@@ -1450,6 +1450,20 @@ export function errorTarget(message: string): ErrorTarget | null {
 }
 
 /**
+ * The displayed sentence of an API refusal (BLD-34): the wire path
+ * `inputs[i]` / `steps[i]` stays on the message so targeting still finds the
+ * item (`errorTarget`), while the person reads 1-based human labels
+ * (`Input 2: …`, `Step 1: …`). The field path is dropped because the pane
+ * already marks that control; only the prefix is rewritten, never twice.
+ */
+export function displayErrorMessage(message: string): string {
+  const match = /^(inputs|steps)\[(\d+)\](?:\.[^:\s]+)?:\s*([\s\S]*)$/.exec(message)
+  if (!match) return message
+  const label = match[1] === "inputs" ? "Input" : "Step"
+  return `${label} ${Number(match[2]) + 1}: ${match[3]}`
+}
+
+/**
  * The id of the item a refusal names, through the body that was sent: its
  * `i`-th input or step is the `i`-th id of what was sent (R1-S5; a preview
  * sends a part of the definition, so the index is not the editor's).

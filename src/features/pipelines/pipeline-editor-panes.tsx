@@ -14,6 +14,7 @@ import { RequiredMarker } from "@/components/ui/required"
 import { Switch } from "@/components/ui/switch"
 import { createSqlCompletionSource, sqlCompletionExtension } from "@/features/queries/sql-completion-source"
 import { useService } from "@/hooks/use-service"
+import { cn } from "@/lib/utils"
 import {
   COLUMN_CHANGE_CHOICES,
   MAX_SQL_CHARS,
@@ -40,7 +41,7 @@ import type {
 } from "@/services/contracts/pipelines"
 import { formatSql } from "@/lib/sql-format"
 import { assetService, lakehouseService } from "@/services"
-import { COLUMNS_APPEAR_LATER, ColumnField, ZoneField } from "./pipeline-pickers"
+import { ColumnField, ZoneField } from "./pipeline-pickers"
 import { BRONZE_ZONE } from "./pipeline-reupload-trigger"
 import { TransformRows } from "./pipeline-transform-rows"
 import { catalogNamespaceForZone } from "./pipeline-zones"
@@ -77,7 +78,10 @@ export function PaneProblem({ id, message, tone }: { id?: string; message: strin
     <p
       id={id}
       role={tone === "error" ? "alert" : undefined}
-      className={tone === "error" ? "text-sm text-destructive" : "text-xs text-amber-700 dark:text-amber-400"}
+      className={cn(
+        "min-w-0 break-words",
+        tone === "error" ? "text-sm text-destructive" : "text-xs text-amber-700 dark:text-amber-400"
+      )}
     >
       {message}
     </p>
@@ -113,8 +117,18 @@ function NameField({
   )
 }
 
+export type InputColumnsState = "none" | "loading" | "unavailable" | "ready"
+
 /** The input's columns with their types, as the lakehouse lists them. */
-function ColumnList({ columns, inaccessible }: { columns: Column[] | null; inaccessible?: string | null }) {
+function ColumnList({
+  columns,
+  inaccessible,
+  state,
+}: {
+  columns: Column[] | null
+  inaccessible?: string | null
+  state: InputColumnsState
+}) {
   if (inaccessible) {
     return (
       <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -122,15 +136,27 @@ function ColumnList({ columns, inaccessible }: { columns: Column[] | null; inacc
       </p>
     )
   }
-  if (columns === null) return <p className="text-xs text-muted-foreground">{COLUMNS_APPEAR_LATER}</p>
+  if (columns !== null && columns.length > 0) {
+    return (
+      <ul aria-label="Columns of this table" className="flex flex-wrap gap-1.5">
+        {columns.map((column) => (
+          <li key={column.name} className="max-w-full break-all rounded border border-border px-1.5 py-0.5 font-mono text-[11px]">
+            {column.name} <span className="text-muted-foreground">{formatColumnType(column.type)}</span>
+          </li>
+        ))}
+      </ul>
+    )
+  }
+  if (state === "loading") {
+    return <p className="text-xs text-muted-foreground">Reading this table&apos;s columns…</p>
+  }
+  if (state === "none") {
+    return <p className="text-xs text-muted-foreground">Choose a table to see its columns.</p>
+  }
   return (
-    <ul aria-label="Columns of this table" className="flex flex-wrap gap-1.5">
-      {columns.map((column) => (
-        <li key={column.name} className="rounded border border-border px-1.5 py-0.5 font-mono text-[11px]">
-          {column.name} <span className="text-muted-foreground">{formatColumnType(column.type)}</span>
-        </li>
-      ))}
-    </ul>
+    <p className="text-xs text-muted-foreground">
+      Columns could not be loaded for this table. Type column names in the step fields instead.
+    </p>
   )
 }
 
@@ -161,6 +187,7 @@ export function InputPane({
   zoneLabels,
   columns,
   inaccessible,
+  columnsState = columns !== null ? "ready" : "unavailable",
   problem,
   invalid,
   onRename,
@@ -181,6 +208,8 @@ export function InputPane({
   columns: Column[] | null
   /** BLD-27 (LH-BLD-1-08): honest refusal when the selected input table is inaccessible. */
   inaccessible?: string | null
+  /** BLD-34: why the columns are not listed (none chosen, loading, or could not be loaded). */
+  columnsState?: InputColumnsState
   problem: React.ReactNode
   /** Which control the pane's problem is about (R1-S10). */
   invalid?: Invalid
@@ -325,7 +354,7 @@ export function InputPane({
       </div>
       <div className="min-w-0 space-y-1.5">
         <p className="text-sm font-medium">Columns</p>
-        <ColumnList columns={columns} inaccessible={inaccessible} />
+        <ColumnList columns={columns} inaccessible={inaccessible} state={columnsState} />
       </div>
       {problem}
     </div>
@@ -766,11 +795,10 @@ function ConditionRows({
 }
 
 /**
- * J3, F3: the sentence under the join type. An inner join says what it is;
- * an outer join also says what happens to a row with no match — the
- * engine's default, `0` or empty text, not a blank (F3), said here because
- * the compiler cannot add `join_use_nulls` (the orchestrator owns the
- * `SETTINGS`).
+ * J3, F3 / BLD-34: the sentence under the join type. An inner join says
+ * what it is; an outer join also says what happens to a row with no match —
+ * NULL in the other side's columns (`join_use_nulls`), not `0` or an empty
+ * text.
  */
 const JOIN_TYPES = [
   { value: "inner", label: "inner", note: "Only rows that match." },
@@ -907,10 +935,10 @@ export function JoinStepPane({
           {/* J3: one line per type, so the four are told apart without SQL. */}
           <p className="text-xs text-muted-foreground">{joinType.note}</p>
           {outer ? (
-            // F3: the engine's default on the missing side — said here
-            // because a run shows it and a save cannot change it.
+            // BLD-34: a missing side is NULL (`join_use_nulls`), not `0`
+            // or empty text.
             <p className="text-xs text-muted-foreground">
-              A row with no match gets 0 or an empty text in the other side&apos;s columns, not a blank.
+              A row with no match gets NULL in the other side&apos;s columns, not 0 or empty text.
             </p>
           ) : null}
         </div>

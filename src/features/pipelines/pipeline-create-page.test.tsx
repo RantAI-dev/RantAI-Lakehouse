@@ -567,7 +567,7 @@ describe("the zone and column pickers in the pipeline editor", () => {
       "updated_at DateTime",
       "status String",
     ])
-    expect(screen.queryByText("Columns appear here once the table exists")).toBeNull()
+    expect(screen.queryByText("Columns could not be loaded for this table. Type column names in the step fields instead.")).toBeNull()
     // A form step reading the input picks from those columns, not free text.
     fireEvent.click(screen.getByRole("button", { name: "Operations" }))
     const column = await screen.findByRole("combobox", { name: "Key column" })
@@ -579,15 +579,35 @@ describe("the zone and column pickers in the pipeline editor", () => {
     ])
   })
 
-  it("keeps the fields free text, and says so, while the table does not exist", async () => {
+  it("keeps the fields free text, and says the columns could not be loaded, while the table does not exist", async () => {
     renderEditor()
     fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "no_such_table" } })
     // The detail read answers 404: the columns are unknown, so the page says
-    // why instead of showing an empty list, and a step's field is typed.
-    await waitFor(() => expect(screen.getByText("Columns appear here once the table exists")).toBeTruthy())
+    // the honest state instead of claiming the table does not exist when it
+    // was chosen, and a step's field stays free text.
+    const note = "Columns could not be loaded for this table. Type column names in the step fields instead."
+    await waitFor(() => expect(screen.getByText(note)).toBeTruthy())
+    expect(screen.queryByText("Columns appear here once the table exists")).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "Operations" }))
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Key column" })).toBeTruthy())
-    expect(screen.getByText("Columns appear here once the table exists")).toBeTruthy()
+    expect(screen.getByText(note)).toBeTruthy()
+    expect(screen.queryByText("Columns appear here once the table exists")).toBeNull()
+  })
+
+  it("says a chosen table's columns could not be loaded, not that the table does not exist", async () => {
+    catalogAssets = [{ id: "silver.orders_clean", name: "orders_clean", namespace: "silver" }]
+    // The table is in the picker (the catalog lists it), but its schema read
+    // answers 404: the columns are unknown, and the honest sentence is shown.
+    renderEditor()
+    chooseLastOption(screen.getByRole("combobox", { name: "Zone" }), "Silver")
+    fireEvent.change(screen.getByPlaceholderText("orders_events"), { target: { value: "orders_clean" } })
+    const note = "Columns could not be loaded for this table. Type column names in the step fields instead."
+    await waitFor(() => expect(screen.getByText(note)).toBeTruthy())
+    expect(screen.queryByText("Columns appear here once the table exists")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Operations" }))
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Key column" })).toBeTruthy())
+    expect(screen.getByText(note)).toBeTruthy()
+    expect(screen.queryByText("Columns appear here once the table exists")).toBeNull()
   })
 })
 
@@ -904,9 +924,10 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
     expect(labels).not.toContain("step_2")
   })
 
-  it("selects the step a 422 names, and shows the message in its pane (D7)", async () => {
-    const message = "steps[1]: you may not read a table this step reads"
-    saveAnswer = { status: 422, body: { error: message } }
+  it("selects the step a 422 names, and shows the message in its pane with 1-based labels (D7, BLD-34)", async () => {
+    const wire = "steps[1]: you may not read a table this step reads"
+    const message = "Step 2: you may not read a table this step reads"
+    saveAnswer = { status: 422, body: { error: wire } }
     renderEditor(twoSteps())
     // The first input is selected when the page opens.
     expect(await screen.findByText("Input 1")).toBeTruthy()
@@ -916,11 +937,58 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
     expect(await screen.findByText("Step 2 · SQL")).toBeTruthy()
     const alert = screen.getByRole("alert")
     expect(alert.textContent).toBe(message)
-    // The rail item is the selected one, and is described by the message,
-    // through a sentence the rail carries itself (R1-S10).
+    // The wire prefix is only rewritten for display; targeting still selects
+    // the item it names, and the rail carries the same 1-based sentence.
     const item = screen.getByRole("button", { name: /2\. by_stock/ })
     expect(item.getAttribute("aria-current")).toBe("true")
     expect(document.getElementById(item.getAttribute("aria-describedby") ?? "")?.textContent).toBe(message)
+  })
+
+  it("shows a first-step refusal as Step 1 and selects that step (BLD-34)", async () => {
+    saveAnswer = { status: 422, body: { error: "steps[0]: you may not read a table this step reads" } }
+    renderEditor(twoSteps())
+    fireEvent.click(saveButton(/save changes/i))
+
+    expect(await screen.findByText("Step 1 · Operations")).toBeTruthy()
+    expect(screen.getByRole("alert").textContent).toBe("Step 1: you may not read a table this step reads")
+    expect(screen.getByRole("button", { name: /1\. paid/ }).getAttribute("aria-current")).toBe("true")
+  })
+
+  it("shows a second-input refusal as Input 2 and selects that input (BLD-34)", async () => {
+    saveAnswer = { status: 422, body: { error: "inputs[1]: you may not read this table" } }
+    renderEditor(twoSteps())
+    fireEvent.click(saveButton(/save changes/i))
+
+    expect(await screen.findByText("Input 2")).toBeTruthy()
+    expect(screen.getByRole("alert").textContent).toBe("Input 2: you may not read this table")
+    expect(screen.getByRole("button", { name: /^stock/ }).getAttribute("aria-current")).toBe("true")
+  })
+
+  it("clears a stale refusal when the definition changes, without another submit (BLD-34)", async () => {
+    saveAnswer = { status: 422, body: { error: "steps[0]: this transform is not in the supported grammar" } }
+    const stored = existing()
+    stored.definition = {
+      ...stored.definition!,
+      steps: [{ name: "copy", kind: "sql", sql: "SELECT * FROM orders_raw" }],
+    }
+    renderEditor(stored)
+    await waitFor(() => expect(sent.some((c) => c.path === "/api/lakehouse/tables/bronze/orders_raw")).toBe(true))
+    fireEvent.click(saveButton(/save changes/i))
+    expect(await screen.findByRole("alert")).toBeTruthy()
+    expect(screen.getByRole("alert").textContent).toBe("Step 1: this transform is not in the supported grammar")
+
+    // Changing the SQL the refusal was about clears the stale sentence.
+    const content = await waitFor(() => {
+      const found = document.querySelector(".cm-content")
+      if (!found) throw new Error("no editor yet")
+      return found as HTMLElement
+    })
+    const view = EditorView.findFromDOM(content)
+    if (!view) throw new Error("no editor view")
+    act(() => {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "SELECT 1" } })
+    })
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
   })
 
   it("previews the selected input, and marks the preview stale after an edit", async () => {
@@ -939,11 +1007,11 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
     expect(await screen.findByText("Stale: the definition changed since this preview ran.")).toBeTruthy()
   })
 
-  it("shows the preview's refusal where the preview is", async () => {
+  it("shows the preview's refusal where the preview is, with 1-based labels", async () => {
     previewAnswer = { status: 400, body: { error: "inputs[0]: a zone and a table must be plain names" } }
     renderEditor(existing())
     fireEvent.click(screen.getByRole("button", { name: "Preview" }))
-    expect((await screen.findByRole("alert")).textContent).toBe("inputs[0]: a zone and a table must be plain names")
+    expect((await screen.findByRole("alert")).textContent).toBe("Input 1: a zone and a table must be plain names")
   })
 
   // BLD-1-AC11, WEB-11: the shared refusal sentence, and no item selected
@@ -1077,7 +1145,7 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
     renderEditor(twoSteps())
     selectRail(/2\. by_stock/)
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }))
-    expect((await screen.findByRole("alert")).textContent).toBe("inputs[1]: you may not read this table")
+    expect((await screen.findByRole("alert")).textContent).toBe("Input 2: you may not read this table")
     const call = sent.find((c) => c.path === "/api/pipelines/preview")
     expect((call?.body.inputs as { name: string }[]).map((input) => input.name)).toEqual(["orders_raw", "stock"])
     // The rail marks the input it names.
@@ -1097,8 +1165,8 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
   // row j of that step, and the mark does not move to another row when an
   // earlier one is removed.
   it("marks the operation a refusal names, and drops the mark when the operations change", async () => {
-    const message = "steps[0].transforms[1]: this transform is not in the supported grammar"
-    saveAnswer = { status: 400, body: { error: message } }
+    const message = "Step 1: this transform is not in the supported grammar"
+    saveAnswer = { status: 400, body: { error: "steps[0].transforms[1]: this transform is not in the supported grammar" } }
     const stored = existing()
     stored.definition = {
       ...stored.definition!,
@@ -1116,8 +1184,10 @@ describe("the pipeline editor of inputs and steps (BLD-1 part 1)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove dedupe(id)" }))
     await waitFor(() => expect(rows()).toHaveLength(1))
     expect(rows()[0].className).not.toContain("border-destructive")
-    // The refusal is still said on the step.
-    expect(screen.getAllByText(message).length).toBeGreaterThan(0)
+    // BLD-34: the refusal was for the operations as they were sent; once
+    // they change it is stale and cleared instead of lingering.
+    await waitFor(() => expect(screen.queryByText(message)).toBeNull())
+    expect(screen.queryByRole("alert")).toBeNull()
   })
 
   // BLD-1 part 1 S3 review R1-S10.
@@ -1367,7 +1437,7 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
     await twoKnownInputs()
     fireEvent.click(screen.getByRole("button", { name: /^Join$/ }))
     await screen.findByText("Step 1 · Join")
-    const sentence = "A row with no match gets 0 or an empty text in the other side's columns, not a blank."
+    const sentence = "A row with no match gets NULL in the other side's columns, not 0 or empty text."
     expect(screen.queryByText(sentence)).toBeNull()
     for (const type of ["left", "right", "full"]) {
       chooseOption(screen.getByRole("combobox", { name: "Join type" }), type)
@@ -1449,8 +1519,8 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
   })
 
   it("marks the Join type select for a `steps[0].joinType` refusal (BLD-16 review R4)", async () => {
-    const message = "steps[0].joinType: joinType is one of inner, left, right or full"
-    saveAnswer = { status: 400, body: { error: message } }
+    const message = "Step 1: joinType is one of inner, left, right or full"
+    saveAnswer = { status: 400, body: { error: "steps[0].joinType: joinType is one of inner, left, right or full" } }
     renderEditor()
     await twoKnownInputs()
     fireEvent.click(screen.getByRole("button", { name: /^Join$/ }))
@@ -1474,8 +1544,14 @@ describe("the form kinds in the pipeline editor (BLD-16)", () => {
 
   it("selects the join a 400 names, and marks the pair it names (D7)", async () => {
     const message =
-      "steps[0].on[0]: a column must be a plain name (letters, digits and underscores, not starting with a digit)"
-    saveAnswer = { status: 400, body: { error: message } }
+      "Step 1: a column must be a plain name (letters, digits and underscores, not starting with a digit)"
+    saveAnswer = {
+      status: 400,
+      body: {
+        error:
+          "steps[0].on[0]: a column must be a plain name (letters, digits and underscores, not starting with a digit)",
+      },
+    }
     renderEditor()
     await twoKnownInputs()
     fireEvent.click(screen.getByRole("button", { name: /^Join$/ }))
@@ -1594,7 +1670,7 @@ describe("a form step as SQL (BLD-16, J6)", () => {
     fireEvent.click(showButton())
 
     expect(
-      await screen.findByText("steps[0].transforms[0]: this transform is not in the supported grammar")
+      await screen.findByText("Step 1: this transform is not in the supported grammar")
     ).toBeTruthy()
     expect(document.querySelector(".cm-content")).toBeNull()
   })
