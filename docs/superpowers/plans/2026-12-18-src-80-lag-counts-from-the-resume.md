@@ -202,6 +202,10 @@ for the new parameter and nothing else. sqlx test in `routes/capture_lag.rs`:
 (seeds the heartbeat and last change at -3 h and `capture_resumed_at` at -4 min
 with `UPDATE`, so no earlier post opens an alert).
 
+Fix after PR #877 CI: rustfmt layout of the `evaluate` and `tables_lag` calls
+and `assert_eq!` instead of `assert!(..is_empty())` (clippy `assert_is_empty`);
+still not run locally.
+
 Verification: cargo not run locally (owner rule); not verified. CI runs
 `cargo test -p lakehouse-api capture_lag`, fmt and clippy. Formatting was done
 by hand in rustfmt style. Skipped: nothing from the plan.

@@ -274,8 +274,16 @@ pub async fn observe(
     if let Err(err) = follow_capture_health(pool, &id, &capture).await {
         tracing::warn!(?err, connector_id = %id, "the health of a connector could not follow its capture");
     }
-    if let Err(err) =
-        evaluate(&state, pool, &id, &selected, running, (silent, resumed_at), now).await
+    if let Err(err) = evaluate(
+        &state,
+        pool,
+        &id,
+        &selected,
+        running,
+        (silent, resumed_at),
+        now,
+    )
+    .await
     {
         tracing::warn!(?err, connector_id = %id, "the lag of a connector could not be evaluated");
     }
@@ -509,7 +517,15 @@ pub(super) async fn read_lag(
     let stored = store::list_tables(pool, id).await?;
     let heartbeat = store::get_heartbeat(pool, id).await?;
     let silent = silence(heartbeat.newest, heartbeat.last_resume, now);
-    let lags = tables_lag(&selected, &stored, running, paused, silent, heartbeat.last_resume, now);
+    let lags = tables_lag(
+        &selected,
+        &stored,
+        running,
+        paused,
+        silent,
+        heartbeat.last_resume,
+        now,
+    );
     let limit = store::get_lag_limit(pool, id).await?;
     // A silent source is claimed only while the heartbeat topic is still being
     // read: otherwise it is the orchestrator that says nothing.
@@ -1121,7 +1137,7 @@ mod tests {
         let seconds = orders["seconds"].as_i64().unwrap();
         assert!((240..=300).contains(&seconds), "{seconds}");
         assert!(!open_flag(&pool, &id).await);
-        assert!(deliveries(&h).await.is_empty());
+        assert_eq!(deliveries(&h).await, Vec::<String>::new());
     }
 
     /// The lag limit takes a whole number from 1 to 1440, is audited, is a
