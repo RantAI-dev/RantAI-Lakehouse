@@ -35,6 +35,40 @@ export function isPublicPath(pathname: string): boolean {
 }
 
 /**
+ * The write permissions the assistant's write tools are gated on (AI-49,
+ * derived from `routes/ai/registry.rs`'s non-Read `ToolSpec`s). A role that
+ * holds none of them is read-only through the assistant, even when it holds
+ * `assistant:use`: Build mode would only ever offer refusals. Read-only
+ * permissions that some write tools happen to use (`query:read` for
+ * `save_query`, `dashboard:read` for a report subscription) are deliberately
+ * not here — a role with only those stays in Ask.
+ */
+export const ASSISTANT_WRITE_PERMISSIONS = [
+  "dashboard:write",
+  "metric:write",
+  "pipeline:write",
+  "alert:write",
+  "connector:manage",
+  "workload:cancel",
+  "policy:write",
+  "governance:write",
+] as const
+
+/**
+ * Whether the signed-in person may use Build mode through the assistant:
+ * `assistant:use` and at least one write permission the assistant's write
+ * tools need. The server still filters every tool by permission and refuses
+ * at the dispatch gate; this keeps the console from offering a Build switch
+ * whose every write would be refused (AI-49, QA `LH-BLD-1-11`).
+ */
+export function canBuildAssistant(hasPermission: (permission: string) => boolean): boolean {
+  return (
+    hasPermission("assistant:use") &&
+    ASSISTANT_WRITE_PERMISSIONS.some((permission) => hasPermission(permission))
+  )
+}
+
+/**
  * Where a session with a password rotation pending is sent (`ADM-20`,
  * QA LH-ADM-11-03). The page is the console's own change-password form, which
  * renders the forced variant (no current-password field) for such a session;

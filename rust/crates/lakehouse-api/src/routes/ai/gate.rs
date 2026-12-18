@@ -561,6 +561,36 @@ fn look_summary(name: &str, args: &Map<String, Value>) -> String {
     )
 }
 
+/// The confirmation sentence of `set_pipeline_target_lag` (`AI-50`, QA
+/// `LH-BLD-2-07`): plain words for a time target ("at most N minutes behind"),
+/// a downstream target, or clearing the target lag. The tool used to fall
+/// through to the generic `"… is ready: the user confirms it with the Confirm
+/// button … does not go to Approvals."` text on the card.
+fn target_lag_summary(args: &Map<String, Value>) -> String {
+    let pipeline = args
+        .get("pipeline")
+        .and_then(Value::as_str)
+        .unwrap_or("the pipeline");
+    match args.get("targetLag") {
+        Some(Value::Null) => format!(
+            "Clears the target lag of pipeline {pipeline}; it runs only on its schedule and triggers."
+        ),
+        Some(Value::Object(target)) => match target.get("kind").and_then(Value::as_str) {
+            Some("lag") => match target.get("minutes").and_then(Value::as_i64) {
+                Some(minutes) => format!(
+                    "Sets pipeline {pipeline} to stay at most {minutes} minutes behind its inputs."
+                ),
+                None => format!("Sets a time target lag on pipeline {pipeline}."),
+            },
+            Some("downstream") => format!(
+                "Sets pipeline {pipeline} to a downstream target lag: it refreshes when its downstream readers need it."
+            ),
+            _ => format!("Sets the target lag of pipeline {pipeline}."),
+        },
+        _ => format!("Sets or clears the target lag of pipeline {pipeline}."),
+    }
+}
+
 /// The confirmation sentence of `arrange_board` and `save_board_filters`.
 /// Split out of [`summary_for`] when the board tools of main met phase 3's tab
 /// and look tools there and took it over the line limit (merge of main into
@@ -738,6 +768,7 @@ fn summary_for(spec: &ToolSpec, args: &Map<String, Value>) -> String {
     match spec.name {
         "trigger_lakehouse_build" => "Rebuilds the lakehouse (Bronze → Silver → Gold).".to_owned(),
         "trigger_pipeline" => pipeline_summary(args),
+        "set_pipeline_target_lag" => target_lag_summary(args),
         "create_chart" => {
             // A chart reads either a mart or a dashboard SQL source; name
             // whichever one the call actually uses. The layers tail names
@@ -1427,6 +1458,42 @@ mod tests {
         );
     }
 
+    /// AI-50 (QA `LH-BLD-2-07`): the confirmation card for
+    /// `set_pipeline_target_lag` says in plain words what changes — a time
+    /// target, a downstream target, or clearing it — and never falls back to
+    /// the internal "is ready: ... Confirm button ... Approvals" text.
+    #[test]
+    fn set_pipeline_target_lag_summary_says_the_change_in_plain_words() {
+        let mut args = Map::new();
+        args.insert("pipeline".to_owned(), json!("qa_evan_p2"));
+        args.insert(
+            "targetLag".to_owned(),
+            json!({ "kind": "lag", "minutes": 10 }),
+        );
+        let summary = summary_for(spec("set_pipeline_target_lag"), &args);
+        assert_eq!(
+            summary,
+            "Sets pipeline qa_evan_p2 to stay at most 10 minutes behind its inputs."
+        );
+        assert!(!summary.contains("is ready"), "{summary}");
+        assert!(!summary.contains("Confirm button"), "{summary}");
+        assert!(!summary.contains("Approvals"), "{summary}");
+
+        args.insert("targetLag".to_owned(), json!({ "kind": "downstream" }));
+        let summary = summary_for(spec("set_pipeline_target_lag"), &args);
+        assert_eq!(
+            summary,
+            "Sets pipeline qa_evan_p2 to a downstream target lag: it refreshes when its downstream readers need it."
+        );
+
+        args.insert("targetLag".to_owned(), Value::Null);
+        let summary = summary_for(spec("set_pipeline_target_lag"), &args);
+        assert_eq!(
+            summary,
+            "Clears the target lag of pipeline qa_evan_p2; it runs only on its schedule and triggers."
+        );
+    }
+
     /// F2.9 (PR #59 review): `trigger_pipeline` without `runConfig`
     /// keeps its static `WriteLow` risk — the contextual elevation
     /// [`effective_risk`] applies is gated on the `runConfig` key
@@ -1784,6 +1851,35 @@ mod tests {
         assert_eq!(
             decide(true, Some(&perms), empty_perm_spec, &no_args()),
             None
+        );
+    }
+
+    /// AI-49: every pipeline write tool is refused to a role without
+    /// `pipeline:write` with the permission named, and the read side stays
+    /// allowed to a `pipeline:read` role.
+    #[test]
+    fn pipeline_write_tools_are_refused_without_pipeline_write_and_name_it() {
+        let reader = PermissionSet::parse("assistant:use, query:read, pipeline:read");
+        for tool in [
+            "trigger_lakehouse_build",
+            "trigger_pipeline",
+            "retry_pipeline_run",
+            "pause_pipeline",
+            "resume_pipeline",
+            "cancel_pipeline_run",
+            "create_pipeline",
+            "mark_pipeline_ready",
+            "set_pipeline_target_lag",
+        ] {
+            let refused = decide(true, Some(&reader), spec(tool), &confirmed_args())
+                .unwrap_or_else(|| panic!("{tool} must be refused without pipeline:write"));
+            assert_eq!(refused["reason"], json!("permission"), "{tool}");
+            assert_eq!(refused["required"], json!("pipeline:write"), "{tool}");
+        }
+        assert_eq!(
+            decide(false, Some(&reader), spec("list_pipelines"), &no_args()),
+            None,
+            "reading pipelines still works"
         );
     }
 

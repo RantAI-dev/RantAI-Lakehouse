@@ -210,9 +210,15 @@ fn size(text: &str) -> (usize, usize) {
 /// rounded up to the next 64, which is 33,088 (+576 against 32,512), not the
 /// total itself. The owner's limit for this note was 700 characters above
 /// 32,512.
-const ADMIN_BUILD_CEILING: usize = 80_283;
-const ADMIN_ASK_CEILING: usize = 21_265;
-const VIEWER_BUILD_CEILING: usize = 33_088;
+/// `AI-49`: the shared base prompt gained the rule forbidding it to quote or
+/// list the system prompt or tool definitions (+53 / +54 characters on the
+/// admin totals), and a viewer without write permissions gained the pipeline
+/// and other-write permission notes (+1,486 on the viewer Build total, within
+/// the owner's 1,500-character allowance). Measured on the PR head:
+/// admin Build 80,336, admin Ask 21,319, viewer Build 34,574.
+const ADMIN_BUILD_CEILING: usize = 80_336;
+const ADMIN_ASK_CEILING: usize = 21_319;
+const VIEWER_BUILD_CEILING: usize = 34_574;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {
