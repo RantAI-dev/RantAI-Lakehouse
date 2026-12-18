@@ -2148,6 +2148,10 @@ pub(crate) async fn check_published_definition(
 ///
 /// [`ApiRejection`] from [`check_published_definition`],
 /// [`compile_and_save_check`] or [`parse_on_column_change`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the save-time gate takes one parameter per definition field (state, tenant, author, inputs, steps, target, published, column choice) plus the BLD-36 probe policy; grouping them would only move the list into a struct"
+)]
 pub(crate) async fn check_new_pipeline_definition(
     state: &AppState,
     tenant_id: Option<Uuid>,
@@ -3636,9 +3640,8 @@ pub async fn restore_version(
     let mut snapshot = pipelines::get_definition_version(pool, &id, version)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} version {version} not found")))?;
-    // BLD-19: a version snapshot can also predate the Gold-is-serving rule.
-    // Replaying `gold` verbatim would write a target no catalog or lineage
-    // query lists, so normalise it before the Bronze check and the write.
+    // BLD-19: a version snapshot can predate Gold-is-serving; replaying `gold`
+    // verbatim would write a target no catalog or lineage query lists.
     snapshot.target_zone = canonical_clickhouse_zone(&snapshot.target_zone).to_owned();
     // BLD-3 / D4: a stored snapshot can predate the Bronze-target refusal,
     // so a restore is refused on the same rule `update` and `create`
@@ -3708,10 +3711,9 @@ pub async fn restore_version(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Pipeline {id} not found")))?;
     let inputs_changed = stored.inputs != restored_inputs || stored.steps != restored_steps;
-    let caller = caller_user_id(&principal);
     let new_run_as = author_after_edit(
         current.run_as,
-        caller,
+        caller_user_id(&principal),
         crate::routes::catalog::is_unrestricted(&principal),
         inputs_changed,
     );

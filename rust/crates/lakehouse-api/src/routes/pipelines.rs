@@ -3431,11 +3431,9 @@ pub async fn create(
     let tenant_id = crate::tenant_scope::resolve(&principal, &headers)?;
     let mut body: CreatePipelineBody = parse_body(&body)?;
     // BLD-19: a legacy `gold` target is written as `serving` — the Gold
-    // database `routes::catalog` lists and `routes::lineage` names. This is
-    // the one door the console, an older script and the assistant's
-    // `create_pipeline` tool all come through, so no caller can persist an
-    // orphan `gold` target. Input zones are normalised by `definition_form`
-    // below; `bronze` is left alone for the refusal that follows.
+    // database `routes::catalog` lists and `routes::lineage` names. Input
+    // zones are normalised by `definition_form` below; `bronze` is left alone
+    // for the refusal that follows.
     body.target_zone =
         crate::routes::authored_pipelines::canonical_clickhouse_zone(&body.target_zone).to_owned();
     // BLD-3 / D4: refuse a `bronze` target before anything is written.
@@ -3519,12 +3517,11 @@ pub async fn create(
     // the person the pipeline will read as, before anything is stored. Only a
     // HUMAN principal gets an author: a service identity has no `app_user`
     // row, so it stores `None` and does not run until an admin assigns one.
-    let run_as = author_id(&principal);
     let (published, on_column_change) =
         crate::routes::authored_pipelines::check_new_pipeline_definition(
             &state,
             tenant_id,
-            run_as,
+            author_id(&principal),
             &form.inputs,
             &form.steps,
             (&body.target_zone, &body.target_table),
@@ -3566,7 +3563,7 @@ pub async fn create(
         // exactly what this column exists to stop. Such a row stays
         // `run_as = NULL` and does not run until an admin assigns an
         // author (D2).
-        run_as,
+        run_as: author_id(&principal),
     };
     let created = create_named_pipeline(pool(&state)?, &input, Some(principal.id.uuid())).await?;
     // WS5 item D4: best-effort, never turns a successful create into an
@@ -6076,27 +6073,19 @@ mod tests {
     /// instead of a `malformed transform` 400 from our own mismatch.
     #[test]
     fn pipeline_draft_prompt_matches_the_transform_grammar() {
-        for form in [
-            "dedupe(col)",
-            "filter(col = 'value')",
-            "rename(old,new)",
-            "cast(col,Int64)",
-            "select(col1,col2)",
+        for (form, sample) in [
+            ("dedupe(col)", "dedupe(id)"),
+            ("filter(col = 'value')", "filter(status = 'active')"),
+            ("rename(old,new)", "rename(a,b)"),
+            ("cast(col,Int64)", "cast(id,Int64)"),
+            ("select(col1,col2)", "select(a,b)"),
         ] {
             assert!(
                 PIPELINE_DRAFT_SYSTEM_PROMPT.contains(form),
                 "the draft prompt must name {form}: {PIPELINE_DRAFT_SYSTEM_PROMPT}"
             );
-            let parsed = crate::transform_grammar::parse_transform(
-                &form
-                    .replace("col1,col2", "a,b")
-                    .replace("col = 'value'", "status = 'active'")
-                    .replace("col", "id")
-                    .replace("old", "a")
-                    .replace("new", "b")
-                    .replace("Int64", "Int64"),
-            );
-            assert!(parsed.is_ok(), "example {form} must parse: {parsed:?}");
+            let parsed = crate::transform_grammar::parse_transform(sample);
+            assert!(parsed.is_ok(), "example {sample} must parse: {parsed:?}");
         }
     }
 
@@ -9362,7 +9351,7 @@ mod tests {
                 .await;
         }
 
-        /// A ClickHouse mock that answers the policy rewrite's metadata
+        /// A `ClickHouse` mock that answers the policy rewrite's metadata
         /// reads and a successful `DESCRIBE` with one column.
         async fn mount_describe_ok(ch: &MockServer) {
             mount_rewrite_metadata_ok(ch).await;
