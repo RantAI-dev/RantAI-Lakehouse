@@ -797,6 +797,50 @@ describe("BLD-12 materialization on the pipeline page", () => {
     await screen.findByRole("button", { name: /run now/i })
     expect(screen.queryByRole("button", { name: /full refresh/i })).toBeNull()
   })
+
+  // BLD-33: a batch pipeline keeps an old stored incremental cursor in some
+  // rows; the Flow and Settings summaries must follow `kind` and never call
+  // it "Incremental on updated_at".
+  it("shows Full rebuild and no incremental cursor for a batch pipeline with a stored cursor", async () => {
+    const batchWithStaleCursor: PipelineDetail = {
+      ...PIPELINE,
+      kind: "batch",
+      incrementalColumn: "updated_at",
+      definition: {
+        ...PIPELINE.definition!,
+        incrementalColumn: "updated_at",
+        incrementalStrategy: "append",
+      },
+    }
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: batchWithStaleCursor })
+    renderPage()
+
+    expect(await screen.findByText("Full rebuild every run (no incremental cursor)")).toBeTruthy()
+    expect(screen.queryByText("Incremental on updated_at")).toBeNull()
+    expect(screen.queryByText(/Incremental on/)).toBeNull()
+  })
+
+  it("shows Full rebuild and hides a cursor column in Settings for a batch pipeline", async () => {
+    const batchWithStaleCursor: PipelineDetail = {
+      ...PIPELINE,
+      kind: "batch",
+      incrementalColumn: "updated_at",
+      definition: {
+        ...PIPELINE.definition!,
+        incrementalColumn: "updated_at",
+      },
+    }
+    search = "tab=settings"
+    stubApi({ status: () => "completed", pipeline: batchWithStaleCursor })
+    renderPage()
+
+    const settings = await screen.findByRole("tabpanel", { name: "Settings" })
+    expect(within(settings).getByText("Full rebuild")).toBeTruthy()
+    expect(within(settings).queryByText("Incremental")).toBeNull()
+    expect(within(settings).queryByText("Cursor column")).toBeNull()
+    expect(within(settings).queryByText("updated_at")).toBeNull()
+  })
 })
 
 describe("BLD-27 auto-refresh, freshness sync, lineage focus, and permissions", () => {

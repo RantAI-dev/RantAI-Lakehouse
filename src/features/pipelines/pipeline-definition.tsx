@@ -478,11 +478,16 @@ export function AuthoredFlow({ pipeline }: { pipeline: PipelineDetail }) {
             </>
           )}
           <dl className="mt-1 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-border pt-3 text-xs">
-            {/* Decision 18: every run rebuilds the output (`BLD-12`); a
-                stored incremental column is read by nothing, so it is not
-                presented as how the pipeline loads. */}
+            {/* BLD-33: the load line follows the pipeline's kind, not a
+                stale stored cursor. A batch pipeline says it is a full
+                rebuild with no incremental cursor even if an old save kept
+                `incrementalColumn` in the row. */}
             <dt className="text-muted-foreground">Load</dt>
-            <dd>Every run rebuilds the output table</dd>
+            <dd>
+              {pipeline.kind === "incremental"
+                ? `Incremental on ${def.incrementalColumn || "…"}`
+                : "Full rebuild every run (no incremental cursor)"}
+            </dd>
             {/* BLD-10 D3: the same name the form used, and the same truth.
                 FBIC does nothing in this version, so the row says that --
                 and says what is stored, so a pipeline stored with it on is
