@@ -319,6 +319,47 @@ Review (orchestrator), after merging into `fix/qa-20261218-evan`:
 - Findings: none blocking. Note for QA: `/pipelines/new` redirect is config-level, verify on the dev server (already asked the gmktec agent to curl it).
 - Not yet tested by owner; track 1 deployed to gmktec branch `fix/qa-20261218-evan` at `958ee0470` and test prompt sent.
 
-Track 2 (`fix/qa-evan-bld-33-34-36`), Track 3 (`fix/qa-evan-bld-37`),
-Track 4 (`fix/qa-evan-ai-49-50`) and Track 5 (`fix/qa-evan-sec-111`)
-handoffs/reviews follow after their merge.
+### Track `fix/qa-evan-bld-33-34-36` (API, commit range `271ba4049`..`a776b3454`)
+
+Developer handoff, 2026-12-18 (all three tickets in the first commit because
+they overlap the same pipeline API files):
+- BLD-33: target zone closed to `silver`/`serving`; `bronze` keeps its fixed refusal; unknown target zones get `TARGET_ZONE_REFUSED` naming the allowed choices. Input zones closed to `bronze`/`silver`/`serving`, legacy `gold` canonicalised to `serving` at create/update/generate/restore/assistant paths; compiler enforces the same closed set. Route/unit tests for gold normalisation and unknown zones.
+- BLD-36: draft prompt matches `parse_transform` grammar; model-proposed `sourceTable` sanitised like `targetTable`; `generate` and `draft -> ready` strict `DESCRIBE` probe refuses unknown tables/columns before storing/promoting; realistic model-response and invalid-column/table tests.
+- BLD-34 API: `READS_NOT_INPUT` names the declared input when SQL reads its underlying table (`this step reads orders_raw; read it by its input name orders`), preserving `steps[i]`; pipeline save/preview hidden-table refusal uses `inputs[i]: you may not read this table; ask an administrator for read access` while other surfaces keep SEC-20/GOV-7 wording; first `Run now` fixed 409 no longer exposes `PIPELINE_RUN_TOKEN` (operator detail stays in log); tests updated.
+- Verification: `cargo fmt --check`; `cargo clippy -p lakehouse-api --all-targets -- -D warnings`; unit `pipeline_compile::tests` 70 passed, `create_route::` 5, `generate_route::` 10 plus targeted lib tests; integration `pipeline_definition_save::` 36 passed, `pipeline_preview::` 14, `sec11_guard::` 4. Not verified: full workspace suite / full `it` binary.
+
+Review: merged after A1/R2; overlapping `routes/ai/tools/pipelines.rs` auto-merged (R1 adds a gold-target assistant create test; A1 r2 changes only the tool body/test). No findings yet; compiler/test verification after merge is the gmktec API build and retest.
+
+### Track `fix/qa-evan-bld-37` (commit `0ec6f88e8`)
+
+Developer handoff, 2026-12-18:
+- Upload Review gets default-ON `runDownstream`; `POST /api/uploads/{id}/ingest` validates boolean and stamps `lakehouse/run-downstream` run tag; dependency and chain sensors filter root runs by it (`false` starts no downstream pipeline; absent/`true` keeps cascade); per-pipeline re-upload switch unchanged.
+- `GET /api/pipelines/{id}/reupload-chain`: `ChainStepView.recorded_at` serialises RFC 3339 (DATA-78); chain sensor recognizes a downstream targetLag pipeline launched by `authored_lag_sensor` as this re-upload's run and records `started` without duplicate tagged launch.
+- Setting/changing target lag seeds `pipeline_lag_state` baseline to current input tokens (met, no run); a later real change runs; applied in `apply_set_target_lag` and create with target lag.
+- Verification: `cargo check -p lakehouse-api -p lakehouse-store`; store `pipeline_chain::` 8 passed; API `pipeline_reupload_chain::` 13 passed; Dagster `test_reupload_chain.py` 39 passed + `test_authored_factory.py` passed in combined run (182 passed, 1 new-test expectation fixed and rerun); `bun test src/features/connectors/upload-file-page.test.tsx` 105 passed; `bun run typecheck`; scoped lint; Python lints. Not verified: `cargo test -p lakehouse-api --lib pipeline_lag::` and new `upload_routes` integration tests timed out before finishing; full Dagster/bun suites timed out.
+
+Review: merged cleanly (auto-merge in `authored_pipelines.rs`/`pipelines.rs`); verify `pipeline_lag` + `upload_routes` tests on CI/next run; gmktec API/Dagster rebuild will compile.
+
+### Track `fix/qa-evan-ai-49-50` round 2 (commits `3cf16c50e`, `340f65c68`)
+
+Developer handoff, 2026-12-18, after owner QA found two open items:
+- AI-49: expanded `is_internal_reasoning` markers for paraphrased permission-note reasoning (first sentence, technical name, permission notes, etc.); strengthened prompt rule to forbid quoting/paraphrasing/discussing internal rules/permission notes and apply them silently; added exact QA phrases as tests; prompt pins/ceilings updated.
+- AI-50: `set_pipeline_target_lag` treats object targetLag with missing/null/empty-string `kind` as clear (None) while omitted targetLag and invalid non-empty kinds remain refused; `target_lag_summary` says “Clears the target lag…” for null or unknown-kind object; `tool-step.tsx` shows cleared for `{}`/null result; added Rust DB-backed test and TS test; tool schema/fixture unchanged.
+- Verification: `cargo fmt --check`; clippy `lakehouse-api --all-targets`; `routes::ai::` lib 748 passed (2 ignored); gate 44, prompt 92, set_pipeline_target_lag 6; `ai_chat_stream::` 4, `ai_sql_help` 1, `ai_prompt_size` 1; `bun run typecheck`; targeted bun tests 87 passed; eslint clean.
+
+Review: fast-forwarded onto integration; no conflicts. Orchestrator verified `bun test` merged TS suite (891 passed across 63 files) and `cargo fmt --check`; full Rust build verified via gmktec deploy.
+
+### Track `fix/qa-evan-sec-111` (commit `fd934b421`)
+
+Developer handoff, 2026-12-18:
+- Embed publication: `PUT /api/dashboard/boards` applies SEC-90 publisher-coverage guard to `embedOrigins` edits on an already-enabled board (unless same request disables embedding), not only `embed: true`; Share dialog hides allowed-sites editor when coverage refusal is shown. Sample-token/assistant paths already covered by SEC-90 tests.
+- Narrow-role editing: dashboard page trusts only loaded board's `access.level`, resets edit mode when below edit, gates edit controls by `canWrite` rather than global `dashboard:write`; server remains authoritative.
+- Tests: Rust `embed_publisher_coverage::` 8 passed, `dashboard_access_routes::` 39 passed; TS dashboard tests 51 passed; typecheck; scoped eslint. Not verified: clippy interrupted, full suites/staging live `EMBED_SECRET` not run.
+
+Review: merged cleanly; no findings yet.
+
+### Integration status after all tracks merged (local `d2a086e14`)
+
+Merged tree checks run by orchestrator before deploy: `bun test` scoped to pipelines/copilot/auth/app-shell/upload/dashboard files -> 891 passed, 0 failed (63 files); `cargo fmt --check` pass; Python lint guards pass. `bun run typecheck` still has pre-existing missing `@tiptap/*` typings in untouched dashboard report-editor files. Forced Rust/Python compile+test verification happens on gmktec deploy/CI.
+
+New product finding from QA (not in this batch): an SSO JIT user with no stored `app_user_role`/`app_user_tenant` loses mapped roles/tenant when `pipeline_actor` reloads the author from Postgres, so pipeline save is refused with another tenant's catalog message. Dev stack fixed by adding tenant membership for QA SSO users; a backlog item is needed.
