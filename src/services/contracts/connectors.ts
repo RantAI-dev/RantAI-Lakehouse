@@ -784,7 +784,8 @@ export type IngestSpec = {
   scheduleCron: string | null
   secretRefs: IngestSecretRefs
   /** When the schedule next launches an ingest (ISO, UTC); `null` with no
-   * schedule, and for CDC, which streams on its own. */
+   * schedule, for CDC, which streams on its own, and while the connector is
+   * paused (`SRC-75` D6: the scheduler skips a paused connector). */
   nextRunAt: string | null
 }
 
@@ -1033,6 +1034,11 @@ export type ConnectorRun = {
   /** All attempts at all tables. */
   attempts: number
   endReason: RunEndReason | null
+  /**
+   * Tables whose last attempt was held for a schema decision (`SRC-75` D2). A `completed` run with held tables
+   * loaded the others, not every table.
+   */
+  heldTables: number
 }
 
 /**

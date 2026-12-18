@@ -153,6 +153,15 @@ impl EndReason {
     }
 }
 
+/// Last-line detail of a run the orchestrator stopped while a table waited
+/// for its next attempt (`SRC-73`, QA `LH-SRC-6-53`).
+const STOPPED_WAITING_PHRASE: &str = "the run stopped while a table waited for its next attempt";
+
+/// Last-line detail of a run the orchestrator stopped with no table out of
+/// attempts (`SRC-73`, QA `LH-SRC-6-53`).
+const STOPPED_UNFINISHED_PHRASE: &str =
+    "the run stopped before every table finished; no table failed";
+
 /// The kind of a failed attempt: the fixed words of `SRC-11` decision D2,
 /// the only description of a failure the log ever holds. The first four, and
 /// `rate_limited`, are retried, the rest are not (`other` is an unclassified
@@ -718,6 +727,24 @@ pub async fn end_timed_out_run(
 /// report yet) and a run that already ended are left alone: nothing is
 /// invented for them.
 ///
+/// A success stays `succeeded`/`completed` when a table was held for a schema
+/// decision (the other tables loaded, and the hold is the policy working), but
+/// its last line says how many were held instead of "all tables were
+/// processed" (`SRC-75` D1, QA `TC-1698`, `LH-SRC-3-09`).
+///
+/// A failure is `table_failed` only when the run reported an attempt that
+/// failed with no wait announced, which is a table's final failure; a held
+/// table is not one (`SRC-75` D3). Without one the orchestrator stopped the
+/// run, not a table, so the reason is `other` and the last line says what is
+/// known: a table was waiting for its next attempt, or nothing failed
+/// (`SRC-73`, QA `LH-SRC-6-53`; the same honesty as [`settle_cancelled_run`]).
+/// The status stays `failed`.
+///
+/// The attempts are read just before the end is written, not under the run's
+/// lock: Dagster has already reported the run as ended, so no attempt of it
+/// is still expected. A late one changes only which line is written, never
+/// the status.
+///
 /// # Errors
 ///
 /// [`StoreError::Database`] on a failed statement.
@@ -728,15 +755,97 @@ pub async fn settle_run(
     succeeded: bool,
     at: OffsetDateTime,
 ) -> Result<(), StoreError> {
-    let (status, reason) = if succeeded {
-        (RunStatus::Succeeded, EndReason::Completed)
+    let (status, reason, line) = if succeeded {
+        let line = succeeded_end_line(pool, run_id).await?;
+        (RunStatus::Succeeded, EndReason::Completed, line)
     } else {
-        (RunStatus::Failed, EndReason::TableFailed)
+        let (reason, line) = failed_end(pool, run_id).await?;
+        (RunStatus::Failed, reason, line)
     };
-    match end_run(pool, connector_id, run_id, status, reason, at).await {
+    match end_run_with_line(pool, connector_id, run_id, status, reason, at, &line).await {
         Ok(_) | Err(StoreError::NotFound) => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// The last line of a run that succeeded (`SRC-75` D1): the fixed phrase of
+/// `completed`, or the number of tables whose last attempt was held for a
+/// schema decision. A held table's step succeeds on purpose (`SRC-8` D7), so
+/// the orchestrator's success alone does not mean every table loaded.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failed statement.
+async fn succeeded_end_line(pool: &PgPool, run_id: &str) -> Result<String, StoreError> {
+    // The count the run list shows (`RUN_COLUMNS`), so the last line and the
+    // console's label can never disagree. A run with no record counts none.
+    let sql = format!("SELECT {RUN_COLUMNS} FROM connector_run WHERE run_id = $1");
+    // safe: only the constant `RUN_COLUMNS` is formatted in; values are bound.
+    let row: Option<RunRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await?;
+    let held = row.map_or(0, |row| row.held_tables);
+    let detail = match held {
+        0 => EndReason::Completed.phrase().to_owned(),
+        1 => "1 table held for a schema decision".to_owned(),
+        n => format!("{n} tables held for a schema decision"),
+    };
+    let status = RunStatus::Succeeded.as_str();
+    Ok(format!("run ended: {status}, {detail}"))
+}
+
+/// The reason and last line of a run that failed: `table_failed` when a
+/// table failed for good, otherwise `other` with what is known (`SRC-73`).
+/// A held table is not a failure of the table (`SRC-75` D3): its attempt is
+/// stored as failed with `schema_decision_pending` and no wait, so the final
+/// failure check leaves that class out.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] on a failed statement.
+async fn failed_end(pool: &PgPool, run_id: &str) -> Result<(EndReason, String), StoreError> {
+    // Both flags in one statement: a final failure (retries used up or a
+    // class that is never retried), and a failed attempt that announced a
+    // wait with no later attempt of the same table and target.
+    let (final_failure, waiting): (bool, bool) = sqlx::query_as(
+        "SELECT \
+           EXISTS (SELECT 1 FROM connector_run_attempt a \
+                    WHERE a.run_id = $1 AND a.result = 'failed' \
+                      AND a.wait_seconds IS NULL \
+                      AND a.error_class IS DISTINCT FROM $2), \
+           EXISTS (SELECT 1 FROM connector_run_attempt a \
+                    WHERE a.run_id = $1 AND a.result = 'failed' \
+                      AND a.wait_seconds IS NOT NULL \
+                      AND NOT EXISTS (SELECT 1 FROM connector_run_attempt b \
+                                       WHERE b.run_id = a.run_id \
+                                         AND b.table_name = a.table_name \
+                                         AND b.target = a.target \
+                                         AND b.attempt > a.attempt))",
+    )
+    .bind(run_id)
+    .bind(ErrorClass::SchemaDecisionPending.as_str())
+    .fetch_one(pool)
+    .await?;
+    if final_failure {
+        return Ok((
+            EndReason::TableFailed,
+            format!(
+                "run ended: {}, {}",
+                RunStatus::Failed.as_str(),
+                EndReason::TableFailed.phrase()
+            ),
+        ));
+    }
+    let detail = if waiting {
+        STOPPED_WAITING_PHRASE
+    } else {
+        STOPPED_UNFINISHED_PHRASE
+    };
+    Ok((
+        EndReason::Other,
+        format!("run ended: {}, {detail}", RunStatus::Failed.as_str()),
+    ))
 }
 
 /// Settle a run that is still `running` and that the orchestrator ended as
@@ -801,9 +910,23 @@ struct RunRow {
     rows_loaded: i64,
     attempts: i32,
     end_reason: Option<String>,
+    held_tables: i64,
 }
 
-const RUN_COLUMNS: &str = "run_id, trigger_kind, table_name, status, started_at, ended_at, rows_loaded, attempts, end_reason";
+/// The run's columns, and `held_tables`: how many of its tables' last attempt
+/// was held for a schema decision (`SRC-75` D2), counted as
+/// [`succeeded_end_line`] counts them. The run list only has the run rows, so
+/// the console cannot tell a held table from its attempts without this.
+const RUN_COLUMNS: &str = "run_id, trigger_kind, table_name, status, started_at, ended_at, \
+     rows_loaded, attempts, end_reason, \
+     (SELECT count(*) FROM connector_run_attempt a \
+       WHERE a.run_id = connector_run.run_id \
+         AND a.error_class = 'schema_decision_pending' \
+         AND NOT EXISTS (SELECT 1 FROM connector_run_attempt b \
+                          WHERE b.run_id = a.run_id \
+                            AND b.table_name = a.table_name \
+                            AND b.target = a.target \
+                            AND b.attempt > a.attempt)) AS held_tables";
 
 /// One run in the history (`SRC-11` decision D7). Mirrors the console's
 /// `ConnectorRun`.
@@ -832,6 +955,10 @@ pub struct RunSummary {
     pub attempts: i32,
     /// Why the run ended, one of the fixed words; `null` while it runs.
     pub end_reason: Option<String>,
+    /// Tables whose last attempt was held for a schema decision (`SRC-75`
+    /// D2). A run that ended `completed` with held tables loaded every other
+    /// table, not every table; the console says so.
+    pub held_tables: i64,
 }
 
 impl From<RunRow> for RunSummary {
@@ -849,6 +976,7 @@ impl From<RunRow> for RunSummary {
             rows_loaded: row.rows_loaded,
             attempts: row.attempts,
             end_reason: row.end_reason,
+            held_tables: row.held_tables,
         }
     }
 }

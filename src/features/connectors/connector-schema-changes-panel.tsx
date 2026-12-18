@@ -36,7 +36,9 @@ export const POLICY_CHOICES: { value: SchemaChangePolicy; label: string; line: s
   {
     value: "pause",
     label: "Pause",
-    line: "Any change stops the whole connector until someone approves it.",
+    // `SRC-75` D4 (QA `LH-SRC-3-09` finding 5): the pause is written while the changed table's own step runs, and
+    // the other tables already started in that run finish; the line says so instead of promising a full stop.
+    line: "Any change holds that table and pauses the connector: no new run starts until someone approves it. Tables already loading in that run finish.",
   },
 ]
 
@@ -300,6 +302,7 @@ export function ConnectorSchemaChangesPanel({
   connectorType,
   policy,
   pausedReason = null,
+  runEndedKey = 0,
   onChanged,
   onWaiting,
 }: {
@@ -308,12 +311,22 @@ export function ConnectorSchemaChangesPanel({
   policy: SchemaChangePolicy
   /** The connector's `pausedReason`; only the schema-change one changes what this tab says. */
   pausedReason?: string | null
+  /** Moves on each run that ends (the page's signal that reloads the connector), so the list is read again. */
+  runEndedKey?: number
   onChanged: () => void
   onWaiting?: (tables: Set<string>, groups: number) => void
 }) {
   const list = useService((s) => connectorService.listSchemaChanges(connectorId, s), [connectorId], {
     keepDataOnReload: true,
   })
+  // `SRC-75` D5 (QA `LH-SRC-3-09` finding 2): the tab stays mounted, so a list read at page load stayed empty while
+  // a run paused the connector for a change, and the tab said there was nothing to approve. Read it again when the
+  // pause changes or a run ends, during render (the pattern the page uses for `?tab=`), so no effect sets state.
+  const [seen, setSeen] = React.useState({ pausedReason, runEndedKey })
+  if (seen.pausedReason !== pausedReason || seen.runEndedKey !== runEndedKey) {
+    setSeen({ pausedReason, runEndedKey })
+    list.reload()
+  }
   const data = list.data
   React.useEffect(() => {
     if (data) onWaiting?.(waitingTables(data), groupByTable(data.pending.filter((c) => !isNotice(c))).length)

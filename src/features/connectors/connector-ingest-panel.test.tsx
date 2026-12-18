@@ -10,6 +10,9 @@ import {
   isAutoDisablePause,
   loadModeProblem,
   lockedColumns,
+  NO_SCHEDULED_RUNS_WHILE_PAUSED,
+  PAUSE_CONFIRM_TEXT,
+  PAUSE_CONFIRM_TITLE,
   REST_OLD_OBJECT_NOTE,
   targetProblem,
 } from "./connector-ingest-panel"
@@ -66,6 +69,8 @@ function stubFetch(
     listing?: unknown[]
     onRun?: (body: unknown) => Response
     onResume?: () => Response
+    /** SRC-75 D8: how Pause is answered (the default pauses). */
+    onPause?: () => Response
   } = {}
 ): Call[] {
   const calls: Call[] = []
@@ -87,6 +92,7 @@ function stubFetch(
       return body ? json(body) : json({ error: "not found" }, 404)
     }
     if (url.endsWith("/resume") && method === "POST") return options.onResume ? options.onResume() : json({ resumed: true })
+    if (url.endsWith("/pause") && method === "POST") return options.onPause ? options.onPause() : json({ paused: true })
     // SRC-13: names first (`/discovery/list`), the columns of one object when it is opened (`/discovery/preview`).
     if (url.endsWith("/discovery/list") && method === "POST") {
       return json({
@@ -412,6 +418,7 @@ describe("ConnectorIngestPanel layout", () => {
           rowsLoaded: 7,
           attempts: 1,
           endReason: "completed",
+          heldTables: 0,
         },
       ],
     }
@@ -884,6 +891,7 @@ function record(extra: Record<string, unknown> = {}) {
     rowsLoaded: 100,
     attempts: 1,
     endReason: "completed",
+    heldTables: 0,
     ...extra,
   }
 }
@@ -1101,6 +1109,21 @@ describe("ConnectorIngestPanel runs from the run record", () => {
     expect(await screen.findAllByText("Every table was loaded.")).toHaveLength(1)
     expect(screen.getByText("At least one table could not be loaded.")).toBeDefined()
     expect(screen.getByText("The connector was paused, so nothing was loaded.")).toBeDefined()
+  })
+
+  // SRC-75 D2 (QA TC-1698, LH-SRC-3-09 finding 4): a completed run with a held table did not load every table.
+  it("says how many tables a completed run held for a schema decision, and keeps the plain line without one", async () => {
+    stubFetch(SPEC, {
+      runs: [
+        record({ runId: "run-held-0001", heldTables: 1 }),
+        record({ runId: "run-held-0002", heldTables: 2 }),
+        record({ runId: "run-full-0003", heldTables: 0 }),
+      ],
+    })
+    panel()
+    expect(await screen.findByText("Loaded, except 1 table waiting for a schema decision.")).toBeDefined()
+    expect(screen.getByText("Loaded, except 2 tables waiting for a schema decision.")).toBeDefined()
+    expect(screen.getAllByText("Every table was loaded.")).toHaveLength(1)
   })
 
   // SRC-39 (QA TC-1702): a run the time limit stopped says so, in plain words.
@@ -1440,6 +1463,91 @@ describe("ConnectorIngestPanel resume", () => {
     panel()
     await screen.findByText(`Paused: ${AUTO}`)
     expect((screen.getByRole("button", { name: "Run now" }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  // SRC-75 D6 (QA LH-SRC-3-09 finding 3): the scheduler skips a paused connector. The spec here still carries a
+  // next run, as an older API would send it: the pause decides what is said.
+  it("says no scheduled runs while paused, in place of the next run", async () => {
+    stubFetch({
+      ...SPEC,
+      sourceObjects: [{ name: "public.orders", target: "northwind_orders" }],
+      scheduleCron: "0 2 * * *",
+      nextRunAt: "2026-10-01T02:00:00Z",
+    })
+    panel()
+    expect(await screen.findByText(NO_SCHEDULED_RUNS_WHILE_PAUSED)).toBeDefined()
+    expect(screen.queryByText(/Next run/)).toBeNull()
+  })
+
+  it("says when the schedule next runs once the connector is not paused", async () => {
+    stubFetch({
+      ...SPEC,
+      sourceObjects: [{ name: "public.orders", target: "northwind_orders" }],
+      scheduleCron: "0 2 * * *",
+      nextRunAt: "2026-10-01T02:00:00Z",
+    })
+    panel({ pausedReason: null })
+    expect(await screen.findByText(/Next run/)).toBeDefined()
+    expect(screen.queryByText(NO_SCHEDULED_RUNS_WHILE_PAUSED)).toBeNull()
+  })
+})
+
+/**
+ * SRC-75 D8 (QA LH-SRC-3-09 finding 1): a connector that does not capture changes can be paused from the Runs card,
+ * after a confirmation; one that captures changes keeps its own Pause on the Change capture tab.
+ */
+describe("ConnectorIngestPanel pause", () => {
+  const BATCH = { ...SPEC, sourceObjects: [{ name: "public.orders", target: "northwind_orders" }] }
+  const panel = (props: Partial<React.ComponentProps<typeof ConnectorIngestPanel>> = {}) =>
+    render(<ConnectorIngestPanel connectorId="conn-northwind" connectorName="northwind" layout="page" {...props} />)
+
+  it("offers Pause next to Run now for a batch connector, asks first, posts it and tells the page", async () => {
+    const calls = stubFetch(BATCH)
+    const onPaused = mock(() => {})
+    panel({ onPaused })
+    await screen.findByRole("button", { name: "Run now" })
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(PAUSE_CONFIRM_TITLE)).toBeDefined()
+    expect(within(dialog).getByText(PAUSE_CONFIRM_TEXT)).toBeDefined()
+    // Nothing is paused until the person confirms.
+    expect(calls.some((c) => c.url.endsWith("/pause"))).toBe(false)
+    fireEvent.click(within(dialog).getByRole("button", { name: "Pause" }))
+    await waitFor(() => expect(onPaused).toHaveBeenCalled())
+    const post = calls.find((c) => c.url.endsWith("/api/connectors/conn-northwind/pause"))
+    expect(post?.method).toBe("POST")
+  })
+
+  it("shows the refusal in the dialog and does not tell the page", async () => {
+    stubFetch(BATCH, undefined, { onPause: () => json({ error: "The connector could not be paused." }, 409) })
+    const onPaused = mock(() => {})
+    panel({ onPaused })
+    fireEvent.click(await screen.findByRole("button", { name: "Pause" }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Pause" }))
+    expect(await within(dialog).findByText("The connector could not be paused.")).toBeDefined()
+    expect(onPaused).not.toHaveBeenCalled()
+  })
+
+  it("offers no Pause while the connector is paused", async () => {
+    stubFetch(BATCH)
+    panel({ onPaused: () => {}, pausedReason: "Paused by a person" })
+    await screen.findByRole("button", { name: "Resume" })
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
+  })
+
+  it("offers no Pause for a connector that captures changes, which has its own", async () => {
+    stubFetch({ ...BATCH, adapter: "cdc", ingestMode: "cdc" })
+    panel({ onPaused: () => {} })
+    await screen.findByRole("button", { name: "Run now" })
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
+  })
+
+  it("offers no Pause where the page cannot show the pause", async () => {
+    stubFetch(BATCH)
+    panel()
+    await screen.findByRole("button", { name: "Run now" })
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull()
   })
 })
 

@@ -1159,6 +1159,8 @@ mod tests {
         assert_eq!(run["attempts"], 2);
         assert_eq!(run["durationSeconds"], 74);
         assert_eq!(run["endReason"], "completed");
+        // `SRC-75` D2: always present, so the console can tell a held table.
+        assert_eq!(run["heldTables"], 0);
 
         let uri = format!("/api/connectors/{id}/runs/run-1/log");
         let (status, log) = call(&h, &me, "GET", &uri, None).await;

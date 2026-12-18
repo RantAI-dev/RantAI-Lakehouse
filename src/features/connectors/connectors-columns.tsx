@@ -121,11 +121,14 @@ export function getConnectorColumns(): ColumnDef<Connector>[] {
         const streak = failureStreakLabel(row.original.failureStreak)
         return (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <HealthBadge health={row.original.health} />
-            {streak ? <span className="text-xs text-destructive">{streak}</span> : null}
+            {/* `SRC-75` D7: while paused, the pause takes the health badge's place; the stored health
+                describes the last runs and is shown again after resume. */}
             {row.original.pausedReason ? (
               <Pill tone="warning">Paused: {row.original.pausedReason}</Pill>
-            ) : null}
+            ) : (
+              <HealthBadge health={row.original.health} />
+            )}
+            {streak ? <span className="text-xs text-destructive">{streak}</span> : null}
           </div>
         )
       },

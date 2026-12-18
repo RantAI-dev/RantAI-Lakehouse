@@ -160,14 +160,19 @@ fn time_of_ms(ms: i64, refusal: &str) -> Result<OffsetDateTime, ApiError> {
         .map_err(|_| ApiError::BadRequest(refusal.to_owned()))
 }
 
-/// The capture's silence at `now`, from what is stored.
+/// The capture's silence at `now` and its last resume, from what is stored. The
+/// resume comes from the same read as the silence (`SRC-80`: one query per post),
+/// and the lag counts nothing from before it.
 async fn stored_silence(
     pool: &PgPool,
     id: &str,
     now: OffsetDateTime,
-) -> Result<Option<Silence>, ApiError> {
+) -> Result<(Option<Silence>, Option<OffsetDateTime>), ApiError> {
     let heartbeat = store::get_heartbeat(pool, id).await?;
-    Ok(silence(heartbeat.newest, heartbeat.last_resume, now))
+    Ok((
+        silence(heartbeat.newest, heartbeat.last_resume, now),
+        heartbeat.last_resume,
+    ))
 }
 
 /// The tables connector `id` selects, from its stored ingest spec.
@@ -236,7 +241,7 @@ pub async fn observe(
         // Capped to now, as a source change time is below and for its reason.
         store::record_heartbeat(pool, &id, heartbeat.min(now), now).await?;
     }
-    let silent = stored_silence(pool, &id, now).await?;
+    let (silent, resumed_at) = stored_silence(pool, &id, now).await?;
     for entry in &entries {
         if let Some(backlog) = entry.backlog {
             // Up to date needs all three: nothing waiting, the capture running and
@@ -269,7 +274,17 @@ pub async fn observe(
     if let Err(err) = follow_capture_health(pool, &id, &capture).await {
         tracing::warn!(?err, connector_id = %id, "the health of a connector could not follow its capture");
     }
-    if let Err(err) = evaluate(&state, pool, &id, &selected, running, silent, now).await {
+    if let Err(err) = evaluate(
+        &state,
+        pool,
+        &id,
+        &selected,
+        running,
+        (silent, resumed_at),
+        now,
+    )
+    .await
+    {
         tracing::warn!(?err, connector_id = %id, "the lag of a connector could not be evaluated");
     }
     Ok(ApiJson(ObservationsResponse {
@@ -284,7 +299,9 @@ async fn evaluate(
     id: &str,
     selected: &[String],
     running: bool,
-    silent: Option<Silence>,
+    // The silence and the last resume travel as one pair (what `stored_silence`
+    // returns), which also keeps this under the argument limit of clippy.
+    (silent, resumed_at): (Option<Silence>, Option<OffsetDateTime>),
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
     let detail = connectors::get_connector(pool, id)
@@ -299,7 +316,7 @@ async fn evaluate(
         return Ok(());
     }
     let stored = store::list_tables(pool, id).await?;
-    let lags = tables_lag(selected, &stored, running, false, silent, now);
+    let lags = tables_lag(selected, &stored, running, false, silent, resumed_at, now);
     let limit = store::get_lag_limit(pool, id).await?;
     let name = &detail.connector.name;
     // SRC-71 / LH-SRC-7-09: the full address when the deployment has one.
@@ -500,7 +517,15 @@ pub(super) async fn read_lag(
     let stored = store::list_tables(pool, id).await?;
     let heartbeat = store::get_heartbeat(pool, id).await?;
     let silent = silence(heartbeat.newest, heartbeat.last_resume, now);
-    let lags = tables_lag(&selected, &stored, running, paused, silent, now);
+    let lags = tables_lag(
+        &selected,
+        &stored,
+        running,
+        paused,
+        silent,
+        heartbeat.last_resume,
+        now,
+    );
     let limit = store::get_lag_limit(pool, id).await?;
     // A silent source is claimed only while the heartbeat topic is still being
     // read: otherwise it is the orchestrator that says nothing.
@@ -1059,6 +1084,60 @@ mod tests {
             answer["lag"]["tables"][0]["status"], "up_to_date",
             "{answer}"
         );
+    }
+
+    /// `SRC-80`: a connector resumed four minutes ago, whose last change and
+    /// heartbeat are three hours old, is behind by about four minutes: the pause
+    /// is not lag. No alert opens, and no webhook is sent.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_resumed_capture_is_behind_by_the_time_since_the_resume_and_raises_no_alert(
+        pool: sqlx::PgPool,
+    ) {
+        let h = harness(&pool, true).await;
+        let id = cdc_connector(&h, "lag resumed").await;
+        let me = user(&[h.tenant]);
+        let long_ago = OffsetDateTime::now_utc() - time::Duration::hours(3);
+        store::record_last_change(&pool, &id, "public.orders", long_ago)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE connector SET capture_heartbeat_at = now() - interval '3 hours', \
+             capture_resumed_at = now() - interval '4 minutes' WHERE id = $1",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (status, answer) = post(
+            &h,
+            &id,
+            json!({ "tables": [{ "table": "public.orders", "backlog": 0 }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        let (status, answer) = call(
+            &h,
+            &me,
+            "GET",
+            &format!("/api/connectors/{id}/change-capture"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let orders = answer["lag"]["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["table"] == "public.orders")
+            .unwrap()
+            .clone();
+        assert_eq!(orders["status"], "behind", "{answer}");
+        let seconds = orders["seconds"].as_i64().unwrap();
+        assert!((240..=300).contains(&seconds), "{seconds}");
+        assert!(!open_flag(&pool, &id).await);
+        assert_eq!(deliveries(&h).await, Vec::<String>::new());
     }
 
     /// The lag limit takes a whole number from 1 to 1440, is audited, is a

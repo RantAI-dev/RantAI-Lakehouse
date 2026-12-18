@@ -79,6 +79,13 @@ Rows 5 to 9 are beyond the spec.
   that cannot be approved does not pause such a connector.
 - Choosing another policy than "Pause" resumes a connector paused by a schema
   change; tables with a change that waits keep waiting (`SRC-16`).
+- "Pause" holds the changed table and pauses the connector, so no new run
+  starts until someone approves; tables that were already loading in that run
+  finish (decision 1 said "the whole connector stops"; stopping those tables
+  mid-run is not built). The policy's own text on the Schema changes tab says
+  this. That run ends as succeeded, and its last log line and the run list say
+  how many tables were held for a schema decision instead of "Every table was
+  loaded." (`SRC-75`, QA `TC-1698`, `LH-SRC-3-09`).
 - A column added at the source is filled from the run that first sees it;
   older rows are empty in it (spec: backfill is later).
 - Business-app connectors (`SRC-3`): Salesforce, HubSpot, ServiceNow and

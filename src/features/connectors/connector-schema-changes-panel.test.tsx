@@ -215,6 +215,34 @@ describe("ConnectorSchemaChangesPanel", () => {
     expect(screen.queryByText(PAUSED_APPROVE_NOTE)).toBeNull()
   })
 
+  // SRC-75 D5 (QA LH-SRC-3-09 finding 2): the tab stays mounted, so the list read at page load must not outlive the
+  // run that paused the connector for a change.
+  it("reads the list again when the pause changes and when a run ends", async () => {
+    const calls = stubFetch([EMPTY, { pending: [change({})], recent: [], inactiveColumns: [] }])
+    const reads = () => calls.filter((c) => c.key === "GET /api/connectors/conn-a/schema-changes").length
+    const props = {
+      connectorId: "conn-a",
+      connectorType: "PostgreSQL",
+      policy: "pause" as const,
+      onChanged: () => {},
+    }
+    const { rerender } = render(<ConnectorSchemaChangesPanel {...props} pausedReason={null} />)
+    expect(await screen.findByText("Nothing is waiting for a decision.")).toBeTruthy()
+    expect(reads()).toBe(1)
+
+    rerender(<ConnectorSchemaChangesPanel {...props} pausedReason={SCHEMA_CHANGE_PAUSE_REASON} />)
+    expect(await screen.findByText(PAUSED_APPROVE_NOTE)).toBeTruthy()
+    expect(screen.queryByText(PAUSED_NOTHING_TO_APPROVE_NOTE)).toBeNull()
+    expect(reads()).toBe(2)
+
+    rerender(<ConnectorSchemaChangesPanel {...props} pausedReason={SCHEMA_CHANGE_PAUSE_REASON} runEndedKey={1} />)
+    await waitFor(() => expect(reads()).toBe(3))
+    // The same props read nothing more.
+    rerender(<ConnectorSchemaChangesPanel {...props} pausedReason={SCHEMA_CHANGE_PAUSE_REASON} runEndedKey={1} />)
+    await settle()
+    expect(reads()).toBe(3)
+  })
+
   it("leaves the tab as it was for a connector that is not paused or is paused for another reason", async () => {
     stubFetch([EMPTY])
     renderPanel({ pausedReason: "Disabled after five failed runs" })
