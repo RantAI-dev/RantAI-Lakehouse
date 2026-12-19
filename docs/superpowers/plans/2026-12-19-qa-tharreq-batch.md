@@ -1,6 +1,6 @@
 # QA fixes 2026-12-18: Tharreq's twelve tickets (Dashboards, Alerts/Lineage, Copilot, Reports)
 
-Base: `origin/main` at `31fcfbdfa` (2026-12-19). Integration branch
+Base: `origin/main` at `31fcfbdfa` (2026-12-19). Merged as [PR #882](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/882) on 2026-12-19 (merge commit `23c8852a2`) after full CI green (51 passed, 1 skipped, 0 failed; required `ci-required` success); all 20 QA cases Pass on gmktec; staging waived by product owner (gmktec acceptance). Integration branch
 `fix/qa-tharreq-20261219`; this plan is its first commit. Each track below
 works on its own branch off this commit; the orchestrator merges finished
 tracks one at a time into the integration branch, deploys gmktec, sends
@@ -802,9 +802,11 @@ Wisman chart only. Evidence in `C:\Users\kleop\lake-test\tharreq_evidence\`.
   - `cargo test -p lakehouse-api --test it ai_prompt_size::` -> 1 passed,
     1 ignored; `ai_sql_help::` -> 30 passed, 0 failed.
 - Bluefin was unreachable during the final run (SSH timeout under load); the
-  full workspace test on the final commit is run by PR CI before merge.
-  Frontend scoped suites/lint and the Python import guards from earlier
-  handoffs remain unchanged by this final Rust-only commit.
+  full workspace test on the final commit ran in PR CI: **51 checks passed,
+  1 skipped (`Site`), 0 failed; required `ci-required` success**. PR #882
+  merged to `main` at `23c8852a2` (2026-12-19). Frontend scoped suites/lint
+  and the Python import guards from earlier handoffs remain unchanged by this
+  final Rust-only commit.
 
 ## Out of scope
 
