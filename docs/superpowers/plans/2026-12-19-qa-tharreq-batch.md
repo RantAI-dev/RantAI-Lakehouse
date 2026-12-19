@@ -292,6 +292,35 @@ part of the final verification block before the PR.
   scheduled failures, and manual failures remain uncounted/not emailed as
   before (`RPT-1` R9).
 
+**gmktec retest Phase 1 (2026-12-19 16:05–16:10 WIB, Carol admin, browser-use;
+gmktec dev stack at `944bfe16d`, staging waived by owner) — PASS.** Evidence:
+`C:\Users\kleop\lake-test\tharreq_evidence\LH-RPT-1-06_*` (11 files including
+`LH-RPT-1-06_network_evidence.txt`).
+- Created subscription `bae15aad-e608-4988-b03f-6c3554eb9950` on
+  `b_f9ce2093`: every day 10:00 `Asia/Jakarta`, PDF A4 portrait, one active
+  recipient `Alice Analyst`. `emailSetUp:true` and `pdfSupported:true`.
+- `Send now` failed immediately (09:07:07Z) with reason `The person who set
+  this report up can no longer view or download dashboards.` (origin manual,
+  `recipientCount:0`). **Caveat flagged:** failure was the owner-eligibility
+  guard, not the expected Gotenberg/PDF-failure sentence, so the PDF-specific
+  failure path was not reached; Gotenberg was untouched. This is a real,
+  countable failure class (not `EMAIL_NOT_SET_UP`/`PDF_BUSY`) and is the
+  pre-existing owner-role/SSO path, unrelated to the `RPT-4` code changes;
+  phase 2 verifies the scheduled-failure counter/pause/email path.
+- History displayed `Failed (send now) · Dec 19, 2026, 16:07 · 1 recipient`
+  (local readable time, not raw UTC; 1 recipient, not 0); delivery API
+  timestamps were RFC 3339 (`2026-12-19T09:07:07.166661Z` /
+  `...07.167651Z`). `/api/notifications` returned the matching
+  `reportFailures` item (`title:"A scheduled report could not be sent"`,
+  reason, `at`, `board:"b_f9ce2093"`), and the bell dropdown showed it with
+  `1m ago` and link to `/dashboards/b_f9ce2093`.
+- Outside-domain refusal: adding `x@nowhere.example` produced the 400 sentence
+  `An outside address is on a domain an administrator has not allowed for
+  reports.`; removing the chip cleared both chip and red alert immediately;
+  the unsaved form was discarded and the existing subscription remained.
+- Phase 2 (5 real scheduled failures, pause, owner notice email in Mailpit)
+  pending.
+
 ### AI track — `fix/qa-tharreq-ai` (`AI-44`, `AI-45`, `AI-47`)
 
 **Developer handoff (child agent).** Commits `d7fbfdba2` (AI-44),
