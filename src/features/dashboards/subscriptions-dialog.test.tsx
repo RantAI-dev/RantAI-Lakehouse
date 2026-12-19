@@ -124,6 +124,24 @@ describe("SubscriptionsDialog", () => {
     expect(screen.getByText("Paused. Paused after 5 failed sends in a row.")).toBeDefined()
   })
 
+  it("shows the paused reason and the latest failed reason on a paused subscription (RPT-4)", async () => {
+    const paused: ReportSubscription = {
+      ...sub,
+      paused: true,
+      pausedReason: "Paused after 5 failed sends in a row. Fix the cause, then resume it.",
+      lastDelivery: {
+        id: "d5", startedAt: "2026-12-19T09:38:20.189345Z", finishedAt: "2026-12-19T09:38:20.191285Z",
+        status: "failed", origin: "schedule", recipientCount: 0,
+        reason: "The person who set this report up can no longer view or download dashboards.",
+      },
+    }
+    mockApi({ items: [paused] })
+    render(<SubscriptionsDialog {...props} />)
+    expect(await screen.findByText(
+      "Paused. Paused after 5 failed sends in a row. Fix the cause, then resume it. Last failed send: The person who set this report up can no longer view or download dashboards.",
+    )).toBeDefined()
+  })
+
   it("shows the last status as before when the list says nothing of the kind", async () => {
     mockApi({ items: [{ ...sub, notSent: null }], emailSetUp: false })
     render(<SubscriptionsDialog {...props} />)

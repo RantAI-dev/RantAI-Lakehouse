@@ -47,8 +47,11 @@ describe("describeAttachments and describeStatus", () => {
   it("says paused with the reason, else the last send with its reason", () => {
     expect(describeStatus(base)).toBe("Not sent yet")
     expect(describeStatus({ ...base, paused: true, pausedReason: "Paused after 5 failed sends in a row." })).toBe("Paused. Paused after 5 failed sends in a row.")
-    expect(describeStatus({ ...base, lastDelivery: { id: "d", startedAt: "", finishedAt: "", status: "failed", origin: "schedule", recipientCount: 0, reason: "The PDF took too long to make." } })).toBe("Failed. The PDF took too long to make.")
-    expect(describeStatus({ ...base, lastDelivery: { id: "d", startedAt: "", finishedAt: "", status: "sent", origin: "manual", recipientCount: 2, reason: null } })).toBe("Sent")
+    const failed = { id: "d", startedAt: "", finishedAt: "", status: "failed", origin: "schedule", recipientCount: 0, reason: "The PDF took too long to make." }
+    expect(describeStatus({ ...base, lastDelivery: failed })).toBe("Failed. The PDF took too long to make.")
+    expect(describeStatus({ ...base, paused: true, pausedReason: "Paused after 5 failed sends in a row.", lastDelivery: failed }))
+      .toBe("Paused. Paused after 5 failed sends in a row. Last failed send: The PDF took too long to make.")
+    expect(describeStatus({ ...base, lastDelivery: { ...failed, status: "sent", reason: null } })).toBe("Sent")
   })
 })
 

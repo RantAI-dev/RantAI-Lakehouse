@@ -71,7 +71,15 @@ export function describeNotSent(s: ReportSubscription): string | null {
 
 /** The state of a subscription for the list: paused with its reason, or its last send. */
 export function describeStatus(s: ReportSubscription): string {
-  if (s.paused) return s.pausedReason ? `Paused. ${s.pausedReason}` : "Paused"
+  if (s.paused) {
+    const paused = s.pausedReason ? `Paused. ${s.pausedReason}` : "Paused"
+    // `RPT-4` (QA `LH-RPT-1-06`): a paused subscription still shows why its
+    // latest failed send failed, not only the pause sentence.
+    const d = s.lastDelivery
+    return !s.notSent && d?.status === "failed" && d.reason
+      ? `${paused} Last failed send: ${d.reason}`
+      : paused
+  }
   const d = s.lastDelivery
   if (!d) return "Not sent yet"
   const word = d.status === "sent" ? "Sent" : d.status === "skipped" ? "Skipped" : "Failed"
