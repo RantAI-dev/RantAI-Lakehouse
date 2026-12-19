@@ -389,6 +389,53 @@ block before the PR.
   `LH-BI-14-03`, `LH-BI-58-05` (SEC-110) still need the narrowed-role browser
   retest after deploy.
 
+### Charts track — `fix/qa-tharreq-charts` (`BI-79`, `BI-80`, `BI-84`)
+
+**Developer handoff (child agent).** Commits `6178fef46` (BI-79),
+`f244bc92a` (BI-80), `ef4a1e664` (BI-84), plus clippy fixes `f0945fa55` and
+`2b4c9b8e1`.
+Changes: time-axis charts without a breakdown stay chronological and default
+to date order; stored chart queries ask for one extra row past the display
+limit and mark `truncated`/`truncatedLimit`, tiles show the fixed truncation
+sentence and builder says "Showing the first N groups"; scatter/bubble clusters
+read the full result into `clusterRows` while plotting the display limit, and
+the cluster legend wraps/pages; compact IDR uses Indonesian decimal punctuation
+with the configured decimal count; SQL-source preview carries reference lines
+and replaced options redraw without entrance animation; KPI trend SQL returns
+full + first-K-day span values/`__partial`/`__span_short`/`__span_days`, and
+the console compares like-for-like spans, labels the period `· partial`, and
+shows no misleading percentage when a comparison span is too short.
+
+Checks run:
+- `cargo fmt --check` — pass.
+- `cargo clippy -p lakehouse-bi -p lakehouse-api --all-targets -- -D warnings`
+  — pass.
+- `cargo test -p lakehouse-bi --lib` — 687 passed, 0 failed, 4 ignored.
+- `cargo test -p lakehouse-api --lib --no-run` + test binary:
+  `chart_tile_limits` — 3 passed; `a_chart_preview_over_unsaved_sql_carries_its_reference_lines`
+  — 1 passed.
+- Bun touched suites (18 files) — 276 passed, 0 failed; `bun test src/lib` —
+  1,633 passed, 1 skipped, 0 failed.
+- `bunx eslint` touched TS/TSX — no findings; `tsc --noEmit` only pre-existing
+  `@tiptap/*` errors in untouched files.
+- Not verified by developer: full workspace Rust/integration tests, real
+  ClickHouse SQL execution, gmktec browser retest.
+
+**Review (orchestrator).** Merged into `fix/qa-tharreq-20261219` at
+`e87e465b6` (auto-merged cleanly with SEC in `dashboard.rs`: `specs_preview`
+keeps the SEC mart gate before params and uses `run_chart_spec_sql` for the
+chart tile limit). Re-ran the touched chart/KPI/format test files — 134 pass,
+0 fail, 930 expect calls across 10 files; `bunx eslint` on touched TS/TSX —
+clean; `git diff --check` — clean. Full Rust workspace checks are part of the
+final verification block before the PR.
+- [Observation] BI-79 `LIMIT n+1` and BI-84 `LEFT JOIN`/`dateDiff` span SQL are
+  pinned by Rust unit/wiremock tests; the real ClickHouse execution is verified
+  in the gmktec retest (`LH-BI-16-03`, `LH-BI-17-02`, `LH-BI-17-03`,
+  `LH-BI-2-03`).
+- [Observation] BI-80 reference-line preview fix covers the SQL-source preview
+  route and disables entrance animation on replaced chart options; retest
+  confirms the palette-change case on gmktec (`LH-BI-17-01`).
+
 ## Out of scope
 
 - `SEC-108` and the other 14 "Dulu tanpa owner, sekarang Evan" tickets; they
