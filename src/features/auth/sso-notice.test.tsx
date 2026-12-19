@@ -40,14 +40,18 @@ describe("SsoNotice (SEC-39)", () => {
     );
   });
 
-  it("shows the fixed sso-refused notice (ADM-21)", () => {
+  it("shows the fixed honest sso-refused notice (ADM-21, ADM-28)", () => {
     currentParams = new URLSearchParams({
       [SSO_NOTICE_PARAM]: "sso_refused",
     });
     render(<SsoNotice />);
-    expect(screen.getByRole("status").textContent).toContain(
-      "Signing in with single sign-on did not complete. Try again from this page, and ask an administrator if it keeps happening.",
+    const text = screen.getByRole("status").textContent ?? "";
+    expect(text).toContain(
+      "Single sign-on could not sign you in. Your account may be inactive or not linked to this sign-in provider, or the sign-in link expired or was already used.",
     );
+    expect(text).toContain("Try again from this page, and ask an administrator if it keeps happening.");
+    expect(text).not.toContain("could not resolve");
+    expect(text).not.toContain("invalid_grant");
   });
 
   it("shows nothing on an ordinary sign-in", () => {

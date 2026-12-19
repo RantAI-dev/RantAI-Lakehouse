@@ -443,8 +443,12 @@ pub enum MongoAuth {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct KafkaDial {
     /// The bootstrap brokers the operator initially dials, `host:port`-
-    /// shaped. Each entry's bare-host portion is checked by
-    /// [`validate_hostname`].
+    /// shaped, or a comma-separated list of entries, or an IPv6 literal
+    /// (`[::1]:9092` with a port, and a bare `::1` with the Kafka default
+    /// port 9092). Each entry's bare-host portion is checked by
+    /// [`validate_hostname`], and every endpoint is resolved and checked
+    /// by `connector_probe::resolve_checked` on save and before a load
+    /// (`SEC-108`).
     pub bootstrap_servers: Vec<String>,
     /// The topic to consume from.
     pub topic: String,
@@ -696,9 +700,8 @@ impl Dial {
             }
             "kafka" => {
                 let dial: KafkaDial = parse_dial(adapter, raw)?;
-                for server in &dial.bootstrap_servers {
-                    let (host, _port) = split_host_port(adapter, "bootstrapServers", server)?;
-                    check_hostname(adapter, "bootstrapServers", host)?;
+                for (host, _port) in kafka_bootstrap_host_ports(adapter, &dial.bootstrap_servers)? {
+                    check_hostname(adapter, "bootstrapServers", &host)?;
                 }
                 Ok(Dial::Kafka(dial))
             }
@@ -1164,6 +1167,9 @@ fn host_key(host: &str) -> String {
 /// comparison.
 fn split_authority(authority: &str) -> (String, Option<u16>) {
     let authority = authority.trim().to_ascii_lowercase();
+    if authority.parse::<std::net::IpAddr>().is_ok() {
+        return (authority, None);
+    }
     let port_split = if authority.starts_with('[') {
         authority
             .rfind("]:")
@@ -1204,13 +1210,22 @@ fn origin_key(raw: &str) -> String {
 }
 
 /// The `host:port` entries of a `mongodb` or `kafka` dial as one comparable
-/// string: order and repeats do not matter, host case does not matter.
+/// string: order and repeats do not matter, host case does not matter. A
+/// comma-separated Kafka entry contributes each of its components, and an
+/// IPv6 literal keeps its address text instead of being split on one of its
+/// colons (`SEC-108`).
 fn host_port_set_key(entries: &[String]) -> String {
     let mut keys: Vec<String> = entries
         .iter()
-        .map(|entry| match split_authority(entry) {
-            (host, Some(port)) => format!("{host}:{port}"),
-            (host, None) => host,
+        .flat_map(|entry| entry.split(','))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| match parse_host_port_entry(entry) {
+            Some((host, port)) => format!("{}:{port}", host.to_ascii_lowercase()),
+            None => match split_authority(entry) {
+                (host, Some(port)) => format!("{host}:{port}"),
+                (host, None) => host,
+            },
         })
         .collect();
     keys.sort();
@@ -1433,6 +1448,88 @@ fn split_host_port<'a>(
             )),
         }),
     }
+}
+
+/// The default Kafka broker port when a bootstrap entry names an IPv6
+/// address without a port (`::1`, whose colons are address syntax, not a
+/// host/port delimiter).
+const KAFKA_DEFAULT_PORT: u16 = 9092;
+
+/// Parse one Kafka bootstrap component into `(host, port)`.
+///
+/// `host:port` and bracketed `[ipv6]:port` follow Kafka's usual spelling;
+/// a bare IPv6 address (`::1`, `fe80::1`, `::ffff:127.0.0.1`) is parsed
+/// whole with [`KAFKA_DEFAULT_PORT`] rather than split on its last colon
+/// into `":"` + `"1"` (`SEC-108`, QA `LH-SEC-15-07`). A port of 0 or one
+/// that is not a number is refused; there is no default for a host name.
+fn parse_host_port_entry(entry: &str) -> Option<(String, u16)> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    if let Some(rest) = entry.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = match after.strip_prefix(':') {
+            Some(port) => parse_bootstrap_port(port)?,
+            None if after.is_empty() => KAFKA_DEFAULT_PORT,
+            None => return None,
+        };
+        return Some((host.to_owned(), port));
+    }
+    if entry.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((entry.to_owned(), KAFKA_DEFAULT_PORT));
+    }
+    let (host, port) = entry.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_owned(), parse_bootstrap_port(port)?))
+}
+
+/// A Kafka port: 1 through 65535, never 0.
+fn parse_bootstrap_port(port: &str) -> Option<u16> {
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => None,
+        Ok(port) => Some(port),
+    }
+}
+
+/// Every Kafka bootstrap endpoint named by a dial's `bootstrapServers`
+/// entries, split on commas and parsed by [`parse_host_port_entry`].
+///
+/// `pub` so the API's save/load address guard
+/// (`routes::connectors::check_dial_ssrf`) and the store's shape check
+/// ([`Dial::parse`]) read bootstrap lists with the same rules: a difference
+/// between the two would let one accept an entry the other refuses
+/// (`SEC-108`).
+///
+/// # Errors
+///
+/// Returns [`IngestSpecError::InvalidDial`] for an entry that is not a
+/// usable `host:port`, bracketed IPv6, or bare IPv6 address.
+pub fn kafka_bootstrap_host_ports(
+    adapter: &str,
+    entries: &[String],
+) -> Result<Vec<(String, u16)>, IngestSpecError> {
+    let mut endpoints = Vec::new();
+    for entry in entries {
+        for component in entry.split(',') {
+            let component = component.trim();
+            let Some((host, port)) = parse_host_port_entry(component) else {
+                return Err(IngestSpecError::InvalidDial {
+                    adapter: adapter.to_owned(),
+                    source: serde::de::Error::custom(format!(
+                        "bootstrapServers entry {component:?} must be host:port-shaped"
+                    )),
+                });
+            };
+            endpoints.push((host, port));
+        }
+    }
+    Ok(endpoints)
 }
 
 /// The longest `OAuth2` address, client id or scope accepted.
@@ -3809,6 +3906,86 @@ mod tests {
                 username: "orders-reader".to_owned()
             }
         );
+    }
+
+    /// `SEC-108` (QA `LH-SEC-15-07`): every bootstrap spelling parses to the
+    /// host and port the address guard must resolve — hostnames, a
+    /// comma-separated list, bracketed IPv6 with a port, and a bare IPv6
+    /// address (default Kafka port 9092) that must never be split into the
+    /// host `":"` and port `"1"`.
+    #[test]
+    fn kafka_bootstrap_servers_parse_all_supported_forms() {
+        let json = serde_json::json!({
+            "bootstrapServers": [
+                "broker.example.com:9092",
+                "broker-a.example:9092,broker-b.example:9094",
+                "[2001:db8::1]:9093",
+                "[::1]:9092",
+                "::1",
+                "fe80::1",
+            ],
+            "topic": "orders",
+            "auth": {"type": "none"},
+            "groupId": "g",
+            "microBatchSeconds": 30
+        });
+        let parsed = Dial::parse("kafka", &json).expect("all documented bootstrap forms parse");
+        let Dial::Kafka(dial) = parsed else {
+            panic!("expected a Kafka dial");
+        };
+        let endpoints = kafka_bootstrap_host_ports("kafka", &dial.bootstrap_servers)
+            .expect("the validated entries parse");
+        assert_eq!(
+            endpoints,
+            vec![
+                ("broker.example.com".to_owned(), 9092),
+                ("broker-a.example".to_owned(), 9092),
+                ("broker-b.example".to_owned(), 9094),
+                ("2001:db8::1".to_owned(), 9093),
+                ("::1".to_owned(), 9092),
+                ("::1".to_owned(), 9092),
+                ("fe80::1".to_owned(), 9092),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kafka_bootstrap_port_must_be_nonzero_and_numeric() {
+        for entry in [
+            "broker.example:0",
+            "broker.example:",
+            "broker.example:notaport",
+        ] {
+            let json = serde_json::json!({
+                "bootstrapServers": [entry],
+                "topic": "orders",
+                "auth": {"type": "none"},
+                "groupId": "g",
+                "microBatchSeconds": 30
+            });
+            let err = Dial::parse("kafka", &json).unwrap_err();
+            assert!(
+                matches!(&err, IngestSpecError::InvalidDial { adapter, .. } if adapter == "kafka"),
+                "{entry} must be refused, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kafka_bootstrap_set_ignores_comma_order_and_ipv6_spelling() {
+        let base = kafka();
+        assert!(same(
+            "kafka",
+            &base,
+            "bootstrapServers",
+            json!(["K2.internal:9092,k1.internal:9092"])
+        ));
+        assert!(same(
+            "kafka",
+            &base,
+            "bootstrapServers",
+            json!(["k2.internal:9092", "k1.internal:9092", "k1.internal:9092"])
+        ));
     }
 
     #[test]

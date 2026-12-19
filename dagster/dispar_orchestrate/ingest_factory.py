@@ -213,6 +213,7 @@ from dispar_orchestrate.ingest_errors import (
 from dispar_orchestrate.op_metadata import source_metadata
 from dispar_orchestrate.saas import vendors as saas_vendors
 from dispar_orchestrate.secret_map import secret_field_names
+from dispar_orchestrate.ssrf_guard_kafka import check_bootstrap_servers
 from dispar_orchestrate.secret_resolver import SecretRefRejected
 
 _POSTGRES_DRIVERS = ("postgres", "postgresql")
@@ -1246,6 +1247,7 @@ def run_kafka_stream_batch(
     source_objects: list[dict],
     consumer: "KafkaConsumer | None" = None,
     run_id: str | None = None,
+    resolve_checked=ssrf_guard.resolve_checked,
 ) -> int:
     """One scheduled micro-batch for a `kafka`-adapter, `ingest_mode='stream'`
     connector. At-least-once, stated explicitly:
@@ -1307,7 +1309,9 @@ def run_kafka_stream_batch(
     `checking_resolver` params already establish in this workstream. When
     this function owns the consumer (constructed it itself), it also
     closes it in `finally`; a caller-supplied consumer is the caller's to
-    close.
+    close. `resolve_checked` is injectable for the bootstrap pre-check
+    (`SEC-108`); an owned consumer's bootstrap addresses are checked before
+    construction, and a refusal is recorded as a `rejected` run.
     """
     # SRC-45 (QA `LH-SRC-6-41`): the Bronze table is the first source object's
     # `target`. A spec with none used to stop at the first message with a bare
@@ -1321,19 +1325,6 @@ def run_kafka_stream_batch(
             "This Kafka connector has no Bronze table yet: pick its topic again on the Ingest tab."
         )
     owns_consumer = consumer is None
-    if owns_consumer:
-        consumer = KafkaConsumer(
-            bootstrap_servers=spec["bootstrapServers"],
-            group_id=spec["groupId"],
-            enable_auto_commit=False,
-            # SRC-45 (QA `LH-SRC-6-41`): a group with no committed offset reads the
-            # topic from its start, not from its end (kafka-python's default
-            # `latest`, which loaded nothing on the first run). A group that has
-            # committed resumes where it stopped; this changes only the first run.
-            auto_offset_reset="earliest",
-            value_deserializer=lambda v: v,  # raw bytes -- consume_one_batch does its own json.loads
-            **kafka_security_kwargs(spec, secrets),
-        )
     topic = spec.get("topic", "")
     group_id = spec.get("groupId") or ""
     job_name = "ingest_job"
@@ -1354,6 +1345,27 @@ def run_kafka_stream_batch(
 
     try:
         try:
+            if owns_consumer:
+                # `SEC-108` (QA `LH-SEC-15-07`): the API checks bootstrap
+                # servers on save, but DNS can change and an old stored dial
+                # may not have been checked; re-check every one before
+                # constructing the consumer so an internal broker is refused
+                # `rejected` (not dialled) at load time.
+                check_bootstrap_servers(
+                    spec.get("bootstrapServers", []), resolve_checked=resolve_checked
+                )
+                consumer = KafkaConsumer(
+                    bootstrap_servers=spec["bootstrapServers"],
+                    group_id=spec["groupId"],
+                    enable_auto_commit=False,
+                    # SRC-45 (QA `LH-SRC-6-41`): a group with no committed offset reads the
+                    # topic from its start, not from its end (kafka-python's default
+                    # `latest`, which loaded nothing on the first run). A group that has
+                    # committed resumes where it stopped; this changes only the first run.
+                    auto_offset_reset="earliest",
+                    value_deserializer=lambda v: v,  # raw bytes -- consume_one_batch does its own json.loads
+                    **kafka_security_kwargs(spec, secrets),
+                )
             # SRC-58: before the subscribe, and inside this `try`, so an SSRF refusal is
             # recorded `rejected` and any other failure `failed`, once each. A caller-
             # supplied consumer gets the same step; only an owned one is subscribed here.
@@ -1404,7 +1416,7 @@ def run_kafka_stream_batch(
             _record(rows=None, status="failed", error=_classify_exception(exc))
             raise
     finally:
-        if owns_consumer:
+        if owns_consumer and consumer is not None:
             consumer.close()
 
 

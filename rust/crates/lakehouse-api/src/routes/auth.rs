@@ -166,8 +166,9 @@ fn sign_in_refused_event(source: &str) -> NewAuditEvent {
     }
 }
 
-/// The fixed sentence of a password change refused for its current password.
-const PASSWORD_CHANGE_WRONG_CURRENT: &str = "The current password did not match.";
+/// The fixed sentence of a password change refused for its current password
+/// (`ADM-27`, QA `LH-ADM-11-05`).
+const PASSWORD_CHANGE_WRONG_CURRENT: &str = "The current password is not right.";
 
 /// The fixed sentence of a password change refused for its new password.
 const PASSWORD_CHANGE_BREAKS_RULES: &str = "The new password does not meet the password rules.";
@@ -440,6 +441,10 @@ pub async fn login(
     }
 
     let password = Secret::new(password);
+    // `ADM-28` (QA `LH-ADM-11-06`): the lock row names the account it
+    // locked when the identifier resolved to one; an unknown identifier has
+    // no account to name and still writes no identifier material.
+    let locked_account = resolved.account_id();
     match auth.local.authenticate_resolved(resolved, &password).await {
         Ok(principal) => complete_sign_in(&state, pool, &source, &headers, principal, &key).await,
         // Only a rejected password counts toward the lock, and only it
@@ -457,6 +462,7 @@ pub async fn login(
                 attempt,
                 attempt_lock,
                 policy.max_failures,
+                locked_account,
             )
             .await
         }
@@ -481,10 +487,10 @@ pub async fn login(
 /// session cookie.
 ///
 /// It is a helper of its own so that the ORDER of these steps stays
-/// readable in one place. The session deliberately records no network
-/// address (`ADM-14` D10; `SEC-82` may change that) and the audit row is
-/// written only after the session exists; a reader who has to scroll
-/// through the whole route to see that order will eventually break it.
+/// readable in one place. The session records the client address the
+/// deployment's trusted proxy saw when one is known (`ADM-29`), and the
+/// audit row is written only after the session exists; a reader who has to
+/// scroll through the whole route to see that order will eventually break it.
 ///
 /// # Errors
 ///
@@ -493,9 +499,7 @@ pub async fn login(
 async fn complete_sign_in(
     state: &AppState,
     pool: &PgPool,
-    // Kept in the signature: callers pass it positionally; the address is
-    // deliberately not recorded (`ADM-14` D10; `SEC-82`).
-    _source: &ClientSource,
+    source: &ClientSource,
     headers: &HeaderMap,
     principal: Principal,
     key: &str,
@@ -515,11 +519,11 @@ async fn complete_sign_in(
         pool,
         user_id,
         session::DEFAULT_SESSION_TTL,
-        // `ADM-14` D10: the API has no trusted source for the client's
-        // address, so the session records none and the Sessions page says
-        // "Not recorded" rather than showing a wrong address. `SEC-82` may
-        // change this.
-        None,
+        // `ADM-29` (QA `LH-SEC-5-01`, `LH-ADM-19-02`): the client address
+        // comes from the trusted proxy headers (`crate::client_source`),
+        // normalized; genuinely unknown requests record nothing rather than
+        // inventing an address.
+        source.recorded_ip(),
         session_user_agent(headers).as_deref(),
         &[],
     )
@@ -567,6 +571,7 @@ async fn refuse_sign_in(
     attempt: u32,
     attempt_lock: Option<time::OffsetDateTime>,
     max_failures: u32,
+    locked_account: Option<Uuid>,
 ) -> ApiResult<Response> {
     // `SEC-75` decision 2: this failure counts against the
     // source's budget. Best-effort: a storage failure here must
@@ -596,7 +601,7 @@ async fn refuse_sign_in(
         // and no resource either; the fixed sentence is all the row
         // says. Rows written before this change keep their prefix:
         // `audit_event` is append-only, so nothing rewrites them.
-        let event = NewAuditEvent {
+        let mut event = NewAuditEvent {
             action: "auth.login_locked".to_owned(),
             outcome: "refused".to_owned(),
             // QA LH-SEC-2-06 (SEC-70, decision D3): nobody signed in
@@ -605,6 +610,13 @@ async fn refuse_sign_in(
             detail: Some(SIGN_IN_LOCKED_DETAIL.to_owned()),
             ..Default::default()
         };
+        // QA LH-ADM-11-06 (`ADM-28`): name the account that was locked when
+        // the identifier resolved to one; still no email, identifier or
+        // password/hash of either.
+        if let Some(user_id) = locked_account {
+            event.resource_kind = Some("user".to_owned());
+            event.resource_id = Some(user_id.to_string());
+        }
         audit_coverage::record_best_effort(state, event).await;
     }
     // `GOV-1`: a refused sign-in is on the audit trail, with no
@@ -938,9 +950,9 @@ pub struct SessionView {
 ///
 /// `user_agent` is the browser as it named itself at sign-in (`ADM-14`
 /// decision D9), and `null` for a session older than that change.
-/// `created_ip` is always `null`: the API has no trusted source for the
-/// client's address, so the page says "Not recorded" rather than showing a
-/// wrong one (`ADM-14` D10; `SEC-82` may change this); see
+/// `created_ip` is the client address recorded at sign-in when the
+/// deployment's trusted proxy named one (`ADM-29`; `crate::client_source`),
+/// normalized, and `null` only when the source is genuinely unknown; see
 /// `lakehouse_store::sessions::SessionRow`'s own doc comment.
 ///
 /// `current` is `true` on the row the presented cookie belongs to
@@ -1087,10 +1099,12 @@ struct ChangePasswordBody {
 ///
 /// # Errors
 ///
-/// Returns 400 on an unparseable body or a missing `oldPassword` when one
-/// is required; the caller's [`ApiError`] (401) if `oldPassword` does not
-/// verify; 503 if no Postgres pool is configured; or the underlying
-/// storage error on any other failure.
+/// Returns 400 on an unparseable body, a missing `oldPassword` when one is
+/// required, or a wrong `oldPassword` (fixed sentence
+/// [`PASSWORD_CHANGE_WRONG_CURRENT`], never `401 invalid_or_expired` — the
+/// session is still valid, `ADM-27` / QA `LH-ADM-11-05`); 503 if no
+/// Postgres pool is configured; or the underlying storage error on any
+/// other failure.
 pub async fn change_password(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -1128,6 +1142,10 @@ pub async fn change_password(
                     password_change_event(&principal, user_id, Some(PASSWORD_CHANGE_WRONG_CURRENT)),
                 )
                 .await;
+                // `ADM-27` (QA `LH-ADM-11-05`): a wrong current password is
+                // a refusal of this change, not an expired session; 401
+                // `invalid_or_expired` made the console look signed out.
+                return Err(ApiError::BadRequest(PASSWORD_CHANGE_WRONG_CURRENT.to_owned()).into());
             }
             return Err(ApiError::from(err).into());
         }
@@ -1447,6 +1465,31 @@ const EMAIL_NOT_VERIFIED_LOCATION: &str = "/login?ssoNotice=email_not_verified";
 /// tab, saw JSON at the callback URL and no way forward.
 const SSO_REFUSED_LOCATION: &str = "/login?ssoNotice=sso_refused";
 
+/// Fixed audit reasons for a refused single sign-on callback (`ADM-28`, QA
+/// `LH-ADM-12-03` / `LH-ADM-16-03`). They name the class of refusal, never a
+/// token, secret, subject or provider error.
+const OIDC_CALLBACK_MISSING_OR_USED: &str =
+    "Single sign-on refused: the callback was missing, expired or already used.";
+const OIDC_CALLBACK_MISSING_CODE_OR_STATE: &str =
+    "Single sign-on refused: the callback was missing its code or state.";
+const OIDC_CALLBACK_STATE_MISMATCH: &str =
+    "Single sign-on refused: the callback state did not match this deployment's request.";
+
+/// One refused `auth.oidc.login` row from the callback route (`ADM-28`): the
+/// fixed reason in `detail`, `args` only the provider label (never a token or
+/// upstream text), and the row has no principal because nobody signed in.
+async fn record_oidc_refusal(state: &AppState, detail: &str, provider: &str) {
+    let event = NewAuditEvent {
+        action: "auth.oidc.login".to_owned(),
+        actor_label: Some(lakehouse_store::audit::ACTOR_SINGLE_SIGN_ON.to_owned()),
+        args: Some(serde_json::json!({ "provider": provider })),
+        outcome: "refused".to_owned(),
+        detail: Some(detail.to_owned()),
+        ..Default::default()
+    };
+    audit_coverage::record_best_effort(state, event).await;
+}
+
 /// `next` with `ssoNotice=<code>` appended, keeping any query `next`
 /// already carried. `next` has already passed `is_safe_relative_path`
 /// (inside [`oidc_start`], before it was written to the flow cookie), so
@@ -1571,9 +1614,7 @@ impl ExchangeFailure {
 )]
 pub async fn oidc_callback(
     State(state): State<AppState>,
-    // Kept in the signature: callers pass it positionally; the address is
-    // deliberately not recorded (`ADM-14` D10; `SEC-82`).
-    _source: ClientSource,
+    source: ClientSource,
     Query(query): Query<OidcCallbackQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -1635,6 +1676,7 @@ pub async fn oidc_callback(
         ));
     };
     let sso = runtime.settings.clone();
+    let provider_label = format!("oidc:{}", sso.provider_name);
     let (Some(token_url), Some(redirect_uri)) =
         (sso.token_url.as_deref(), sso.redirect_uri.as_deref())
     else {
@@ -1652,11 +1694,14 @@ pub async fn oidc_callback(
     // one fixed code and the flow cookie cleared (`ADM-21`) — see this
     // function's doc comment.
     let Some(flow) = decode_flow_cookie(&headers) else {
+        tracing::warn!("oidc callback: flow cookie missing, unreadable or already used");
+        record_oidc_refusal(&state, OIDC_CALLBACK_MISSING_OR_USED, &provider_label).await;
         return Ok(refused());
     };
 
     let (Some(code), Some(returned_state)) = (query.code, query.state) else {
         tracing::warn!("oidc callback: missing code or state");
+        record_oidc_refusal(&state, OIDC_CALLBACK_MISSING_CODE_OR_STATE, &provider_label).await;
         return Ok(refused());
     };
     // Constant-time: `state` is the CSRF token binding this response to
@@ -1667,6 +1712,7 @@ pub async fn oidc_callback(
         Secret::new(returned_state).constant_time_eq(&Secret::new(flow.state.clone()));
     if !state_matches {
         tracing::warn!("oidc callback: state mismatch");
+        record_oidc_refusal(&state, OIDC_CALLBACK_STATE_MISMATCH, &provider_label).await;
         return Ok(refused());
     }
 
@@ -1704,7 +1750,11 @@ pub async fn oidc_callback(
             return Ok(to_sign_in_page(EMAIL_NOT_VERIFIED_LOCATION));
         }
         Err(_) => {
-            tracing::warn!("oidc callback: id token verification failed");
+            // `ADM-28`: the authenticator already logged and audited the
+            // real account refusal (unknown subject with JIT off, or a
+            // deactivated account). Do not add a second line claiming "id
+            // token verification failed" after a refusal that was not that.
+            tracing::warn!("oidc callback: sign-in was refused");
             return Ok(refused());
         }
     };
@@ -1736,11 +1786,9 @@ pub async fn oidc_callback(
         pool,
         user_id,
         session::DEFAULT_SESSION_TTL,
-        // `ADM-14` D10: the API has no trusted source for the client's
-        // address, so the session records none and the Sessions page says
-        // "Not recorded" rather than showing a wrong address. `SEC-82` may
-        // change this; the password sign-in does the same.
-        None,
+        // `ADM-29` (QA `LH-SEC-5-01`, `LH-ADM-19-02`): same normalized
+        // trusted-proxy client address as the password sign-in.
+        source.recorded_ip(),
         session_user_agent(&headers).as_deref(),
         &login.mapped_role_names,
     )
@@ -3882,9 +3930,10 @@ mod tests {
             "expected the flow cookie to be cleared even on success: {set_cookies:?}"
         );
 
-        // QA LH-SEC-5-01 (ADM-14 D9/D10): the single sign-on callback
-        // records the browser it came from but no network address — the API
-        // has no trusted source for it (`SEC-82` may change that).
+        // QA LH-SEC-5-01 (ADM-14 D9 / ADM-29): the single sign-on callback
+        // records the browser it came from; this direct test call has no
+        // peer address (`ClientSource` unknown bucket), so `created_ip`
+        // stays null rather than inventing one.
         let (count, user_agent, created_ip): (i64, Option<String>, Option<String>) =
             sqlx::query_as("SELECT count(*), max(user_agent), max(created_ip) FROM session")
                 .fetch_one(&pool)
@@ -3894,7 +3943,7 @@ mod tests {
         assert_eq!(
             created_ip.as_deref(),
             None,
-            "the session records no network address (ADM-14 D10; SEC-82 may change this)"
+            "an unknown source records no network address (ADM-29)"
         );
         Ok(())
     }
@@ -4427,9 +4476,48 @@ mod tests {
             "the log names the JIT refusal: {log}"
         );
         assert!(
+            !log.contains("id token verification failed"),
+            "the misleading second reason is gone: {log}"
+        );
+        assert!(
             !log.contains("never-provisioned-subject")
                 && !log.contains("never-provisioned@meridian.example"),
             "the log carries no subject and no email: {log}"
+        );
+        // `ADM-28` (QA `LH-ADM-12-05`): the refused subject is on the audit
+        // trail, with the provider and subject known at refusal, never the
+        // email or a token.
+        let (outcome, actor, principal, kind, detail, args): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT outcome, actor_label, principal_id, resource_kind, detail, args::text \
+             FROM audit_event WHERE action = 'auth.oidc.login' \
+             AND resource_kind = 'auth_identity'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(outcome, "refused");
+        assert_eq!(
+            actor.as_deref(),
+            Some(lakehouse_store::audit::ACTOR_SINGLE_SIGN_ON)
+        );
+        assert!(principal.is_none(), "nobody signed in");
+        assert_eq!(kind.as_deref(), Some("auth_identity"));
+        assert_eq!(
+            detail.as_deref(),
+            Some(
+                "Single sign-on refused: no account is linked to this subject and just-in-time provisioning is off."
+            )
+        );
+        assert!(args.contains("never-provisioned-subject"), "{args}");
+        assert!(
+            !args.contains("never-provisioned@meridian.example") && !args.contains("id_token"),
+            "the audit row carries no email or token: {args}"
         );
         Ok(())
     }
@@ -4507,6 +4595,120 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(identities, 0, "nothing was linked");
+
+        // `ADM-28` (QA `LH-ADM-16-03`): the refused SSO sign-in of the
+        // deactivated account is audited with the target user id/username,
+        // never the email or a token.
+        let (target_id, username): (uuid::Uuid, String) = sqlx::query_as(
+            "SELECT id, username FROM app_user WHERE lower(email) = 'rina@meridian.example'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let (kind, resource_id, detail, args): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT resource_kind, resource_id, detail, args::text \
+             FROM audit_event WHERE action = 'auth.oidc.login' AND outcome = 'refused'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(kind.as_deref(), Some("user"));
+        assert_eq!(resource_id.as_deref(), Some(target_id.to_string().as_str()));
+        assert_eq!(
+            detail.as_deref(),
+            Some("Single sign-on refused: the account is deactivated.")
+        );
+        assert!(args.contains(&username), "{args}");
+        assert!(args.contains("deactivated-users-subject"), "{args}");
+        assert!(
+            !args.contains("rina@meridian.example") && !args.contains("id_token"),
+            "the audit row carries no email or token: {args}"
+        );
+        Ok(())
+    }
+
+    /// `ADM-28` (QA `LH-ADM-12-03`): a callback with a forged state, a
+    /// replayed callback without its flow cookie, and a callback missing its
+    /// code/state each write an `auth.oidc.login` refused row with a fixed
+    /// reason and no token/cookie material.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn oidc_callback_audits_forged_state_and_replayed_callbacks(
+        pool: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use lakehouse_test_support as _;
+
+        let database_url = database_url_for(&pool);
+        let state = state_with_oidc_flow_config_and(&[("DATABASE_URL", database_url.as_str())]);
+        let flow_cookie = oidc_flow_cookie_header(
+            true,
+            Some(&OidcFlow {
+                state: "state-from-start".to_owned(),
+                nonce: "nonce-1".to_owned(),
+                code_verifier: "verifier-1".to_owned(),
+                next: "/dashboards".to_owned(),
+                test_run_id: None,
+            }),
+        );
+        let flow_cookie = flow_cookie.to_str().unwrap();
+        let cases: [(&str, &str, Option<&str>); 3] = [
+            (
+                OIDC_CALLBACK_STATE_MISMATCH,
+                "/api/auth/oidc/callback?code=abc&state=state-does-not-match",
+                Some(flow_cookie),
+            ),
+            (
+                OIDC_CALLBACK_MISSING_OR_USED,
+                "/api/auth/oidc/callback?code=abc&state=x",
+                None,
+            ),
+            (
+                OIDC_CALLBACK_MISSING_CODE_OR_STATE,
+                "/api/auth/oidc/callback?state=state-from-start",
+                Some(flow_cookie),
+            ),
+        ];
+        for (_, uri, cookie) in cases {
+            let app = crate::routes::router(state.clone());
+            let mut request = Request::builder().uri(uri);
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let response = app
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_refused_to_the_sign_in_page(uri, response.status(), response.headers());
+        }
+
+        let rows: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT detail, actor_label, principal_id, args::text \
+             FROM audit_event WHERE action = 'auth.oidc.login' AND outcome = 'refused'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(rows.len(), 3, "one row per refusal: {rows:?}");
+        let mut details = rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>();
+        details.sort_unstable();
+        let mut expected = cases.iter().map(|case| case.0).collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(details, expected);
+        for (_, actor, principal, args) in &rows {
+            assert_eq!(
+                actor.as_deref(),
+                Some(lakehouse_store::audit::ACTOR_SINGLE_SIGN_ON)
+            );
+            assert!(principal.is_none(), "nobody signed in: {rows:?}");
+            assert!(args.contains("oidc:default"), "{args}");
+            assert!(
+                !args.contains("state-from-start")
+                    && !args.contains(flow_cookie)
+                    && !args.contains("code=abc"),
+                "no callback secret or code in the audit row: {args}"
+            );
+        }
         Ok(())
     }
 

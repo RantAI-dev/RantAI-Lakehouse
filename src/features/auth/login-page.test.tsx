@@ -216,7 +216,7 @@ describe("LoginPage lockout surface (plan T5)", () => {
 
     const notice = await screen.findByRole("status")
     expect(notice.textContent).toContain(
-      "Signing in with single sign-on did not complete. Try again from this page, and ask an administrator if it keeps happening.",
+      "Single sign-on could not sign you in. Your account may be inactive or not linked to this sign-in provider, or the sign-in link expired or was already used. Try again from this page, and ask an administrator if it keeps happening.",
     )
   })
 

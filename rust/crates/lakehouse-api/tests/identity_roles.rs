@@ -292,6 +292,12 @@ mod identity {
             rows[0].2.as_ref().expect("the row names the roles")["roles"],
             json!(["Platform Admin"])
         );
+        // QA LH-ADM-16-06 (`ADM-28`): a denied invite also names the
+        // username that was being created.
+        assert_eq!(
+            rows[0].2.as_ref().expect("the row names the username")["username"],
+            json!(username)
+        );
     }
 
     /// SEC-93 / QA LH-EXTRA-10 and QA LH-ADM-16-06: every refused

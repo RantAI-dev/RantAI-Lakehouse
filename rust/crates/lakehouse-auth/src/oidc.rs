@@ -1014,12 +1014,25 @@ impl OidcAuthenticator {
                     provider = %self.provider_label,
                     "OIDC sign-in refused: no account is linked to this subject and just-in-time provisioning is off"
                 );
+                // QA LH-ADM-12-05 (`ADM-28`): the refusal is audited with
+                // the provider and subject (the target known at this point),
+                // never the email or token.
+                self.audit_login_refused(
+                    "Single sign-on refused: no account is linked to this subject and just-in-time provisioning is off.",
+                    serde_json::json!({
+                        "provider": self.provider_label,
+                        "subject": claims.sub,
+                    }),
+                    Some("auth_identity"),
+                    None,
+                )
+                .await;
                 return Err(AuthError::InvalidCredentials);
             }
             self.provision_user(claims).await?
         };
 
-        let mut principal = repository::load_principal_for_user(
+        let mut principal = match repository::load_principal_for_user(
             &self.pool,
             app_user_id,
             self.provider_label.clone(),
@@ -1029,7 +1042,44 @@ impl OidcAuthenticator {
             false,
         )
         .await
-        .map_err(|_| AuthError::InvalidCredentials)?;
+        {
+            Ok(principal) => principal,
+            Err(AuthError::NotFound) => {
+                // QA LH-ADM-16-03 (`ADM-28`): an inactive linked account is
+                // refused here; audit it with the target user id and
+                // username when the row still exists, never the email.
+                let account: Option<(String, String)> =
+                    sqlx::query_as("SELECT username, status FROM app_user WHERE id = $1")
+                        .bind(app_user_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some((username, status)) = account
+                    && status != "active"
+                {
+                    tracing::warn!(
+                        provider = %self.provider_label,
+                        user_id = %app_user_id,
+                        "OIDC sign-in refused: the linked account is deactivated"
+                    );
+                    self.audit_login_refused(
+                        "Single sign-on refused: the account is deactivated.",
+                        serde_json::json!({
+                            "provider": self.provider_label,
+                            "subject": claims.sub,
+                            "userId": app_user_id.to_string(),
+                            "username": username,
+                        }),
+                        Some("user"),
+                        Some(&app_user_id.to_string()),
+                    )
+                    .await;
+                }
+                return Err(AuthError::InvalidCredentials);
+            }
+            Err(_) => return Err(AuthError::InvalidCredentials),
+        };
         let mapped = self.mapped_permissions(claims).await?;
         principal.permissions = PermissionSet::merge([principal.permissions, mapped]);
         // ADM-23 / QA LH-EXTRA-04: the provider's token verified and named
@@ -1252,22 +1302,46 @@ impl OidcAuthenticator {
         // but D1 says the row is joined only when the email is confirmed,
         // so the value read below is never used as the target unless
         // `email_confirmed` is true.
-        let existing_user: Option<(Uuid, String)> = if let Some(ref em) = email {
-            sqlx::query_as("SELECT id, status FROM app_user WHERE lower(email) = lower($1)")
-                .bind(em)
-                .fetch_optional(&mut *tx)
-                .await?
+        let existing_user: Option<(Uuid, String, String)> = if let Some(ref em) = email {
+            sqlx::query_as(
+                "SELECT id, status, username FROM app_user WHERE lower(email) = lower($1)",
+            )
+            .bind(em)
+            .fetch_optional(&mut *tx)
+            .await?
         } else {
             None
         };
 
-        let app_user_id = if let Some((id, status)) = existing_user {
+        let app_user_id = if let Some((id, status, username)) = existing_user {
             // ADM-4 D4: a deactivated account is refused, never
             // re-provisioned — and the row is left exactly as it is. This
             // check stays FIRST and its answer stays `InvalidCredentials`
             // whether the email was confirmed or not, exactly as before
             // `SEC-65` (D2).
             if status != "active" {
+                if let Err(err) = tx.rollback().await {
+                    tracing::warn!(error = %err, "rolling back the refused sign-in failed");
+                }
+                tracing::warn!(
+                    provider = %self.provider_label,
+                    user_id = %id,
+                    "OIDC sign-in refused: the account is deactivated"
+                );
+                // QA LH-ADM-16-03 (`ADM-28`): the refusal names the target
+                // account (id and username), never the email or token.
+                self.audit_login_refused(
+                    "Single sign-on refused: the account is deactivated.",
+                    serde_json::json!({
+                        "provider": self.provider_label,
+                        "subject": claims.sub,
+                        "userId": id.to_string(),
+                        "username": username,
+                    }),
+                    Some("user"),
+                    Some(&id.to_string()),
+                )
+                .await;
                 return Err(AuthError::InvalidCredentials);
             }
             if !email_confirmed {
@@ -1345,6 +1419,39 @@ impl OidcAuthenticator {
 
         tx.commit().await?;
         Ok(app_user_id)
+    }
+
+    /// Record a refused single sign-on sign-in (`ADM-28`, QA
+    /// `LH-ADM-12-05` / `LH-ADM-16-03`): `auth.oidc.login`, `outcome =
+    /// 'refused'`, with a fixed sentence and the target known at the
+    /// refusal point (provider/subject, and user id/username when a local
+    /// account exists). Never a token, a secret, provider error text or an
+    /// email address. Best-effort: a failed write is logged and swallowed,
+    /// so the person still gets the same refusal.
+    async fn audit_login_refused(
+        &self,
+        detail: &str,
+        args: serde_json::Value,
+        resource_kind: Option<&str>,
+        resource_id: Option<&str>,
+    ) {
+        let event = lakehouse_store::audit::NewAuditEvent {
+            action: "auth.oidc.login".to_owned(),
+            resource_kind: resource_kind.map(str::to_owned),
+            resource_id: resource_id.map(str::to_owned),
+            args: Some(args),
+            outcome: "refused".to_owned(),
+            actor_label: Some(lakehouse_store::audit::ACTOR_SINGLE_SIGN_ON.to_owned()),
+            detail: Some(detail.to_owned()),
+            ..Default::default()
+        };
+        if let Err(err) = lakehouse_store::audit::insert(&self.pool, event).await {
+            tracing::warn!(
+                error = %err,
+                action = "auth.oidc.login",
+                "failed to record the refused single sign-on"
+            );
+        }
     }
 
     /// Record a refused join (`SEC-65` D2): `auth.oidc.link_refused`,
