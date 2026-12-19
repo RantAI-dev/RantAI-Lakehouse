@@ -1,11 +1,9 @@
 "use client";
 
-import { governedPairLabels } from "@/features/catalog/governed-tags"
-import { Pill } from "@/components/patterns/status-badge"
 
 import * as React from "react";
 import { useTheme } from "next-themes";
-import { ArrowLeft, ChartColumn, CircleAlert, Code, Database, Pencil, RefreshCw, SlidersHorizontal, Table2 } from "lucide-react";
+import { ArrowLeft, ChartColumn, CircleAlert, Database, Pencil, RefreshCw, SlidersHorizontal, Table2 } from "lucide-react";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { EmptyState } from "@/components/patterns/page-states";
 import { Button } from "@/components/ui/button";
@@ -16,7 +14,7 @@ import { RequiredMarker } from "@/components/ui/required";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  Select, SelectContent, SelectGroup, SelectLabel, SelectItem, SelectTrigger, SelectValue,
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import type { ChartKind, ChartRenderSpec } from "@/lib/dashboard-specs";
 import {
@@ -106,6 +104,7 @@ import {
   type TypeDefFields, type TypeDraft,
 } from "@/lib/type-b";
 import { useSqlSourceDraft } from "./use-sql-source-draft";
+import { SourcePicker } from "./source-picker";
 import type { TileFailure } from "@/services/contracts/dashboards";
 
 /** `kinds`: each column's kind, from its type, so the grain picker knows which dimensions are dates (BI-9). */
@@ -1277,55 +1276,15 @@ export function ChartBuilder({
   const sourcePanel = (
             <div className="grid gap-1.5">
             <Label htmlFor="ch-source">Data source <Req /></Label>
-            <Select value={source} items={sourceLabels} onValueChange={(v) => onSourceChange(v ?? "")}>
-              <SelectTrigger id="ch-source" aria-required className="w-full"><SelectValue placeholder="Pick a mart or SQL source" /></SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  <SelectLabel>Gold marts</SelectLabel>
-                  {marts.map((m) => {
-                    const governed = governedPairLabels(m.governedTags)
-                    const tags = m.tags ?? []
-                    return (
-                      <SelectItem key={m.name} value={encodeSourceChoice({ kind: "mart", name: m.name })}>
-                        <span className="flex items-center gap-1.5 flex-wrap">
-                          <span>{m.name} · {formatLocaleNumber(m.rows)}</span>
-                          {/* DATA-12 part 3 & PR #106 review R1 BLOCKER 2: mark and tags */}
-                          <CertificationBadge certification={m.certification} />
-                          {governed.map((pair) => (
-                            <Pill key={`governed:${pair}`} tone="info" className="text-[10px]">
-                              {pair}
-                            </Pill>
-                          ))}
-                          {tags.map((tag) => (
-                            <Pill key={tag} tone="neutral" className="text-[10px]">
-                              {tag}
-                            </Pill>
-                          ))}
-                        </span>
-                      </SelectItem>
-                    )
-                  })}
-                </SelectGroup>
-                {sqlSources.length ? (
-                  <SelectGroup>
-                    <SelectLabel>SQL sources</SelectLabel>
-                    {sqlSources.map((s) => (
-                      <SelectItem key={s.id} value={encodeSourceChoice({ kind: "sql", id: s.id })}>
-                        {s.title}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                ) : null}
-                {canWriteSql ? (
-                  <SelectGroup>
-                    <SelectLabel>New</SelectLabel>
-                    <SelectItem value={NEW_SQL_CHOICE}>
-                      <Code className="size-4" aria-hidden /> Write custom SQL…
-                    </SelectItem>
-                  </SelectGroup>
-                ) : null}
-              </SelectContent>
-            </Select>
+            <SourcePicker
+              id="ch-source"
+              value={source}
+              onChange={onSourceChange}
+              marts={marts}
+              sqlSources={sqlSources}
+              canWriteSql={canWriteSql}
+              required
+            />
             {/* QA LH-DATA-12-17 F1 (DATA-54): the trigger shows the mart's name
                 only, so the mark of the list row was lost once a mart was
                 chosen. A deprecated mart has the notice below. */}

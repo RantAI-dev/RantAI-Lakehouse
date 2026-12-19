@@ -37,4 +37,18 @@ describe("column-click (BI-58 T2)", () => {
     expect(menuUses(click({})).map((u) => u.label)).toEqual(["Use as X axis", "Use as value", "Use as split", "Use as filter"])
     expect(menuUses(click({ offers: { x: false, value: true, split: false, filter: true } })).map((u) => u.use)).toEqual(["value", "filter"])
   })
+
+  it("names the date roles for a date column: a date dimension on X, a date group as split, and the filter (BI-82)", () => {
+    expect(menuUses(click({ group: "date" })).map((u) => u.label)).toEqual([
+      "Use as X axis (date dimension)",
+      "Use as value",
+      "Use as split (date group)",
+      "Use as filter",
+    ])
+    expect(menuUses(click({ group: "date", offers: { x: true, value: false, split: true, filter: true } })).map((u) => u.label)).toEqual([
+      "Use as X axis (date dimension)",
+      "Use as split (date group)",
+      "Use as filter",
+    ])
+  })
 })
