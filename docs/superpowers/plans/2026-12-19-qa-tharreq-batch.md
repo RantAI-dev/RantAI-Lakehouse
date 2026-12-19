@@ -340,6 +340,55 @@ part of the final verification block before the PR.
   answer link; `AI-45` needs the live "Make this monthly" request
   (`LH-BI-9-09`).
 
+### Security track — `fix/qa-tharreq-sec` (`SEC-109`, `SEC-110`)
+
+**Developer handoff (child agent).** Commits `00e7db3dd` (SEC-109),
+`9b754cbd2` (SEC-110).
+Changes: `AlertScope::can_see_rule` now applies ownership/sharing
+(owner, chart alerts on visible charts, digests on visible dashboards, every
+rule for `*:*`) on top of `SEC-91` data reach; incident visibility keeps the
+wider data-reach helper; REST list and assistant `list_alert_rules` share
+`visible_rules`; console rules list/page gates edit/toggle/delete by
+`may_manageRule` and hides `Alert me…` from callers without alert read/write.
+`SEC-110`: lineage table-shaped focus is checked for `GOV-7` table access and
+tenant reach before reading lineage rows and answers fixed `404 Asset not
+found`; `POST /api/dashboard/specs/preview` checks all preview marts/source
+visibility before metric/column validation and returns the same fixed 404 for
+forbidden and unknown marts.
+
+Checks run:
+- `cargo fmt --all -- --check` — pass.
+- `cargo clippy -p lakehouse-api --lib --tests -- -D warnings` — pass.
+- `cargo test -p lakehouse-api --lib alert_scope::tests` — 5 passed; `--lib
+  hidden_targets` — 4 passed.
+- Integration binary on final tree: `alert_scope_sec91` — 8 passed;
+  `chart_lineage_routes` — 6 passed; `dashboard_access_routes::a_forbidden_mart_preview...`
+  — 1 passed; `maps_routes::a_region_chart_on_an_uploaded_map...` — 1 passed.
+- Earlier full module runs on the same branch: `alert_targets_hidden` 11,
+  `chart_alerts` 23, `dashboard_access_routes` 40, `ai_lineage_chart_tool` 7,
+  `route_auth::alerts` 8, `alert_test_route` 8, `lakehouse_tenant_scope` 87,
+  `digest_and_alert_read_as` 10.
+- `bun test` touched console tests — 77 pass, 0 fail, 242 expect calls;
+  `bun --bun eslint` touched console files — 0 errors, 1 pre-existing warning at
+  `src/features/alerts/alerts-page.tsx:117`.
+- `bun run typecheck` — failed only on pre-existing `@tiptap/*` errors.
+- Not verified by developer: full workspace Rust, full console suite,
+  compose, gmktec; orchestrator runs final verification block and retest.
+
+**Review (orchestrator).** Merged into `fix/qa-tharreq-20261219` at
+`1e088183a`. Re-ran touched console tests (`alerts-page.test.tsx`,
+`alert-rule-page.test.tsx`, `dashboard-page-role.test.tsx`) — 74 pass, 0 fail,
+231 expect calls; `bunx eslint` on all touched TS files — 0 errors (same
+pre-existing warning); `cargo fmt --all -- --check` — clean; `git diff
+--check` — clean. Rust scoped tests/clippy are part of the final verification
+block before the PR.
+- [Observation] `preview_marts_visible` covers drill previews too; existing
+  `dashboard_access_routes` drill tests pass (the preview still runs as the
+  resolved viewer and the tenant statement gate).
+- Retest on gmktec: `LH-EXTRA-12`, `LH-GOV-7-03`, `LH-BI-19-05` (SEC-109) and
+  `LH-BI-14-03`, `LH-BI-58-05` (SEC-110) still need the narrowed-role browser
+  retest after deploy.
+
 ## Out of scope
 
 - `SEC-108` and the other 14 "Dulu tanpa owner, sekarang Evan" tickets; they
