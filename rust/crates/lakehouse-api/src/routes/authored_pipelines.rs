@@ -1877,7 +1877,11 @@ fn gate_message(err: &ApiError) -> Option<String> {
 /// keep that allowance on a save. `generate` and `draft -> ready` are
 /// different: an LLM draft must not store a nonexistent table, and a stored
 /// draft must never be promoted to `ready` while its compiled SQL names an
-/// unknown column or table (BLD-36).
+/// unknown column or table (BLD-36). One case keeps the allowance on
+/// `draft -> ready`: a Bronze-only pipeline chained behind an ingest job
+/// (`ingest_job` / `file_ingest_job`) is legitimately ready before its
+/// first load creates that Bronze table — the dependency sensor starts it
+/// only after the ingest run lands, as the G7 gate exercises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TableProbePolicy {
     /// `60`/`81` is logged and skipped so a draft can name an upstream output
@@ -1885,6 +1889,29 @@ pub(crate) enum TableProbePolicy {
     AllowUnmaterialized,
     /// `60`/`81` is refused like every other `ClickHouse` statement error.
     RequireMaterialized,
+}
+
+/// BLD-36: the `draft -> ready` probe policy. A Bronze-only pipeline that
+/// waits on a per-table ingest upstream must be promotable before the first
+/// ingest creates its table; everything else must have its tables and
+/// columns materialized.
+pub(crate) fn draft_ready_probe_policy(
+    inputs: &[lakehouse_store::pipelines::PipelineInput],
+    depends_on: &[String],
+) -> TableProbePolicy {
+    let waits_for_ingest = depends_on
+        .iter()
+        .any(|dep| PER_TABLE_UPSTREAMS.iter().any(|(job, _)| dep == job));
+    if waits_for_ingest
+        && !inputs.is_empty()
+        && inputs
+            .iter()
+            .all(|input| canonical_clickhouse_zone(&input.zone) == "bronze")
+    {
+        TableProbePolicy::AllowUnmaterialized
+    } else {
+        TableProbePolicy::RequireMaterialized
+    }
 }
 
 /// `BLD-25` (QA `LH-BLD-15-06`): probe the rewritten pipeline SQL against

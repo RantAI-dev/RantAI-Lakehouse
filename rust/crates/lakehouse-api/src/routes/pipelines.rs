@@ -4282,6 +4282,8 @@ pub async fn set_status_route(
         // save-time check `create` ran. `run_as = None` is an honest "no
         // author" (D2): the check stores nothing new about the identity and
         // does not block the promotion, exactly as it does not block create.
+        let ready_probe_policy =
+            authored_pipelines::draft_ready_probe_policy(&stored.inputs, &current.depends_on);
         crate::routes::authored_pipelines::compile_and_save_check(
             &state,
             current.tenant_id,
@@ -4289,7 +4291,7 @@ pub async fn set_status_route(
             &stored.inputs,
             &stored.steps,
             (&stored.target_zone, &stored.target_table),
-            authored_pipelines::TableProbePolicy::RequireMaterialized,
+            ready_probe_policy,
         )
         .await?;
         // BLD-17 S1-T3: the row that becomes runnable must also hold a
@@ -4305,7 +4307,7 @@ pub async fn set_status_route(
             &stored.steps,
             (&stored.target_zone, &stored.target_table),
             &stored.published,
-            authored_pipelines::TableProbePolicy::RequireMaterialized,
+            ready_probe_policy,
         )
         .await?;
         // BLD-17 P9: the stored choice must still be one of the three (the
@@ -10605,7 +10607,54 @@ mod tests {
             );
         }
 
-        /// `BLD-25` (QA `LH-BLD-15-06`): `draft -> ready` probes the compiled
+        /// BLD-36: `draft -> ready` refuses unknown tables/columns except for a
+        /// Bronze-only pipeline chained behind the ingest job that will create
+        /// its table (the G7 dependency-chain shape).
+        #[test]
+        fn draft_ready_probe_policy_keeps_the_bronze_ingest_chain_allowance() {
+            let bronze = |zone: &str| lakehouse_store::pipelines::PipelineInput {
+                name: "source".to_owned(),
+                zone: zone.to_owned(),
+                table: "orders".to_owned(),
+            };
+            assert_eq!(
+                crate::routes::authored_pipelines::draft_ready_probe_policy(
+                    &[bronze("bronze")],
+                    &[crate::routes::connectors::INGEST_JOB.to_owned()]
+                ),
+                crate::routes::authored_pipelines::TableProbePolicy::AllowUnmaterialized
+            );
+            assert_eq!(
+                crate::routes::authored_pipelines::draft_ready_probe_policy(
+                    &[bronze("bronze")],
+                    &[crate::routes::uploads::FILE_INGEST_JOB.to_owned()]
+                ),
+                crate::routes::authored_pipelines::TableProbePolicy::AllowUnmaterialized
+            );
+            assert_eq!(
+                crate::routes::authored_pipelines::draft_ready_probe_policy(
+                    &[bronze("bronze")],
+                    &[]
+                ),
+                crate::routes::authored_pipelines::TableProbePolicy::RequireMaterialized
+            );
+            assert_eq!(
+                crate::routes::authored_pipelines::draft_ready_probe_policy(
+                    &[bronze("silver")],
+                    &[crate::routes::connectors::INGEST_JOB.to_owned()]
+                ),
+                crate::routes::authored_pipelines::TableProbePolicy::RequireMaterialized
+            );
+            assert_eq!(
+                crate::routes::authored_pipelines::draft_ready_probe_policy(
+                    &[bronze("bronze"), bronze("silver")],
+                    &[crate::routes::connectors::INGEST_JOB.to_owned()]
+                ),
+                crate::routes::authored_pipelines::TableProbePolicy::RequireMaterialized
+            );
+        }
+
+        /// BLD-25 (QA `LH-BLD-15-06`): `draft -> ready` probes the compiled
         /// SQL via `ClickHouse` `DESCRIBE` and refuses nonexistent columns with
         /// `422` (without leaking raw engine text) while leaving the row `draft`.
         #[sqlx::test(migrations = "../../migrations")]
