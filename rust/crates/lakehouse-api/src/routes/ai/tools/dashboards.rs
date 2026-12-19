@@ -6,6 +6,7 @@ use lakehouse_auth::Principal;
 
 use crate::state::AppState;
 use lakehouse_bi::access::Viewer;
+use lakehouse_bi::grain::Grain;
 use lakehouse_bi::layout::tab_of;
 use lakehouse_bi::specs::{ChartKind, ChartSource};
 use lakehouse_bi::store::{self, ChartInput};
@@ -627,6 +628,54 @@ struct KeptFormatting {
     fields_kept: Vec<String>,
 }
 
+/// The grain's word in a generated subtitle (`per day`, `per month`, ...).
+fn grain_period_word(grain: Grain) -> Option<&'static str> {
+    match grain {
+        Grain::Minute => Some("minute"),
+        Grain::Hour => Some("hour"),
+        Grain::Day => Some("day"),
+        Grain::Week => Some("week"),
+        Grain::Month => Some("month"),
+        Grain::Quarter => Some("quarter"),
+        Grain::Year => Some("year"),
+        _ => None,
+    }
+}
+
+/// The default/auto subtitle after a grain change (`AI-45`, QA `LH-BI-9-09`):
+/// when the stored chart's subtitle is its title + `per <old grain>` and the
+/// update changes the grain without naming a different subtitle, rewrite that
+/// phrase to the new grain. A custom subtitle is not silently overwritten.
+fn subtitle_after_grain_change(
+    stored: &ChartInput,
+    new_title: &str,
+    new_grain: Option<&str>,
+) -> Option<String> {
+    let old = stored.grain.as_deref().and_then(Grain::parse)?;
+    let new = new_grain.and_then(Grain::parse)?;
+    if old == new {
+        return None;
+    }
+    let old_word = grain_period_word(old)?;
+    let new_word = grain_period_word(new)?;
+    let title = stored.title.trim();
+    let subtitle = stored.subtitle.as_deref()?.trim();
+    if title.is_empty() || subtitle.is_empty() {
+        return None;
+    }
+    let expected = format!("{title} per {old_word}");
+    if !subtitle.eq_ignore_ascii_case(&expected) {
+        return None;
+    }
+    let new_title = new_title.trim();
+    let new_title = if new_title.is_empty() {
+        title
+    } else {
+        new_title
+    };
+    Some(format!("{new_title} per {new_word}"))
+}
+
 /// The formatting, the data source and the other fields a call does not name,
 /// carried over from the stored chart.
 ///
@@ -657,7 +706,7 @@ async fn kept_formatting(
     // A call that leaves the kind out keeps the stored one: a rename names
     // the chart and its new title and nothing else, and `#377`'s rule is
     // that a field the call leaves out keeps its saved value.
-    let args = match stored.as_ref() {
+    let mut args = match stored.as_ref() {
         Some(stored) => args_with_stored_kind(args, &stored.def),
         None => args.clone(),
     };
@@ -683,6 +732,32 @@ async fn kept_formatting(
             fields_kept: Vec::new(),
         });
     };
+    // `AI-45` (QA `LH-BI-9-09`): an auto subtitle follows a grain change.
+    // Omitted or the stored auto text is rewritten; a null or a custom
+    // subtitle in the call is kept as the caller asked.
+    let subtitle_was_omitted_or_auto = !args.contains_key("subtitle")
+        || args
+            .get("subtitle")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                stored
+                    .def
+                    .subtitle
+                    .as_deref()
+                    .is_some_and(|old| text.trim().eq_ignore_ascii_case(old.trim()))
+            });
+    if subtitle_was_omitted_or_auto {
+        let effective_grain = if args.contains_key("grain") {
+            args.get("grain").and_then(Value::as_str)
+        } else {
+            stored.def.grain.as_deref()
+        };
+        if let Some(updated) =
+            subtitle_after_grain_change(&stored.def, call.title.as_str(), effective_grain)
+        {
+            args.insert("subtitle".to_owned(), json!(updated));
+        }
+    }
     // The stored formatting is kept when the call does not change the kind:
     // a kind the call changes takes other formatting (colours are for
     // charts, a second axis for a bar), so the stored formatting is dropped
@@ -2796,6 +2871,136 @@ mod tests {
         let row = chart_row(&sent(&server).await);
         assert!(!row.contains("\"breakdown\""), "{row}");
         assert!(row.contains("\"measures\":[\"visitors\"]"), "{row}");
+    }
+
+    /// `AI-45` (QA `LH-BI-9-09`): "Make this monthly" changes a daily chart
+    /// and its auto subtitle follows the grain; a custom subtitle stays.
+    #[tokio::test]
+    async fn a_grain_change_updates_an_auto_subtitle_and_keeps_a_custom_one() {
+        let daily = json!({
+            "title": "Total revenue",
+            "subtitle": "Total revenue per day",
+            "kind": "line",
+            "mart": "mart_x",
+            "dimension": "begins",
+            "measures": ["visitors"],
+            "grain": "day",
+            "board": "b_board",
+        });
+        let server = stored_chart_server_on(wide_mart_server().await, daily).await;
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let args = arguments(json!({
+            "id": "c_1", "title": "Total revenue", "kind": "line", "grain": "month",
+        }));
+        let reply = update_chart(
+            &ch,
+            &as_viewer(Some(&person(7))),
+            Some(&person(7)),
+            &args,
+            &lakehouse_bi::grain::TimeContext::default(),
+        )
+        .await;
+        assert_eq!(reply["updated"], json!(true), "{reply}");
+        let row = chart_row(&sent(&server).await);
+        assert!(
+            row.contains("\"subtitle\":\"Total revenue per month\""),
+            "{row}"
+        );
+        assert!(row.contains("\"grain\":\"month\""), "{row}");
+
+        let custom = json!({
+            "title": "Total revenue",
+            "subtitle": "Total revenue per day (excl. tax)",
+            "kind": "line",
+            "mart": "mart_x",
+            "dimension": "begins",
+            "measures": ["visitors"],
+            "grain": "day",
+            "board": "b_board",
+        });
+        let server = stored_chart_server_on(wide_mart_server().await, custom).await;
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let reply = update_chart(
+            &ch,
+            &as_viewer(Some(&person(7))),
+            Some(&person(7)),
+            &args,
+            &lakehouse_bi::grain::TimeContext::default(),
+        )
+        .await;
+        assert_eq!(reply["updated"], json!(true), "{reply}");
+        let row = chart_row(&sent(&server).await);
+        assert!(
+            row.contains("\"subtitle\":\"Total revenue per day (excl. tax)\""),
+            "a custom subtitle must stay: {row}"
+        );
+    }
+
+    /// `AI-45`: a stale auto subtitle the model repeats beside a grain change
+    /// is rewritten too; a custom subtitle the call names is kept.
+    #[tokio::test]
+    async fn a_grain_change_rewrites_the_repeated_auto_subtitle_and_keeps_a_custom_call_subtitle() {
+        let daily = json!({
+            "title": "Total revenue",
+            "subtitle": "Total revenue per day",
+            "kind": "line",
+            "mart": "mart_x",
+            "dimension": "begins",
+            "measures": ["visitors"],
+            "grain": "day",
+            "board": "b_board",
+        });
+        let server = stored_chart_server_on(wide_mart_server().await, daily).await;
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let repeated = arguments(json!({
+            "id": "c_1", "title": "Total revenue", "kind": "line", "grain": "month",
+            "subtitle": "Total revenue per day",
+        }));
+        let reply = update_chart(
+            &ch,
+            &as_viewer(Some(&person(7))),
+            Some(&person(7)),
+            &repeated,
+            &lakehouse_bi::grain::TimeContext::default(),
+        )
+        .await;
+        assert_eq!(reply["updated"], json!(true), "{reply}");
+        let row = chart_row(&sent(&server).await);
+        assert!(
+            row.contains("\"subtitle\":\"Total revenue per month\""),
+            "{row}"
+        );
+
+        let custom = json!({
+            "title": "Total revenue",
+            "subtitle": "Total revenue per day",
+            "kind": "line",
+            "mart": "mart_x",
+            "dimension": "begins",
+            "measures": ["visitors"],
+            "grain": "day",
+            "board": "b_board",
+        });
+        let server = stored_chart_server_on(wide_mart_server().await, custom).await;
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let named = arguments(json!({
+            "id": "c_1", "title": "Total revenue", "kind": "line", "grain": "month",
+            "subtitle": "Bali revenue by month",
+        }));
+        let reply = update_chart(
+            &ch,
+            &as_viewer(Some(&person(7))),
+            Some(&person(7)),
+            &named,
+            &lakehouse_bi::grain::TimeContext::default(),
+        )
+        .await;
+        assert_eq!(reply["updated"], json!(true), "{reply}");
+        let row = chart_row(&sent(&server).await);
+        assert!(
+            row.contains("\"subtitle\":\"Bali revenue by month\""),
+            "a custom subtitle the call names must stay: {row}"
+        );
     }
 
     /// A call that sends the word "null" as the subtitle stores no subtitle:

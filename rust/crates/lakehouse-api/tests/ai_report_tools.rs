@@ -204,6 +204,47 @@ async fn the_quoted_request_creates_a_monday_pdf_subscription_for_the_person_aft
     assert_eq!(approvals, 0);
 }
 
+/// `AI-44` (QA `LH-RPT-1-08`): "every Monday as a PDF" leaves the hour out.
+/// The call still yields a valid weekly schedule: the product default 08:00 is
+/// applied, the Confirm card states it, and the confirmed call saves it rather
+/// than failing with "That schedule is not valid.".
+#[tokio::test]
+async fn a_report_schedule_without_an_hour_uses_the_product_default_and_the_card_states_it() {
+    let f = fixture().await;
+    let args = json!({
+        "board": BOARD,
+        "schedule": { "kind": "weekly", "weekday": 1 },
+        "pdf": true,
+    });
+    let pending = tool(&f, "create_report_subscription", args.clone()).await;
+    assert_eq!(pending["outcome"], "needs_confirmation", "{pending}");
+    let summary = pending["result"]["summary"]
+        .as_str()
+        .expect("a confirmation summary");
+    assert!(
+        summary.contains("every Monday at 08:00"),
+        "the card must state the default time that will be saved: {summary}"
+    );
+    assert!(!summary.contains("not valid"), "{summary}");
+    assert!(
+        all(&f.app.pool).await.is_empty(),
+        "nothing is saved before Confirm"
+    );
+
+    let mut confirmed = args;
+    confirmed["confirmed"] = json!(true);
+    let done = tool(&f, "create_report_subscription", confirmed).await;
+    assert_eq!(done["outcome"], "executed", "{done}");
+    assert_eq!(done["result"]["created"], json!(true), "{done}");
+    let made = all(&f.app.pool).await;
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(made[0].kind, "weekly");
+    assert_eq!(
+        (made[0].weekday, made[0].hour, made[0].minute),
+        (Some(1), Some(8), 0)
+    );
+}
+
 #[tokio::test]
 async fn naming_another_recipient_waits_for_approval_and_the_report_stays_the_requesters() {
     let f = fixture().await;

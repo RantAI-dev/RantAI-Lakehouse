@@ -2021,7 +2021,7 @@ fn export_chart_schema() -> Value {
 
 /// The schedule, flat, as the console's form sends it (`RPT-1` feature decision 4).
 fn report_schedule_property() -> Value {
-    json!({ "type": "object", "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute",
+    json!({ "type": "object", "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute. Omitted fields use the product defaults: Monday, day 1, 08:00 and minute 0.",
         "properties": {
             "kind": { "type": "string", "enum": ["hourly", "daily", "weekly", "monthly"] },
             "minute": { "type": "integer", "minimum": 0, "maximum": 59 },
