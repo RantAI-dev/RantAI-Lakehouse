@@ -103,6 +103,50 @@ export function nodeDepths(graph: LineageGraph): Map<string, number> {
 }
 
 /**
+ * The recorded nodes in data-flow order (`DATA-84`, QA `LH-BI-14-02` /
+ * `LH-BLD-15-08`): upstream sources before what they feed, following the
+ * graph's own edges rather than the API's alphabetical id order. Kahn's
+ * order with the incoming node list as the tie-break keeps siblings stable;
+ * a cycle (or a node whose edges were filtered out) is appended in its
+ * original order so the result is always deterministic and every node is
+ * drawn exactly once.
+ */
+export function flowOrderNodes(graph: LineageGraph): LineageGraph["nodes"] {
+  const nodes = graph.nodes
+  const ids = new Set(nodes.map((n) => n.id))
+  const order = new Map(nodes.map((n, i) => [n.id, i]))
+  const edges = graph.edges.filter((e) => ids.has(e.from) && ids.has(e.to) && e.from !== e.to)
+  const indegree = new Map<string, number>(nodes.map((n) => [n.id, 0]))
+  for (const e of edges) indegree.set(e.to, (indegree.get(e.to) ?? 0) + 1)
+  // A ready list ordered by the original node position: stable for siblings
+  // and never a second sort by kind name.
+  const ready = nodes.filter((n) => indegree.get(n.id) === 0).map((n) => n.id)
+  const out = new Map<string, string[]>()
+  for (const e of edges) {
+    const list = out.get(e.from) ?? []
+    list.push(e.to)
+    out.set(e.from, list)
+  }
+  const sorted: string[] = []
+  while (ready.length > 0) {
+    ready.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0))
+    const id = ready.shift()!
+    sorted.push(id)
+    for (const next of out.get(id) ?? []) {
+      const left = (indegree.get(next) ?? 0) - 1
+      indegree.set(next, left)
+      if (left === 0) ready.push(next)
+    }
+  }
+  const placed = new Set(sorted)
+  for (const n of nodes) {
+    if (!placed.has(n.id)) sorted.push(n.id)
+  }
+  const byId = new Map(nodes.map((n) => [n.id, n]))
+  return sorted.map((id) => byId.get(id)!)
+}
+
+/**
  * The graph as columns, left to right ([`nodeDepths`]). Branches stack
  * within a column.
  *
