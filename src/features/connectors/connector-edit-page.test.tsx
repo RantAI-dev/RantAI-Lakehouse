@@ -80,6 +80,20 @@ const SPEC = {
   secretRefs: { primary: "env:CONNECTOR_CONN_A_PASSWORD", secondary: null },
 }
 
+const REST_SPEC = {
+  adapter: "rest",
+  ingestMode: "batch",
+  dial: {
+    baseUrl: "https://api.example.com",
+    auth: { type: "api_key", header: "X-API-Key" },
+    pagination: { type: "none" },
+    endpoints: [{ path: "/v1/items", recordsPath: null }],
+  },
+  sourceObjects: [],
+  scheduleCron: null,
+  secretRefs: { primary: "file:/run/secrets/connector_managed_conn_a_api_key", secondary: null },
+}
+
 function json(body: unknown, status = 200) {
   return new Response(body === null ? null : JSON.stringify(body), {
     status,
@@ -595,25 +609,12 @@ describe("ConnectorEditPage", () => {
    * header name. It shows as a before → after change now, and never the key.
    */
   it("shows a header-only REST api_key edit in Review", async () => {
-    const restSpec = {
-      adapter: "rest",
-      ingestMode: "batch",
-      dial: {
-        baseUrl: "https://api.example.com",
-        auth: { type: "api_key", header: "X-API-Key" },
-        pagination: { type: "none" },
-        endpoints: [{ path: "/v1/items", recordsPath: null }],
-      },
-      sourceObjects: [],
-      scheduleCron: null,
-      secretRefs: { primary: "file:/run/secrets/connector_managed_conn_a_api_key", secondary: null },
-    }
     const calls = stubFetch(
       {
         "GET /api/connectors/types": () =>
           json([{ name: "REST API", adapter: "rest", supported: true, docsUrl: null, unsupportedReason: null }]),
-        "GET /api/connectors/conn-a/ingest-spec": () => json(restSpec),
-        "PUT /api/connectors/conn-a/ingest-spec": () => json(restSpec),
+        "GET /api/connectors/conn-a/ingest-spec": () => json(REST_SPEC),
+        "PUT /api/connectors/conn-a/ingest-spec": () => json(REST_SPEC),
       },
       { ...DETAIL, type: "REST API", credentialManaged: true, credentialSource: "managed", credentialKind: "api_key" }
     )
@@ -631,5 +632,46 @@ describe("ConnectorEditPage", () => {
     // Nothing that could be the key itself is ever rendered by the review.
     expect(page.queryByText(/s3cret|api[-_]?key.?value/i)).toBeNull()
     expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
+
+  /** QA `LH-SEC-15-02` retest (`SRC-79`): a Records path edit is not an empty Review step. */
+  it("shows a records-path-only REST edit in Review", async () => {
+    const calls = stubFetch(
+      {
+        "GET /api/connectors/types": () =>
+          json([{ name: "REST API", adapter: "rest", supported: true, docsUrl: null, unsupportedReason: null }]),
+        "GET /api/connectors/conn-a/ingest-spec": () => json(REST_SPEC),
+        "PUT /api/connectors/conn-a/ingest-spec": () => json(REST_SPEC),
+      },
+      { ...DETAIL, type: "REST API", credentialManaged: true, credentialSource: "managed", credentialKind: "api_key" }
+    )
+    const page = renderPage()
+    await waitFor(() => page.getByLabelText("Name"))
+    next(page)
+    fireEvent.change(page.getByLabelText("Records path (optional)"), { target: { value: "data.records" } })
+    next(page)
+    next(page)
+    expect(page.getByText("Records path")).toBeDefined()
+    expect(page.getByText("— → /v1/items: data.records")).toBeDefined()
+    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
+
+  /** `SRC-79`: clearing the required header name says why Next is disabled. */
+  it("shows the empty header reason and disables Next", async () => {
+    stubFetch(
+      {
+        "GET /api/connectors/types": () =>
+          json([{ name: "REST API", adapter: "rest", supported: true, docsUrl: null, unsupportedReason: null }]),
+        "GET /api/connectors/conn-a/ingest-spec": () => json(REST_SPEC),
+        "PUT /api/connectors/conn-a/ingest-spec": () => json(REST_SPEC),
+      },
+      { ...DETAIL, type: "REST API", credentialManaged: true, credentialSource: "managed", credentialKind: "api_key" }
+    )
+    const page = renderPage()
+    await waitFor(() => page.getByLabelText("Name"))
+    next(page)
+    fireEvent.change(page.getByLabelText("Header name"), { target: { value: "" } })
+    expect(page.getByText(/Header name is required/)).toBeDefined()
+    expect((page.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true)
   })
 })

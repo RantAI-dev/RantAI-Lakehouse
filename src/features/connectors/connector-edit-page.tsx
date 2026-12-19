@@ -190,9 +190,8 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
 
   // QA `LH-SEC-15-02` (`SEC-99`): the edit wizard holds Next for the same
   // empty/invalid REST api_key header name the create wizard does.
+  // `SRC-79`: show that reason for the empty field too, never silently.
   const restHeaderIssue = apiKeyHeaderProblem(adapter, dial)
-  const restAuthHeader = (dial?.auth as { header?: unknown } | undefined)?.header
-  const restHeader = typeof restAuthHeader === "string" ? restAuthHeader : ""
 
   const canProceed =
     (step === 0 && Boolean(name.trim())) ||
@@ -478,7 +477,7 @@ function EditForm({ loaded, onReload }: { loaded: Loaded; onReload: () => void }
                 onChange={setDial}
                 oauthCallbackUrl={settings.oauthCallbackUrl}
               />
-              {restHeaderIssue !== null && restHeader !== "" ? (
+              {restHeaderIssue !== null ? (
                 <p role="alert" className="text-xs text-destructive">
                   {restHeaderIssue}
                 </p>

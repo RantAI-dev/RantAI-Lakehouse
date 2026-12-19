@@ -68,7 +68,7 @@ import { DEFAULT_CHOROPLETH_MAP, DEFAULT_POINT_MAP, mapCredit } from "./echarts-
 import { useMapCatalogue } from "./use-map-catalogue";
 import { SqlRowsTable } from "@/components/patterns/sql-rows-table";
 import { SqlSourcePanel } from "./sql-source-panel";
-import { selectedMart, type Mart } from "./mart-marks";
+import { selectedMart, martRowsText, type Mart } from "./mart-marks";
 import { JoinsSection, type JoinTableInfo } from "./joins-section";
 import { LayersSection } from "./layers-section";
 import { layerDraftsFromDef, layerProblems, layersPayload, takesLayers, type LayerDraft } from "@/lib/chart-layers";
@@ -1370,7 +1370,11 @@ export function ChartBuilder({
         columns={panelColumns} fieldLabel={fieldLabel} textOf={titleText}
         xEmpty={!dimension} valueEmpty={!measureRows[0]?.column} onUse={applyColumnUse}
       />
-      {chosenMart ? <p className="px-2 text-xs text-muted-foreground tabular-nums">{formatLocaleNumber(chosenMart.rows)} rows in {chosenMart.name}</p> : null}
+      {chosenMart ? (
+        <p className="px-2 text-xs text-muted-foreground tabular-nums">
+          {martRowsText(chosenMart, (n) => `${formatLocaleNumber(n)} rows`)} in {chosenMart.name}
+        </p>
+      ) : null}
     </div>
   );
   const FORM_GRID = "grid min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-5 px-5 py-4 [&_.grid:not([class*=grid-cols])]:grid-cols-[minmax(0,1fr)]";

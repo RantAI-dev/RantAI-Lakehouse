@@ -10,6 +10,7 @@ import {
 import { governedPairLabels } from "@/features/catalog/governed-tags"
 import { decodeSourceChoice, encodeSourceChoice } from "@/lib/chart-source"
 import { formatLocaleNumber } from "@/lib/format"
+import { martRowsText } from "./mart-marks"
 import { NEW_SQL_CHOICE } from "@/lib/sql-source-draft"
 import type { SqlSource } from "@/services/contracts/dashboards"
 import type { Mart } from "./mart-marks"
@@ -181,7 +182,7 @@ export function SourcePicker({
               {option.kind === "mart" && option.mart ? (
                 <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                   <span className="min-w-0 truncate">
-                    {option.mart.name} · {formatLocaleNumber(option.mart.rows)}
+                    {option.mart.name} · {martRowsText(option.mart, formatLocaleNumber)}
                   </span>
                   <CertificationBadge certification={option.mart.certification} />
                   {governedPairLabels(option.mart.governedTags).map((pair) => (

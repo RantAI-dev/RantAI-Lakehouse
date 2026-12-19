@@ -2627,6 +2627,12 @@ pub async fn fields(
         Ok(mut body) => {
             retain_visible_marts(&access, &mut body);
             if q.mart.is_none() {
+                // `GOV-29`: `serving`'s `total_rows` is the physical table's
+                // count, before any row-filter policy; a filtered caller
+                // must not learn how many rows are hidden from them.
+                let row_filters =
+                    crate::routes::catalog::RowFilterGuard::for_principal(&state, &principal).await;
+                withhold_row_filtered_mart_rows(&row_filters, &mut body);
                 // PR #106 review R1 BLOCKER 2, SHOULD-FIX DATA-12 2: the
                 // tenant gate above already proved `catalog_refusal` is
                 // `None`, so decoration is safe without a second read.
@@ -3122,6 +3128,28 @@ fn retain_visible_marts(access: &crate::table_access::TableAccess, body: &mut Va
             .and_then(Value::as_str)
             .is_some_and(|name| access.allows_key(&serving_key(name)))
     });
+}
+
+/// `GOV-29`: for each mart of the picker's `marts` list that the caller's
+/// roles put a row filter on, replace its physical `rows` with `null` and
+/// `countsWithheld: "row_filter"` — the `GOV-27` shape, so the console can
+/// say the count is hidden instead of showing a number before the filter.
+fn withhold_row_filtered_mart_rows(
+    guard: &crate::routes::catalog::RowFilterGuard,
+    body: &mut Value,
+) {
+    let Some(marts) = body.get_mut("marts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for mart in marts {
+        let key = mart
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| format!("serving.{name}"));
+        if guard.withholds(key.as_deref()) {
+            crate::routes::catalog::withhold_row_count(mart, "rows");
+        }
+    }
 }
 
 // ── /api/dashboard/records ──────────────────────────────────────────────
