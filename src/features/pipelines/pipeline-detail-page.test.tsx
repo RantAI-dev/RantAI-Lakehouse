@@ -903,6 +903,35 @@ describe("BLD-12 materialization on the pipeline page", () => {
 })
 
 describe("BLD-27 auto-refresh, freshness sync, lineage focus, and permissions", () => {
+  it("picks up a run a sensor started without a reload while the page stays open (BLD-32, LH-BLD-2-01)", async () => {
+    jest.useFakeTimers()
+    try {
+      let sensorRun = false
+      const started: PipelineRun = {
+        ...run("completed"),
+        id: "run-sensor-0001",
+        trigger: { kind: "sensor", name: "authored_lag_sensor" },
+      }
+      stubApi({
+        status: () => "completed",
+        runs: () => (sensorRun ? [started] : []),
+      })
+      renderPage()
+      await act(async () => {})
+      expect(screen.queryByText("run-sens")).toBeNull()
+      // A lag/chain sensor launches a run while the page is open: the slow
+      // 30 s poll refreshes the detail and the run list on its own.
+      sensorRun = true
+      await act(async () => {
+        jest.advanceTimersByTime(30_100)
+      })
+      await act(async () => {})
+      expect(screen.getByText("run-sens")).toBeTruthy()
+    } finally {
+      jest.useRealTimers()
+    }
+  }, 20_000)
+
   it("polls across multiple ticks while a run is non-terminal and stops once terminal (LH-BLD-1-01, LH-BLD-1-07)", async () => {
     // BLD-27 review fix (BLOCKER B1): never call Testing Library's waitFor()
     // while fake timers are active under Bun (it looks up global `jest` and
