@@ -135,6 +135,8 @@ its `title` show `<table> → <target>` only for a non-empty target, and the new
 test covers two targets of one object; the 0175 header change is comment only. No open
 `BLOCKER` or `SHOULD-FIX`. Review closed; CI on the PR verifies the build and tests.
 
+Staging retest (planner, 2026-12-17, build `e43a0c72`, after merge as #865): `LH-SRC-10-51` Pass. Run `d7dd6e19` logged one line per Bronze table (107, 2, 2, 107) and rows loaded 218.
+
 ## Handoff
 
 Developer: Sonnet. Nothing was built or tested locally (owner rule: no cargo, bun,

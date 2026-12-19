@@ -1093,13 +1093,6 @@ async fn ensure_bi_table_uncached(ch: &ChClient) -> Result<(), ChError> {
         None,
     )
     .await?;
-    // `SEC-96` (QA `LH-ADM-18-04`): the tenant that owns a dashboard, a chart,
-    // a folder or a SQL source. `''` is a row written before the column
-    // existed: nobody recorded which tenant wrote it, so it is read as the
-    // shared catalog's own (the tenant `CATALOG_TENANT_ID` names) and by
-    // nobody else. The constant default is stable for old rows, as for the
-    // other `ADD COLUMN IF NOT EXISTS` statements here.
-    ensure_tenant_columns(ch).await?;
     ensure_board_state_columns(ch).await?;
     // SEC-12 (PR #105 review SHOULD-FIX 1): embed access state is stored in
     // an append-only event table instead of the `bi_board` row. Because
@@ -1132,6 +1125,14 @@ async fn ensure_bi_table_uncached(ch: &ChClient) -> Result<(), ChError> {
         None,
     )
     .await?;
+    // `SEC-96` (QA `LH-ADM-18-04`): the tenant that owns a dashboard, a chart,
+    // a folder or a SQL source. `''` is a row written before the column
+    // existed: nobody recorded which tenant wrote it, so it is read as the
+    // shared catalog's own (the tenant `CATALOG_TENANT_ID` names) and by
+    // nobody else. The constant default is stable for old rows, as for the
+    // other `ADD COLUMN IF NOT EXISTS` statements here.
+    // BI-86: it must follow every CREATE it ALTERs (`bi_folder` is created just above).
+    ensure_tenant_columns(ch).await?;
     // Dashboard SQL sources (`crate::sources`). Same versioned-insert shape
     // as the two tables above: every save is an INSERT, `created_at` is the
     // version, a delete is an `is_deleted = 1` tombstone.
@@ -6200,6 +6201,61 @@ mod tests {
             after_second_call, first_call_requests,
             "second call must be a no-op (cached), matching the TS's once-per-process guard"
         );
+    }
+
+    /// BI-86: a fresh install has no `console` tables, so the bootstrap must
+    /// create every one of them before it ALTERs any, and run again cleanly.
+    #[tokio::test]
+    async fn the_bi_bootstrap_creates_every_table_on_an_empty_clickhouse_and_is_idempotent() {
+        let (url, _container) = lakehouse_test_support::clickhouse::start().await;
+        let ch = client(&url);
+        ensure_bi_table_uncached(&ch)
+            .await
+            .expect("the bootstrap succeeds on an empty ClickHouse");
+
+        let rows = ch
+            .rows("SHOW TABLES FROM console", None)
+            .await
+            .expect("list the console tables");
+        let tables: std::collections::BTreeSet<String> = rows
+            .iter()
+            .map(|row| row_str(row, "name").to_owned())
+            .collect();
+        let expected: std::collections::BTreeSet<String> = [
+            "bi_board",
+            "bi_board_embed_event",
+            "bi_board_version",
+            "bi_chart",
+            "bi_field",
+            "bi_folder",
+            "bi_hierarchy",
+            "bi_metric",
+            "bi_param",
+            "bi_segment",
+            "bi_source",
+            "bi_user_item",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(tables, expected, "the bootstrap creates every BI table");
+
+        for table in ["bi_folder", "bi_board", "bi_chart"] {
+            let columns = ch
+                .rows(&format!("SHOW COLUMNS FROM console.{table}"), None)
+                .await
+                .expect("list the table columns");
+            assert!(
+                columns
+                    .iter()
+                    .any(|row| row_str(row, "field") == "tenant_id"),
+                "console.{table} has tenant_id: {columns:?}"
+            );
+        }
+
+        ensure_bi_table_uncached(&ch)
+            .await
+            .expect("a second bootstrap run is idempotent");
     }
 
     #[test]
