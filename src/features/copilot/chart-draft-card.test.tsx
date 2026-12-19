@@ -140,3 +140,19 @@ test("every field Confirm sends is in the draft, so the previewed and saved char
   // Not sending a width or a count stays automatic: no histogram key appears.
   expect(chartDefFromArgs({ title: "H", kind: "histogram", mart: "m", dimension: "v" }).histogram).toBeUndefined()
 })
+
+// AI-45: an updated chart's subtitle travels with the grain change in the
+// draft preview too, and the footer still reads the new grain.
+test("an updated chart keeps its updated subtitle beside the new grain", () => {
+  const def = chartDefFromArgs({
+    title: "Total revenue",
+    subtitle: "Total revenue per month",
+    kind: "line",
+    mart: "mart_x",
+    dimension: "begins",
+    measures: ["visitors"],
+    grain: "month",
+  })
+  expect(def.subtitle).toBe("Total revenue per month")
+  expect(draftMeasureLabel(def, undefined)).toBe("sum(visitors) per month")
+})
