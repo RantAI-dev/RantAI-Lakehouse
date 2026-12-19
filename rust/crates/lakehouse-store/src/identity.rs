@@ -776,6 +776,11 @@ pub async fn user_role_names_in_tx(
 /// exactly like the add: removing a member who is not a member changes
 /// nothing and says so.
 ///
+/// Locks the user's `app_user` row (`FOR UPDATE`) before deleting
+/// (ADM-30 / QA `LH-EXTRA-06`), so two removals of a user's two remaining
+/// memberships in concurrent transactions serialize and the route's
+/// last-tenant count cannot be raced.
+///
 /// # Errors
 ///
 /// Returns [`StoreError::Database`] on any storage failure.
@@ -784,6 +789,14 @@ pub async fn remove_user_from_tenant_in_tx(
     user_id: Uuid,
     tenant_id: Uuid,
 ) -> Result<bool, StoreError> {
+    // ADM-30 / QA LH-EXTRA-06: the `app_user` row is the lock for every
+    // transaction that removes one of this user's memberships. Without it
+    // two concurrent removals of two different remaining tenants each see
+    // one membership left and both commit, leaving the user with none.
+    let _locked = sqlx::query("SELECT id FROM app_user WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
     let removed = sqlx::query("DELETE FROM app_user_tenant WHERE user_id = $1 AND tenant_id = $2")
         .bind(user_id)
         .bind(tenant_id)
@@ -791,6 +804,27 @@ pub async fn remove_user_from_tenant_in_tx(
         .await?
         .rows_affected();
     Ok(removed > 0)
+}
+
+/// How many tenants `user_id` belongs to, inside the CALLER's transaction
+/// (ADM-30 / QA `LH-EXTRA-06`).
+///
+/// Used by `DELETE /api/identity/users/{id}/tenants/{tenant_id}` right
+/// after its delete, in the same transaction, so the count sees that
+/// delete and an empty answer can roll it back before anything commits.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] on any storage failure.
+pub async fn user_tenant_count_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<i64, StoreError> {
+    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM app_user_tenant WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(count.0)
 }
 
 /// Set `user_id`'s `app_user.status` to `status` (`"active"` or
