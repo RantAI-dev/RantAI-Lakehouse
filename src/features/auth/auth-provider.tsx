@@ -35,6 +35,19 @@ export function isPublicPath(pathname: string): boolean {
 }
 
 /**
+ * Surfaces that read with their own share/embed/render token and never have a
+ * console session: `/public`, `/embed` and `/render`. Unlike `/login`, they do
+ * not probe `GET /api/auth/me` — an anonymous viewer would only fill the host
+ * page's console with 401s (`BI-81`, QA `LH-BI-26-02`), and the embed already
+ * loads its data through the token-only public route.
+ */
+const TOKEN_ONLY_PREFIXES = ["/public", "/embed", "/render"];
+
+export function isTokenOnlyPath(pathname: string): boolean {
+  return TOKEN_ONLY_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+}
+
+/**
  * The write permissions the assistant's write tools are gated on (AI-49,
  * derived from `routes/ai/registry.rs`'s non-Read `ToolSpec`s). A role that
  * holds none of them is read-only through the assistant, even when it holds
@@ -218,8 +231,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   React.useEffect(() => {
+    // Token-only surfaces (`/embed/*`, `/public/*`, `/render/*`) have no
+    // session to check; skip the `/api/auth/me` probe so an anonymous embed
+    // does not log three 401s in the host console (`BI-81`, QA `LH-BI-26-02`).
+    if (isTokenOnlyPath(pathname)) {
+      setUser(null);
+      setStatus("unauthenticated");
+      return;
+    }
     void load();
-  }, [load]);
+  }, [load, pathname]);
 
   // Redirect-to-login for protected paths. Skipped entirely on public
   // paths so `/public/dashboard/*` and `/embed/*` stay reachable logged

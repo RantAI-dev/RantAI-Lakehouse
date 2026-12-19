@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test"
-import { embedLookQuery, formatLifetime, iframeSnippet, relativeTime, signSnippet, suggestedLifetimeSeconds, tokenRules } from "./share-embed"
+import {
+  embedLookQuery, formatLifetime, iframeSnippet, relativeTime,
+  sampleTokenExpired, sampleTokenExpiry, signSnippet, suggestedLifetimeSeconds, tokenRules,
+} from "./share-embed"
 
 describe("formatLifetime", () => {
   it("uses the largest whole unit", () => {
@@ -81,5 +84,23 @@ describe("the BI-26 snippets", () => {
     expect(text).toContain("event.source !== frame.contentWindow")
     expect(text).toContain("rantai-embed:size")
     expect(text.split("\n").length).toBeLessThanOrEqual(15)
+  })
+})
+
+describe("sample token expiry (BI-81, QA LH-BI-26-01)", () => {
+  const payload = (value: unknown) =>
+    `sig.${btoa(JSON.stringify(value)).replace(/=+$/g, "").replace(/\+/g, "-").replace(/\//g, "_")}.sig`
+
+  it("reads the JWT exp claim in milliseconds and marks only past it as expired", () => {
+    const token = payload({ exp: 1_800_000_000, iat: 1_799_996_400 })
+    expect(sampleTokenExpiry(token)).toBe(1_800_000_000_000)
+    expect(sampleTokenExpired(sampleTokenExpiry(token), 1_799_999_999_000)).toBe(false)
+    expect(sampleTokenExpired(sampleTokenExpiry(token), 1_800_000_000_000)).toBe(true)
+  })
+
+  it("does not invent an expiry for an opaque fixture or malformed token", () => {
+    expect(sampleTokenExpiry("sample.token.value")).toBeNull()
+    expect(sampleTokenExpiry("not-a-jwt")).toBeNull()
+    expect(sampleTokenExpired(null, 1_800_000_000_000)).toBe(false)
   })
 })

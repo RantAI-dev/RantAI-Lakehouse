@@ -10,6 +10,7 @@ import { useAuth } from "@/features/auth/auth-provider"
 import { useCopilot, type Msg } from "@/features/copilot/use-copilot"
 import { useService } from "@/hooks/use-service"
 import { offerFor } from "@/lib/access-level"
+import { FILTER_PARAM } from "@/lib/dashboard-filter-state"
 import { dashboardService } from "@/services"
 import { ChartBuilder, type ChartDef } from "./chart-builder"
 import {
@@ -85,7 +86,10 @@ export function ChartBuilderPage({ boardId, chartId }: { boardId: string; chartI
   const searchParams = useSearchParams()
   const { hasPermission } = useAuth()
   const copilot = useCopilot()
-  const backHref = `/dashboards/${encodeURIComponent(boardId)}`
+  // `BI-85` (QA `LH-BI-6-25`): keep the dashboard's unsaved filter when
+  // returning from a new/edited chart so its chip and URL stay in sync.
+  const fParam = searchParams.get(FILTER_PARAM)
+  const backHref = `/dashboards/${encodeURIComponent(boardId)}${fParam ? `?${FILTER_PARAM}=${encodeURIComponent(fParam)}` : ""}`
   // The built-in dashboard is not a stored row, so `GET /api/dashboard/access`
   // refuses it; its level is the caller's starting point, which the server
   // reads at the root (`builtInBoardEditable`).

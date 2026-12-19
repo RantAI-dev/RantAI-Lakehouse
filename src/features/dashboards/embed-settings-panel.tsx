@@ -30,6 +30,7 @@ function sentence(e: unknown): string {
  */
 export function EmbedSettingsPanel({
   board, info, origin, canWrite = true, onInfo,
+  target: controlledTarget, chart: controlledChart, onTargetChange, onChartChange,
 }: {
   readonly board: string;
   readonly info: EmbedInfo;
@@ -37,11 +38,31 @@ export function EmbedSettingsPanel({
   readonly canWrite?: boolean;
   /** The dialog's copy of the state, after the modes are saved. */
   readonly onInfo: (next: EmbedInfo) => void;
+  /** `BI-81`: ShareDialog owns the selection so the header sample token and
+      this panel's preview name the same resource. Omitted for standalone use. */
+  readonly target?: "dashboard" | "chart";
+  readonly chart?: string;
+  readonly onTargetChange?: (next: "dashboard" | "chart") => void;
+  readonly onChartChange?: (next: string) => void;
 }) {
-  const [target, setTarget] = React.useState<"dashboard" | "chart">("dashboard");
+  const controlled = controlledTarget !== undefined && controlledChart !== undefined;
+  const [ownTarget, setOwnTarget] = React.useState<"dashboard" | "chart">("dashboard");
   const [charts, setCharts] = React.useState<BoardChart[]>([]);
-  const [chart, setChart] = React.useState("");
-  const [sample, setSample] = React.useState(info.sampleToken ?? "");
+  const [ownChart, setOwnChart] = React.useState("");
+  const [ownSample, setOwnSample] = React.useState(info.sampleToken ?? "");
+  const target = controlled ? controlledTarget : ownTarget;
+  const chart = controlled ? controlledChart : ownChart;
+  // In controlled mode the parent supplies the freshly minted token; the
+  // standalone panel mints its own so its tests/story stay self-contained.
+  const sample = controlled ? (info.sampleToken ?? "") : ownSample;
+  const setTarget = (next: "dashboard" | "chart") => {
+    if (!controlled) setOwnTarget(next);
+    onTargetChange?.(next);
+  };
+  const setChart = (next: string) => {
+    if (!controlled) setOwnChart(next);
+    onChartChange?.(next);
+  };
   const [theme, setTheme] = React.useState<Theme>("dashboard");
   const [hideName, setHideName] = React.useState(false);
   const [transparent, setTransparent] = React.useState(false);
@@ -63,15 +84,17 @@ export function EmbedSettingsPanel({
   }, [board]);
 
   // The sample token names what the target names, so the preview shows exactly that.
+  // Controlled mode skips this: ShareDialog mints the token for both surfaces.
   React.useEffect(() => {
-    if (target === "chart" && !chart) return;
+    if (controlled) return;
+    if (target === "chart" && !chart) { setOwnSample(""); return; }
     let cancelled = false;
     dashboardService
       .getEmbedInfo(board, undefined, target === "chart" ? chart : undefined)
-      .then((i) => { if (!cancelled) setSample(i.sampleToken ?? ""); })
-      .catch(() => { if (!cancelled) setSample(""); });
+      .then((i) => { if (!cancelled) setOwnSample(i.sampleToken ?? ""); })
+      .catch(() => { if (!cancelled) setOwnSample(""); });
     return () => { cancelled = true; };
-  }, [board, target, chart]);
+  }, [controlled, board, target, chart]);
 
   const modeOf = (c: string): FilterMode => draft[c] ?? "hidden";
   const changed = columns.some((c) => modeOf(c) !== (saved[c] ?? "hidden"));
@@ -191,7 +214,7 @@ export function EmbedSettingsPanel({
           // dialog that only reads its settings should not fetch it.
           <Button size="sm" variant="outline" onClick={() => setPreviewOn(true)}>Show preview</Button>
         ) : (
-          <p className="text-[11px] text-muted-foreground">{target === "chart" ? "Choose a chart to preview it." : "No sample token to preview."}</p>
+          <p className="text-[11px] text-muted-foreground">{target === "chart" && !chart ? "Choose a chart to preview it." : "No sample token to preview."}</p>
         )}
       </div>
 

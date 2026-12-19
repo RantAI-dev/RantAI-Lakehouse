@@ -442,6 +442,25 @@ describe("the draft the assistant made (WEB-7 D6)", () => {
   })
 })
 
+describe("returning from a chart keeps the dashboard filter (BI-85, QA LH-BI-6-25)", () => {
+  it("saves back to the dashboard with its unsaved filter in the address", async () => {
+    stubPage("edit")
+    const filters = JSON.stringify([{ column: "region", values: ["Bali"] }])
+    search = `?f=${encodeURIComponent(filters)}`
+    writeChartDraft({ board: "b1", def: DRAFT })
+    render(<ChartBuilderPage boardId="b1" />)
+
+    await waitFor(() =>
+      expect((screen.getByLabelText(/^Title/) as HTMLInputElement).value).toBe("Visitors by province")
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Create chart" }))
+
+    await waitFor(() =>
+      expect(pushed).toEqual([`/dashboards/b1?f=${encodeURIComponent(filters)}`])
+    )
+  })
+})
+
 describe("the built-in dashboard (WEB-7 D6)", () => {
   it("reads its level from the starting point, since the access route refuses `default`", async () => {
     const getAccess = spyOn(dashboardService, "getAccess")
