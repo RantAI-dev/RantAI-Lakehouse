@@ -17,6 +17,7 @@ import {
   chartAlertHref,
   getRuleColumns,
   lastDeliveryLabel,
+  mayManageRule,
   ruleKindLabel,
   ruleScope,
 } from "./rules-columns"
@@ -463,9 +464,18 @@ describe("a rule whose target is hidden (DEC-16)", () => {
     expect(screen.queryByText(/Last attempt/)).toBeNull()
   })
 
-  it("shows the address, an enabled switch and the actions when the target is returned", () => {
+  it("shows the address, an enabled switch and the actions when the caller may manage the rule", () => {
+    const writerCols = getRuleColumns({
+      onEdit: () => {}, onToggle: () => {}, onRun: () => {}, onDelete: () => {}, busy: false,
+      boards: [], connectors: [], canWrite: true,
+    })
+    const writerCell = (id: string, rule: AlertRule) => {
+      const col = writerCols.find((c) => c.id === id)
+      const render_ = col?.cell as (ctx: unknown) => React.ReactNode
+      return render_({ row: { original: rule } })
+    }
     const shown = { ...base, channel: "webhook", target: "https://hooks.example.com/t" } as AlertRule
-    render(<div>{cell("delivery", shown)}{cell("enabled", shown)}{cell("actions", shown)}</div>)
+    render(<div>{writerCell("delivery", shown)}{writerCell("enabled", shown)}{writerCell("actions", shown)}</div>)
     expect(screen.getByText("https://hooks.example.com/t")).toBeTruthy()
     expect(screen.getByRole("switch").getAttribute("aria-disabled")).toBeNull()
     expect(screen.getByRole("button", { name: "Test run now" })).toBeTruthy()
@@ -490,6 +500,80 @@ describe("a rule whose target is hidden (DEC-16)", () => {
     const hidden = { ...base, channel: "webhook", targetHidden: true } as AlertRule
     render(<div>{writerCell("delivery", hidden)}{writerCell("enabled", hidden)}{writerCell("actions", hidden)}</div>)
     expect(screen.getByText("Webhook")).toBeTruthy()
+    expect(screen.getByRole("switch")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "More rule actions" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Test run now" })).toBeNull()
+  })
+})
+
+// `SEC-109` (`LH-EXTRA-12`, `LH-GOV-7-03`): the rules list offers Edit /
+// Delete / toggle only for rules the caller may actually manage, matching
+// the API's `may_manage`: `alert:write` or the owner of a chart alert.
+describe("SEC-109: only the actions the caller may take", () => {
+  const rule = {
+    id: "r1", name: "Orders", type: "alert", mart: "mart_x", measure: "m",
+    agg: "sum", op: ">", threshold: 1, channel: "webhook", target: "https://hooks.example.com/t",
+    enabled: true, ownerId: "u_owner",
+  } as AlertRule
+
+  function columnsFor(options: { canWrite: boolean; userId?: string | null }) {
+    const cols = getRuleColumns({
+      onEdit: () => {}, onToggle: () => {}, onRun: () => {}, onDelete: () => {}, busy: false,
+      boards: [], connectors: [], ...options,
+    })
+    return (id: string, r: AlertRule) => {
+      const col = cols.find((c) => c.id === id)
+      const render_ = col?.cell as (ctx: unknown) => React.ReactNode
+      return render_({ row: { original: r } })
+    }
+  }
+
+  it("mirrors the API may_manage rule for owners, chart owners and writers", () => {
+    expect(mayManageRule(rule, { canWrite: false, userId: "u_owner" })).toBe(false)
+    expect(mayManageRule(rule, { canWrite: true, userId: "u_other" })).toBe(true)
+    const chart = { ...rule, chart: "c1" }
+    expect(mayManageRule(chart, { canWrite: false, userId: "u_owner" })).toBe(true)
+    expect(mayManageRule(chart, { canWrite: false, userId: "u_other" })).toBe(false)
+    expect(mayManageRule(chart, { canWrite: true, userId: "u_other" })).toBe(true)
+  })
+
+  it("renders an unmanageable rule's name as plain text, not an edit button", () => {
+    const cell = columnsFor({ canWrite: false, userId: "u_owner" })
+    render(<div>{cell("name", rule)}</div>)
+    expect(screen.queryByRole("button", { name: "Orders" })).toBeNull()
+    expect(screen.getByText("Orders")).toBeTruthy()
+    cleanup()
+    const writerCell = columnsFor({ canWrite: true, userId: "u_other" })
+    render(<div>{writerCell("name", rule)}</div>)
+    expect(screen.getByRole("button", { name: "Orders" })).toBeTruthy()
+  })
+
+  it("shows no switch or Edit/Delete on an owned mart rule without alert:write", () => {
+    const cell = columnsFor({ canWrite: false, userId: "u_owner" })
+    render(<div>{cell("enabled", rule)}{cell("actions", rule)}</div>)
+    expect(screen.queryByRole("switch")).toBeNull()
+    expect(screen.queryByRole("button", { name: "More rule actions" })).toBeNull()
+    expect(screen.getByText("Active")).toBeTruthy()
+  })
+
+  it("shows no Edit/Delete on a shared chart rule for a read-only non-owner", () => {
+    const cell = columnsFor({ canWrite: false, userId: "u_other" })
+    const shared = { ...rule, chart: "c1", target: undefined, targetHidden: true } as AlertRule
+    render(<div>{cell("enabled", shared)}{cell("actions", shared)}</div>)
+    expect(screen.queryByRole("switch")).toBeNull()
+    expect(screen.queryByRole("button", { name: "More rule actions" })).toBeNull()
+  })
+
+  it("lets the owner of a chart rule manage it without alert:write, while another writer keeps Edit/Delete and loses Test run", () => {
+    const ownerCell = columnsFor({ canWrite: false, userId: "u_owner" })
+    const ownChart = { ...rule, chart: "c1" } as AlertRule
+    render(<div>{ownerCell("enabled", ownChart)}{ownerCell("actions", ownChart)}</div>)
+    expect(screen.getByRole("switch")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "Test run now" })).toBeTruthy()
+    cleanup()
+    const writerCell = columnsFor({ canWrite: true, userId: "u_other" })
+    const hidden = { ...ownChart, target: undefined, targetHidden: true } as AlertRule
+    render(<div>{writerCell("enabled", hidden)}{writerCell("actions", hidden)}</div>)
     expect(screen.getByRole("switch")).toBeTruthy()
     expect(screen.getByRole("button", { name: "More rule actions" })).toBeTruthy()
     expect(screen.queryByRole("button", { name: "Test run now" })).toBeNull()

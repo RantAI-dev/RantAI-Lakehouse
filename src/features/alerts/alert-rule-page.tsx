@@ -30,7 +30,7 @@ import {
   type AlertRule,
   type SaveAlertRuleInput,
 } from "@/services/contracts/alerts"
-import { isLoadAlertKind, isQualityAlertKind, ruleKindLabel } from "./rules-columns"
+import { isLoadAlertKind, isQualityAlertKind, mayManageRule, ruleKindLabel } from "./rules-columns"
 import { ConfirmActionDialog } from "@/components/patterns/confirm-action-dialog"
 import { readableErrorMessage } from "@/lib/notify-message"
 import { TablePicker, useTableCatalog } from "@/features/governance/table-picker"
@@ -552,15 +552,19 @@ export function AlertRulePage({ ruleId }: { ruleId?: string }) {
         />
       )
     }
-    // `SEC-91` (amending `DEC-16`): a caller without `alert:write` cannot edit
-    // another user's rule whose target is hidden. A caller WITH `alert:write`
-    // may still edit it while leaving the target blank so the server preserves
-    // the stored target.
-    if (rule.targetHidden === true && !canWriteAlerts) {
+    // `SEC-91` (amending `DEC-16`) + `SEC-109`: a caller may edit a rule only
+    // when the API's `may_manage` allows it (`alert:write`, or their own chart
+    // rule). A shared non-owned rule with a hidden target or an owned rule the
+    // caller cannot write still shows why instead of a form whose Save fails.
+    if (rule && !mayManageRule(rule, { canWrite: canWriteAlerts, userId: user?.id })) {
       return (
         <EmptyState
           title="You cannot change this rule"
-          description="Seeing where a rule sends, or changing it, needs the alert:write permission."
+          description={
+            rule.targetHidden === true
+              ? "Seeing where a rule sends, or changing it, needs the alert:write permission."
+              : "Changing this rule needs the alert:write permission."
+          }
           action={
             <Button variant="outline" size="sm" render={<Link href={backHref} />}>
               Back to Alerts
