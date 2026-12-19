@@ -453,9 +453,17 @@ async fn a_fabricated_engine_error_name_that_survives_repair_does_not_ship() {
 
     assert_eq!(status, StatusCode::OK);
     let answer = body["answer"].as_str().unwrap_or_default();
+    let trace_error = trace[0]["result"]["error"].as_str().unwrap_or_default();
+    assert!(
+        trace_error.starts_with(
+            "This query reads a table that does not exist or that you cannot read. Reference: "
+        ),
+        "{trace_error}"
+    );
     assert_eq!(
         answer,
-        "The tool call failed. Its result above gives the fixed message and reference; I cannot add engine or database error details the tool did not return."
+        format!("The tool call failed. {trace_error}"),
+        "AI-48 fallback repeats the tool's fixed sentence and reference"
     );
     assert!(!answer.contains("UNKNOWN_TABLE"), "{answer}");
     assert!(!body.to_string().contains("ClickHouse returned"), "{body}");

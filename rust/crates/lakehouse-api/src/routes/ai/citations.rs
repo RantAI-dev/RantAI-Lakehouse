@@ -1096,6 +1096,25 @@ fn looks_like_engine_error_name(token: &str) -> bool {
             .any(|suffix| upper.ends_with(suffix))
 }
 
+/// Engine error message phrases a model may paste as if the tool had
+/// returned them (`AI-48`; QA `LH-AI-33-01` live retest saw ClickHouse's
+/// "Unknown expression or function identifier ... in scope SELECT ...").
+/// Matched case-insensitively against the answer and allowed only when a
+/// tool result in this conversation states the same phrase.
+const KNOWN_ENGINE_ERROR_PHRASES: &[&str] = &[
+    "unknown expression or function identifier",
+    "in scope select",
+    "not under aggregate function",
+    "not in group by keys",
+    "unknown table expression identifier",
+    "missing columns:",
+    "there is no supertype",
+    "illegal type of argument",
+    "cannot parse expression",
+    "failed to parse query",
+    "aggregate function is found in where",
+];
+
 /// Every string leaf of `value`, lower-cased and newline-separated, so the
 /// guard can check whether a name really appears in a tool result.
 fn collect_result_text(value: &Value, out: &mut String) {
@@ -1144,6 +1163,11 @@ pub fn fabricated_engine_error_names(answer: &str, trace: &[Value]) -> Vec<Strin
     ] {
         if lower.contains(needle) && !evidence.contains(needle) {
             push_unique(&mut found, canonical.to_owned());
+        }
+    }
+    for phrase in KNOWN_ENGINE_ERROR_PHRASES {
+        if lower.contains(phrase) && !evidence.contains(phrase) {
+            push_unique(&mut found, (*phrase).to_owned());
         }
     }
     let mut rest = lower.as_str();
@@ -1706,6 +1730,25 @@ mod engine_error_guard_tests {
             clean.is_empty(),
             "ordinary prose names no fabricated error: {clean:?}"
         );
+    }
+
+    #[test]
+    fn flags_an_engine_error_phrase_a_failed_run_sql_did_not_return() {
+        let trace = vec![json!({
+            "tool": "run_sql",
+            "ok": false,
+            "result": {
+                "error": "This query names a column that does not exist. Reference: ce8e019219",
+                "hint": "Check table and column names against the DATA MAP and fix the query."
+            }
+        })];
+        let live = "The query did not run.\n\nError: Unknown expression or function identifier `no_such_column` in scope SELECT sum(no_such_column) FROM serving.mart_wisman.";
+        let names = fabricated_engine_error_names(live, &trace);
+        assert!(
+            names.contains(&"unknown expression or function identifier".to_owned()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"in scope select".to_owned()), "{names:?}");
     }
 
     #[test]

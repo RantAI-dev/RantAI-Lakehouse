@@ -2804,6 +2804,19 @@ async fn request_approval(
 /// itself, so the guard has nothing to flag.
 const ENGINE_ERROR_GUARD_REPLY: &str = "The tool call failed. Its result above gives the fixed message and reference; I cannot add engine or database error details the tool did not return.";
 
+/// The classified failure sentence and reference a failed tool result carries,
+/// when one does (`AI-48` live retest `LH-AI-33-01`): the fallback answer may
+/// repeat the fixed sentence the tool gave, never an invented engine error.
+fn safe_tool_failure_answer(tool_trace: &[Value]) -> Option<String> {
+    tool_trace
+        .iter()
+        .filter_map(|entry| entry.get("result"))
+        .filter_map(|result| result.get("error"))
+        .filter_map(Value::as_str)
+        .find(|error| error.contains("Reference: "))
+        .map(str::to_owned)
+}
+
 /// Builds the `/api/ai/chat` response body, matching the TypeScript's
 /// `{ answer, toolTrace, buildRunId, chartCreated, note? }` object literal:
 /// when `build_run_id` is `None` (the TS-side `undefined`), the key is
@@ -2824,7 +2837,10 @@ fn chat_response_body(
     let guarded = if citations::fabricated_engine_error_names(answer, tool_trace).is_empty() {
         answer.to_owned()
     } else {
-        ENGINE_ERROR_GUARD_REPLY.to_owned()
+        match safe_tool_failure_answer(tool_trace) {
+            Some(sentence) => format!("The tool call failed. {sentence}"),
+            None => ENGINE_ERROR_GUARD_REPLY.to_owned(),
+        }
     };
     let (answer, next_step) = take_next_step(&guarded, tool_trace);
     // F5: the note follows the cleaned answer, so a pending `NEXT:` line stays
