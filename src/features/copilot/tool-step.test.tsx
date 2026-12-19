@@ -481,7 +481,7 @@ describe("a metric lookup step with no match (AI-47)", () => {
           ok: true,
           result: {
             metrics: [],
-            note: "No saved metric matches this question. Say in one sentence that no saved metric exists before you write SQL with run_sql.",
+            note: "No saved metric matches this question. In your reply, say in one sentence that no saved metric exists before you write SQL with run_sql; never call run_sql first and mention it afterwards.",
           },
         }}
       />,

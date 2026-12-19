@@ -713,8 +713,13 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 // calling `run_sql` (+93 characters on the Ask suffix this chat sends). The
 // Build prompt's bytes move by the same rule, which this test does not hash.
 // (Before: `6074d947...1694`.)
+// Updated by hand for the `AI-47` gmktec retest follow-up: the rule covers
+// ANY numeric or aggregate question (even naming a table or column), the
+// empty `list_metrics` result note repeats the order, and `run_sql`'s tool
+// description asks for `list_metrics` + a no-match sentence before the call.
+// (Before: `64d5388f...642d`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "64d5388fa7c95a3d5761307b79744c8a9ce0a44165dfe0a7c856ef54ef6d642d";
+    "b2f4c1a3e686703a08f507d2cc2b0082de60f2e6b0fa319d7e62b69f6b2820b9";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;

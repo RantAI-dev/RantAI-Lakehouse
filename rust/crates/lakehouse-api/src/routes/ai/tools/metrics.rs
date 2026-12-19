@@ -133,7 +133,7 @@ fn metrics_reply(rows: &[Value]) -> Value {
     let mut out = json!({ "metrics": rows });
     if empty {
         out["note"] = json!(
-            "No saved metric matches this question. Say in one sentence that no saved metric exists before you write SQL with run_sql."
+            "No saved metric matches this question. In your reply, say in one sentence that no saved metric exists before you write SQL with run_sql; never call run_sql first and mention it afterwards."
         );
     }
     out
@@ -315,6 +315,7 @@ mod tests {
         let note = empty["note"].as_str().expect("a no-match note");
         assert!(note.contains("No saved metric matches"), "{note}");
         assert!(note.contains("before you write SQL"), "{note}");
+        assert!(note.contains("never call run_sql first"), "{note}");
 
         let found = metrics_reply(&[json!({ "name": "visitors" })]);
         assert_eq!(found["metrics"].as_array().unwrap().len(), 1);

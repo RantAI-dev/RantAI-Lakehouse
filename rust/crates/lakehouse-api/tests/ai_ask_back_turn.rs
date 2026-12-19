@@ -496,6 +496,7 @@ async fn a_metric_lookup_with_no_match_tells_the_model_to_say_so_before_sql() {
         .expect("the empty lookup carries a no-match note");
     assert!(note.contains("No saved metric matches"), "{note}");
     assert!(note.contains("before you write SQL"), "{note}");
+    assert!(note.contains("never call run_sql first"), "{note}");
 }
 
 #[tokio::test]

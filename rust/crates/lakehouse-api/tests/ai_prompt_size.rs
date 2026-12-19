@@ -226,9 +226,14 @@ fn size(text: &str) -> (usize, usize) {
 /// (+8) and the named-metrics no-match rule now says to state that fact
 /// before `run_sql` (+93 on both suffixes). Measured: admin Build 80,494,
 /// admin Ask 21,469, viewer Build 34,732.
-const ADMIN_BUILD_CEILING: usize = 80_494;
-const ADMIN_ASK_CEILING: usize = 21_469;
-const VIEWER_BUILD_CEILING: usize = 34_732;
+/// `AI-47` gmktec retest follow-up: the named-metrics rule now covers ANY
+/// numeric/aggregate question (even one naming a table or column), the empty
+/// `list_metrics` note repeats the order, and `run_sql`'s tool description
+/// reminds the model to look for a metric first and state when none matches.
+/// Measured: admin Build 80,758, admin Ask 21,733, viewer Build 34,834.
+const ADMIN_BUILD_CEILING: usize = 80_758;
+const ADMIN_ASK_CEILING: usize = 21_733;
+const VIEWER_BUILD_CEILING: usize = 34_834;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

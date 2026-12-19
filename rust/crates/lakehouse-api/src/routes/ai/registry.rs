@@ -353,7 +353,7 @@ fn with_shape_properties(mut schema: Value) -> Value {
 
 fn run_sql_schema() -> Value {
     json!({ "type": "function", "function": { "name": "run_sql",
-        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact table and column names are in the DATA MAP.",
+        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact table and column names are in the DATA MAP. Before calling this for any numeric or aggregate question, call list_metrics; if none matches, say in one sentence that no saved metric matches before this call.",
         "parameters": { "type": "object",
             "properties": { "sql": { "type": "string", "description": "A ClickHouse SELECT statement" },
                 "parameters": { "type": "object", "description": "Number or text for each {{name}} in sql; {start,end} dates for {{name.start}} and {{name.end}}." } },

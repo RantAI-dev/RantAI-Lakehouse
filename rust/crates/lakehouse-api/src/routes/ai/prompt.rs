@@ -467,9 +467,9 @@ macro_rules! limits_and_freshness {
 macro_rules! named_metrics_first {
     ($middle:literal) => {
         concat!(
-            "Named metrics come first: when the user asks for a number a company defines once (revenue, active customers, total visitors), call list_metrics BEFORE writing a query",
+            "Named metrics come first: for ANY question or request that asks for a number or aggregate (a total, count, average, percentage, share, growth or ranking), call list_metrics BEFORE writing a query",
             $middle,
-            " and your answer NAMES the metric you used (its label and name). If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards."
+            " and your answer NAMES the metric you used (its label and name). Always call list_metrics even when the question names a table or column. If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards."
         )
     };
 }
@@ -2769,7 +2769,7 @@ mod tests {
                 "{mode}: the named-metrics-first rule is missing"
             );
             assert!(
-                prompt.contains("your answer NAMES the metric you used (its label and name). If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards."),
+                prompt.contains("your answer NAMES the metric you used (its label and name). Always call list_metrics even when the question names a table or column. If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards."),
                 "{mode}: the naming and no-match clause is missing"
             );
         }
@@ -2790,7 +2790,7 @@ mod tests {
     #[test]
     fn the_build_prompt_keeps_the_full_named_metrics_rule() {
         assert!(SYSTEM_BUILD_SUFFIX.contains(
-            "- Named metrics come first: when the user asks for a number a company defines once (revenue, active customers, total visitors), call list_metrics BEFORE writing a query or a chart. If a metric matches, use it: query_metric gives its value (by one column or by a period, filtered if asked) as the person you are helping, a chart or KPI takes it as the measure {metric: name}, and your answer NAMES the metric you used (its label and name). If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards. create_metric saves a new one (only when asked; the user needs the metric:write permission); update_metric changes every chart that uses it, so say so; delete_metric needs approval."
+            "- Named metrics come first: for ANY question or request that asks for a number or aggregate (a total, count, average, percentage, share, growth or ranking), call list_metrics BEFORE writing a query or a chart. If a metric matches, use it: query_metric gives its value (by one column or by a period, filtered if asked) as the person you are helping, a chart or KPI takes it as the measure {metric: name}, and your answer NAMES the metric you used (its label and name). Always call list_metrics even when the question names a table or column. If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards. create_metric saves a new one (only when asked; the user needs the metric:write permission); update_metric changes every chart that uses it, so say so; delete_metric needs approval."
         ));
     }
 
