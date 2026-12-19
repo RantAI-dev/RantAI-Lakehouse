@@ -212,8 +212,13 @@ export function HomePage() {
   )
   // The marts this person can read (the server leaves out the ones their
   // roles hide, GOV-7), for "Reads the N tables you can see". Refused or
-  // failed: the strip drops the number and keeps the sentence.
-  const marts = useService((signal) => goldService.listMarts(signal), [])
+  // failed: the strip drops the number and keeps the sentence. A caller
+  // without dashboard:read is refused by /api/dashboard/fields, so Home
+  // sends no request for them at all.
+  const marts = useService(
+    (signal) => (canBoards ? goldService.listMarts(signal) : Promise.resolve([])),
+    [canBoards],
+  )
   // What Home shows and in what order: the saved layout, or the draft while
   // customising. Undecided until it has loaded (`phase`).
   const layout = useHomeLayout()
@@ -433,7 +438,7 @@ export function HomePage() {
     />
   ) : null
 
-  const martCount = marts.status === "success" && Array.isArray(marts.data) ? marts.data.length : null
+  const martCount = canBoards && marts.status === "success" && Array.isArray(marts.data) ? marts.data.length : null
 
   return (
     <HomeFrame background={background}>

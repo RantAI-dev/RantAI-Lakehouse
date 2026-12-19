@@ -412,6 +412,13 @@ export type IngestUploadInput = UploadParseOptions & {
    * "no folder" on purpose. A folder of another tenant is refused (404).
    */
   folderId?: string | null
+  /**
+   * `BLD-37`: run the downstream pipelines after this load. Defaults to `true`
+   * (the existing cascade); `false` carries the off choice as the
+   * `lakehouse/run-downstream` tag on the load run so the orchestrator starts
+   * no downstream pipeline for this upload only.
+   */
+  runDownstream?: boolean
 }
 
 /** `POST /api/uploads/{id}/ingest`'s response: the upload, now `ingesting`, and the run carrying the load out. */

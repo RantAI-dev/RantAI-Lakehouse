@@ -76,6 +76,7 @@ from dispar_orchestrate.authored_factory import (
     _fetch_runnable_triggers,
     _log_warning,
     _post_trigger_checks,
+    _record_runs_downstream,
     _run_config_value,
     authored_jobs,
     reupload_chain_graph,
@@ -272,6 +273,16 @@ def _cursor(
         return floor, floors, settled
     except (ValueError, TypeError, KeyError):
         return None, None, {}
+
+
+def _record_start_time(record: Any) -> float | None:
+    """A run record's start time (Unix seconds), falling back to its creation
+    or update timestamp for a queued run Dagster has not started yet."""
+    for attr in ("start_time", "creation_time", "update_timestamp", "end_time"):
+        value = getattr(record, attr, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
 
 
 def _parse_trigger_created_at(raw: Any) -> float | None:
@@ -481,6 +492,11 @@ def build_authored_chain_sensor(
 
         open_roots: list[Root] = []
         for record in root_records:
+            # BLD-37: a load whose Review-step option was off still supersedes
+            # older open roots below (all_root_records is unfiltered), but it
+            # never starts a downstream run or records a chain step itself.
+            if not _record_runs_downstream(record):
+                continue
             table = _run_config_value(record.dagster_run, FILE_INGEST_OP_CONFIG)
             end_time = record.end_time or 0.0
             if not table or table not in watched_tables or end_time < floor:
@@ -550,21 +566,73 @@ def build_authored_chain_sensor(
             if end_time > newest_end_by_table.get(table, -1.0):
                 newest_end_by_table[table] = end_time
 
-        # Query all in-flight runs ONCE per tick (O(1) lookup per pipeline).
-        in_flight_records = context.instance.get_run_records(
+        # One global query for every recent authored/file-load run status:
+        # in-flight jobs (P4), plus finished untagged runs so a downstream
+        # `targetLag` pipeline launched by `authored_lag_sensor` (or another
+        # sensor) can still be recognised as this re-upload's run and recorded
+        # as `started` without launching a second tagged duplicate (BLD-37).
+        in_flight_statuses = (
+            DagsterRunStatus.QUEUED,
+            DagsterRunStatus.NOT_STARTED,
+            DagsterRunStatus.STARTED,
+        )
+        recent_records = context.instance.get_run_records(
             filters=RunsFilter(
                 statuses=[
-                    DagsterRunStatus.QUEUED,
-                    DagsterRunStatus.NOT_STARTED,
-                    DagsterRunStatus.STARTED,
+                    *in_flight_statuses,
+                    DagsterRunStatus.SUCCESS,
+                    DagsterRunStatus.FAILURE,
+                    DagsterRunStatus.CANCELED,
                 ],
+                updated_after=datetime.fromtimestamp(
+                    now - CHAIN_WAIT_LIMIT_SECONDS, tz=timezone.utc
+                ),
             ),
         )
-        in_flight_jobs: set[str] = {
-            record.dagster_run.job_name
-            for record in in_flight_records
-            if getattr(record.dagster_run, "job_name", None)
+        in_flight_jobs: set[str] = set()
+        job_for_pipeline = {
+            pid: f"authored__{_dagster_safe_name(pid)}" for pid in entries_by_pipeline
         }
+        pipeline_for_job = {job: pid for pid, job in job_for_pipeline.items()}
+        fallback_by_job_and_root: dict[tuple[str, str], tuple[float, RunInfo]] = {}
+        for record in recent_records:
+            run = record.dagster_run
+            job_name = getattr(run, "job_name", None)
+            if not isinstance(job_name, str) or not job_name:
+                continue
+            status = run.status
+            if status in in_flight_statuses:
+                in_flight_jobs.add(job_name)
+            pid = pipeline_for_job.get(job_name)
+            if pid is None:
+                continue
+            tags = getattr(run, "tags", None) or {}
+            # Root-tagged runs are matched exactly through the tagged query
+            # below; never steal another root's run as a fallback.
+            if tags.get(REUPLOAD_ROOT_TAG):
+                continue
+            started = _record_start_time(record)
+            if started is None:
+                continue
+            entries = entries_by_pipeline[pid]
+            candidates = [
+                root
+                for root in active_open_roots
+                if root.table in entries and started >= root.end_time
+            ]
+            if not candidates:
+                continue
+            root = max(candidates, key=lambda item: item.end_time)
+            key = (job_name, root.run_id)
+            status_name = status.name if hasattr(status, "name") else str(status)
+            info = RunInfo(
+                run_id=run.run_id,
+                status=status_name,
+                in_flight=status in in_flight_statuses,
+            )
+            previous = fallback_by_job_and_root.get(key)
+            if previous is None or started < previous[0]:
+                fallback_by_job_and_root[key] = (started, info)
 
         # Query tagged chain runs ONCE per unique open root (independent of N).
         tagged_by_job_and_root: dict[tuple[str, str], RunInfo] = {}
@@ -586,18 +654,16 @@ def build_authored_chain_sensor(
                 tagged_by_job_and_root[key] = RunInfo(
                     run_id=record.dagster_run.run_id,
                     status=status.name if hasattr(status, "name") else str(status),
-                    in_flight=status
-                    in (
-                        DagsterRunStatus.QUEUED,
-                        DagsterRunStatus.NOT_STARTED,
-                        DagsterRunStatus.STARTED,
-                    ),
+                    in_flight=status in in_flight_statuses,
                 )
 
         def run_for_tag(pid: str, root_id: str) -> RunInfo | None:
-            return tagged_by_job_and_root.get(
-                (f"authored__{_dagster_safe_name(pid)}", root_id)
-            )
+            job_name = f"authored__{_dagster_safe_name(pid)}"
+            tagged = tagged_by_job_and_root.get((job_name, root_id))
+            if tagged is not None:
+                return tagged
+            fallback = fallback_by_job_and_root.get((job_name, root_id))
+            return fallback[1] if fallback is not None else None
 
         def in_flight(pid: str) -> bool:
             return f"authored__{_dagster_safe_name(pid)}" in in_flight_jobs

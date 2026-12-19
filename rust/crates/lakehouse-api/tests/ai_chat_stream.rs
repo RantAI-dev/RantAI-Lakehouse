@@ -45,6 +45,19 @@ fn sse(pieces: &[&str]) -> String {
     body
 }
 
+/// SSE strips with `reasoning_content` deltas and a final answer text.
+fn sse_reasoning(pieces: &[&str], answer: &str) -> String {
+    let mut body = String::new();
+    for piece in pieces {
+        let event = json!({ "choices": [ { "delta": { "reasoning_content": piece } } ] });
+        let _ = write!(body, "data: {event}\n\n");
+    }
+    let event = json!({ "choices": [ { "delta": { "content": answer } } ] });
+    let _ = write!(body, "data: {event}\n\n");
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
 /// The mocked model (a JSON tool-call round, then an SSE final answer)
 /// and the mocked `ClickHouse` behind `run_sql`.
 async fn mock_backends() -> (MockServer, MockServer) {
@@ -303,5 +316,81 @@ async fn a_streamed_chats_run_sql_carries_the_callers_query_id_and_the_limit_set
             q["query_id"]
         );
         assert_eq!(q["max_execution_time"], "90", "the configured limit");
+    }
+}
+
+/// AI-49 (QA `LH-BLD-1-11`): reasoning that is the system prompt or a tool
+/// schema dump never reaches the console's Thinking panel, while ordinary
+/// reasoning still does (the existing stream test above pins that half).
+#[tokio::test]
+async fn internal_reasoning_dumps_do_not_stream_to_the_thinking_panel() {
+    for dump in [
+        vec![
+            "You are the AI Copilot of RantAI ",
+            "Lakehouse, a data lakehouse console.",
+        ],
+        vec![
+            "[{\"type\": \"function\", ",
+            "\"function\": {\"name\": \"run_sql\"}}]",
+        ],
+    ] {
+        let llm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse_reasoning(&dump, "Done."), "text/event-stream"),
+            )
+            .mount(&llm)
+            .await;
+        let ch = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&ch)
+            .await;
+        let mut env = std::collections::HashMap::new();
+        env.insert("LLM_URL".to_owned(), llm.uri());
+        env.insert("CH_URL".to_owned(), ch.uri());
+        let TestApp { router, pool } = spin_up_with_env(&env).await;
+        let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/chat")
+                    .header("content-type", "application/json")
+                    .header("cookie", &cookie)
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "stream": true,
+                            "messages": [{ "role": "user", "content": "How many datasets?" }],
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let events: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("every line is one JSON event"))
+            .collect();
+        assert!(
+            events.iter().all(|e| e["type"] != "reasoning"),
+            "the internal dump must not stream as reasoning: {events:?}"
+        );
+        assert!(
+            !text.contains("RantAI Lakehouse") && !text.contains("\"function\""),
+            "no internal marker may reach the client: {text}"
+        );
+        let last = events.last().expect("a done event");
+        assert_eq!(last["type"], "done", "{text}");
+        assert_eq!(last["body"]["answer"], "Done.", "{text}");
     }
 }

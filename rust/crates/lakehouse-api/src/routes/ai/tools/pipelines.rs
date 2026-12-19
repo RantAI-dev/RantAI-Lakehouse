@@ -549,14 +549,24 @@ pub(super) async fn set_pipeline_target_lag(
     let Some(target_lag_val) = args.get("targetLag") else {
         return json!({ "error": "targetLag is required (use null to clear)" });
     };
-    let target_lag: Option<lakehouse_store::pipelines::TargetLag> = if target_lag_val.is_null() {
-        None
-    } else {
-        match serde_json::from_value(target_lag_val.clone()) {
-            Ok(tl) => Some(tl),
-            Err(err) => return json!({ "error": format!("invalid targetLag: {err}") }),
-        }
-    };
+    // QA AI-50 retest: models pass `{}` (or a null/empty `kind`) to mean
+    // "clear", just like JSON null. Tolerate that as None; omitted targetLag
+    // is still refused above, and any non-empty string or unknown kind still
+    // falls through to the strict TargetLag deserializer and is refused.
+    let clears_target_lag = target_lag_val.as_object().is_some_and(|obj| {
+        obj.get("kind").is_none_or(|kind| {
+            kind.is_null() || kind.as_str().is_some_and(|value| value.trim().is_empty())
+        })
+    });
+    let target_lag: Option<lakehouse_store::pipelines::TargetLag> =
+        if target_lag_val.is_null() || clears_target_lag {
+            None
+        } else {
+            match serde_json::from_value(target_lag_val.clone()) {
+                Ok(tl) => Some(tl),
+                Err(err) => return json!({ "error": format!("invalid targetLag: {err}") }),
+            }
+        };
     let pool = match crate::routes::pipelines::pool(state) {
         Ok(pool) => pool,
         // Through `api_result_to_value`'s choke point, the same way the
@@ -1364,6 +1374,62 @@ mod t1_3_tests {
         assert_eq!(definition.inputs[0].zone, "serving");
     }
 
+    /// BLD-19 + BLD-33: the assistant's `create_pipeline` with a legacy
+    /// `gold` input and target lands on the same CREATE route, so the
+    /// stored definition and target are canonicalised to `serving`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_pipeline_with_a_gold_input_and_target_stores_serving(pool: PgPool) {
+        let (state, _dagster) = state_with_pg(&pool).await;
+        let user: Uuid =
+            sqlx::query_scalar("SELECT id FROM app_user WHERE email = 'fajar@meridian.example'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let tenant: Uuid =
+            sqlx::query_scalar("SELECT tenant_id FROM app_user_tenant WHERE user_id = $1 LIMIT 1")
+                .bind(user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let principal = Principal {
+            id: PrincipalId::User(user),
+            tenant_ids: vec![tenant],
+            display_name: "Platform Admin".to_owned(),
+            permissions: PermissionSet::parse("*:*"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+
+        let mut args = Map::new();
+        args.insert("name".to_owned(), json!("tool-gold-target"));
+        args.insert(
+            "inputs".to_owned(),
+            json!([{ "name": "mart", "zone": "gold", "table": "mart_source" }]),
+        );
+        args.insert(
+            "steps".to_owned(),
+            json!([{ "name": "projected", "kind": "sql", "sql": "SELECT * FROM mart" }]),
+        );
+        args.insert("targetZone".to_owned(), json!("gold"));
+        args.insert("targetTable".to_owned(), json!("tool_gold_out"));
+
+        let created = create_pipeline(&state, Some(&principal), &args).await;
+        assert_eq!(created["target"], "serving.tool_gold_out", "{created}");
+        let id = created["id"].as_str().expect("the created pipeline's id");
+        let stored = lakehouse_store::pipelines::get_pipeline(&pool, id)
+            .await
+            .expect("get_pipeline")
+            .expect("the pipeline exists");
+        assert_eq!(stored.target, "serving.tool_gold_out");
+        let definition = lakehouse_store::pipelines::get_definition(&pool, id)
+            .await
+            .expect("get_definition")
+            .expect("the definition exists");
+        assert_eq!(definition.inputs[0].zone, "serving");
+        assert_eq!(definition.target_zone, "serving");
+    }
+
     /// BLD-16 / J8: the assistant's `create_pipeline` takes a `join` and an
     /// `aggregate` form step, and the created definition keeps them — the
     /// tool calls the CREATE route, so the whole save-time check (D2–D6,
@@ -1503,6 +1569,108 @@ mod t1_3_tests {
         );
     }
 
+    /// AI-50 QA r2: a pipeline passed by id gets its name on the confirmation
+    /// card, scoped to the caller's tenant reach (another tenant sees nothing).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn confirmation_card_names_the_pipeline_by_its_name_for_an_id(pool: PgPool) {
+        let (state, _dagster) = state_with_pg(&pool).await;
+        let tenant = seed_tenant(&pool).await;
+        let created = lakehouse_store::pipelines::create_pipeline(
+            &pool,
+            &lakehouse_store::pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
+                inputs: Vec::new(),
+                steps: Vec::new(),
+                name: "qa-ai50-pipeline".to_owned(),
+                kind: "batch".to_owned(),
+                source_zone: "bronze".to_owned(),
+                source_table: "raw".to_owned(),
+                incremental_column: None,
+                transforms: Vec::new(),
+                fbic_enabled: false,
+                target_zone: "silver".to_owned(),
+                target_table: "qa_ai50_out".to_owned(),
+                schedule: "manual".to_owned(),
+                owner: None,
+                description: None,
+                max_retries: None,
+                tenant_id: Some(tenant),
+                depends_on: Vec::new(),
+                connector_id: None,
+                id: None,
+                target_lag: None,
+                run_as: None,
+            },
+            None,
+        )
+        .await
+        .expect("create the pipeline");
+        let principal = Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: vec![tenant],
+            display_name: "Owner".to_owned(),
+            permissions: PermissionSet::parse("pipeline:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+        let mut args = Map::new();
+        args.insert("pipeline".to_owned(), json!(created.id));
+        args.insert("targetLag".to_owned(), Value::Null);
+        assert_eq!(
+            crate::routes::ai::target_lag_pipeline_display(&state, Some(&principal), &args).await,
+            Some("qa-ai50-pipeline".to_owned())
+        );
+        let refusal = crate::routes::ai::gate::decide_by_name(
+            true,
+            Some(&principal.permissions),
+            "set_pipeline_target_lag",
+            &args,
+            None,
+            None,
+            None,
+        )
+        .expect("a needs_confirmation card");
+        let (card, outcome, _, _) = crate::routes::ai::confirm_outcome(
+            &state,
+            Some(&principal),
+            "set_pipeline_target_lag",
+            &args,
+            refusal,
+        )
+        .await;
+        assert_eq!(outcome, "needs_confirmation");
+        assert_eq!(
+            card["summary"],
+            json!(
+                "Clears the target lag of pipeline qa-ai50-pipeline; it runs only on its schedule and triggers."
+            ),
+            "{card}"
+        );
+        assert!(
+            !card["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&created.id),
+            "the internal id must not be shown: {card}"
+        );
+
+        let other_tenant = seed_tenant(&pool).await;
+        let outsider = Principal {
+            tenant_ids: vec![other_tenant],
+            ..principal
+        };
+        assert_eq!(
+            crate::routes::ai::target_lag_pipeline_display(&state, Some(&outsider), &args).await,
+            None,
+            "another tenant never learns the name"
+        );
+    }
+
     /// BLD-2 review R1 BLOCKER 1: the assistant tool refuses cross-tenant pipelines
     /// by id and by name, returning 404 and leaving state untouched.
     #[sqlx::test(migrations = "../../migrations")]
@@ -1603,5 +1771,70 @@ mod t1_3_tests {
             stored.target_lag, None,
             "pipeline target lag must remain untouched"
         );
+    }
+
+    /// QA AI-50 retest: the model sends `targetLag: {}` to clear a target lag;
+    /// the tool treats that as None (like JSON null) and clears it. Omitted
+    /// targetLag and invalid non-empty kinds stay refused (covered above).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn set_pipeline_target_lag_clears_when_target_lag_is_empty_object(pool: PgPool) {
+        let (state, _dagster) = state_with_pg(&pool).await;
+        let tenant = seed_tenant(&pool).await;
+        let principal = Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: vec![tenant],
+            display_name: "Pipeline writer".to_owned(),
+            permissions: PermissionSet::parse("pipeline:read,pipeline:write"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+        let created = lakehouse_store::pipelines::create_pipeline(
+            &pool,
+            &lakehouse_store::pipelines::CreatePipelineInput {
+                published: Vec::new(),
+                on_column_change: "replace".to_owned(),
+                incremental_strategy: "append".to_owned(),
+                partition_granularity: "day".to_owned(),
+                lookback_hours: 0,
+                inputs: Vec::new(),
+                steps: Vec::new(),
+                name: "qa-ai50-pipeline".to_owned(),
+                kind: "batch".to_owned(),
+                source_zone: "bronze".to_owned(),
+                source_table: "raw".to_owned(),
+                incremental_column: None,
+                transforms: Vec::new(),
+                fbic_enabled: false,
+                target_zone: "silver".to_owned(),
+                target_table: "qa_ai50_out".to_owned(),
+                schedule: "manual".to_owned(),
+                owner: None,
+                description: None,
+                max_retries: None,
+                tenant_id: Some(tenant),
+                depends_on: Vec::new(),
+                connector_id: None,
+                id: None,
+                target_lag: Some(lakehouse_store::pipelines::TargetLag::Lag { minutes: 10 }),
+                run_as: None,
+            },
+            None,
+        )
+        .await
+        .expect("create pipeline with a target lag");
+
+        let mut args = Map::new();
+        args.insert("pipeline".to_owned(), json!(created.id));
+        args.insert("targetLag".to_owned(), json!({}));
+        let res = set_pipeline_target_lag(&state, Some(&principal), &args).await;
+        assert_eq!(res["targetLag"], Value::Null, "{res}");
+        assert_eq!(res["name"], "qa-ai50-pipeline", "{res}");
+
+        let stored = lakehouse_store::pipelines::get_pipeline(&pool, &created.id)
+            .await
+            .expect("read")
+            .expect("exists");
+        assert_eq!(stored.target_lag, None, "the target lag is cleared");
     }
 }

@@ -295,6 +295,10 @@ export function ChatMessages({
   return (
     <div ref={rootRef} className={cn("space-y-1", className)}>
       {messages.map((m, i) => {
+        // AI-50 QA retest: a continuation the console sent back to the model
+        // is context, never a message bubble from the person. Saved sessions
+        // from before the flag carry the same fixed prefix.
+        if (m.internal || (m.role === "user" && m.content.startsWith("Confirmed and saved:"))) return null;
         const key = m.id ?? `m${i}`;
         const isUser = m.role === "user";
         const isEditing = editing?.index === i;

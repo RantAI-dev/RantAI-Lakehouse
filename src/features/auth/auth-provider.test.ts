@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
-import { isPublicPath } from "./auth-provider"
+import { canBuildAssistant, isPublicPath } from "./auth-provider"
 
 // WEB-5 D11: the landing page moved to its own site (`site/`); the console
 // has no `/landing` route, so the path is no longer public.
@@ -24,4 +24,28 @@ test("isPublicPath keeps the three existing public surfaces public", () => {
 test("isPublicPath lets the PDF print view render without a session (BI-1)", () => {
   assert.equal(isPublicPath("/render/dashboard/some.token"), true)
   assert.equal(isPublicPath("/renderer"), false)
+})
+
+test("canBuildAssistant needs assistant:use and at least one write permission the write tools need (AI-49)", () => {
+  const grants = (...held: string[]) => (permission: string) => held.includes(permission)
+  // A read-only role, even with assistant:use and query/catalog reads, stays in Ask.
+  assert.equal(canBuildAssistant(grants("assistant:use", "query:read", "catalog:read", "pipeline:read")), false)
+  assert.equal(canBuildAssistant(grants("assistant:use", "query:read", "dashboard:read")), false)
+  // assistant:use alone is not enough either.
+  assert.equal(canBuildAssistant(grants("assistant:use")), false)
+  // Without assistant:use no write permission opens Build.
+  assert.equal(canBuildAssistant(grants("dashboard:write", "pipeline:write")), false)
+  // Any one of the assistant's write permissions opens Build.
+  for (const write of [
+    "dashboard:write",
+    "metric:write",
+    "pipeline:write",
+    "alert:write",
+    "connector:manage",
+    "workload:cancel",
+    "policy:write",
+    "governance:write",
+  ]) {
+    assert.equal(canBuildAssistant(grants("assistant:use", write)), true, write)
+  }
 })

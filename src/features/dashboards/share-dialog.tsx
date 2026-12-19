@@ -188,8 +188,13 @@ export function ShareDialog({
             ) : null}
           </div>
 
-          <AllowedSitesEditor board={board} saved={info.allowedOrigins}
-            onSaved={(origins) => setInfo((cur) => ({ ...cur, allowedOrigins: origins }))} />
+          {/* SEC-111: a manager whose own live view is narrower than Dashboard Viewer
+              cannot publish or widen a signed embed; the server refuses the origin edit
+              as well, and the dialog does not offer it. */}
+          {!unsupportedReason ? (
+            <AllowedSitesEditor board={board} saved={info.allowedOrigins}
+              onSaved={(origins) => setInfo((cur) => ({ ...cur, allowedOrigins: origins }))} />
+          ) : null}
         </div>
         {copyFailed ? <p role="alert" className="text-xs text-destructive">Could not copy — select the text and copy it</p> : null}
         <DialogFooter>

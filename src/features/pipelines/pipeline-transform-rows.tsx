@@ -16,7 +16,7 @@ import {
   type TransformDraft,
 } from "@/lib/transform-draft"
 import { cn } from "@/lib/utils"
-import { COLUMNS_APPEAR_LATER, ColumnField, ColumnsField } from "./pipeline-pickers"
+import { COLUMNS_COULD_NOT_LOAD, ColumnField, ColumnsField } from "./pipeline-pickers"
 
 /**
  * The five operations of a `transform` step: the list of what the step does,
@@ -63,7 +63,7 @@ export function TransformRows({
   }
 
   return (
-    <div>
+    <div className="min-w-0">
       {/* UX-1-R8: a form step with no operation is refused by `editorProblems`,
           so the group is starred once with a sentence rather than each row. */}
       <p className="mb-2 flex items-center gap-1.5 text-sm font-medium">
@@ -75,7 +75,7 @@ export function TransformRows({
         still re-validated server-side on save.
       </p>
       {columns === null ? (
-        <p className="mb-2 text-xs text-muted-foreground">{columnsNote ?? COLUMNS_APPEAR_LATER}</p>
+        <p className="mb-2 min-w-0 break-words text-xs text-muted-foreground">{columnsNote ?? COLUMNS_COULD_NOT_LOAD}</p>
       ) : null}
       {transforms.length > 0 ? (
         <ul className="mb-3 space-y-1" aria-label="Operations of this step" aria-describedby={describedBy}>
@@ -90,10 +90,10 @@ export function TransformRows({
               // row is described by the refusal instead.
               aria-describedby={failedIndex === index ? failedMessageId : undefined}
             >
-              <span className="font-mono">{transform}</span>
-              <div className="flex items-center gap-2">
+              <span className="min-w-0 break-all font-mono">{transform}</span>
+              <div className="flex min-w-0 items-center gap-2">
                 {failedIndex === index && failedMessage ? (
-                  <span className="text-destructive">{failedMessage}</span>
+                  <span className="min-w-0 break-words text-destructive">{failedMessage}</span>
                 ) : null}
                 <button
                   type="button"
@@ -112,8 +112,8 @@ export function TransformRows({
           No operations added yet.
         </p>
       )}
-      <div className="flex flex-wrap items-end gap-2 rounded-lg border border-dashed border-border p-3">
-        <div className="space-y-1.5">
+      <div className="flex min-w-0 flex-wrap items-end gap-2 rounded-lg border border-dashed border-border p-3">
+        <div className="min-w-0 space-y-1.5">
           <Label>Verb</Label>
           <SelectField
             className="w-full"

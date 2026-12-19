@@ -87,7 +87,7 @@ export function PipelineTextTab({
           </Button>
         </div>
       </div>
-      <div className="overflow-hidden rounded-md border border-border bg-background [&_.cm-editor]:outline-none [&_.cm-scroller]:font-mono [&_.cm-scroller]:text-sm">
+      <div className="min-w-0 max-w-full overflow-hidden rounded-md border border-border bg-background [&_.cm-editor]:outline-none [&_.cm-scroller]:font-mono [&_.cm-scroller]:text-sm">
         <CodeMirror
           value={text}
           height="28rem"

@@ -342,6 +342,42 @@ function StepBody({ step }: { step: ToolStep }) {
     );
   }
 
+  // AI-50 (QA LH-BLD-2-07): the post-confirm result of setting a pipeline's
+  // target lag is a whole pipeline object; say the change in one human line
+  // (pipeline and interval) instead of dumping its raw JSON. `View raw` stays
+  // on the card for diagnostics.
+  if (step.tool === "set_pipeline_target_lag") {
+    const args = asObj(step.args);
+    const pipeline =
+      (typeof res.name === "string" && res.name.trim()) ||
+      (typeof res.id === "string" && res.id.trim()) ||
+      (typeof args.pipeline === "string" && args.pipeline.trim()) ||
+      "the pipeline";
+    const targetLag = "targetLag" in res ? res.targetLag : args.targetLag;
+    let line: string;
+    const clears =
+      targetLag === null ||
+      (typeof targetLag === "object" &&
+        targetLag !== null &&
+        (() => {
+          const kind = asObj(targetLag).kind;
+          return kind === undefined || kind === null || (typeof kind === "string" && kind.trim() === "");
+        })());
+    if (clears) {
+      line = `Target lag cleared for ${pipeline}.`;
+    } else {
+      const target = asObj(targetLag);
+      if (target.kind === "downstream") {
+        line = `Target lag set for ${pipeline}: downstream.`;
+      } else if (target.kind === "lag" && typeof target.minutes === "number") {
+        line = `Target lag set for ${pipeline}: at most ${target.minutes} minutes behind its inputs.`;
+      } else {
+        line = `Target lag updated for ${pipeline}.`;
+      }
+    }
+    return <p className="mt-1 text-[11px] text-muted-foreground">{line}</p>;
+  }
+
   // QS-5: a saved-query run names its title and the values it ran with. The
   // raw view (`View raw`) still shows the whole result.
   if (step.tool === "run_saved_query") {

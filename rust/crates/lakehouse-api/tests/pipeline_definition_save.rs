@@ -252,8 +252,12 @@ async fn a_new_form_body_creates_a_sql_step_pipeline() {
     assert_eq!(definition["sourceTable"], "orders");
 }
 
-/// D9 (F1) + `GOV-7`: a table the author may not read is refused when the
-/// pipeline is SAVED, not only when it runs.
+/// D9 (F1) + `GOV-7` + BLD-34(b) / BLD-1 AC8: a table the author may not
+/// read is refused when the pipeline is SAVED, not only when it runs, with
+/// the honest authoring sentence. The general `SEC-20`/`GOV-7` hidden-table
+/// wording stays everywhere else (Query Studio, dashboards, embeds, alerts,
+/// the orchestrator compile route), where the missing-vs-hidden ambiguity is
+/// part of non-disclosure; in the builder the caller named the table itself.
 ///
 /// A table outside the inputs is refused earlier by D6 as a 400, so the
 /// GOV-7 refusal can only be about an input — which is exactly the acceptance
@@ -309,10 +313,10 @@ async fn saving_a_table_the_author_may_not_read_is_422_naming_the_input() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-    let message = answer["error"].as_str().unwrap_or_default();
-    assert!(
-        message.starts_with("inputs[0]: "),
-        "the refusal must name the input at fault: {message}"
+    assert_eq!(
+        answer["error"],
+        json!("inputs[0]: you may not read this table; ask an administrator for read access"),
+        "the refusal must name the input at fault with the honest sentence: {answer}"
     );
 }
 
@@ -1181,7 +1185,9 @@ async fn creating_a_pipeline_whose_output_table_is_taken_is_409() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
 
-    // Different pipeline name, same (case-different) output table.
+    // Different pipeline name, same (case-different) output table. BLD-33
+    // closes the target zone to exact `silver`/`serving`, so the zone is
+    // lowercase here; the table's case still proves the BLD-20 normalization.
     let (status, refused) = send(
         &router,
         request(
@@ -1191,7 +1197,7 @@ async fn creating_a_pipeline_whose_output_table_is_taken_is_409() {
             Some(GROUP_TENANT),
             Some(body_with_target(
                 "bld20-create-b",
-                "Silver",
+                "silver",
                 "Shared_Output",
             )),
         ),

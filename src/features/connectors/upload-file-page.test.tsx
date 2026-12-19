@@ -1594,6 +1594,29 @@ describe("UploadFilePage, after Load", () => {
     expect(calls.length).toBe(settled)
   })
 
+  it("offers the downstream-pipelines option on Review, ON by default, and sends true", async () => {
+    const calls = await review({
+      get: () => upload(),
+      ingest: json({ upload: started, runId: "run-1" }),
+    })
+    const toggle = screen.getByRole("switch", { name: "Run downstream pipelines after this load" })
+    expect(toggle.getAttribute("aria-checked")).toBe("true")
+    fireEvent.click(screen.getByRole("button", { name: "Load" }))
+    await waitFor(() => expect(sent(calls, "POST", /\/ingest$/).length).toBe(1))
+    expect(sent(calls, "POST", /\/ingest$/)[0]!.body).toMatchObject({ bronzeTable: "stock", runDownstream: true })
+  })
+
+  it("sends runDownstream false when the Review option is turned off", async () => {
+    const calls = await review({
+      get: () => upload(),
+      ingest: json({ upload: started, runId: "run-1" }),
+    })
+    fireEvent.click(screen.getByRole("switch", { name: "Run downstream pipelines after this load" }))
+    fireEvent.click(screen.getByRole("button", { name: "Load" }))
+    await waitFor(() => expect(sent(calls, "POST", /\/ingest$/).length).toBe(1))
+    expect(sent(calls, "POST", /\/ingest$/)[0]!.body).toMatchObject({ bronzeTable: "stock", runDownstream: false })
+  })
+
   it("summarises the file, how it is read and the table by its full name, with one sentence saying what Load does", async () => {
     await review({ get: () => upload(), ingest: json({ upload: started, runId: "run-1" }) })
     const labels = screen.getAllByRole("term").map((term) => term.textContent)

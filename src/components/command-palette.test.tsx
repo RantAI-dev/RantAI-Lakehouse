@@ -44,10 +44,10 @@ function asset(n: number, over: Record<string, unknown> = {}) {
   return { id: `silver.t${n}`, name: `Table ${n}`, namespace: "silver", ...over }
 }
 
-function authResponse() {
+function authResponse(id = "u1") {
   return new Response(
     JSON.stringify({
-      id: "u1",
+      id,
       name: "User",
       email: null,
       roles: ["Admin"],
@@ -491,6 +491,7 @@ describe("CommandPalette Recent pages (ADM-2)", () => {
   it("records the workspace's name, not the product's, for a page no menu item names", async () => {
     currentPath = "/no/menu/item/names/this"
     localStorage.removeItem("rantai-recent-pages")
+    localStorage.removeItem("rantai-recent-pages:u1")
     global.fetch = mock(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.includes("/api/auth/me")) return authResponse()
@@ -508,9 +509,45 @@ describe("CommandPalette Recent pages (ADM-2)", () => {
       </AuthProvider>
     )
     await waitFor(() =>
-      expect(JSON.parse(localStorage.getItem("rantai-recent-pages") ?? "[]")).toEqual([
+      expect(JSON.parse(localStorage.getItem("rantai-recent-pages:u1") ?? "[]")).toEqual([
         { href: "/no/menu/item/names/this", title: "Acme Data" },
       ])
     )
+  })
+
+  it("does not show the previous person's recent pages to the next person on the same browser (WEB-26)", async () => {
+    let currentUser = "u1"
+    currentPath = "/pipelines"
+    localStorage.removeItem("rantai-recent-pages")
+    localStorage.removeItem("rantai-recent-pages:u1")
+    localStorage.removeItem("rantai-recent-pages:u2")
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes("/api/auth/me")) return authResponse(currentUser)
+      if (url.includes("/api/branding")) return new Response(JSON.stringify(NO_BRANDING), { status: 200 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    }) as unknown as typeof fetch
+    const first = render(
+      <AuthProvider>
+        <CommandPalette />
+      </AuthProvider>
+    )
+    await waitFor(() =>
+      expect(localStorage.getItem("rantai-recent-pages:u1") ?? "").toContain("/pipelines")
+    )
+    first.unmount()
+
+    currentUser = "u2"
+    currentPath = "/catalog"
+    render(
+      <AuthProvider>
+        <CommandPalette />
+      </AuthProvider>
+    )
+    await waitFor(() =>
+      expect(localStorage.getItem("rantai-recent-pages:u2") ?? "").toContain("/catalog")
+    )
+    expect(localStorage.getItem("rantai-recent-pages:u2") ?? "").not.toContain("/pipelines")
+    expect(localStorage.getItem("rantai-recent-pages")).toBeNull()
   })
 })

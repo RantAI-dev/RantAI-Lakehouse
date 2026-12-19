@@ -4,7 +4,7 @@ import * as React from "react";
 import { usePathname } from "next/navigation";
 import type { ToolStep } from "./tool-step";
 import { ALL_CAP_KEYS, toolsFromCaps } from "./capabilities";
-import { derivePageContext, type PageContext } from "./page-context";
+import { derivePageContext, suggestionsFor, type PageContext } from "./page-context";
 import { notifyDashboardsChanged } from "@/features/dashboards/dashboard-events";
 import { notifyPipelinesChanged } from "@/features/pipelines/pipeline-events";
 import { changedABoard, takeNewBoardChanges } from "./board-change";
@@ -37,6 +37,12 @@ export type Msg = {
   chartCreated?: boolean;
   /** The steps the request still has, sent back after the draft is confirmed (`AI-15`). */
   nextStep?: string;
+  /**
+   * A synthetic continuation message the console sends back to the model
+   * (`AI-15`): kept in the conversation and sent as history, never shown as
+   * the person's bubble (`AI-50` QA retest).
+   */
+  internal?: boolean;
   /** Wall time from send to answer, measured in this browser. */
   elapsedMs?: number;
   /** When the message was sent or the answer arrived (ISO). Older saved messages have none. */
@@ -339,7 +345,10 @@ function readSavedMode(): Mode {
   }
 }
 
-function useCopilotState(canBuild: boolean) {
+function useCopilotState(
+  canBuild: boolean,
+  hasPermission: (permission: string) => boolean,
+) {
   const [mode, setModeState] = React.useState<Mode>("ask");
   /**
    * Switches the mode for this session only and does not save it. Programmatic
@@ -393,7 +402,19 @@ function useCopilotState(canBuild: boolean) {
   const [enabledCaps, setEnabledCaps] = React.useState<Set<string>>(() => new Set(ALL_CAP_KEYS));
   const pathname = usePathname();
   const [pageOverride, setPageOverride] = React.useState<PageContext | null>(null);
-  const pageContext = pageOverride ?? derivePageContext(pathname);
+  const basePageContext = pageOverride ?? derivePageContext(pathname);
+  // AI-49: never offer a build suggestion the role cannot carry out. The
+  // page's system text is unaffected; only the suggestion chips are filtered.
+  const pageContext = React.useMemo<PageContext>(
+    () => ({
+      ...basePageContext,
+      suggest: {
+        ask: suggestionsFor(basePageContext, "ask", canBuild, hasPermission),
+        build: suggestionsFor(basePageContext, "build", canBuild, hasPermission),
+      },
+    }),
+    [basePageContext, canBuild, hasPermission],
+  );
   const pageContextRef = React.useRef(pageContext);
   pageContextRef.current = pageContext;
   const setPageContext = React.useCallback((ctx: PageContext | null) => setPageOverride(ctx), []);
@@ -514,6 +535,8 @@ function useCopilotState(canBuild: boolean) {
       ...(history ?? messagesRef.current),
       {
         id: newMsgId(), role: "user", content: q, at: new Date().toISOString(),
+        // AI-50: the continuation is model context, not a bubble the person typed.
+        ...(options?.continuation ? { internal: true } : {}),
         // The picks ride along so the bubble can pill their tokens (`AI-26`);
         // the request below sends only `{ kind, key }`, as before.
         ...(options?.mentions?.length ? { mentions: options.mentions } : {}),
@@ -930,14 +953,26 @@ function makeStore(value: CopilotValue): CopilotStore {
 }
 const CopilotStoreContext = React.createContext<CopilotStore | null>(null);
 
+/** Used outside the auth-aware shell (tests, public surfaces): every permission is allowed. */
+const ALLOW_ALL_PERMISSIONS = () => true;
+
 /**
  * A single provider — wraps the app so dock/page/sidebar share one conversation.
- * `canBuild` is whether the person holds `assistant:use`; the caller passes it
- * because the hook cannot read the session itself. Without it the mode stays
- * in Ask, whatever was saved.
+ * `canBuild` is whether the person may use Build mode (`assistant:use` and a
+ * write permission, see `canBuildAssistant`); `hasPermission` filters page
+ * suggestions by the permissions they need. Without `hasPermission`, every
+ * permission is treated as granted (tests and surfaces outside the shell).
  */
-export function CopilotProvider({ children, canBuild = true }: { children: React.ReactNode; canBuild?: boolean }) {
-  const { main, stream } = useCopilotState(canBuild);
+export function CopilotProvider({
+  children,
+  canBuild = true,
+  hasPermission = ALLOW_ALL_PERMISSIONS,
+}: {
+  children: React.ReactNode;
+  canBuild?: boolean;
+  hasPermission?: (permission: string) => boolean;
+}) {
+  const { main, stream } = useCopilotState(canBuild, hasPermission);
   const [store] = React.useState<CopilotStore>(() => makeStore(main));
   React.useLayoutEffect(() => {
     store.set(main);

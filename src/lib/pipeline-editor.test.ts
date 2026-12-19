@@ -19,6 +19,7 @@ import {
   columnsRead,
   definitionBody,
   definitionChanged,
+  displayErrorMessage,
   droppedPublished,
   editorProblems,
   editorStateFrom,
@@ -409,6 +410,9 @@ describe("the preview (D16)", () => {
     expect(formatColumnType("float")).toBe("Float32")
     expect(formatColumnType("boolean")).toBe("Bool")
     expect(formatColumnType("timestamp")).toBe("DateTime")
+    expect(formatColumnType("DateTime64(6, 'UTC')")).toBe("DateTime")
+    expect(formatColumnType("Nullable(DateTime64(6, 'UTC'))")).toBe("DateTime")
+    expect(formatColumnType("DateTime('Asia/Jakarta')")).toBe("DateTime")
     expect(formatColumnType("decimal(10, 2)")).toBe("Decimal(10, 2)")
     expect(formatColumnType("Nullable(Int64)")).toBe("Int64")
     expect(formatColumnType("LowCardinality(Nullable(String))")).toBe("String")
@@ -451,6 +455,28 @@ describe("errors that name an item (D7)", () => {
     const request = previewRequest(state.inputs, state.steps, { kind: "input", id: "input-2" })
     if (!("body" in request)) throw new Error("expected a body")
     expect(errorItemId(request, errorTarget("inputs[0]: refused"))).toBe("input-2")
+  })
+
+  it("renders 1-based human labels without double-prefixing (BLD-34)", () => {
+    expect(displayErrorMessage("inputs[0]: a zone and a table must be plain names")).toBe(
+      "Input 1: a zone and a table must be plain names"
+    )
+    expect(displayErrorMessage("inputs[1]: you may not read this table")).toBe(
+      "Input 2: you may not read this table"
+    )
+    expect(displayErrorMessage("steps[0]: this step reads a table that is not an input")).toBe(
+      "Step 1: this step reads a table that is not an input"
+    )
+    expect(displayErrorMessage("steps[1].joinType: a join is inner, left, right or full")).toBe(
+      "Step 2: a join is inner, left, right or full"
+    )
+    expect(displayErrorMessage("steps[0].transforms[1]: this transform is not in the supported grammar")).toBe(
+      "Step 1: this transform is not in the supported grammar"
+    )
+    expect(displayErrorMessage("this transform is not in the supported grammar")).toBe(
+      "this transform is not in the supported grammar"
+    )
+    expect(displayErrorMessage("Step 1: already a label")).toBe("Step 1: already a label")
   })
 })
 

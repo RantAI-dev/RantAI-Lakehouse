@@ -2217,19 +2217,26 @@ async fn boards_update_with_headers(
     // state, the sites that may frame it, withdrawing tokens) and moving it
     // change who can reach it, so they need `manage` (feature B1, B7). The place
     // it moves to needs `edit`, as any filing does.
-    crate::routes::dashboard_access::require_board_level(
+    let current_board = crate::routes::dashboard_access::require_board_level(
         &state,
         &scope,
         &id,
         parsed.level_needed(),
     )
     .await?;
-    // SEC-90 (LH-GOV-6-02): signed embeds read as `Dashboard Viewer`. Turning
-    // embedding ON (`embed: true`) is refused BEFORE any write when the
-    // caller's own live view is narrower (table restrictions, column masks,
-    // row filters, or tenant reach). Turning embedding OFF (`embed: false`)
-    // narrows access and stays permitted for any `manage` holder.
-    if parsed.embed == Some(true)
+    // SEC-90 / SEC-111 (LH-GOV-6-02): signed embeds read as `Dashboard Viewer`.
+    // Turning embedding ON (`embed: true`) and editing the sites allowed to
+    // frame an embed that is already on both publish `Dashboard Viewer` data,
+    // so they are refused BEFORE any write when the caller's own live view is
+    // narrower (table restrictions, column masks, row filters, or tenant
+    // reach). Turning embedding OFF (`embed: false`) narrows access and stays
+    // permitted for any `manage` holder.
+    let embed_enabled = current_board
+        .as_ref()
+        .is_some_and(|board| board.embed_enabled == Some(true));
+    let publishes_embed = parsed.embed == Some(true)
+        || (parsed.embed_origins.is_some() && embed_enabled && parsed.embed != Some(false));
+    if publishes_embed
         && let crate::dashboard_visibility::EmbedPublisherCoverage::Refused(reason) =
             crate::dashboard_visibility::publisher_covers_embed_viewer(
                 &state, &principal, headers, &id,

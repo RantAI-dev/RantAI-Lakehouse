@@ -361,7 +361,7 @@ describe("the Copilot goes on after the draft is confirmed (AI-15)", () => {
     });
   });
 
-  it("shows the continuation in the chat as a message of the person", async () => {
+  it("keeps the continuation in the conversation for the model but hides it from the chat", async () => {
     renderCopilot();
 
     await act(async () => {
@@ -376,6 +376,7 @@ describe("the Copilot goes on after the draft is confirmed (AI-15)", () => {
     expect(typed.at(-1)?.content).toBe(
       'Confirmed and saved: create_board b1 "Overview". Do not draft these again. Continue: add two charts',
     );
+    expect(typed.at(-1)?.internal).toBe(true);
   });
 
   it("sends nothing when the draft is cancelled", async () => {
@@ -1249,6 +1250,33 @@ describe("the chosen mode is remembered (AI-21 follow-up)", () => {
     renderFresh(false);
 
     expect(copilot!.mode).toBe("ask");
+  });
+
+  it("hides every build suggestion for a read-only role while Ask suggestions stay (AI-49)", () => {
+    window.localStorage.setItem(MODE_KEY, "build");
+    render(
+      <CopilotProvider canBuild={false} hasPermission={() => false}>
+        <Harness />
+      </CopilotProvider>,
+    );
+
+    expect(copilot!.mode).toBe("ask");
+    expect(copilot!.pageContext.suggest.build).toEqual([]);
+    expect(copilot!.pageContext.suggest.ask.length).toBeGreaterThan(0);
+  });
+
+  it("drops a build suggestion the role's permissions cannot perform (AI-49)", () => {
+    window.localStorage.setItem(MODE_KEY, "build");
+    render(
+      <CopilotProvider canBuild={true} hasPermission={(p) => p === "dashboard:write"}>
+        <Harness />
+      </CopilotProvider>,
+    );
+
+    expect(copilot!.mode).toBe("build");
+    expect(copilot!.pageContext.suggest.build.length).toBeGreaterThan(0);
+    // On this dashboards page every remaining build suggestion is a chart/board write.
+    expect(copilot!.pageContext.suggest.build).toContain("Create a chart of revenue by channel");
   });
 
   it("stays in Ask when the person cannot build and picks Build (AI-21 follow-up, decision 3)", () => {

@@ -342,8 +342,11 @@ async fn a_column_masked_for_the_caller_is_masked_in_the_rows() {
     );
 }
 
-/// `GOV-7`: a table the caller may not read is refused with the fixed
-/// sentence, as a 422 (D16's contract), and nothing reaches the engine.
+/// `GOV-7` + BLD-34(b) / BLD-1 AC8: a table the caller may not read in the
+/// pipeline builder is refused with the honest authoring sentence (naming
+/// `inputs[0]`), as a 422 (D16's contract), and nothing reaches the engine.
+/// The general `SEC-20`/`GOV-7` hidden-table wording stays on Query Studio,
+/// dashboards, embeds, alerts and the orchestrator compile route.
 #[tokio::test]
 async fn an_input_the_caller_may_not_read_is_refused_before_the_engine() {
     let (router, pool, engine) = app().await;
@@ -390,7 +393,7 @@ async fn an_input_the_caller_may_not_read_is_refused_before_the_engine() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
     assert_eq!(
         answer["error"],
-        json!("Table not found or not available to your organisation: silver.orders"),
+        json!("inputs[0]: you may not read this table; ask an administrator for read access"),
         "{answer}"
     );
     // BLD-1 part 1 S2 review R1-B1 and R2-S1. What this test asserts, and

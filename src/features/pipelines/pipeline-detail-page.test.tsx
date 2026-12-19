@@ -280,6 +280,64 @@ describe("the pipeline page's run state (BLD-8)", () => {
     expect(callout.textContent).not.toContain("Code: 60")
     expect(screen.getByRole("button", { name: /show errors in the log/i })).toBeTruthy()
   }, 20_000)
+
+  // BLD-35 (LH-BLD-15-03 retest): the BLD-17 publish refusal is our own
+  // fixed sentence and was already in the log; the banner now classifies it
+  // instead of falling back to "see the run log".
+  it("shows the classified not-published sentence in the failed-run banner", async () => {
+    const reason =
+      "silver.northwind_orders was not published: quality rule \"rows_filled\" failed (3; expected 100). It keeps its last version."
+    stubApi({
+      status: () => "failed",
+      logLines: [
+        {
+          ts: 1,
+          level: "ERROR",
+          stepKey: "authored_pl_connector_1",
+          message: `authored pipeline 'pl-connector-1' not published: ${reason}`,
+        },
+      ],
+    })
+    renderPage()
+
+    const callout = await screen.findByRole("note", undefined, { timeout: 8000 })
+    await waitFor(() => expect(callout.textContent).toContain(reason), { timeout: 8000 })
+    expect(callout.textContent).not.toContain("The run failed; see the run log.")
+    expect(callout.textContent).not.toContain("authored pipeline '")
+    expect(screen.getByRole("button", { name: /show errors in the log/i })).toBeTruthy()
+  }, 20_000)
+
+  // BLD-35: BLD-26 logs the sanitized, bounded engine message in
+  // `_format_op_error`; the banner must show it (without the pipeline id)
+  // rather than the generic fallback.
+  it("shows the sanitized failed-during reason in the failed-run banner", async () => {
+    stubApi({
+      status: () => "failed",
+      logLines: [
+        {
+          ts: 1,
+          level: "ERROR",
+          stepKey: "authored_pl_connector_1",
+          message:
+            "authored pipeline 'pl-connector-1' failed during prepare (HTTPError): ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure",
+        },
+      ],
+    })
+    renderPage()
+
+    const callout = await screen.findByRole("note", undefined, { timeout: 8000 })
+    await waitFor(
+      () =>
+        expect(callout.textContent).toContain(
+          "The pipeline failed during prepare: ClickHouse HTTP 500: Code: 395. DB::Exception: QA forced failure"
+        ),
+      { timeout: 8000 }
+    )
+    expect(callout.textContent).not.toContain("The run failed; see the run log.")
+    expect(callout.textContent).not.toContain("pl-connector-1")
+    expect(callout.textContent).not.toContain("authored pipeline")
+    expect(screen.getByRole("button", { name: /show errors in the log/i })).toBeTruthy()
+  }, 20_000)
 })
 
 // BLD-11 F2/D3: the target lag is the trigger when one is set, whatever the
@@ -416,6 +474,7 @@ describe("the pipeline page's trigger (BLD-11 / BLD-18)", () => {
     ).toBeTruthy()
     expect(screen.queryByText(/The orchestrator could not read the pipeline catalog/i)).toBeNull()
     expect(screen.queryByText("The orchestrator is loading this pipeline's job.")).toBeNull()
+    expect(document.body.textContent).not.toContain("PIPELINE_RUN_TOKEN")
   })
 })
 
@@ -796,6 +855,50 @@ describe("BLD-12 materialization on the pipeline page", () => {
     renderPage()
     await screen.findByRole("button", { name: /run now/i })
     expect(screen.queryByRole("button", { name: /full refresh/i })).toBeNull()
+  })
+
+  // BLD-33: a batch pipeline keeps an old stored incremental cursor in some
+  // rows; the Flow and Settings summaries must follow `kind` and never call
+  // it "Incremental on updated_at".
+  it("shows Full rebuild and no incremental cursor for a batch pipeline with a stored cursor", async () => {
+    const batchWithStaleCursor: PipelineDetail = {
+      ...PIPELINE,
+      kind: "batch",
+      incrementalColumn: "updated_at",
+      definition: {
+        ...PIPELINE.definition!,
+        incrementalColumn: "updated_at",
+        incrementalStrategy: "append",
+      },
+    }
+    search = "tab=definition"
+    stubApi({ status: () => "completed", pipeline: batchWithStaleCursor })
+    renderPage()
+
+    expect(await screen.findByText("Full rebuild every run (no incremental cursor)")).toBeTruthy()
+    expect(screen.queryByText("Incremental on updated_at")).toBeNull()
+    expect(screen.queryByText(/Incremental on/)).toBeNull()
+  })
+
+  it("shows Full rebuild and hides a cursor column in Settings for a batch pipeline", async () => {
+    const batchWithStaleCursor: PipelineDetail = {
+      ...PIPELINE,
+      kind: "batch",
+      incrementalColumn: "updated_at",
+      definition: {
+        ...PIPELINE.definition!,
+        incrementalColumn: "updated_at",
+      },
+    }
+    search = "tab=settings"
+    stubApi({ status: () => "completed", pipeline: batchWithStaleCursor })
+    renderPage()
+
+    const settings = await screen.findByRole("tabpanel", { name: "Settings" })
+    expect(within(settings).getByText("Full rebuild")).toBeTruthy()
+    expect(within(settings).queryByText("Incremental")).toBeNull()
+    expect(within(settings).queryByText("Cursor column")).toBeNull()
+    expect(within(settings).queryByText("updated_at")).toBeNull()
   })
 })
 

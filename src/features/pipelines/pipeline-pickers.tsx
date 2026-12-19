@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { cn } from "@/lib/utils"
 import {
   Select,
   SelectContent,
@@ -39,8 +40,14 @@ import {
  * legacy, so opening the picker cannot silently replace it.
  */
 
-/** The line under a column field while the source table is not known. */
-export const COLUMNS_APPEAR_LATER = "Columns appear here once the table exists"
+/**
+ * BLD-34: the honest line under a column field when a chosen table's columns
+ * could not be loaded. It never says the table does not exist: the name was
+ * picked from the list (or typed deliberately), and the fields stay free
+ * text so the person can still fill the step.
+ */
+export const COLUMNS_COULD_NOT_LOAD =
+  "Columns could not be loaded for this table. Type column names in the step fields instead."
 
 /** A stored value the list does not have, marked as such rather than dropped. */
 function heldOption(value: string, offered: readonly string[], suffix: string) {
@@ -81,7 +88,7 @@ export function ZoneField({
 }) {
   if (zones === null) {
     return (
-      <div className="space-y-1.5">
+      <div className="min-w-0 space-y-1.5">
         <Label htmlFor={id} required={required}>{label}</Label>
         <Input
           id={id}
@@ -108,7 +115,7 @@ export function ZoneField({
     choices.map((zone) => [zone, zone === value && held !== null ? held : (zoneLabels?.[zone] ?? zone)])
   )
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <Label htmlFor={id} required={required}>{label}</Label>
       <Select items={labels} value={value} onValueChange={(next) => onChange(next ?? "")}>
         <SelectTrigger
@@ -163,7 +170,7 @@ export function ColumnField({
 }) {
   if (columns === null || columns.length === 0) {
     return (
-      <div className={className ?? "space-y-1.5"}>
+      <div className={cn("min-w-0", className ?? "space-y-1.5")}>
         <Label htmlFor={id} required={required}>{label}</Label>
         <Input
           id={id}
@@ -182,7 +189,7 @@ export function ColumnField({
     choices.map((column) => [column, column === value && held !== null ? held : column])
   )
   return (
-    <div className={className ?? "space-y-1.5"}>
+    <div className={cn("min-w-0", className ?? "space-y-1.5")}>
       <Label htmlFor={id} required={required}>{label}</Label>
       <Select items={labels} value={value} onValueChange={(next) => onChange(next ?? "")}>
         <SelectTrigger id={id} aria-label={label} aria-required={required} className="w-full">
@@ -239,7 +246,7 @@ export function ColumnsField({
   ) : null
   if (columns === null || columns.length === 0) {
     return (
-      <div className={className ?? "space-y-1.5"}>
+      <div className={cn("min-w-0", className ?? "space-y-1.5")}>
         <Label required={required}>{label}</Label>
         <Input
           aria-label={label}
@@ -259,7 +266,7 @@ export function ColumnsField({
     label: missing.includes(column) ? `${column} (not in this table)` : column,
   }))
   return (
-    <div className={className ?? "space-y-1.5"}>
+    <div className={cn("min-w-0", className ?? "space-y-1.5")}>
       <Label required={required}>{label}</Label>
       <Faceted
         multiple

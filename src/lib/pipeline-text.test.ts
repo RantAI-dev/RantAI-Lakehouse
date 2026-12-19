@@ -430,6 +430,16 @@ describe("storedPipelineValues", () => {
     })
   })
 
+  it("reads a legacy target and input gold zone as serving (BLD-33)", () => {
+    const legacy = storedPipelineValues(pipeline, {
+      ...def,
+      inputs: [{ name: "orders", zone: "gold", table: "orders_clean" }],
+      targetZone: "gold",
+    })
+    expect(legacy.inputs).toEqual([{ name: "orders", zone: "serving", table: "orders_clean" }])
+    expect(legacy.output.zone).toBe("serving")
+  })
+
   it("reads an incremental pipeline's stored strategy and the keys it takes", () => {
     expect(storedPipelineValues({ ...pipeline, kind: "incremental" }, def).materialization).toEqual({
       kind: "incremental",

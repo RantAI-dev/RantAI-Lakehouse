@@ -1386,6 +1386,13 @@ def _upstream_job_name(upstream_id: str) -> str:
 # silently change the filter into a match-nothing one.
 FILE_INGEST_OP_CONFIG = ("ops", "ingest_uploaded_file", "config", "bronze_table_name")
 
+# BLD-37: the run tag `POST /api/uploads/{id}/ingest` stamps on the
+# `file_ingest_job` run (`routes::uploads::RUN_DOWNSTREAM_TAG`). The upload
+# form's Review step defaults ON; `"false"` means this load must not start the
+# downstream pipelines. An absent tag (older runs, other launchers) means ON,
+# preserving the existing cascade.
+RUN_DOWNSTREAM_TAG = "lakehouse/run-downstream"
+
 # The other per-table upstream: `ingest_factory.py`'s ONE static job, named
 # `ingest_job` (`ingest_factory.ingest_job`), which every connector's load
 # runs through (`{"ops": {"run_ingest": {"config": {"connector_id": ...}}}}`
@@ -1472,6 +1479,15 @@ def _run_config_value(run: Any, path: tuple[str, ...]) -> str | None:
             return None
         value = value[key]
     return value if isinstance(value, str) and value else None
+
+
+def _record_runs_downstream(record: Any) -> bool:
+    """Whether a `file_ingest_job` root opted into its downstream cascade
+    (BLD-37). Only the explicit `"false"` tag turns it off; absent (legacy
+    runs) or `"true"` keeps today's behaviour."""
+    run = getattr(record, "dagster_run", record)
+    tags = getattr(run, "tags", None) or {}
+    return tags.get(RUN_DOWNSTREAM_TAG, "true") != "false"
 
 
 def _latest_record_for_table(records: Sequence[Any], table: str) -> Any | None:
@@ -1836,7 +1852,7 @@ def build_authored_dependency_sensor(
             end_ts = _record_end_time(record)
             if end_ts > max_observed_end:
                 max_observed_end = end_ts
-            if job_name == FILE_INGEST_JOB:
+            if job_name == FILE_INGEST_JOB and _record_runs_downstream(record):
                 loaded_table = _run_config_value(record.dagster_run, FILE_INGEST_OP_CONFIG)
                 if loaded_table:
                     recent_file_ingest_tables.add(loaded_table)
@@ -1867,22 +1883,28 @@ def build_authored_dependency_sensor(
                     )
                 return ingest_table_cache[key]
             if upstream_id == FILE_INGEST_JOB:
-                recent_fi = recent_by_job.get(FILE_INGEST_JOB)
+                recent_fi = [
+                    record
+                    for record in (recent_by_job.get(FILE_INGEST_JOB) or [])
+                    if _record_runs_downstream(record)
+                ]
                 if recent_fi:
                     matched = _latest_record_for_table(recent_fi, bronze_table or "")
                     if matched is not None:
                         return matched
                 nonlocal file_ingest_window_records
                 if file_ingest_window_records is None:
-                    file_ingest_window_records = list(
-                        context.instance.get_run_records(
+                    file_ingest_window_records = [
+                        record
+                        for record in context.instance.get_run_records(
                             filters=RunsFilter(
                                 job_name=FILE_INGEST_JOB,
                                 statuses=[DagsterRunStatus.SUCCESS],
                             ),
                             limit=PER_TABLE_UPSTREAM_SCAN_LIMIT,
                         )
-                    )
+                        if _record_runs_downstream(record)
+                    ]
                 return _latest_record_for_table(file_ingest_window_records, bronze_table or "")
             up_job = _upstream_job_name(upstream_id)
             recent_up = recent_by_job.get(up_job)

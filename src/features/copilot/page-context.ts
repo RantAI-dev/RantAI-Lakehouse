@@ -156,3 +156,61 @@ const MAP: { test: (p: string) => boolean; ctx: PageContext }[] = [
 export function derivePageContext(pathname: string): PageContext {
   return MAP.find((m) => m.test(pathname))?.ctx ?? GENERIC;
 }
+
+/**
+ * The permission(s) a build suggestion needs to be carried out (any one of
+ * them is enough). AI-49: a person who may build some things but not
+ * everything (for example an editor without `pipeline:write`) must not be
+ * offered a suggestion the assistant would then have to refuse. Kept beside
+ * the suggestions so a new suggestion is either mapped here or caught by the
+ * drift test in `page-context.test.ts`.
+ */
+export const BUILD_SUGGESTION_PERMISSIONS: Readonly<Record<string, readonly string[]>> = {
+  "Create a revenue-by-channel chart": ["dashboard:write"],
+  "Build a revenue dashboard": ["dashboard:write"],
+  "Check the latest build status": ["pipeline:read"],
+  "Refresh the lakehouse (Bronze→Silver→Gold)": ["pipeline:write"],
+  "Create a chart of revenue by channel": ["dashboard:write"],
+  "Add a KPI of total revenue": ["dashboard:write"],
+  "Build a new revenue dashboard": ["dashboard:write"],
+  "Create an alert rule for a failing pipeline": ["alert:write"],
+  "Rebuild the lakehouse (Bronze→Silver→Gold)": ["pipeline:write"],
+  "Rebuild the Gold marts": ["pipeline:write"],
+  "Turn this into a chart on a dashboard": ["dashboard:write"],
+  "Chart approval decisions over the last 30 days": ["dashboard:write"],
+};
+
+export type SuggestionMode = "ask" | "build";
+
+/**
+ * Whether `suggestion` may be offered to a person with `hasPermission`.
+ * A build suggestion with no mapping is withheld: an unmapped suggestion is
+ * one we cannot prove the role can perform, and the drift test makes that a
+ * build failure rather than a surprise refusal in the chat.
+ */
+export function canPerformSuggestion(
+  suggestion: string,
+  hasPermission: (permission: string) => boolean,
+): boolean {
+  const required = BUILD_SUGGESTION_PERMISSIONS[suggestion];
+  return Boolean(required?.some((permission) => hasPermission(permission)));
+}
+
+/**
+ * The suggestions shown for `mode`, filtered for the person's real
+ * permissions (AI-49). Ask suggestions are ordinary reads; Build suggestions
+ * are dropped when the question cannot build, and each build suggestion is
+ * checked against the permission its action needs.
+ */
+export function suggestionsFor(
+  ctx: PageContext,
+  mode: SuggestionMode,
+  canBuild: boolean,
+  hasPermission: (permission: string) => boolean,
+): string[] {
+  if (mode === "ask") return ctx.suggest.ask;
+  if (!canBuild) return [];
+  return ctx.suggest.build.filter((suggestion) =>
+    canPerformSuggestion(suggestion, hasPermission),
+  );
+}

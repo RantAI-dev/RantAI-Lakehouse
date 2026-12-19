@@ -36,6 +36,9 @@ export function notifyFailure(message: string, description?: string): void {
   toast.error(message, { description })
 }
 
+/** Optional transformation of the derived error description (e.g. 1-based pipeline item labels). */
+export type ErrorDescriptionFormatter = (description: string) => string
+
 /**
  * Notifikasi gagal dari nilai apa pun yang dilempar.
  *
@@ -43,9 +46,14 @@ export function notifyFailure(message: string, description?: string): void {
  * ditampilkan) sehingga pemanggil bisa membedakan "gagal betulan" dari
  * "dibatalkan" tanpa mengulang pengecekan kode.
  */
-export function notifyError(title: string, err: unknown): boolean {
-  const description = buildErrorDescription(err)
-  if (description === null) return false
+export function notifyError(
+  title: string,
+  err: unknown,
+  formatDescription?: ErrorDescriptionFormatter
+): boolean {
+  const built = buildErrorDescription(err)
+  if (built === null) return false
+  const description = formatDescription ? formatDescription(built) : built
 
   toast.error(title, { description })
   return true
@@ -63,7 +71,8 @@ export function notifyError(title: string, err: unknown): boolean {
  */
 export function withNotify<Args extends unknown[], T>(
   messages: { success: string; error: string },
-  action: (signal: AbortSignal, ...args: Args) => Promise<T>
+  action: (signal: AbortSignal, ...args: Args) => Promise<T>,
+  formatErrorDescription?: ErrorDescriptionFormatter
 ): (signal: AbortSignal, ...args: Args) => Promise<T> {
   return async (signal, ...args) => {
     try {
@@ -72,7 +81,7 @@ export function withNotify<Args extends unknown[], T>(
       if (!signal.aborted) notifySuccess(messages.success)
       return result
     } catch (err) {
-      notifyError(messages.error, err)
+      notifyError(messages.error, err, formatErrorDescription)
       throw err
     }
   }

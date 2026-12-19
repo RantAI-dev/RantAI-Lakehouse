@@ -2230,6 +2230,44 @@ async fn an_ingest_launches_the_job_with_the_confirmed_options_and_records_the_r
     );
 }
 
+/// BLD-37: Review's option rides the `file_ingest_job` launch as the
+/// `lakehouse/run-downstream` tag; omitted means `"true"` and `false` turns
+/// the downstream cascade off for that load only.
+#[tokio::test]
+async fn an_ingest_carries_run_downstream_as_a_run_tag() {
+    let stack = Stack::start().await;
+    let bayu = stack.bayu().await;
+    mount_free_table(&stack.ch).await;
+    mount_launch(&stack.dagster, "run-default").await;
+    let first = stack.upload(&bayu, "a.csv", b"a,b\n1,2\n").await;
+    let second = stack.upload(&bayu, "b.csv", b"a,b\n3,4\n").await;
+
+    let default_reply = stack
+        .ingest(&bayu, &id_of(&first), ingest_body("stock_default"))
+        .await;
+    assert_eq!(
+        default_reply.status,
+        StatusCode::OK,
+        "{}",
+        default_reply.text
+    );
+    let mut off_body = ingest_body("stock_off");
+    off_body["runDownstream"] = json!(false);
+    let off_reply = stack.ingest(&bayu, &id_of(&second), off_body).await;
+    assert_eq!(off_reply.status, StatusCode::OK, "{}", off_reply.text);
+
+    let launches = requests_containing(&stack.dagster, "launchRun").await;
+    assert_eq!(launches.len(), 2);
+    assert_eq!(
+        launches[0]["variables"]["tags"],
+        json!([{ "key": "lakehouse/run-downstream", "value": "true" }])
+    );
+    assert_eq!(
+        launches[1]["variables"]["tags"],
+        json!([{ "key": "lakehouse/run-downstream", "value": "false" }])
+    );
+}
+
 #[tokio::test]
 async fn the_mode_defaults_to_replace() {
     let stack = Stack::start().await;
@@ -2716,6 +2754,10 @@ async fn an_invalid_ingest_body_is_400_and_asks_nobody() {
         (
             json!({ "encoding": "utf-8", "delimiter": ",", "headerRow": 0 }),
             "bronzeTable is required.",
+        ),
+        (
+            with("runDownstream", json!("no")),
+            "runDownstream must be true or false.",
         ),
     ] {
         let reply = stack.ingest(&bayu, &id, body.clone()).await;

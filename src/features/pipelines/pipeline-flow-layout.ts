@@ -10,7 +10,7 @@
  * The layout is columns left to right; nodes that share a column are
  * stacked, and an edge inside one column runs top to bottom.
  */
-import { knownStep, sqlStepReads } from "@/lib/pipeline-editor"
+import { canonicalZone, knownStep, sqlStepReads } from "@/lib/pipeline-editor"
 import type { EntityStatus } from "@/lib/status"
 import type { AuthoredDefinition, PipelineOpEdge, PipelineOpNode } from "@/services/contracts/pipelines"
 import { topoSortOps } from "./topo-sort-ops"
@@ -182,7 +182,7 @@ export function authoredFlow(
       id,
       column: 0,
       kind: "source",
-      label: `${input.zone}.${input.table}`,
+      label: `${canonicalZone(input.zone)}.${input.table}`,
       sublabel: input.name !== input.table ? `read as ${input.name}` : undefined,
       ref: String(i),
     })
@@ -263,7 +263,7 @@ export function authoredFlow(
     id: "target",
     column: (writer?.column ?? 0) + 1,
     kind: "sink",
-    label: `${def.targetZone}.${def.targetTable}`,
+    label: `${canonicalZone(def.targetZone)}.${def.targetTable}`,
     // BLD-10 D3: a pipeline with no step copies its input as is. The chart
     // says so, rather than leaving a reader to guess what an empty middle
     // means.
@@ -282,7 +282,7 @@ export function authoredFlow(
       id,
       column: from.column + 1,
       kind: "sink",
-      label: `${entry.zone}.${entry.table}`,
+      label: `${canonicalZone(entry.zone)}.${entry.table}`,
       sublabel: `published from ${entry.step}`,
       ref: String(i),
     })

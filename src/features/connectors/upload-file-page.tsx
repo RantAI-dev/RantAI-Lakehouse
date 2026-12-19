@@ -88,6 +88,9 @@ function UploadWizard({
   // The folder the person picked (`DATA-35`): `null` is "no folder" on purpose, `undefined` is
   // "not touched", when the table's own folder applies.
   const [folderChoice, setFolderChoice] = React.useState<string | null | undefined>(undefined)
+  // `BLD-37`: Review's option to run the downstream pipelines after this load
+  // (ON by default, the existing cascade).
+  const [runDownstream, setRunDownstream] = React.useState(true)
   // Folders made on this step, shown before the list is read again.
   const [madeFolders, setMadeFolders] = React.useState<readonly UploadFolder[]>([])
   // The files a started load took with the first, kept for "Try again" and the run view.
@@ -156,6 +159,7 @@ function UploadWizard({
     setNameTyped(false)
     setMode("replace")
     setFolderChoice(undefined)
+    setRunDownstream(true)
     setTogether(null)
     view.reset()
     ingest.reset()
@@ -207,6 +211,9 @@ function UploadWizard({
       // table's remembered folder" (`PR #259 review BLOCKER 1`). A picker that could
       // not be read sends no folder at all, so the table's remembered folder applies.
       ...(folders !== null ? { folderId: folderId ?? null } : {}),
+      // `BLD-37`: Review's option, ON by default; the API carries it to the
+      // orchestrator as the load run's `lakehouse/run-downstream` tag.
+      runDownstream,
     })
     if (started !== null) {
       setTogether(group.files.filter((f) => f.uploadId !== null).map((f) => ({ id: f.uploadId ?? "", name: f.name })))
@@ -368,6 +375,8 @@ function UploadWizard({
           onBackToCheck={() => setStep(CHECK_STEP)}
           error={ingest.error}
           otherFiles={group.files.map((f) => f.name)}
+          runDownstream={runDownstream}
+          onRunDownstreamChange={setRunDownstream}
         />
       ) : null}
     </FormStepLayout>

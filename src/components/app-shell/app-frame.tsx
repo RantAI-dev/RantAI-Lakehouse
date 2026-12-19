@@ -11,7 +11,7 @@ import { CopilotSidebar } from "@/features/copilot/copilot-sidebar";
 import { CopilotProvider } from "@/features/copilot/use-copilot";
 import { SidePanelProvider } from "@/components/app-shell/side-panel";
 import { CommandPalette } from "@/components/command-palette";
-import { isPublicPath, useAuth } from "@/features/auth/auth-provider";
+import { canBuildAssistant, isPublicPath, useAuth } from "@/features/auth/auth-provider";
 import { SsoNotice } from "@/features/auth/sso-notice";
 import { VersionBanner } from "@/features/version/version-banner";
 import { AppShellSkeleton } from "@/components/app-shell/app-shell-skeleton";
@@ -70,7 +70,10 @@ function AuthenticatedShell({ children }: Readonly<{ children: React.ReactNode }
 
   if (hasAssistant) {
     return (
-      <CopilotProvider canBuild={hasPermission("assistant:use")}>
+      <CopilotProvider
+        canBuild={canBuildAssistant(hasPermission)}
+        hasPermission={hasPermission}
+      >
         <AuthenticatedFrame hasAssistant={true}>{children}</AuthenticatedFrame>
       </CopilotProvider>
     );

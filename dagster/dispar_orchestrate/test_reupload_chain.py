@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dispar_orchestrate.authored_factory import (
     FILE_INGEST_JOB,
+    RUN_DOWNSTREAM_TAG,
     TRIGGER_TAG,
     ChainEntry,
     build_authored_dependency_sensor,
@@ -1348,4 +1349,122 @@ def test_idle_boot_persists_empty_floors_so_later_pipelines_ignore_pre_creation_
     assert cursor3["floor"] == t0
     assert cursor3["floors"] == {"pl-silver": created_ts, "pl-gold": created_ts}
 
+# ── BLD-37: upload option, lag-launched downstream chain record ──────────
+
+
+def test_a_load_with_run_downstream_off_launches_nothing_and_records_nothing() -> None:
+    """BLD-37: an upload whose Review-step option sent
+    `lakehouse/run-downstream=false` must not start the Bronze starter or
+    record a chain step; the tag is read off the `file_ingest_job` root."""
+    base = time.time() - 200
+    root = _root_record("R-off", "orders", base)
+    root.dagster_run.tags = {RUN_DOWNSTREAM_TAG: "false"}
+    silver = first_pipeline("pl-silver", "orders", target="silver.orders_clean")
+    gold = pipeline("pl-gold", target="serving.orders_daily", inputs=[("silver", "orders_clean")])
+    sensor = build_authored_chain_sensor(
+        _silver_and_gold_jobs(),
+        AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token"),
+    )
+    ctx = _StubContext('{"floor": 0, "settled": {}}', _StubInstance([root]))
+    with (
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[silver, gold]),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True) as post,
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out = list(sensor._raw_fn(ctx))
+
+    assert not [item for item in out if isinstance(item, RunRequest)], out
+    assert not post.called, "an opted-out load records no chain step"
+    assert len(out) == 1 and isinstance(out[0], SkipReason)
+
+
+def test_a_load_with_run_downstream_on_keeps_the_existing_cascade() -> None:
+    """BLD-37: the explicit `true` tag (and the absent default) still starts
+    the Bronze starter on the re-upload."""
+    base = time.time() - 200
+    root = _root_record("R-on", "orders", base)
+    root.dagster_run.tags = {RUN_DOWNSTREAM_TAG: "true"}
+    silver = first_pipeline("pl-silver", "orders", target="silver.orders_clean")
+    gold = pipeline("pl-gold", target="serving.orders_daily", inputs=[("silver", "orders_clean")])
+    sensor = build_authored_chain_sensor(
+        _silver_and_gold_jobs(),
+        AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token"),
+    )
+    ctx = _StubContext('{"floor": 0, "settled": {}}', _StubInstance([root]))
+    with (
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[silver, gold]),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out = list(sensor._raw_fn(ctx))
+
+    requests_out = [item for item in out if isinstance(item, RunRequest)]
+    assert len(requests_out) == 1, out
+    assert requests_out[0].job_name == "authored__pl_silver"
+    assert requests_out[0].run_key == "reupload-chain:R-on:pl-silver"
+
+
+def test_a_downstream_target_lag_lag_run_records_started_without_a_duplicate() -> None:
+    """BLD-37: a downstream `targetLag` Gold pipeline is launched by
+    `authored_lag_sensor` (no re-upload root tag) after Silver succeeds. The
+    chain sensor must recognise that run as this re-upload's downstream run,
+    record `started` with its run id, and not launch a second tagged run."""
+    base = time.time() - 200
+    root = _root_record("R-lag", "orders", base)
+    silver_run = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="silver-chain-run",
+            job_name="authored__pl_silver",
+            status=DagsterRunStatus.SUCCESS,
+            tags={REUPLOAD_ROOT_TAG: "R-lag", REUPLOAD_TABLE_TAG: "orders"},
+        ),
+        start_time=base + 5.0,
+        end_time=base + 20.0,
+    )
+    gold_lag_run = SimpleNamespace(
+        dagster_run=SimpleNamespace(
+            run_id="gold-lag-run",
+            job_name="authored__pl_gold",
+            status=DagsterRunStatus.SUCCESS,
+            tags={TRIGGER_TAG: "lag"},
+        ),
+        start_time=base + 25.0,
+        end_time=base + 40.0,
+    )
+    silver = first_pipeline("pl-silver", "orders", target="silver.orders_clean")
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        target_lag={"kind": "lag", "minutes": 5},
+    )
+    sensor = build_authored_chain_sensor(
+        _silver_and_gold_jobs(),
+        AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token"),
+    )
+    instance = _StubInstance([root], [silver_run, gold_lag_run])
+    ctx = _StubContext(
+        '{"floor": 0, "settled": {"pl-silver": ["R-lag"]}}', instance
+    )
+    with (
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[silver, gold]),
+        patch("dispar_orchestrate.reupload_chain._post_chain_step", return_value=True) as post,
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        out = list(sensor._raw_fn(ctx))
+
+    assert not [item for item in out if isinstance(item, RunRequest)], (
+        f"the lag-launched Gold run must not be duplicated by the chain sensor: {out}"
+    )
+    bodies = [call.args[2] for call in post.call_args_list]
+    assert bodies == [
+        {
+            "rootRunId": "R-lag",
+            "sourceTable": "bronze.orders",
+            "outcome": "started",
+            "reason": None,
+            "runId": "gold-lag-run",
+            "causePipelineId": None,
+        }
+    ], bodies
 

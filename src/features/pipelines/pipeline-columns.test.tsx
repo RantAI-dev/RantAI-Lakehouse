@@ -30,6 +30,20 @@ function makePipeline(overrides: Partial<Pipeline> = {}): Pipeline {
   }
 }
 
+describe("pipeline-columns target display (BLD-33)", () => {
+  const columns = getPipelineColumns()
+  const targetColumn = columns.find((c) => c.id === "target")
+  const targetCell = (pipeline: Pipeline): React.ReactNode =>
+    (
+      targetColumn!.cell as (ctx: { row: { original: Pipeline } }) => React.ReactNode
+    )({ row: { original: pipeline } })
+
+  it("shows a legacy gold target as serving, the table it writes", () => {
+    render(<>{targetCell(makePipeline({ target: "gold.orders_recap" }))}</>)
+    expect(screen.getByTitle("serving.orders_recap").textContent).toBe("serving.orders_recap")
+  })
+})
+
 describe("pipeline-columns lag column", () => {
   const columns = getPipelineColumns()
   // `ColumnDef` is a union, so `.accessorFn` is not readable off it, and
