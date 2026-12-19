@@ -488,7 +488,28 @@ regression test
 and final answer names no-match fact); existing
 `ai_ask_back_turn::a_metric_lookup_with_no_match_tells_the_model_to_say_so_before_sql`
 — pass; `cargo fmt --all -- --check` — clean. Deployed to gmktec at
-`9e3bcd17b`; live AI-47 retest pending.
+`9e3bcd17b`.
+
+**AI-47 final retest (2026-12-19 20:45–20:47 WIB, Carol admin, Ask fresh chat,
+session `c_a1bfaa25`, commit `9e3bcd17b`) — PASS.** Evidence:
+`C:\Users\kleop\lake-test\tharreq_evidence\LH-BI-2-07_ai47_order_fix_visible_timeline.png`,
+`LH-BI-2-07_ai47_order_fix_ndjson_events.txt` (also synced to
+`shiro@100.99.199.33:~/rantai/RantAI-Lakehouse/test-evidence/`, 93 files
+14,176,471 bytes matching local).
+- Criterion 1 PASS: `list_metrics` at NDJSON event index 3 (args
+  `{"mart":"mart_wisman"}`) before `run_sql` at index 12; result
+  `metrics:[]` + exact no-match note.
+- Criterion 2 PASS: delta events 5–11 (before `tool run_sql` index 12)
+  concatenate to `No saved metric matches this question, so I'll compute it
+  from the mart.` (model wording may vary; transient preamble not shown as its
+  own visible bubble, NDJSON order proves it precedes the query).
+- Criterion 3 PASS: SQL `SELECT round(avg(jumlah), 2) AS rata_rata_jumlah FROM
+  serving.mart_wisman` returned `11569.68`; final answer states `11,569.68`
+  across 720 rows and `No saved metric matches this question, so the figure
+  was computed directly from the table.` (observation: final answer omitted
+  the total `8,330,172` because the SQL selected only the average; not a
+  failure of the case).
+- All 12 Tharreq tickets / 20 QA cases are now PASS on the gmktec dev stack.
 
 ### Security track — `fix/qa-tharreq-sec` (`SEC-109`, `SEC-110`)
 
