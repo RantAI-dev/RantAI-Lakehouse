@@ -72,7 +72,7 @@ describe("authoredFlow", () => {
     expect(nodes.map((n) => [n.id, n.column, n.label])).toEqual([
       ["input:0", 0, "silver.events"],
       ["step:0", 1, "transformed"],
-      ["target", 2, "gold.events_clean"],
+      ["target", 2, "serving.events_clean"],
     ])
     expect(nodes[1].sublabel).toBe("dedupe, select")
     expect(edges.map((e) => `${e.from}>${e.to}`)).toEqual(["input:0>step:0", "step:0>target"])

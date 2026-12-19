@@ -33,7 +33,7 @@
  */
 
 import { Document, LineCounter, Scalar, isAlias, isNode, isScalar, parseAllDocuments, visit, type Node } from "yaml"
-import { initialColumnChange, knownStep } from "./pipeline-editor"
+import { initialColumnChange, knownStep, canonicalZone } from "./pipeline-editor"
 import type {
   OnColumnChange,
   PipelineDefinitionSnapshot,
@@ -269,10 +269,14 @@ export function storedPipelineValues(
   return {
     name: pipeline.name,
     description: pipeline.description ?? "",
-    inputs: def.inputs,
+    inputs: def.inputs.map((input) => ({ ...input, zone: canonicalZone(input.zone) })),
     steps: def.steps,
-    published: def.published ?? [],
-    output: { zone: def.targetZone, table: def.targetTable, onColumnChange: initialColumnChange(def.onColumnChange, false) },
+    published: (def.published ?? []).map((entry) => ({ ...entry, zone: canonicalZone(entry.zone) })),
+    output: {
+      zone: canonicalZone(def.targetZone),
+      table: def.targetTable,
+      onColumnChange: initialColumnChange(def.onColumnChange, false),
+    },
     materialization,
     schedule: pipeline.schedule,
     targetLag: pipeline.targetLag ?? null,
@@ -302,11 +306,11 @@ export function snapshotPipelineValues(snapshot: PipelineDefinitionSnapshot): Pi
   return {
     name: snapshot.name,
     description: snapshot.description ?? "",
-    inputs: snapshot.inputs,
+    inputs: snapshot.inputs.map((input) => ({ ...input, zone: canonicalZone(input.zone) })),
     steps: snapshot.steps,
-    published: snapshot.published ?? [],
+    published: (snapshot.published ?? []).map((entry) => ({ ...entry, zone: canonicalZone(entry.zone) })),
     output: {
-      zone: snapshot.targetZone,
+      zone: canonicalZone(snapshot.targetZone),
       table: snapshot.targetTable,
       onColumnChange: initialColumnChange(snapshot.onColumnChange, false),
     },

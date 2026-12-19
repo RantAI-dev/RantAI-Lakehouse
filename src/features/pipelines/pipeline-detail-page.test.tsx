@@ -474,6 +474,7 @@ describe("the pipeline page's trigger (BLD-11 / BLD-18)", () => {
     ).toBeTruthy()
     expect(screen.queryByText(/The orchestrator could not read the pipeline catalog/i)).toBeNull()
     expect(screen.queryByText("The orchestrator is loading this pipeline's job.")).toBeNull()
+    expect(document.body.textContent).not.toContain("PIPELINE_RUN_TOKEN")
   })
 })
 

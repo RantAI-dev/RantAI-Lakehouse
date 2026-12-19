@@ -543,18 +543,29 @@ describe("the zone and column pickers in the pipeline editor", () => {
 
   it("keeps a legacy output zone on edit instead of blanking it", async () => {
     const base = existing()
-    renderEditor({ ...base, definition: { ...base.definition!, targetZone: "gold" } })
+    renderEditor({ ...base, definition: { ...base.definition!, targetZone: "lake" } })
     selectOutput()
     const trigger = screen.getByRole("combobox", { name: "Output zone" })
-    await waitFor(() => expect(trigger.textContent).toContain("gold (legacy zone, not offered here)"))
+    await waitFor(() => expect(trigger.textContent).toContain("lake (legacy zone, not offered here)"))
     fireEvent.click(trigger)
     expect(within(await screen.findByRole("listbox")).getAllByRole("option").map((o) => o.textContent)).toEqual([
       "Silver",
       "Gold",
-      "gold (legacy zone, not offered here)",
+      "lake (legacy zone, not offered here)",
     ])
     const body = await saveAndRead("PUT")
-    expect(body.targetZone).toBe("gold")
+    expect(body.targetZone).toBe("lake")
+  })
+
+  it("opens a legacy gold target as serving, the table it actually writes (BLD-33)", async () => {
+    const base = existing()
+    renderEditor({ ...base, definition: { ...base.definition!, targetZone: "gold" } })
+    selectOutput()
+    const trigger = screen.getByRole("combobox", { name: "Output zone" })
+    await waitFor(() => expect(trigger.textContent).toContain("Gold"))
+    expect(trigger.textContent).not.toContain("legacy zone")
+    const body = await saveAndRead("PUT")
+    expect(body.targetZone).toBe("serving")
   })
 
   it("takes the columns, with their types, from the input table's schema once the table exists", async () => {

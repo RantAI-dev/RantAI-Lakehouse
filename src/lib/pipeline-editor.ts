@@ -594,7 +594,7 @@ export function updateStep(state: EditorState, id: string, patch: StepPatch): Ed
  * and a pipeline saved before that can still hold `gold` for the same tables
  * (`pipeline_compile::canonical_clickhouse_zone`).
  */
-function canonicalZone(zone: string): string {
+export function canonicalZone(zone: string): string {
   const trimmed = zone.trim()
   return trimmed === "gold" ? "serving" : trimmed
 }
@@ -1349,6 +1349,12 @@ export function formatColumnType(raw: string): string {
   }
 
   const lower = type.toLowerCase()
+  // ClickHouse's DateTime and DateTime64(p, tz) are one family for the
+  // pipeline schema chips; match the input table's "DateTime" label so the
+  // Columns list and the preview do not name the same column two ways.
+  if (lower.startsWith("datetime64(") || lower.startsWith("datetime(")) {
+    return "DateTime"
+  }
   switch (lower) {
     case "long":
     case "bigint":
@@ -1384,6 +1390,8 @@ export function formatColumnType(raw: string): string {
     case "timestamptz":
     case "datetime":
       return "DateTime"
+    case "date32":
+      return "Date"
     case "binary":
     case "bytes":
       return "Binary"

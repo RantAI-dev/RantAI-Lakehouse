@@ -38,6 +38,7 @@ import {
   canAddStep,
   canPublish,
   blockingRulesFor,
+  canonicalZone,
   columnsRead,
   definitionBody,
   definitionChanged,
@@ -169,7 +170,7 @@ export function PipelineEditor({ existing }: { existing?: PipelineDetail }) {
     const first = editorStateFrom(def).inputs[0]
     return first ? { kind: "input", id: first.id } : { kind: "output" }
   })
-  const [targetZone, setTargetZone] = React.useState(def?.targetZone ?? "silver")
+  const [targetZone, setTargetZone] = React.useState(def ? canonicalZone(def.targetZone) : "silver")
   const [targetTable, setTargetTable] = React.useState(def?.targetTable ?? "")
   // BLD-10 D2: a copy with no step is legitimate, but it has to be chosen.
   // A stored pipeline with no step IS a plain copy, so it starts on; a new

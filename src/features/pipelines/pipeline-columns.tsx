@@ -32,6 +32,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { canonicalZone } from "@/lib/pipeline-editor"
 import { copyTextWithToast } from "@/lib/copy-text"
 import { formatRelativeTime } from "@/lib/format"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -47,6 +48,13 @@ export const PIPELINE_KIND_OPTIONS: { value: PipelineKind | string; label: strin
   { value: "batch", label: "Full rebuild" },
   { value: "incremental", label: "Incremental" },
 ]
+
+/** BLD-33: a legacy `gold.x` output is stored as serving today; show the zone it writes. */
+function targetLabel(target: string | null | undefined): string | null {
+  if (!target) return null
+  const dot = target.indexOf(".")
+  return dot < 0 ? target : `${canonicalZone(target.slice(0, dot))}${target.slice(dot)}`
+}
 
 export const PIPELINE_STATUS_OPTIONS: { value: EntityStatus; label: string }[] =
   Object.entries(ENTITY_STATUS_LABEL).map(([value, label]) => ({
@@ -261,14 +269,17 @@ export function getPipelineColumns({
       header: ({ column }) => (
         <DataTableColumnHeader column={column} label="Target" />
       ),
-      cell: ({ row }) => (
-        <span
-          className="font-mono text-xs text-muted-foreground truncate max-w-36 block"
-          title={row.original.target ?? undefined}
-        >
-          {row.original.target ?? "—"}
-        </span>
-      ),
+      cell: ({ row }) => {
+        const label = targetLabel(row.original.target)
+        return (
+          <span
+            className="font-mono text-xs text-muted-foreground truncate max-w-36 block"
+            title={label ?? undefined}
+          >
+            {label ?? "—"}
+          </span>
+        )
+      },
       enableColumnFilter: true,
       enableSorting: true,
       meta: {

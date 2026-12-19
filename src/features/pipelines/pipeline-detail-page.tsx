@@ -644,16 +644,15 @@ export function PipelineDetailPage() {
           {runsState.status === "error" ? (
             <>
               Runs could not be loaded and the orchestrator has no job for this pipeline; the orchestrator may be
-              unreachable or unable to read the catalog. Check that the Dagster code location can reach the API and that{" "}
-              <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both services.
+              unreachable or unable to read the catalog. Try again in a minute, or ask an administrator to check the
+              orchestrator.
             </>
           ) : jobLoadActive ? (
             "The orchestrator is loading this pipeline's job."
           ) : (
             <>
               The orchestrator has not loaded this pipeline&apos;s job yet. Run now asks it to reload first; if it still
-              has no job, check that the Dagster code location can reach the API and that{" "}
-              <code className="font-mono">PIPELINE_RUN_TOKEN</code> is set for both services.
+              has no job, try again in a minute or ask an administrator to check the orchestrator.
             </>
           )}
         </p>
