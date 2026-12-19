@@ -233,8 +233,8 @@ function clickSpecOf(spec: ChartCard, level?: string): ClickSpec {
  * mode is a clean presentation. Built-in, manual, and AI-built cards.
  *
  * The open board arrives as a prop from the `/dashboards/[id]` route segment
- * rather than being read from the URL here: `/dashboards` now resolves to a
- * board, so this canvas no longer has a URL without one.
+ * rather than being read from the URL here: `/dashboards` is the list, so
+ * this canvas only has an address with a board id.
  */
 export function DashboardPage({ boardId }: { boardId: string }) {
   const router = useRouter();
@@ -460,9 +460,8 @@ export function DashboardPage({ boardId }: { boardId: string }) {
     setParamRefusals({});
   }, [board]);
   React.useEffect(() => { if (!edit) setPhoneEdit(false); }, [edit]);
-  // `/dashboards` meneruskan ke board terakhir, jadi membukanya di sinilah
-  // yang menentukan "terakhir" — bukan klik di daftar, karena kanvas juga
-  // dicapai lewat switcher, tautan bersama dan Copilot.
+  // BI-78: `/dashboards` is the list now; opening a board here still records
+  // it as the last board for Home's focal dashboard (`WEB-17`).
   React.useEffect(() => { rememberLastBoard(board); }, [board]);
   React.useEffect(() => { void load(); }, [load]);
   // Charts added or removed elsewhere (Copilot, board menus); folders are
@@ -775,12 +774,11 @@ export function DashboardPage({ boardId }: { boardId: string }) {
   }, [filters, data?.appliedParams, data?.tabs, layout]);
 
   // No "jump to the newest user dashboard" from the built-in board here.
-  // That effect dated from when `/dashboards` was this page; it now is the
-  // resolver (`dashboard-resolver.tsx`), which sends you to the board you
-  // last had open. Opening Main from the list remembered "default", this
-  // effect replaced the URL with `/dashboards?board=<newest>`, the resolver
-  // sent you back to Main, and the page reloaded forever. Where to land is
-  // the resolver's decision alone; Main is a board you can choose to open.
+  // That effect dated from when `/dashboards` was this page; `/dashboards`
+  // is the list now (BI-78), and a board opens only at `/dashboards/<id>`.
+  // Opening Main from the list remembered "default", this effect replaced
+  // the URL with `/dashboards?board=<newest>`, which now redirects to that
+  // board's own address; Main is a board you can choose to open.
 
   // Save layout (debounced). The built-in board saves too: the backend
   // accepts a layout — and only a layout — for id "default".

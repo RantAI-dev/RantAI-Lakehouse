@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:te
 import { AuthProvider, useAuth } from "@/features/auth/auth-provider"
 import { SidebarProvider, SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { forgetRow, readRow, rememberRow, setRowOwner } from "@/features/dashboards/dashboards-row"
+import { readRow, rememberRow, setRowOwner } from "@/features/dashboards/dashboards-row"
 import { readLastBoard, rememberLastBoard } from "@/features/dashboards/last-board"
 import {
   PRODUCT_LOGO_DARK,
@@ -143,121 +143,83 @@ describe("AppSidebar, one row per section in both states", () => {
   })
 })
 
-// Owner 2026-11-14: the Dashboards row is a split button group; the right part is the whole
-// touch target for Browse, its own link and tab stop, with the label for assistive tech.
-describe("AppSidebar, the Dashboards split row", () => {
-  it("has the label link and a separate full-height Browse link, joined by a separator", async () => {
-    renderSidebar(true)
-    const dashboards = await screen.findByRole("link", { name: "Dashboards" })
-    const browse = screen.getByRole("link", { name: "Browse all dashboards" })
-    expect(browse.getAttribute("href")).toBe("/dashboards/browse")
-    expect(dashboards).not.toBe(browse)
-    expect(browse.className).toContain("size-8")
-    expect(dashboards.closest("li")).toBe(browse.closest("li"))
-    expect(browse.previousElementSibling?.className).toContain("w-px")
-  })
-})
+// BI-78 (QA `LH-BI-59-01`): the Dashboards row is one plain link to the
+// Dashboards list `/dashboards`, never renamed after or sent to the last
+// dashboard or report opened (BI-61 T10/T11's remembered label is retired).
+describe("AppSidebar, the Dashboards row opens the list", () => {
+  const row = () => document.querySelector("a[href='/dashboards'], a[href^='/dashboards?']") as HTMLAnchorElement | null
 
-// BI-61 T10/T11 (owner QA 2026-11-15): the row is named after the last dashboard or report
-// opened, in its own memory that Browse clears and the last board does not share.
-describe("AppSidebar, the Dashboards row names what it opens", () => {
-  const row = () => document.querySelector("a[href^='/dashboards']:not([aria-label='Browse all dashboards'])") as HTMLAnchorElement
-
-  it("says Dashboards and goes to Browse when nothing is remembered", async () => {
+  it("says Dashboards and goes to /dashboards, with no split Browse link", async () => {
     renderSidebar(true)
-    await screen.findByRole("link", { name: "Dashboards" })
-    expect(row().getAttribute("href")).toBe("/dashboards/browse")
+    const link = await screen.findByRole("link", { name: "Dashboards" })
+    expect(link.getAttribute("href")).toBe("/dashboards")
+    expect(row()?.getAttribute("href")).toBe("/dashboards")
+    expect(screen.queryByRole("link", { name: "Browse all dashboards" })).toBeNull()
+    expect(link.querySelector("svg")?.getAttribute("class")).toContain("lucide-chart-column")
   })
 
-  it("is named after the remembered dashboard and goes to it", async () => {
+  it("stays Dashboards and goes to the list after a dashboard or a report was remembered", async () => {
     rememberRow("dashboard", "b1", "Revenue")
     renderSidebar(true)
-    const link = await screen.findByRole("link", { name: "Dashboard: Revenue" })
-    expect(link.textContent).toBe("Revenue")
-    expect(link.getAttribute("href")).toBe("/dashboards/b1")
+    const link = await screen.findByRole("link", { name: "Dashboards" })
+    expect(link.getAttribute("href")).toBe("/dashboards")
+    expect(link.textContent).toBe("Dashboards")
+    expect(screen.queryByText("Revenue")).toBeNull()
+    expect(screen.queryByRole("link", { name: "Dashboard: Revenue" })).toBeNull()
+
+    act(() => rememberRow("report", "r1", "Q3 review"))
+    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards")
+    expect(screen.queryByText("Q3 review")).toBeNull()
+    expect(screen.queryByRole("link", { name: "Report: Q3 review" })).toBeNull()
   })
 
-  it("a report sets the name, the report href and the report icon; a dashboard then replaces it", async () => {
-    rememberRow("report", "r1", "Q3 review")
-    renderSidebar(true)
-    const link = await screen.findByRole("link", { name: "Report: Q3 review" })
-    expect(link.getAttribute("href")).toBe("/dashboards/reports/r1")
-    const reportIcon = link.querySelector("svg")?.getAttribute("class")
-    expect(reportIcon).toContain("lucide-file-text")
-    act(() => rememberRow("dashboard", "b2", "Ops"))
-    const dash = await screen.findByRole("link", { name: "Dashboard: Ops" })
-    expect(dash.getAttribute("href")).toBe("/dashboards/b2")
-    // BI-61 T11 review: the dashboard keeps the row's chart icon, not the grid the Browse part uses.
-    expect(dash.querySelector("svg")?.getAttribute("class")).not.toContain("lucide-layout-grid")
-    expect(dash.querySelector("svg")?.getAttribute("class")).toContain("lucide-chart-column")
-  })
-
-  it("Browse clears the row but not the last board", async () => {
+  it("does not touch the last board when the list opens", async () => {
     rememberLastBoard("b1")
     rememberRow("dashboard", "b1", "Revenue")
     renderSidebar(true)
-    await screen.findByRole("link", { name: "Dashboard: Revenue" })
-    act(() => forgetRow())
-    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards/browse")
+    await screen.findByRole("link", { name: "Dashboards" })
     expect(readLastBoard()).toBe("b1")
   })
 
-  it("deleting the remembered item clears the row; deleting another does not", async () => {
-    rememberRow("report", "r1", "Q3 review")
-    renderSidebar(true)
-    await screen.findByRole("link", { name: "Report: Q3 review" })
-    act(() => forgetRow({ kind: "dashboard", id: "r1" }))
-    act(() => forgetRow({ kind: "report", id: "other" }))
-    await screen.findByRole("link", { name: "Report: Q3 review" })
-    act(() => forgetRow({ kind: "report", id: "r1" }))
-    await screen.findByRole("link", { name: "Dashboards" })
-  })
-
-  it("a rename updates the label at once", async () => {
-    rememberRow("dashboard", "b2", "Ops")
-    renderSidebar(true)
-    await screen.findByRole("link", { name: "Dashboard: Ops" })
-    act(() => rememberRow("dashboard", "b2", "Operations"))
-    await screen.findByRole("link", { name: "Dashboard: Operations" })
-  })
-
-  // PR #541 review SHOULD-FIX 1 (security): the row holds a title, so it never reaches the next
-  // person on the browser.
-  it("is emptied when the person signs out", async () => {
+  // PR #541 review SHOULD-FIX 1 (security): the row memory holds a title, so
+  // it never reaches the next person on the browser; BI-78 removed its display
+  // here, not the memory's cleanup.
+  it("clears remembered titles on sign out and on a different person's session", async () => {
     rememberRow("dashboard", "b1", "Q4 restructuring plan")
     function SignOut() {
       const { status, logout } = useAuth()
       return status === "authenticated" ? <button type="button" onClick={() => void logout()}>Sign out now</button> : null
     }
-    renderSidebar(true, <SignOut />)
-    await screen.findByRole("link", { name: "Dashboard: Q4 restructuring plan" })
+    const first = renderSidebar(true, <SignOut />)
+    await screen.findByRole("link", { name: "Dashboards" })
     fireEvent.click(screen.getByRole("button", { name: "Sign out now" }))
     await waitFor(() => expect(window.localStorage.getItem("dashboards:menu-row")).toBeNull())
     expect(readRow()).toBeNull()
-  })
+    first.unmount()
+    cleanup()
 
-  it("is not shown to another person who signs in on the same browser, and is removed", async () => {
     setRowOwner("u0")
     rememberRow("dashboard", "b1", "Q4 restructuring plan")
     // A new page load: no session has answered yet.
     setRowOwner(null)
     renderSidebar(true, null, "u2")
     await waitFor(() => expect(window.localStorage.getItem("dashboards:menu-row")).toBeNull())
-    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards/browse")
+    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards")
     expect(screen.queryByText("Q4 restructuring plan")).toBeNull()
   })
 
-  it("does not show an entry that names no person (stored before rows had an owner)", async () => {
+  it("removes an entry with no owner and ignores a malformed one, still showing Dashboards", async () => {
     window.localStorage.setItem("dashboards:menu-row", JSON.stringify({ kind: "dashboard", id: "b1", name: "Q4 restructuring plan" }))
-    renderSidebar(true)
-    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards/browse")
+    const first = renderSidebar(true)
+    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards")
+    await waitFor(() => expect(window.localStorage.getItem("dashboards:menu-row")).toBeNull())
     expect(screen.queryByText("Q4 restructuring plan")).toBeNull()
-  })
+    first.unmount()
+    cleanup()
 
-  it("ignores a malformed stored value", async () => {
     window.localStorage.setItem("dashboards:menu-row", "{nope")
     renderSidebar(true)
-    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards/browse")
+    expect((await screen.findByRole("link", { name: "Dashboards" })).getAttribute("href")).toBe("/dashboards")
   })
 })
 

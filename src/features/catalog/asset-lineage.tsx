@@ -11,6 +11,7 @@ import { KIND_LABEL, focusIds, type LineageNode } from "@/features/governance/li
 import { UsedBy } from "@/features/governance/used-by"
 import { useService, type ServiceState } from "@/hooks/use-service"
 import { assetHasReadableTable, assetQueryStudioHref } from "@/lib/asset-query"
+import { boardHref } from "@/lib/dashboard-links"
 import { isIcebergCandidate } from "@/lib/lakehouse-view"
 import { governanceService } from "@/services"
 import type { AssetDetail } from "@/services/contracts/assets"
@@ -168,7 +169,7 @@ function dependentHref(id: string, kind: string): string | null {
   // WEB-3 D7: an agent dependent is plain text — the digital-employee detail
   // page it used to open was removed, and a run is reached from its approval.
   if (k.includes("agent")) return null
-  if (k.includes("dashboard")) return `/dashboards?board=${ref}`
+  if (k.includes("dashboard")) return boardHref(id)
   if (k.includes("query")) return `/query-studio?saved=${ref}`
   return `/data/assets/${ref}`
 }

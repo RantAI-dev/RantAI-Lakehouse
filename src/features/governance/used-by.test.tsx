@@ -48,7 +48,7 @@ describe("UsedBy (BI-14)", () => {
     expect(screen.getByText(/on Tourism, through a SQL source/)).toBeTruthy()
     expect(screen.getByText(/on Finance, through a metric/)).toBeTruthy()
     expect(screen.getByText("and 3 more you do not have access to")).toBeTruthy()
-    expect(screen.getByRole("link", { name: "Visitors" }).getAttribute("href")).toBe("/dashboards?board=d1")
+    expect(screen.getByRole("link", { name: "Visitors" }).getAttribute("href")).toBe("/dashboards/d1")
   })
 
   it("says no chart reads the table when the list and the hidden count are empty", async () => {

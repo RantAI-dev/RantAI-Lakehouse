@@ -8,12 +8,11 @@ import {
   FileText,
   GitBranch,
   HeartPulse,
-  LayoutGrid,
   Home,
-  MessagesSquare,
   KeyRound,
   Library,
   ListChecks,
+  MessagesSquare,
   Plug,
   SearchCode,
   Settings,
@@ -105,10 +104,9 @@ export const NAV_GROUPS: NavGroup[] = [
         title: "Dashboards",
         href: "/dashboards",
         icon: BarChart3,
-        // The row opens the dashboard you last had open (`/dashboards` is
-        // the resolver); the icon opens the list, where dashboards and
-        // their folders are managed.
-        action: { title: "Browse all dashboards", href: "/dashboards/browse", icon: LayoutGrid },
+        // BI-78 (QA `LH-BI-59-01`): the row opens the Dashboards list, never
+        // the last board opened and never named after it. The list is the
+        // home of the module (`BI-59`); a board's own address is `/dashboards/<id>`.
         requires: ["dashboard:read"],
       },
     ],

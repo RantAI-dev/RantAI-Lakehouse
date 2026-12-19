@@ -1109,7 +1109,7 @@ describe("Lineage tab: dependents", () => {
 
     const card = (await screen.findByText("Dependents")).closest("[data-slot=card]") as HTMLElement
     expect(within(card).getByText("Orders by day").closest("a")?.getAttribute("href")).toBe("/query-studio?saved=sq-1")
-    expect(within(card).getByText("Sales board").closest("a")?.getAttribute("href")).toBe("/dashboards?board=b_42")
+    expect(within(card).getByText("Sales board").closest("a")?.getAttribute("href")).toBe("/dashboards/b_42")
     expect(within(card).getByText("3 charts")).toBeTruthy()
     await waitFor(() => expect(screen.getByRole("tab", { name: /Lineage/ }).textContent).toBe("Lineage2"))
   })

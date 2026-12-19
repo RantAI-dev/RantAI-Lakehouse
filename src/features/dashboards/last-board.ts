@@ -1,15 +1,14 @@
 const LAST_BOARD_KEY = "dashboards:last-board";
 
 /**
- * Ingatan board yang terakhir dibuka.
+ * The last dashboard this browser opened, kept for Home's focal dashboard
+ * (`WEB-17`). BI-78: the sidebar's Dashboards row opens the list at
+ * `/dashboards` and no longer reads this, and `/dashboards?board=<id>` goes
+ * directly to `/dashboards/<id>`.
  *
- * `/dashboards` adalah resolver, bukan halaman: ia meneruskan ke board yang
- * terakhir dibuka supaya kembali ke Dashboards dari menu lain tidak memaksa
- * lewat daftar. Daftarnya ada di `/dashboards/browse`, dituju dengan sengaja.
- *
- * Disimpan di localStorage — per-browser, bukan per-akun. Cukup untuk
- * preferensi navigasi: salah tebak paling buruk hanya membuka board lain,
- * dan tiap board tetap dijaga izinnya di server.
+ * Stored in localStorage, per browser rather than per account. It is only a
+ * navigation preference: the worst wrong guess opens another board, and the
+ * server still checks access to every board.
  */
 export function readLastBoard(): string | null {
   if (typeof window === "undefined") return null;
