@@ -157,12 +157,17 @@ export function AppNavbar() {
   // BI-38 D6: opening a dashboard's comments marks its mentions read and says
   // so here, so the dot and the list reflect it without a page reload.
   useMentionsRead(notifications.reload)
+  const reportFailures =
+    notifications.status === "success" && notifications.data.supported
+      ? notifications.data.reportFailures
+      : []
   const hasNotifications =
     notifications.status === "success" &&
     notifications.data.supported &&
     (notifications.data.openAlerts.length > 0 ||
       notifications.data.pendingApprovals.length > 0 ||
-      notifications.data.unreadMentions.length > 0)
+      notifications.data.unreadMentions.length > 0 ||
+      reportFailures.length > 0)
   // BI-19 part E: unread @mentions in dashboard comments, each a real line the
   // reader can open. Empty when none, or when the deployment cannot say.
   const mentions =
@@ -170,6 +175,7 @@ export function AppNavbar() {
       ? notifications.data.unreadMentions
       : []
   const sortedMentions = [...mentions].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+  const sortedFailures = [...reportFailures].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
   // BI-19 E review E-6b: when the mentions could not be read, say so; an empty
   // bell would read as "no mentions".
   const mentionsNote =
@@ -220,7 +226,7 @@ export function AppNavbar() {
               router.refresh()
             }}
           />
-          {mentions.length > 0 || mentionsNote ? (
+          {mentions.length > 0 || sortedFailures.length > 0 || mentionsNote ? (
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={
@@ -266,6 +272,20 @@ export function AppNavbar() {
                     <span className="flex min-w-0 flex-col">
                       <span className="text-sm">{m.title}</span>
                       <span className="text-xs text-muted-foreground">{formatRelativeTime(m.at)}</span>
+                    </span>
+                  </DropdownMenuItem>
+                ))}
+                {sortedFailures.map((f) => (
+                  <DropdownMenuItem
+                    key={f.id}
+                    className="items-start gap-2"
+                    render={<Link href={`/dashboards/${encodeURIComponent(f.board)}`} />}
+                  >
+                    <span aria-hidden className="mt-1.5 size-1.5 shrink-0 rounded-full bg-destructive" />
+                    <span className="flex min-w-0 flex-col">
+                      <span className="text-sm">{f.title}</span>
+                      {f.reason ? <span className="text-xs text-muted-foreground">{f.reason}</span> : null}
+                      <span className="text-xs text-muted-foreground">{formatRelativeTime(f.at)}</span>
                     </span>
                   </DropdownMenuItem>
                 ))}

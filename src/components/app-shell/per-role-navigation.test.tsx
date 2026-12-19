@@ -83,6 +83,7 @@ describe("ADM-13 D8: per-role navigation and route guard", () => {
       pendingApprovals: [],
       unreadMentions: [],
       unreadMentionsUnavailable: null,
+      reportFailures: [],
     } as never)
     spyOn(notificationsService, "markMentionsRead").mockResolvedValue(undefined as never)
   })

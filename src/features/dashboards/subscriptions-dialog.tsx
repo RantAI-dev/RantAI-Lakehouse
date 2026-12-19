@@ -13,6 +13,7 @@ import {
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useService, useServiceAction } from "@/hooks/use-service";
 import { normalizeFilters } from "@/lib/dashboard-filter-state";
+import { formatDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { reportService } from "@/services";
 import type { FilterDef } from "@/services";
@@ -21,7 +22,7 @@ import type {
   ReportSubscriptionInput,
 } from "@/services/contracts/reports";
 import type { ReadState } from "./chart-download";
-import { describeAttachments, describeNotSent, describeSchedule, describeStatus } from "./report-words";
+import { deliveryRecipientCount, describeAttachments, describeNotSent, describeSchedule, describeStatus } from "./report-words";
 import {
   DEFAULT_SCHEDULE, draftFromSchedule, ScheduleFields, scheduleOfDraft, zoneOfDraft, type ScheduleDraft,
 } from "./schedule-fields";
@@ -276,13 +277,16 @@ function History({ subscription }: { readonly subscription: ReportSubscription }
       {state.status === "success" && state.data.length === 0 ? <p className="text-sm text-muted-foreground">Nothing has been sent yet. Records are kept 90 days.</p> : null}
       {state.status === "success" && state.data.length > 0 ? (
         <ul className="flex flex-col gap-1.5" aria-label="Deliveries">
-          {state.data.map((d) => (
-            <li key={d.id} className="rounded-lg bg-muted/40 px-3 py-2 text-xs">
-              <span className="font-medium capitalize">{d.status}</span>
-              {d.origin === "manual" ? " (send now)" : ""} · {new Date(d.startedAt.replace(" ", "T")).toLocaleString() === "Invalid Date" ? d.startedAt : new Date(d.startedAt.replace(" ", "T")).toLocaleString()} · {d.recipientCount} {d.recipientCount === 1 ? "recipient" : "recipients"}
-              {d.reason ? <div className="text-muted-foreground">{d.reason}</div> : null}
-            </li>
-          ))}
+          {state.data.map((d) => {
+            const count = deliveryRecipientCount(d, subscription)
+            return (
+              <li key={d.id} className="rounded-lg bg-muted/40 px-3 py-2 text-xs">
+                <span className="font-medium capitalize">{d.status}</span>
+                {d.origin === "manual" ? " (send now)" : ""} · {formatDateTime(d.startedAt)} · {count} {count === 1 ? "recipient" : "recipients"}
+                {d.reason ? <div className="text-muted-foreground">{d.reason}</div> : null}
+              </li>
+            )
+          })}
         </ul>
       ) : null}
     </>
@@ -330,6 +334,14 @@ function SubscriptionForm({
   const [error, setError] = React.useState<string | null>(null);
   const shownError = error ?? saveAction.error?.message ?? null;
   const ids = React.useId();
+
+  function changeRecipients(next: ChosenRecipient[]) {
+    setRecipients(next);
+    // RPT-4 (QA LH-RPT-1-06): a refusal about a removed recipient (for
+    // example an outside domain not allowed) must not stay on screen.
+    setError(null);
+    saveAction.reset();
+  }
 
   const schedule = scheduleOfDraft(draft);
   const effectiveZone = zoneOfDraft(draft, reportZone);
@@ -433,7 +445,7 @@ function SubscriptionForm({
           labelledBy={`${ids}-recipients`}
           describedBy={`${ids}-as-you`}
           value={recipients}
-          onChange={setRecipients}
+          onChange={changeRecipients}
         />
       </FormGroup>
 

@@ -42,7 +42,7 @@ const sub: ReportSubscription = {
   canEdit: true,
 }
 
-function mockApi(opts: { items?: ReportSubscription[]; emailSetUp?: boolean; pdfSupported?: boolean; createStatus?: number; createBody?: unknown; sendStatus?: number; sendBody?: unknown } = {}) {
+function mockApi(opts: { items?: ReportSubscription[]; emailSetUp?: boolean; pdfSupported?: boolean; createStatus?: number; createBody?: unknown; sendStatus?: number; sendBody?: unknown; deliveries?: import("@/services/contracts/reports").ReportDelivery[] } = {}) {
   const calls: Call[] = []
   global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
@@ -52,6 +52,7 @@ function mockApi(opts: { items?: ReportSubscription[]; emailSetUp?: boolean; pdf
       return json({ items: opts.items ?? [], emailSetUp: opts.emailSetUp ?? true, pdfSupported: opts.pdfSupported ?? true })
     }
     if (url.startsWith("/api/reports/recipients")) return json({ items: [{ id: "u9", name: "Dewi", email: "dewi@company.example" }] })
+    if (url.endsWith("/deliveries")) return json({ items: opts.deliveries ?? [] })
     if (url === "/api/reports/subscriptions" && method === "POST") return json(opts.createBody ?? sub, opts.createStatus ?? 200)
     if (url.endsWith("/send") && opts.sendStatus) return json(opts.sendBody ?? {}, opts.sendStatus)
     if (url.endsWith("/send")) return json({ id: "d", status: "failed", origin: "manual", recipientCount: 0, reason: EMAIL_NOT_SET_UP, startedAt: "", finishedAt: "" })
@@ -183,7 +184,7 @@ describe("SubscriptionsDialog", () => {
     })
   })
 
-  it("keeps the form open and shows the server's sentence when an outside domain is not allowed", async () => {
+  it("keeps the form open and shows the server's sentence when an outside domain is not allowed, and clears it when the chip is removed (RPT-4)", async () => {
     mockApi({ createStatus: 400, createBody: { error: "An outside address is on a domain an administrator has not allowed for reports." } })
     render(<SubscriptionsDialog {...props} />)
     fireEvent.click(await screen.findByRole("button", { name: "New subscription" }))
@@ -191,6 +192,27 @@ describe("SubscriptionsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Subscribe" }))
     expect((await screen.findByRole("alert")).textContent).toBe("An outside address is on a domain an administrator has not allowed for reports.")
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeDefined()
+    fireEvent.click(screen.getByRole("button", { name: "Remove x@nowhere.example" }))
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+  })
+
+  it("shows the active recipient count and a readable local time in history, not 0 recipients or raw UTC (RPT-4)", async () => {
+    const raw = "2026-11-19 8:22:19.679267 +00:00:00"
+    const one: ReportSubscription = {
+      ...sub,
+      recipients: [{ userId: "u2", name: "Colleague", email: "c@company.example", active: true }],
+      lastDelivery: { id: "d1", startedAt: raw, finishedAt: raw, status: "failed", origin: "manual", recipientCount: 0, reason: EMAIL_NOT_SET_UP },
+    }
+    mockApi({
+      items: [one],
+      deliveries: [{ id: "d1", startedAt: raw, finishedAt: raw, status: "failed", origin: "manual", recipientCount: 0, reason: EMAIL_NOT_SET_UP }],
+    })
+    render(<SubscriptionsDialog {...props} />)
+    fireEvent.click(await screen.findByRole("button", { name: "History" }))
+    expect(await screen.findByText(/1 recipient/)).toBeDefined()
+    expect(screen.queryByText(/0 recipients/)).toBeNull()
+    expect(screen.getByText(new RegExp(formatDateTime("2026-11-19T08:22:19.679267Z").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeDefined()
+    expect(document.body.textContent).not.toContain(raw)
   })
 
   it("disables the PDF choice and says why when the deployment has no PDF service", async () => {

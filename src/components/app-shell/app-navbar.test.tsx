@@ -57,6 +57,7 @@ describe("AppNavbar notification panel (BI-19 QA-2)", () => {
         { id: "c2", board: "b_new", title: "Bob mentioned you on New", at: recent },
       ],
       unreadMentionsUnavailable: null,
+      reportFailures: [],
     } as never)
     const markRead = spyOn(notificationsService, "markMentionsRead").mockResolvedValue(undefined as never)
 
@@ -86,6 +87,47 @@ describe("AppNavbar notification panel (BI-19 QA-2)", () => {
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1))
   })
 
+  it("shows a failed report subscription in the bell for its owner (RPT-4, LH-RPT-1-06)", async () => {
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/auth/me")) {
+        return Promise.resolve(json({ id: "u1", name: "Analyst", email: null, roles: [], permissions: ["dashboard:read"], tenants: [] }))
+      }
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    const at = new Date(Date.now() - 2 * 60_000).toISOString()
+    spyOn(notificationsService, "list").mockResolvedValue({
+      supported: true,
+      openAlerts: [],
+      pendingApprovals: [],
+      unreadMentions: [],
+      unreadMentionsUnavailable: null,
+      reportFailures: [{
+        id: "d1", subscriptionId: "s1", board: "b1",
+        title: "A scheduled report could not be sent",
+        reason: "The email was not sent: the mail server could not be reached.",
+        at,
+      }],
+    } as never)
+
+    render(
+      <AuthProvider>
+        <CopilotProvider>
+          <SidebarProvider>
+            <AppNavbar />
+          </SidebarProvider>
+        </CopilotProvider>
+      </AuthProvider>,
+    )
+    await waitFor(() => expect(screen.getByRole("button", { name: "Notifications" }).getAttribute("aria-haspopup")).toBe("menu"))
+    fireEvent.click(screen.getByRole("button", { name: "Notifications" }))
+    const item = await screen.findByRole("menuitem")
+    expect(item.textContent).toContain("A scheduled report could not be sent")
+    expect(item.textContent).toContain("The email was not sent: the mail server could not be reached.")
+    expect(item.textContent).toContain("2m ago")
+    expect(item.getAttribute("href")).toBe("/dashboards/b1")
+    expect(screen.queryByText("Alerts and approvals")).toBeNull()
+  })
+
   // BI-38 D6: opening a dashboard's comments marks that dashboard read from a
   // feature, far from the navbar; the bell reloads from the event.
   it("reloads its notifications when a mention is marked read elsewhere", async () => {
@@ -102,6 +144,7 @@ describe("AppNavbar notification panel (BI-19 QA-2)", () => {
       pendingApprovals: [],
       unreadMentions: [],
       unreadMentionsUnavailable: null,
+      reportFailures: [],
     } as never)
 
     render(
@@ -172,7 +215,7 @@ describe("AppNavbar AI Copilot entry", () => {
       return Promise.resolve(json({}))
     }) as unknown as typeof fetch)
     spyOn(notificationsService, "list").mockResolvedValue({
-      supported: true, openAlerts: [], pendingApprovals: [], unreadMentions: [], unreadMentionsUnavailable: null,
+      supported: true, openAlerts: [], pendingApprovals: [], unreadMentions: [], unreadMentionsUnavailable: null, reportFailures: [],
     } as never)
 
     render(
@@ -220,6 +263,7 @@ describe("the navbar's page title", () => {
       pendingApprovals: [],
       unreadMentions: [],
       unreadMentionsUnavailable: null,
+      reportFailures: [],
     } as never)
 
     render(
@@ -270,6 +314,7 @@ describe("the notifications bell follows /alerts' permission (ADM-22)", () => {
       pendingApprovals: [],
       unreadMentions,
       unreadMentionsUnavailable: null,
+      reportFailures: [],
     } as never)
     return list
   }

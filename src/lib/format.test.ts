@@ -42,6 +42,13 @@ test("parseTimestamp membaca DateTime ClickHouse tanpa zona sebagai UTC", () => 
   assert.equal(parseTimestamp("2026-09-13T07:09:40+07:00").toISOString(), "2026-09-13T00:09:40.000Z")
 })
 
+test("parseTimestamp reads Rust time's offset display (RPT-4, LH-RPT-1-06)", () => {
+  assert.equal(
+    parseTimestamp("2026-11-19 8:22:19.679267 +00:00:00").toISOString(),
+    "2026-11-19T08:22:19.679Z",
+  )
+})
+
 test("formatRelativeTime untuk sesi Copilot yang baru disimpan", () => {
   const now = Date.parse("2026-09-13T07:12:40Z")
   assert.equal(formatRelativeTime("2026-09-13 07:09:40", now), "3m ago")
