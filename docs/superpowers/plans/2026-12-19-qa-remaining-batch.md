@@ -1,0 +1,206 @@
+# QA fixes 2026-12-18: remaining fifteen tickets (P1/P2/P3)
+
+Base: `fix/qa-tharreq-20261219` at `3b83f56b3` (the Tharreq batch is completing
+its PR to `main`; this branch stacks on it until then, and its PR will be
+opened against the updated `main`). Integration branch
+`fix/qa-remaining-20261219`. Each track works on its own branch off the plan
+commit; the orchestrator reviews, merges tracks one at a time, deploys gmktec
+(and builds/tests on bluefin where useful), runs browser/API retests, records
+Lark, and opens the PR to `main` when the batch is green.
+
+Planner/reviewer: orchestrating agent. Developer agents: DeepSeek V4.1 Flash
+(`opencode-go/deepseek-v4.1-flash`, variant `high`) via T3, with bluefin
+available for builds/tests. These are existing-screen bug fixes, not screen
+revamps, so the console-design exception in `AGENTS.md` does not apply.
+
+The tickets are the "Dulu tanpa owner, sekarang Evan (15)" table in
+`/home/shiro/rantai/review/tickets-evan-20261218.md`; each row is in
+`docs/core/BACKLOG.md`. `WEB-26` was already fixed in the Evan batch
+(`b388b768d`, merged in PR #880): palette Recent is keyed per user
+(`rantai-recent-pages:<userId>`) and Home skips `/api/dashboard/fields`
+without `dashboard:read`; verify and mark it done with the docs update rather
+than editing it again.
+
+| Ticket | Prio | Feature / QA | Branch | Layer |
+|---|---|---|---|---|
+| `SEC-108` | P1 | `SEC-15` · `LH-SEC-15-07` | `fix/qa-rem-auth` | API + console |
+| `SEC-112` | P2 | `WEB-15` · `LH-WEB-15-04` | `fix/qa-rem-auth` | console/Next config |
+| `ADM-27` | P3 | `ADM-11` · `LH-ADM-11-05` | `fix/qa-rem-auth` | API + console |
+| `ADM-28` | P2 | `ADM-11/12/16` · `LH-ADM-11-06`, `-16-03`, `-16-06`, `-12-03`, `-12-05` | `fix/qa-rem-auth` | API + console |
+| `ADM-29` | P3 | `SEC-5`/`ADM-19` · `LH-SEC-5-01`, `LH-ADM-19-02` | `fix/qa-rem-auth` | API + console |
+| `ADM-30` | P3 | `ADM-16` · `LH-EXTRA-06` | `fix/qa-rem-admin` | API + console |
+| `UX-13` | P3 | `ADM-18` · `LH-EXTRA-02` | `fix/qa-rem-admin` | console |
+| `BI-78` | P2 | `BI-59`/`BI-14` · `TC-1723`, `LH-DATA-13-02`, `LH-BI-59-01` | `fix/qa-rem-dash` | console |
+| `BI-82` | P3 | `BI-58` · `LH-BI-58-01` | `fix/qa-rem-dash` | console |
+| `BI-83` | P3 | `BI-62` · `LH-BI-62-01` | `fix/qa-rem-dash` | console |
+| `GOV-29` | P3 | `GOV-27` · `LH-GOV-7-02`, `LH-GOV-7-04` | `fix/qa-rem-data-gov` | API + console |
+| `SRC-79` | P3 | `SEC-15` · connector edit review findings | `fix/qa-rem-data-gov` | console |
+| `AI-48` | P2 | `AI-33` · `LH-AI-33-01` | `fix/qa-rem-ai` | API + console |
+| `AI-51` | P3 | `WEB-17` · `LH-WEB-17-03` | `fix/qa-rem-ai` | API + console |
+
+## Decisions (planner)
+
+### `SEC-108`: Kafka bootstrap internal addresses
+
+- Validate every Kafka connector bootstrap server with the existing
+  `resolve_checked` guard when the connector is saved (and on credential/
+  endpoint changes), not only for REST/database connectors. Cover
+  `host:port`, comma-separated bootstrap lists, bracketed IPv6 `[::1]:9092`,
+  bare `::1` and encoded decimal forms; a refused address answers the standard
+  internal-address refusal without persisting the connector. Re-check the
+  bootstrap addresses before an ingest load dials them (fail closed).
+- Bare `::1` must be parsed as an address or refused with the standard
+  internal-address message, never `could not resolve host ":"`; preserve
+  valid public broker hosts/ports and IPv6 syntax.
+- Add Rust route/validation tests and console/wizard coverage for Kafka.
+
+### `SEC-112`: security headers
+
+- Set `poweredByHeader: false` in `next.config.*` (no `x-powered-by`).
+- Add `X-Content-Type-Options: nosniff` and `Referrer-Policy`
+  (`strict-origin-when-cross-origin`) to console HTML responses while keeping
+  the existing CSP with `frame-ancestors 'none'`; verify `/login`, `/`, and
+  embedded/API responses that should carry them. Add a config/header test and
+  browser Network check on gmktec.
+
+### `ADM-27`: wrong current password response
+
+- `POST /api/auth/change-password` (and the identity password-change route if
+  separate) with a wrong current password answers `400` with the fixed sentence
+  `The current password is not right.` — never `401 invalid_or_expired` that
+  makes a valid session look expired. The session remains valid; the console
+  shows the inline refusal, not a sign-out. Add API and console tests.
+
+### `ADM-28`: refused sign-ins in audit + honest SSO notice
+
+- Write audit events for refused sign-ins that currently only reach the server
+  log: SSO sign-in of a deactivated user, SSO callback with forged state,
+  replayed code, and unknown OIDC subject with no linked account. Include the
+  target username/user id/role where known (`auth.login_locked` names its target
+  user; a denied invite records username/role), fixed outcome/reason text with
+  no tokens, secrets or provider error text.
+- Remove the misleading second server-log reason `"id token verification
+  failed"` when the real refusal is already known. The sign-in page must show
+  a fixed honest sentence for the SSO refusal (not only a generic "single
+  sign-on did not complete"); no secret/upstream text.
+- Cover each refusal path in Rust route/auth audit tests and a console notice
+  test; retest with browser + audit log on gmktec.
+
+### `ADM-29`: record session client IP
+
+- Record the client IP when a session is created (API side) from the
+  deployment's proxy headers (`X-Forwarded-For`/`X-Real-IP` as configured for
+  the Next proxy), normalizing IPv4/IPv6; store `created_ip` so
+  `GET /api/auth/sessions` returns `createdIp` non-null for proxied requests.
+  Do not invent an IP when no trustworthy client address is present; keep a
+  clear “Not recorded” only for genuinely unknown local/direct requests.
+- The Users → Sessions tab displays the recorded IP; tests cover proxy header,
+  IPv6/mapped address normalization, and fallback. Verify on gmktec through
+  the reverse proxy.
+
+### `ADM-30`: tenants add member / remove confirmation
+
+- Tenants page row menu gains **Add member** (pick an active console user not
+  already in the tenant, add through the existing identity/tenant API; report
+  refusal honestly). **Remove from tenant** opens a confirmation dialog naming
+  the user and tenant; a user's last tenant cannot be removed — the action is
+  disabled/omitted with the API also refusing without side effects.
+- Cover the row menu, add/remove flows and last-tenant guard in console tests
+  and API tests; verify on gmktec as admin.
+
+### `UX-13`: Users copy actions over plain HTTP
+
+- The Users row-menu Copy email / Copy username / Copy user ID actions must
+  copy the value even when `navigator.clipboard` is unavailable (plain HTTP,
+  e.g. gmktec dev), using a selection/execCommand fallback, and show a clear
+  success toast or an honest failure (never silent). Inline copy buttons keep
+  working; user id is copyable from the row menu. Add tests with clipboard
+  present and absent/http.
+
+### `BI-78`: `/dashboards?board=` links and sidebar entry
+
+- Make every link that means a board use `/dashboards/<id>` (column lineage
+  Charts and dashboards panel, Bronze column dependent dashboards, etc.), and
+  make `/dashboards?board=<id>` resolve to that board (honouring the parameter
+  or redirecting), not the last viewed board.
+- The sidebar **Dashboards** item opens the Dashboards list `/dashboards`
+  (no last-board title/label), per `BI-59`; update navigation/tests. Ensure
+  direct `/dashboards/<id>` still opens the right board; retest all three
+  surfaces on gmktec.
+
+### `BI-82`: Chart Builder data source input and date Use roles
+
+- The Data source picker in Chart Builder accepts typing/search to filter a
+  long mart list (keeping keyboard/combobox accessibility) and selects the
+  matching mart.
+- The one-click **Use** action on a date column offers the meaningful
+  date-column roles (e.g. X axis/date dimension, breakdown/date group as
+  applicable), not only “Use as filter”; choosing a role applies it. Add
+  console tests for typing/filtering, keyboard selection and each date role.
+
+### `BI-83`: Dashboards New → Report
+
+- **New → Report** on `/dashboards` navigates to the report editor/new-report
+  flow the same way the Reports tab's **New report** does (creates or opens a
+  new report as designed), with no dead two-click behavior; keep the Reports
+  tab path working. Add a console test asserting navigation/request and retest
+  on gmktec.
+
+### `GOV-29`: hide pre-filter mart row counts
+
+- For a caller with a row-filter policy, the chart builder data-source picker
+  and the assistant's DATA MAP/answer must not reveal a mart's unfiltered row
+  count (e.g. `mart_wisman · 720` when the role sees 660). Show the
+  policy-visible count when it can be measured honestly, or omit the count
+  when it cannot; never leak the raw table count. Cover the API/assistant and
+  console picker with restricted-role tests; verify as a row-filtered role on
+  gmktec.
+
+### `SRC-79`: Edit connector Review step and empty header name
+
+- On the Edit connector Records path, the Review / Confirm changes step shows
+  the summary of changed fields (not an empty step) for the connector being
+  edited. An empty header name gives an inline validation reason and disables
+  **Next** with the reason explained (no silent disabled button). Add console
+  tests for the review summary and header validation; verify in the connector
+  edit flow.
+
+### `AI-48`: never invent engine errors in Copilot prose
+
+- When `run_sql` (or another tool) fails with the fixed tool sentence and
+  reference id, the assistant's answer may only repeat what the tool result
+  says — never names such as “ClickHouse returned UNKNOWN_TABLE” that the tool
+  did not return. Tighten the shared prompt rules and add a post-answer guard
+  (or a forbidden-token repair/refusal through the existing citation/repair
+  mechanism) so fabricated engine/database error names do not ship. Add tests
+  with a failed `run_sql` mock and live browser/LLM retest on gmktec.
+
+### `AI-51`: read-only pipeline run-log tool for Ask why
+
+- Add a read-only assistant tool under `pipeline:read` to fetch a pipeline
+  run's log (bounded and classified; upstream text safety follows the same
+  fixed-sentence/reference rule as other tools, no secrets), and expose it to
+  the assistant in Ask/Build so “Ask why” on a failed pipeline can read why it
+  failed and answer with the real reason instead of saying the log is not
+  available. Update tool registry/schema snapshot/prompt size/hash pins and
+  console tool-step rendering; add Rust tool tests and retest Ask why on
+  gmktec.
+
+## Verification and integration
+
+- Each developer runs only checks for touched languages, in the foreground,
+  with shared `CARGO_TARGET_DIR`/bluefin as appropriate and `CARGO_BUILD_JOBS`
+  bounded; report exact commands/counts in handoff and *not verified* for
+  anything skipped. Full workspace verification runs before PR and review.
+- Orchestrator merges tracks into `fix/qa-remaining-20261219`, deploys gmktec,
+  sends browser-use/API retest prompts with URL+credentials, records Lark QA
+  cases/tasks, and runs full verification before opening a PR to `main` after
+  the Tharreq batch is merged.
+
+## Out of scope
+
+- Tharreq batch (already complete, pending merge) and the previously rejected
+  `OPS-47` / fixed `BI-86`.
+- New feature screens or a staging deployment (staging waived by owner).
+- The SSO JIT `app_user_role`/`app_user_tenant` follow-up (separate backlog
+  item), unless the owner pulls it into a later batch.
