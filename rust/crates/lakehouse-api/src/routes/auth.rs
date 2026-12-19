@@ -166,8 +166,9 @@ fn sign_in_refused_event(source: &str) -> NewAuditEvent {
     }
 }
 
-/// The fixed sentence of a password change refused for its current password.
-const PASSWORD_CHANGE_WRONG_CURRENT: &str = "The current password did not match.";
+/// The fixed sentence of a password change refused for its current password
+/// (`ADM-27`, QA `LH-ADM-11-05`).
+const PASSWORD_CHANGE_WRONG_CURRENT: &str = "The current password is not right.";
 
 /// The fixed sentence of a password change refused for its new password.
 const PASSWORD_CHANGE_BREAKS_RULES: &str = "The new password does not meet the password rules.";
@@ -1087,10 +1088,12 @@ struct ChangePasswordBody {
 ///
 /// # Errors
 ///
-/// Returns 400 on an unparseable body or a missing `oldPassword` when one
-/// is required; the caller's [`ApiError`] (401) if `oldPassword` does not
-/// verify; 503 if no Postgres pool is configured; or the underlying
-/// storage error on any other failure.
+/// Returns 400 on an unparseable body, a missing `oldPassword` when one is
+/// required, or a wrong `oldPassword` (fixed sentence
+/// [`PASSWORD_CHANGE_WRONG_CURRENT`], never `401 invalid_or_expired` — the
+/// session is still valid, `ADM-27` / QA `LH-ADM-11-05`); 503 if no
+/// Postgres pool is configured; or the underlying storage error on any
+/// other failure.
 pub async fn change_password(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -1128,6 +1131,10 @@ pub async fn change_password(
                     password_change_event(&principal, user_id, Some(PASSWORD_CHANGE_WRONG_CURRENT)),
                 )
                 .await;
+                // `ADM-27` (QA `LH-ADM-11-05`): a wrong current password is
+                // a refusal of this change, not an expired session; 401
+                // `invalid_or_expired` made the console look signed out.
+                return Err(ApiError::BadRequest(PASSWORD_CHANGE_WRONG_CURRENT.to_owned()).into());
             }
             return Err(ApiError::from(err).into());
         }

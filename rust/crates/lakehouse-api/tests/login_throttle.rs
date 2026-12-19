@@ -900,13 +900,39 @@ async fn a_refused_password_change_writes_a_refused_auth_password_change_row() {
     seed_password_identity(&pool).await;
     let cookie = common::session_cookie_for_seeded_user(&pool, THROTTLED_EMAIL).await;
 
-    let resp = change_password(
+    let mut resp = change_password(
         &router,
         &cookie,
         serde_json::json!({ "oldPassword": WRONG_PASSWORD, "newPassword": NEW_PASSWORD }),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // `ADM-27` (QA `LH-ADM-11-05`): a wrong current password is this
+    // change's 400 refusal with its own sentence, not `401
+    // invalid_or_expired` that makes a live session look expired.
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let refused = body_string(&mut resp).await;
+    assert!(
+        refused.contains("The current password is not right."),
+        "the fixed refusal sentence is in the body: {refused}"
+    );
+    assert!(!refused.contains("invalid_or_expired"), "{refused}");
+    // The session that asked for the change is still valid.
+    let me = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails a request outright");
+    assert_eq!(
+        me.status(),
+        StatusCode::OK,
+        "a wrong current password must not sign the session out"
+    );
     let resp = change_password(
         &router,
         &cookie,
@@ -928,7 +954,7 @@ async fn a_refused_password_change_writes_a_refused_auth_password_change_row() {
             );
         }
     }
-    assert_eq!(rows[0]["detail"], "The current password did not match.");
+    assert_eq!(rows[0]["detail"], "The current password is not right.");
     assert_eq!(
         rows[1]["detail"],
         "The new password does not meet the password rules."
