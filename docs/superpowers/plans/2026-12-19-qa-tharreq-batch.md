@@ -292,6 +292,54 @@ part of the final verification block before the PR.
   scheduled failures, and manual failures remain uncounted/not emailed as
   before (`RPT-1` R9).
 
+### AI track — `fix/qa-tharreq-ai` (`AI-44`, `AI-45`, `AI-47`)
+
+**Developer handoff (child agent).** Commits `d7fbfdba2` (AI-44),
+`3fb5b318f` (AI-45), `30a96e3c3` (AI-47).
+Changes: assistant report schedule calls fill product defaults (weekly
+Monday 08:00, minute 0, monthly day 1) and the Confirm card states the saved
+time/zone; Build prompt approval links point at `/governance/approvals` and
+`tool_schemas.json` is regenerated for the schedule description; `update_chart`
+rewrites an auto subtitle `<title> per <old grain>` when the grain changes
+while preserving custom subtitles; the shared named-metrics prompt rule and
+empty `list_metrics` result note require saying no saved metric matches before
+`run_sql`, with prompt hash/size pins updated.
+
+Checks run:
+- `cargo fmt --all -- --check` — pass.
+- `cargo clippy -p lakehouse-api --all-targets -- -D warnings` — pass
+  (isolated target `/tmp/opencode/qa-tharreq-ai-target`, shared cache left
+  untouched).
+- `cargo test -p lakehouse-api --lib routes::ai::` — 756 passed, 0 failed,
+  2 ignored.
+- Integration filters via `--test it`: `ai_ask_back_turn::a_metric_lookup_with_no_match_tells_the_model_to_say_so_before_sql`
+  — 1 passed; `ai_report_tools::a_report_schedule_without_an_hour_uses_the_product_default_and_the_card_states_it`
+  — 1 passed; `ai_prompt_size::the_chat_prompt_and_its_tools_stay_under_the_owner_target`
+  — 1 passed; `ai_sql_help::a_chat_with_no_allowlist_is_offered_today_s_tools_and_today_s_prompt`
+  — 1 passed.
+- `bun test` on touched copilot tests — 50 passed, 0 failed, 141 assertions;
+  eslint on those files — pass.
+- `bun run typecheck` — failed only on pre-existing `@tiptap/*` errors in
+  untouched files.
+- Not verified by developer: full workspace/it suite, browser/LLM on gmktec;
+  orchestrator runs final verification block and gmktec retest.
+
+**Review (orchestrator).** Merged into `fix/qa-tharreq-20261219` at
+`c3734e2da`; review fix `7b34f2f30` also points the overview activity feed's
+approval href (`lakehouse-store/src/overview.rs`) at
+`/governance/approvals` and updates the stale Dagster comment, with a unit
+test pinning the activity href. Re-ran touched copilot tests — 50 pass, 0
+fail, 141 expect calls; `bunx eslint` on those files — clean; `cargo fmt --all
+-- --check` — clean; `git diff --check` — clean. Rust scoped tests/clippy are
+part of the final verification block before the PR.
+- [Observation] `AI-47` adds the no-match note and prompt pin; the live
+  gmktec LLM retest (`LH-BI-2-07`) is still needed to prove the model obeys
+  the order.
+- [Observation] `AI-44` retest on gmktec is still needed for the actual
+  Copilot request (`LH-RPT-1-08`/`LH-RPT-1-09`), including the Approvals
+  answer link; `AI-45` needs the live "Make this monthly" request
+  (`LH-BI-9-09`).
+
 ## Out of scope
 
 - `SEC-108` and the other 14 "Dulu tanpa owner, sekarang Evan" tickets; they
