@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test"
 import type { ReportSubscription } from "@/services/contracts/reports"
 import { formatDateTime } from "@/lib/format"
 import {
+  activeRecipientCount,
   clock,
+  deliveryRecipientCount,
   describeAttachments,
   describeDigestSchedule,
   describeNotSent,
@@ -45,8 +47,11 @@ describe("describeAttachments and describeStatus", () => {
   it("says paused with the reason, else the last send with its reason", () => {
     expect(describeStatus(base)).toBe("Not sent yet")
     expect(describeStatus({ ...base, paused: true, pausedReason: "Paused after 5 failed sends in a row." })).toBe("Paused. Paused after 5 failed sends in a row.")
-    expect(describeStatus({ ...base, lastDelivery: { id: "d", startedAt: "", finishedAt: "", status: "failed", origin: "schedule", recipientCount: 0, reason: "The PDF took too long to make." } })).toBe("Failed. The PDF took too long to make.")
-    expect(describeStatus({ ...base, lastDelivery: { id: "d", startedAt: "", finishedAt: "", status: "sent", origin: "manual", recipientCount: 2, reason: null } })).toBe("Sent")
+    const failed = { id: "d", startedAt: "", finishedAt: "", status: "failed", origin: "schedule", recipientCount: 0, reason: "The PDF took too long to make." }
+    expect(describeStatus({ ...base, lastDelivery: failed })).toBe("Failed. The PDF took too long to make.")
+    expect(describeStatus({ ...base, paused: true, pausedReason: "Paused after 5 failed sends in a row.", lastDelivery: failed }))
+      .toBe("Paused. Paused after 5 failed sends in a row. Last failed send: The PDF took too long to make.")
+    expect(describeStatus({ ...base, lastDelivery: { ...failed, status: "sent", reason: null } })).toBe("Sent")
   })
 })
 
@@ -65,6 +70,20 @@ describe("describeNotSent", () => {
     expect(describeNotSent(base)).toBeNull()
     expect(describeNotSent({ ...base, notSent: null })).toBeNull()
     expect(describeNotSent({ ...base, notSent: { cause: "something_new", lastAttemptAt } })).toBeNull()
+  })
+})
+
+describe("activeRecipientCount and deliveryRecipientCount (RPT-4, LH-RPT-1-06)", () => {
+  it("counts active console users and outside addresses, and falls back when a failed delivery recorded zero", () => {
+    const recipients = [
+      { userId: "u1", name: "Active", email: "a@company.example", active: true },
+      { userId: "u2", name: "Gone", email: "g@company.example", active: false },
+      { email: "press@partner.example" },
+    ]
+    expect(activeRecipientCount({ recipients })).toBe(2)
+    expect(deliveryRecipientCount({ recipientCount: 0 }, { recipients })).toBe(2)
+    expect(deliveryRecipientCount({ recipientCount: 1 }, { recipients })).toBe(1)
+    expect(deliveryRecipientCount({ recipientCount: 0 }, { recipients: [] })).toBe(0)
   })
 })
 

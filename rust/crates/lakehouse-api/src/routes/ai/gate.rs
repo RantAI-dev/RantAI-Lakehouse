@@ -620,21 +620,28 @@ fn board_layout_summary(name: &str, args: &Map<String, Value>) -> String {
 
 /// The confirmation sentence of the report tools (`RPT-1`): what is scheduled
 /// and, in words, that it goes to the person alone (anything else is an approval).
+/// `AI-44` (QA `LH-RPT-1-08`): it names the time the call will save, with the
+/// product's default 08:00 applied when the model left the hour out.
 fn report_summary(name: &str, args: &Map<String, Value>) -> String {
     let s = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     let when = args
         .get("schedule")
-        .and_then(|v| v.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("the same schedule");
+        .and_then(super::tools::reports::schedule_phrase)
+        .map_or_else(
+            || "the same schedule".to_owned(),
+            |phrase| match args.get("timeZone").and_then(Value::as_str) {
+                Some(zone) if !zone.trim().is_empty() => format!("{phrase} ({})", zone.trim()),
+                _ => format!("{phrase} (the report time zone)"),
+            },
+        );
     if name == "create_report_subscription" {
         format!(
-            "Schedules dashboard {} as a report ({when}) by email to you alone.",
+            "Schedules dashboard {} as a report {when}, by email to you alone.",
             s("board")
         )
     } else {
         format!(
-            "Changes scheduled report {} (no new recipients; the current ones stay or become fewer).",
+            "Changes scheduled report {} (no new recipients; the current ones stay or become fewer; {when}).",
             s("id")
         )
     }
@@ -1460,6 +1467,30 @@ mod tests {
         assert!(
             summary.contains("execution") && summary.contains("resources"),
             "summary must list the top-level runConfig keys: {summary:?}"
+        );
+    }
+
+    /// `AI-44` (QA `LH-RPT-1-08`): a weekly report call with no hour states
+    /// the product default 08:00 in the Confirm card, and a given time zone
+    /// travels with the phrase.
+    #[test]
+    fn a_report_schedule_without_an_hour_states_the_default_time_on_the_card() {
+        let mut args = Map::new();
+        args.insert("board".to_owned(), json!("b_1"));
+        args.insert(
+            "schedule".to_owned(),
+            json!({ "kind": "weekly", "weekday": 1 }),
+        );
+        let summary = summary_for(spec("create_report_subscription"), &args);
+        assert!(
+            summary.contains("every Monday at 08:00 (the report time zone)"),
+            "{summary}"
+        );
+        args.insert("timeZone".to_owned(), json!("Asia/Jakarta"));
+        let zoned = summary_for(spec("create_report_subscription"), &args);
+        assert!(
+            zoned.contains("every Monday at 08:00 (Asia/Jakarta)"),
+            "{zoned}"
         );
     }
 

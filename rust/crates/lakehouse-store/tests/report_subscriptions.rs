@@ -12,9 +12,9 @@ use lakehouse_store::StoreError;
 use lakehouse_store::report_schedule::Schedule;
 use lakehouse_store::report_subscriptions::{
     DeliveryStatus, NewDelivery, NewSubscription, PAUSE_AFTER_FAILURES, Recipient,
-    UNSCHEDULABLE_REASON, claim_due, create, delete, get, last_deliveries, list_deliveries,
-    list_for_board, list_for_owner, note_outcome, prune_deliveries, recipients, record_delivery,
-    retry_at, search_active_user_names, search_active_users, set_paused, update,
+    UNSCHEDULABLE_REASON, claim_due, create, delete, get, last_deliveries, latest_failed_for_owner,
+    list_deliveries, list_for_board, list_for_owner, note_outcome, prune_deliveries, recipients,
+    record_delivery, retry_at, search_active_user_names, search_active_users, set_paused, update,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -570,6 +570,85 @@ async fn deliveries_are_listed_newest_first_and_the_old_ones_are_pruned(
         recipients(&pool, a.id).await.unwrap(),
         [] as [lakehouse_store::report_subscriptions::RecipientRow; 0]
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn latest_failed_for_owner_lists_only_the_newest_failed_delivery_of_each_owned_subscription(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let owner = user(&pool, "owner").await;
+    let other = user(&pool, "other").await;
+    let now = OffsetDateTime::now_utc();
+    let failed = create(&pool, &new_sub(owner, "a", now)).await.unwrap();
+    let recovered = create(&pool, &new_sub(owner, "b", now)).await.unwrap();
+    let theirs = create(&pool, &new_sub(other, "c", now)).await.unwrap();
+    let record = |sub: Uuid, ago: Duration, status: DeliveryStatus, reason: Option<&str>| {
+        let pool = pool.clone();
+        let reason = reason.map(str::to_owned);
+        async move {
+            record_delivery(
+                &pool,
+                &NewDelivery {
+                    subscription_id: sub,
+                    started_at: now - ago,
+                    finished_at: now - ago,
+                    status,
+                    manual: false,
+                    recipient_count: 1,
+                    reason,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let older = record(
+        failed.id,
+        Duration::minutes(20),
+        DeliveryStatus::Failed,
+        Some("older"),
+    )
+    .await;
+    let newest = record(
+        failed.id,
+        Duration::minutes(5),
+        DeliveryStatus::Failed,
+        Some("newest"),
+    )
+    .await;
+    record(
+        recovered.id,
+        Duration::minutes(30),
+        DeliveryStatus::Failed,
+        Some("fixed"),
+    )
+    .await;
+    record(
+        recovered.id,
+        Duration::minutes(1),
+        DeliveryStatus::Sent,
+        None,
+    )
+    .await;
+    record(
+        theirs.id,
+        Duration::minutes(1),
+        DeliveryStatus::Failed,
+        Some("theirs"),
+    )
+    .await;
+
+    let mut rows = latest_failed_for_owner(&pool, owner, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, newest.id, "not the older failure: {older:?}");
+    assert_eq!(rows[0].subscription_id, failed.id);
+    assert_eq!(rows[0].board, "a");
+    assert_eq!(rows[0].reason.as_deref(), Some("newest"));
+    rows = latest_failed_for_owner(&pool, other, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subscription_id, theirs.id);
+    assert_eq!(rows[0].reason.as_deref(), Some("theirs"));
     Ok(())
 }
 

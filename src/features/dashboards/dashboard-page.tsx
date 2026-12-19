@@ -260,6 +260,11 @@ export function DashboardPage({ boardId }: { boardId: string }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const { hasPermission, user } = useAuth();
+  // `SEC-109` (`LH-BI-19-05`): only a caller who can read or write alerts is
+  // offered the active "Alert me…" flow; a Dashboard Viewer without either
+  // gets no active save dialog that the API would refuse (`BI-19` C3's own
+  // chart-alert path remains for alert readers/writers).
+  const canAlert = hasPermission("alert:read") || hasPermission("alert:write");
   const fParam = searchParams.get(FILTER_PARAM);
   // The dashboard's grain switch lives in the address beside the filters.
   const gChoice: GrainChoice = readGrainParam(searchParams.get(GRAIN_PARAM));
@@ -1273,7 +1278,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
       canWrite, own, hasDef: Boolean(spec.def),
       // `WEB-7` D6: editing a chart is its own page, carrying the parameter
       // values the dashboard shows so its preview matches this one.
-      onEdit: () => router.push(chartEditHref(board, spec.id, data?.appliedParams)),
+      onEdit: () => router.push(chartEditHref(board, spec.id, data?.appliedParams, fParam)),
       onDuplicate: () => void duplicateChart(spec),
       onDelete: () => setRemoving({ id: spec.id, title: spec.title }),
     });
@@ -1301,9 +1306,10 @@ export function DashboardPage({ boardId }: { boardId: string }) {
       ...(hasRows(cell) && cell.computedAt ? [{ label: "Refresh this tile", icon: <RefreshCw />, onSelect: () => void load(spec.id) }] : []),
       { label: "View data", icon: <Table2 />, onSelect: () => setTileDialog({ kind: "data", id: spec.id }) },
       ...(downloads.length ? [{ label: "Download", icon: <Download />, onSelect: () => {}, sub: downloads }] : []),
-      // BI-19 part C (C3): everyone who can view a stored chart may alert on it
-      // for themselves; the server decides who may send it elsewhere.
-      ...(own && !edit ? [{ label: "Alert me…", icon: <Bell />, onSelect: () => setAlertChart({ id: spec.id, title: spec.title, kind: spec.kind, measures: hasRows(cell) ? cell.columns.filter((c) => c !== spec.def?.dimension) : [], latestPoint: chartHasLatestPoint(spec.def), labels: tileMeasureLabels(spec.def?.measures, spec.y, spec.def?.steps, hasRows(cell) ? cell.metricLabels : undefined, spec.def?.aggregate) }) }] : []),
+      // BI-19 part C (C3) + `SEC-109`: a stored chart's alert menu is offered
+      // only to callers with alert read/write; a Dashboard Viewer without either
+      // gets no active "Alert me…" save flow.
+      ...(own && !edit && canAlert ? [{ label: "Alert me…", icon: <Bell />, onSelect: () => setAlertChart({ id: spec.id, title: spec.title, kind: spec.kind, measures: hasRows(cell) ? cell.columns.filter((c) => c !== spec.def?.dimension) : [], latestPoint: chartHasLatestPoint(spec.def), labels: tileMeasureLabels(spec.def?.measures, spec.y, spec.def?.steps, hasRows(cell) ? cell.metricLabels : undefined, spec.def?.aggregate) }) }] : []),
       // BI-14 (decision 1, Q6): everyone who sees a stored chart gets the item; the panel says what a person without `lineage:read` may do.
       ...(own ? [{ label: "Where does this come from", icon: <GitFork />, onSelect: () => setLineageChart({ id: spec.id, title: spec.title }) }] : []),
       { label: "Expand", icon: <Maximize2 />, onSelect: () => setTileDialog({ kind: "expand", id: spec.id }), separatorBefore: true },
@@ -1346,10 +1352,10 @@ export function DashboardPage({ boardId }: { boardId: string }) {
           {hasRows(cell) && cell.filtersSkipped?.length ? <SkippedFiltersMarker skipped={cell.filtersSkipped} /> : null}
           {/* A pivot says its own cut-off in its footer (the cell cap, not the latest buckets). */}
           {/* BI-50 (QA LH-BI-9-05): the grain mark is drawn only while the control is in use and applied a grain. */}
-          {hasRows(cell) && (cell.grainSkipped || (cell.truncated && spec.kind !== "pivot") || notApplied)
+          {hasRows(cell) && (cell.grainSkipped || (cell.truncated && cell.truncatedLimit === undefined && spec.kind !== "pivot") || notApplied)
             ? <GrainMarkers
                 skipped={cell.grainSkipped}
-                truncated={cell.truncated && spec.kind !== "pivot"}
+                truncated={cell.truncated && cell.truncatedLimit === undefined && spec.kind !== "pivot"}
                 limit={typeof spec.def?.limit === "number" ? spec.def.limit : undefined}
                 notApplied={notApplied ?? undefined}
               /> : null}
@@ -1515,7 +1521,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
             {edit ? (
               // BI-61 T5: edit mode's own two controls; Done is the one way back (one action, one button).
               <>
-                <NewChartButton canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams))} />
+                <NewChartButton canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams, fParam))} />
                 <Button variant="outline" className="min-w-20" onClick={() => setEdit(false)}>
                   <Check data-icon="inline-start" aria-hidden /> Done
                 </Button>
@@ -1650,7 +1656,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
               </EmptyDescription>
             </EmptyHeader>
             <EmptyContent className="flex-row justify-center gap-2">
-              <NewChartButton size="sm" canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams))} />
+              <NewChartButton size="sm" canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams, fParam))} />
               <Button
                 size="sm"
                 variant="outline"

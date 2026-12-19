@@ -17,6 +17,7 @@ import { filterDataClientSide } from "@/lib/data-table"
 import { assetService, governanceService } from "@/services"
 import type { LineageGraph } from "@/services/contracts/governance"
 import { MappingList } from "@/features/catalog/column-lineage"
+import { flowOrderNodes } from "./lineage-graph"
 import { getLineageColumns } from "./lineage-columns"
 import { UsedBy } from "./used-by"
 
@@ -118,8 +119,10 @@ export function LineagePage() {
       {state.status === "success" && state.data.supported && state.data.nodes.length > 0 ? (
         <>
           <SectionCard title="Graph">
+            {/* `DATA-84`: sources/upload → bronze → silver → gold → focus/chart,
+                following the recorded edges instead of the API's id order. */}
             <FlowCanvas
-              nodes={state.data.nodes.map((n) => ({
+              nodes={flowOrderNodes(state.data).map((n) => ({
                 id: n.id,
                 label: n.label,
                 kind: n.kind,

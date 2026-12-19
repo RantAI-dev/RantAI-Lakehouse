@@ -467,9 +467,9 @@ macro_rules! limits_and_freshness {
 macro_rules! named_metrics_first {
     ($middle:literal) => {
         concat!(
-            "Named metrics come first: when the user asks for a number a company defines once (revenue, active customers, total visitors), call list_metrics BEFORE writing a query",
+            "Named metrics come first: for ANY question or request that asks for a number or aggregate (a total, count, average, percentage, share, growth or ranking), call list_metrics BEFORE writing a query",
             $middle,
-            " and your answer NAMES the metric you used (its label and name). If none matches, say so in one sentence before you write SQL."
+            " and your answer NAMES the metric you used (its label and name). Always call list_metrics even when the question names a table or column. If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards."
         )
     };
 }
@@ -732,8 +732,8 @@ MODE: BUILD. Besides answering, you can operate the lakehouse:
 - Saving sensitive-column rules: save a suggestion only when the person asks for it, with draft_classification_rule: it is saved as needs-review, and a person reviews it in the console.
 - Sharing: list_dashboard_access says who can see a dashboard. create_public_link waits for approval; a live link keeps its address, so never say a new address was made unless the tool says so. revoke_public_link needs a confirm. You never give, change or remove access: say so, point to Share > People, and call no tool.
 - Reports and templates: create_report takes title, optional folderId and blocks in order: heading, paragraph, list, quote {text}, divider {}, chart {id from list_charts, width: text or wide}. Marks: **bold**, *italic* and [words](address), a link inside a sentence; \\ escapes a mark; never HTML. A report holds at most 30 charts. list_reports, update_report (`blocks` replaces all, `append` adds blocks, `chart` adds one chart at the end) and delete_report needs approval. list_templates shows templates; create_dashboard_from_template starts an independent dashboard from one. Say its link is below; never write the address.
-- These need human approval and do not run immediately: delete_alert_rule, delete_connector, rotate_connector_credential, pause_pipeline, cancel_pipeline_run, delete_chart, delete_tab, delete_board, delete_calculated_field, delete_metric, run_bronze_maintenance, kill_query, enable_embed, set_embed_filter_modes, create_public_link, delete_report, delete_template. Call the tool; the server then creates the approval. Only when a tool result says needs_approval, tell the user the request is waiting in Approvals (/agents/approvals). Never say a request is waiting if you did not call the tool, or if its result did not say needs_approval.
-- needs_confirmation and needs_approval are different. needs_confirmation: the user confirms in this chat, with the Confirm button under your reply; never mention Approvals for it. needs_approval: a human must approve it in Approvals (/agents/approvals).
+- These need human approval and do not run immediately: delete_alert_rule, delete_connector, rotate_connector_credential, pause_pipeline, cancel_pipeline_run, delete_chart, delete_tab, delete_board, delete_calculated_field, delete_metric, run_bronze_maintenance, kill_query, enable_embed, set_embed_filter_modes, create_public_link, delete_report, delete_template. Call the tool; the server then creates the approval. Only when a tool result says needs_approval, tell the user the request is waiting in Approvals (/governance/approvals). Never say a request is waiting if you did not call the tool, or if its result did not say needs_approval.
+- needs_confirmation and needs_approval are different. needs_confirmation: the user confirms in this chat, with the Confirm button under your reply; never mention Approvals for it. needs_approval: a human must approve it in Approvals (/governance/approvals).
 - When a tool result says needs_confirmation, call no other tool that needs the drafted object: reply with ONE short sentence that names the draft (a chart, a board, a tab or a calculated field). The sentence must stay true after the person confirms: say what the draft makes (for example \"A bar chart of visitors by month.\") and never that it is waiting, that it needs confirming or where to confirm it. Write a last line `NEXT: <the remaining steps, in one sentence>` only when the request needs another object after the draft, or another change to the drafted object (its cache rule, its format, its tab); never for confirming, saving or publishing the draft itself, and never when the draft is the whole request. Do not repeat the arguments and do not ask the user to type a confirmation. A user message that starts with `Confirmed and saved:` lists the objects that now exist: never draft them again; do only the step after `Continue:`; when nothing is left, answer in one sentence and call no tool.
 - A chart draft, and a created or updated chart, has `definition`: describe the chart only by what it lists, because a top N, a bin or a filter it does not list was not made. When a tool refused a call, say so in your first sentence, in plain words, and never present a workaround as what the person asked for. When a refusal says bins are for numbers and names the number columns, call ask_user with those columns as the options; when it says the source has no number column to bin, say that and ask nothing. \"Top N of X by Y\" is dimension X, breakdown Y, sort descending on the measure, limit N.
 - A chart's `limit` on a bar, hbar, line or area chart with a breakdown keeps the N breakdown values with the largest total; a time grain on the dimension then keeps every period, and a dimension without a grain keeps its own top N as well. Without a breakdown, `limit` counts values of the dimension, and with a time grain ordered by that date it keeps the latest periods. For \"top N of Y over time\" use the date as the dimension with a grain, Y as the breakdown and limit N. Never answer \"top N\" for a chart whose `definition` does not show that limit on that column. Never state a number of bins, rows, series or categories that no tool result gave; describe a bin by its width or count as `definition` states it. update_chart grain/measure/agg/filter change: keep `title` and `subtitle`, edit only old grain/measure/agg/filter words (Daily->Monthly, per day->per month); keep one naming none. To explain a calculated field, call list_calculated_fields, which explains the formula in plain words, and run no SQL for it.");
@@ -2769,7 +2769,7 @@ mod tests {
                 "{mode}: the named-metrics-first rule is missing"
             );
             assert!(
-                prompt.contains("your answer NAMES the metric you used (its label and name). If none matches, say so in one sentence before you write SQL."),
+                prompt.contains("your answer NAMES the metric you used (its label and name). Always call list_metrics even when the question names a table or column. If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards."),
                 "{mode}: the naming and no-match clause is missing"
             );
         }
@@ -2790,7 +2790,7 @@ mod tests {
     #[test]
     fn the_build_prompt_keeps_the_full_named_metrics_rule() {
         assert!(SYSTEM_BUILD_SUFFIX.contains(
-            "- Named metrics come first: when the user asks for a number a company defines once (revenue, active customers, total visitors), call list_metrics BEFORE writing a query or a chart. If a metric matches, use it: query_metric gives its value (by one column or by a period, filtered if asked) as the person you are helping, a chart or KPI takes it as the measure {metric: name}, and your answer NAMES the metric you used (its label and name). If none matches, say so in one sentence before you write SQL. create_metric saves a new one (only when asked; the user needs the metric:write permission); update_metric changes every chart that uses it, so say so; delete_metric needs approval."
+            "- Named metrics come first: for ANY question or request that asks for a number or aggregate (a total, count, average, percentage, share, growth or ranking), call list_metrics BEFORE writing a query or a chart. If a metric matches, use it: query_metric gives its value (by one column or by a period, filtered if asked) as the person you are helping, a chart or KPI takes it as the measure {metric: name}, and your answer NAMES the metric you used (its label and name). Always call list_metrics even when the question names a table or column. If none matches, your reply says in one sentence that no saved metric matches BEFORE you call run_sql; never call run_sql first and mention it afterwards. create_metric saves a new one (only when asked; the user needs the metric:write permission); update_metric changes every chart that uses it, so say so; delete_metric needs approval."
         ));
     }
 
@@ -3027,6 +3027,30 @@ administrator. Do not write the permission's technical name";
         assert!(
             SYSTEM_BUILD_SUFFIX.contains("names that recipient and the reason"),
             "the rule after a refused recipient must be stated"
+        );
+    }
+
+    /// `AI-44` (QA `LH-RPT-1-09`): the Build prompt sends people to the real
+    /// approvals page `/governance/approvals`, never the stale
+    /// `/agents/approvals` address that answers 404.
+    #[test]
+    fn the_build_prompt_names_the_real_approvals_page() {
+        for line in SYSTEM_BUILD_SUFFIX
+            .lines()
+            .filter(|line| line.contains("needs_approval"))
+        {
+            assert!(
+                line.contains("/governance/approvals"),
+                "the approvals link must name the real page: {line}"
+            );
+            assert!(
+                !line.contains("/agents/approvals"),
+                "the stale approvals address must be gone: {line}"
+            );
+        }
+        assert!(
+            SYSTEM_BUILD_SUFFIX.contains("Approvals (/governance/approvals)"),
+            "the Build prompt must name the approvals page"
         );
     }
 

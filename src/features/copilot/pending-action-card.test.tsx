@@ -40,3 +40,35 @@ describe("the confirmation card for set_pipeline_target_lag (AI-50)", () => {
     expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy()
   })
 })
+
+describe("the confirmation card for a report schedule (AI-44)", () => {
+  it("shows the server's summary with the default time and no stale Approvals address", () => {
+    const { container } = render(
+      <PendingActionCard
+        step={{
+          tool: "create_report_subscription",
+          args: { board: "b1", schedule: { kind: "weekly", weekday: 1 }, pdf: true },
+          ok: true,
+          result: {
+            needs_confirmation: true,
+            tool: "create_report_subscription",
+            args: { board: "b1", schedule: { kind: "weekly", weekday: 1 }, pdf: true },
+            summary: "Schedules dashboard b1 as a report every Monday at 08:00 (the report time zone), by email to you alone.",
+          },
+        }}
+        messageIndex={0}
+        stepIndex={0}
+        confirming={false}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    )
+    expect(
+      screen.getByText(
+        "Schedules dashboard b1 as a report every Monday at 08:00 (the report time zone), by email to you alone.",
+      ),
+    ).toBeTruthy()
+    expect(container.textContent).not.toContain("not valid")
+    expect(container.textContent).not.toContain("/agents/approvals")
+  })
+})

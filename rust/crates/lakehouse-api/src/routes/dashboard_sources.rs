@@ -46,7 +46,7 @@ use crate::json::ApiJson;
 use crate::policy_engine::PolicyEngineObligations;
 use crate::routes::support::{
     SpecRunFailure, describe_trino_preview_columns, failure_as_api_error, render_stored_spec,
-    run_statement_limited, run_trino_preview, try_run_spec_sql,
+    run_statement_limited, run_trino_preview, try_run_chart_spec_sql,
 };
 use crate::sql_guard::{check_sql_source, check_sql_source_for_mode};
 use crate::state::AppState;
@@ -665,7 +665,9 @@ async fn preview_for_roles(
         // for the same roles again, exactly as a stored source's chart is.
         let read_as = crate::policy_engine::ReadAs::for_roles(roles, placeholders.clone());
         let mut rows =
-            match try_run_spec_sql(ch, gate, &chart.spec.sql, &read_as, obligations).await {
+            match try_run_chart_spec_sql(ch, gate, &chart, &chart.spec.sql, &read_as, obligations)
+                .await
+            {
                 Ok(rows) => rows,
                 Err(SpecRunFailure::Refused(message)) => json!({ "error": message }),
                 Err(SpecRunFailure::Tile(answer)) => answer,
@@ -676,6 +678,9 @@ async fn preview_for_roles(
             };
         crate::routes::support::annotate_saved_grain(&mut rows, &chart);
         crate::routes::support::annotate_saved_table(&mut rows, &chart);
+        // `BI-17`/`BI-80`: reference lines belong in the preview as on the
+        // tile; the SQL-source preview used to leave them out.
+        crate::routes::support::annotate_params(&mut rows, &chart, time.params());
         let shown =
             crate::routes::support::preview_rows(ch, gate, &chart, &rows, (&read_as, obligations))
                 .await;
@@ -838,6 +843,29 @@ mod preview_tests {
             "{chart_queries:?}"
         );
         assert!(chart_queries[0].contains(") AS src"), "{chart_queries:?}");
+    }
+
+    /// `BI-17`/`BI-80` (QA `LH-BI-17-01`): the builder's preview over an
+    /// unsaved SQL source carries the chart's reference lines, resolved like
+    /// the saved dashboard tile does, so the preview draws them.
+    #[tokio::test]
+    async fn a_chart_preview_over_unsaved_sql_carries_its_reference_lines() {
+        let server = MockServer::start().await;
+        mount(&server).await;
+
+        let out = run(
+            &server,
+            json!({ "sql": SQL, "chart": chart(&json!({
+                "referenceLines": [{ "value": 1000, "label": "Goal" }],
+            })) }),
+        )
+        .await
+        .unwrap();
+
+        let lines = out["chart"]["result"]["referenceLines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["value"], json!(1000.0));
+        assert_eq!(lines[0]["label"], json!("Goal"));
     }
 
     #[tokio::test]

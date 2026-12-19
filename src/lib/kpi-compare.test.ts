@@ -96,3 +96,42 @@ test("same period last year finds the bucket a year earlier and also reads the c
   assert.equal(yearAgoKey("2026-11-02", "week"), "2025-11-03")
   assert.equal(yearAgoKey("2026-11-02", "day"), "2025-11-02")
 })
+
+
+// BI-84 (QA LH-BI-2-03): the 1-19 November fixture shape. The latest month is
+// incomplete; the server returns each period's full value in `v` and its
+// first-19-days value in `__span_v`, and marks the current period partial.
+// Comparing Nov 1-19 with full October (-23.9%) is replaced by like-for-like
+// Oct 1-19 (+20.1%); an earlier period shorter than the span cannot compare.
+test("a partial current month compares like-for-like day spans and says it is partial (BI-84)", () => {
+  const fixture = [
+    { d: "2025-11-01", v: "1400", __span_v: "850", __partial: 0, __span_short: 0, __span_days: 19 },
+    { d: "2026-09-01", v: "900", __span_v: "700", __partial: 0, __span_short: 0, __span_days: 19 },
+    { d: "2026-10-01", v: "1314", __span_v: "832.5", __partial: 0, __span_short: 0, __span_days: 19 },
+    { d: "2026-11-01", v: "1000", __span_v: "1000", __partial: 1, __span_short: 0, __span_days: 19 },
+  ]
+  const r = readKpi(fixture, { kind: "previous", dateColumn: "d", period: "month" }, "up", "month")
+  assert.equal(r.partial, true)
+  assert.equal(r.value, 1000)
+  assert.equal(r.reference, 832.5)
+  assert.equal(signedPercent(r.percent), "+20.1%")
+  assert.deepEqual(r.series, [850, 700, 832.5, 1000])
+  const year = readKpi(fixture, { kind: "last_year", dateColumn: "d", period: "month" }, "up", "month")
+  assert.equal(year.partial, true)
+  assert.equal(year.reference, 850)
+  assert.equal(year.percent, ((1000 - 850) / 850) * 100)
+  assert.equal(year.previous?.reference, 832.5)
+})
+
+test("a comparison period shorter than the partial span is partial with no misleading percentage (BI-84)", () => {
+  const rows = [
+    { d: "2026-02-01", v: "500", __span_v: "500", __partial: 0, __span_short: 1, __span_days: 30 },
+    { d: "2026-03-01", v: "800", __span_v: "800", __partial: 1, __span_short: 0, __span_days: 30 },
+  ]
+  const r = readKpi(rows, { kind: "previous", dateColumn: "d", period: "month" }, "up", "month")
+  assert.equal(r.partial, true)
+  assert.equal(r.value, 800)
+  assert.equal(r.reference, null)
+  assert.equal(r.delta, null)
+  assert.equal(r.percent, null)
+})

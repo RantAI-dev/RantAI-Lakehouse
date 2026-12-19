@@ -41,6 +41,21 @@ export type MentionNotification = {
   at: string
 }
 
+/**
+ * `RPT-4` (QA `LH-RPT-1-06`): the caller's own subscription whose latest send
+ * failed. Only the subscription's owner gets it; `reason` is one of the
+ * product's fixed sentences, never upstream text.
+ */
+export type ReportFailureNotification = {
+  /** The failed delivery's id. */
+  id: string
+  subscriptionId: string
+  board: string
+  title: string
+  reason: string | null
+  at: string
+}
+
 export type Notifications =
   | {
       supported: true
@@ -51,6 +66,8 @@ export type Notifications =
       unreadMentions: MentionNotification[]
       /** A sentence when the mentions could not be read (never an empty list passed off as none). */
       unreadMentionsUnavailable: string | null
+      /** The caller's own report subscriptions whose newest send failed. */
+      reportFailures: ReportFailureNotification[]
     }
   | { supported: false; reason: string }
 

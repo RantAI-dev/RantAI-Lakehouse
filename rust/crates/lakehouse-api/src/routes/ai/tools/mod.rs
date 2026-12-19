@@ -63,7 +63,7 @@ mod ops;
 mod pipelines;
 mod propose;
 mod queries;
-mod reports;
+pub(in crate::routes) mod reports;
 pub(in crate::routes) use reports::{approval_args, report_audience};
 // AI-11 decision 6: the move_chart elevation fact, loaded before the gate.
 pub(in crate::routes) use boards::move_widens;

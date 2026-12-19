@@ -1,10 +1,12 @@
 //! `SEC-91` / `LH-EXTRA-12` (amending `DEC-16`, QA `LH-SRC-7-04`, `SRC-42`):
 //! a rule's target — a webhook address that can carry a token, or an e-mail
 //! address — is returned ONLY to the rule's owner or a Platform Admin (`*:*`).
-//! Neither `alert:read` nor a non-owner holding `alert:write` receives the
-//! target. `GET /api/alerts` and the assistant's `list_alert_rules` go through
-//! the same helper, so both enforce the exact same rule; two pins keep the
-//! other alert bodies free of it.
+//! `SEC-109` narrows the rule list itself: a mart rule is no longer listed to
+//! a non-owner at all, so those callers receive no rule (and no target);
+//! the owner and admin still receive it with the target. `GET /api/alerts`
+//! and the assistant's `list_alert_rules` go through the same helper, so both
+//! enforce the exact same rule; two pins keep the other alert bodies free of
+//! it.
 //!
 //! The `ClickHouse` here is a recording fake holding one stored mart rule whose
 //! target is [`ADDRESS`] and whose `owner_id` is `owner`. Four callers are
@@ -175,25 +177,22 @@ async fn list_alert_rules(f: &Fixture, who: Uuid) -> Value {
 }
 
 #[tokio::test]
-async fn get_alerts_hides_the_target_from_a_caller_without_alert_write() {
+async fn get_alerts_hides_a_mart_rule_from_a_caller_without_alert_write() {
     let f = fixture().await;
     let (status, body) = get(&f, f.read_only, "/api/alerts").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let rule = &body["rules"][0];
-    assert!(rule.get("target").is_none(), "{rule}");
-    assert_eq!(rule["targetHidden"], json!(true));
-    assert_eq!(rule["channel"], json!("webhook"));
+    // `SEC-109`: a narrowed non-owner sees none of the owner's mart rules,
+    // and certainly not the webhook target.
+    assert_eq!(body["rules"], json!([]), "{body}");
     assert!(!body.to_string().contains(ADDRESS), "{body}");
 }
 
 #[tokio::test]
-async fn get_alerts_hides_the_target_from_a_non_owner_with_alert_write() {
+async fn get_alerts_hides_a_mart_rule_from_a_non_owner_with_alert_write() {
     let f = fixture().await;
     let (status, body) = get(&f, f.writer, "/api/alerts").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let rule = &body["rules"][0];
-    assert!(rule.get("target").is_none(), "{rule}");
-    assert_eq!(rule["targetHidden"], json!(true));
+    assert_eq!(body["rules"], json!([]), "{body}");
     assert!(!body.to_string().contains(ADDRESS), "{body}");
 }
 
@@ -217,7 +216,7 @@ async fn get_alerts_returns_the_target_to_owner_and_platform_admin() {
 #[tokio::test]
 async fn an_alert_rule_read_still_returns_the_rule_after_the_internal_table_deny() {
     let f = fixture().await;
-    let (status, body) = get(&f, f.writer, "/api/alerts").await;
+    let (status, body) = get(&f, f.owner, "/api/alerts").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let rules = body["rules"].as_array().expect("rules is a list");
     assert_eq!(rules.len(), 1, "{body}");
@@ -226,13 +225,11 @@ async fn an_alert_rule_read_still_returns_the_rule_after_the_internal_table_deny
 }
 
 #[tokio::test]
-async fn the_assistants_rule_list_hides_the_target_from_read_only_and_non_owner_writer() {
+async fn the_assistants_rule_list_hides_mart_rules_from_read_only_and_non_owner_writer() {
     let f = fixture().await;
     for who in [f.read_only, f.writer] {
         let result = list_alert_rules(&f, who).await;
-        let rule = &result["rules"][0];
-        assert!(rule.get("target").is_none(), "{rule}");
-        assert_eq!(rule["targetHidden"], json!(true));
+        assert_eq!(result["rules"], json!([]), "{result}");
         assert!(!result.to_string().contains(ADDRESS), "{result}");
     }
 }
@@ -265,19 +262,16 @@ async fn the_rule_list_and_the_assistants_list_carry_a_rules_last_delivery() {
     .await
     .expect("a delivery row");
 
-    for who in [f.read_only, f.writer] {
+    for who in [f.owner, f.admin] {
         let (status, body) = get(&f, who, "/api/alerts").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let delivery = &body["rules"][0]["lastDelivery"];
         assert_eq!(delivery["delivered"], json!(false), "{body}");
         assert_eq!(delivery["reason"], json!(REASON), "{body}");
         assert!(delivery["at"].is_string(), "{body}");
-        if who == f.read_only {
-            assert!(!body.to_string().contains(ADDRESS), "{body}");
-        }
     }
 
-    let result = list_alert_rules(&f, f.read_only).await;
+    let result = list_alert_rules(&f, f.owner).await;
     let delivery = &result["rules"][0]["lastDelivery"];
     assert_eq!(delivery["delivered"], json!(false), "{result}");
     assert_eq!(delivery["reason"], json!(REASON), "{result}");
@@ -289,7 +283,7 @@ async fn the_rule_list_and_the_assistants_list_carry_a_rules_last_delivery() {
 #[tokio::test]
 async fn a_rule_never_delivered_to_has_no_last_delivery_key() {
     let f = fixture().await;
-    let (status, body) = get(&f, f.writer, "/api/alerts").await;
+    let (status, body) = get(&f, f.owner, "/api/alerts").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["rules"][0].get("lastDelivery").is_none(), "{body}");
 }
@@ -327,7 +321,7 @@ async fn a_caller_without_alert_write_cannot_delete_a_rule() {
         "a refused delete keeps the rule's last delivery"
     );
 
-    let (status, body) = send(&f, f.writer, "DELETE", "/api/alerts?id=al_1").await;
+    let (status, body) = send(&f, f.owner, "DELETE", "/api/alerts?id=al_1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(deleted(&f.log.lock().unwrap()), 1, "one soft delete");
     assert!(

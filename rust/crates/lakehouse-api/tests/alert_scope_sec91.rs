@@ -28,8 +28,11 @@ use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTempla
 const OTHER_TENANT: &str = "11111111-1111-4111-8111-000000000002";
 const RULE_ALLOWED: &str = "al_allowed";
 const RULE_FORBIDDEN: &str = "al_forbidden";
+const RULE_SHARED: &str = "al_shared_chart";
+const SHARED_CHART: &str = "c_shared";
 const SECRET_WEBHOOK: &str = "https://93.184.216.34/secret-allowed-hook";
 const FORBIDDEN_WEBHOOK: &str = "https://93.184.216.34/secret-forbidden-hook";
+const SHARED_WEBHOOK: &str = "https://93.184.216.34/secret-shared-hook";
 const NEW_WRITER_WEBHOOK: &str = "https://93.184.216.34/new-writer-hook";
 const ALLOWED_OBSERVED_VALUE: &str = "4242.5";
 const FORBIDDEN_OBSERVED_VALUE: &str = "987654.25";
@@ -38,11 +41,13 @@ const FORBIDDEN_OBSERVED_VALUE: &str = "987654.25";
 struct StoredRule {
     id: String,
     name: String,
+    kind: &'static str,
     mart: String,
     measure: String,
     threshold: String,
     target: String,
     owner_id: String,
+    chart: String,
 }
 
 impl StoredRule {
@@ -50,7 +55,7 @@ impl StoredRule {
         json!({
             "id": self.id,
             "name": self.name,
-            "type": "alert",
+            "type": self.kind,
             "mart": self.mart,
             "measure": self.measure,
             "agg": "sum",
@@ -66,9 +71,9 @@ impl StoredRule {
             "metric": "",
             "connector": "",
             "asset": "",
-            "chart": "",
+            "chart": self.chart,
             "series": "",
-            "condition": "",
+            "condition": if self.chart.is_empty() { "" } else { "above" },
             "owner_id": self.owner_id,
             "filters_json": "[]",
         })
@@ -152,12 +157,36 @@ impl Respond for FakeCh {
                     .filter(|r| r.id == RULE_FORBIDDEN)
                     .map(StoredRule::to_row)
                     .collect()
+            } else if sql.contains(&format!("id='{RULE_SHARED}'")) {
+                rules
+                    .iter()
+                    .filter(|r| r.id == RULE_SHARED)
+                    .map(StoredRule::to_row)
+                    .collect()
             } else if sql.contains("id=") {
                 Vec::new()
             } else {
                 rules.iter().map(StoredRule::to_row).collect()
             };
             return rows(matching);
+        }
+        if sql.contains("FROM console.bi_chart") {
+            let spec = json!({
+                "spec": {
+                    "id": SHARED_CHART, "title": "Shared KPI", "kind": "kpi",
+                    "mart": "mart_allowed", "sql": "SELECT sum(v) AS v FROM serving.mart_allowed",
+                    "x": "", "y": "v"
+                },
+                "def": {
+                    "title": "Shared KPI", "kind": "kpi", "mart": "mart_allowed",
+                    "measures": ["v"], "aggregate": "sum"
+                },
+                "hasYear": false
+            });
+            return rows(vec![json!({
+                "id": SHARED_CHART, "board": "default", "created_by": "ui",
+                "created_at": "2026-01-01 00:00:00", "spec_json": spec.to_string()
+            })]);
         }
         if sql.contains("system.columns") {
             return rows(vec![
@@ -312,9 +341,11 @@ async fn fixture() -> Fixture {
     let app = spin_up_with_env(&env).await;
 
     let owner = create_assistant_principal(&app.pool, "alert:read, alert:write").await;
-    let writer_same_tenant = create_assistant_principal(&app.pool, "alert:read, alert:write").await;
+    let writer_same_tenant =
+        create_assistant_principal(&app.pool, "alert:read, alert:write, dashboard:read").await;
     let reader_same_tenant = create_assistant_principal(&app.pool, "alert:read").await;
-    let narrowed_writer = create_assistant_principal(&app.pool, "alert:read, alert:write").await;
+    let narrowed_writer =
+        create_assistant_principal(&app.pool, "alert:read, alert:write, dashboard:read").await;
     let other_tenant_writer =
         create_assistant_principal(&app.pool, "alert:read, alert:write").await;
     let admin = create_assistant_principal(&app.pool, "*:*").await;
@@ -339,20 +370,38 @@ async fn fixture() -> Fixture {
         StoredRule {
             id: RULE_ALLOWED.to_owned(),
             name: "Revenue Spike".to_owned(),
+            kind: "alert",
             mart: "mart_allowed".to_owned(),
             measure: "revenue".to_owned(),
             threshold: "100".to_owned(),
             target: SECRET_WEBHOOK.to_owned(),
             owner_id: owner.to_string(),
+            chart: String::new(),
         },
         StoredRule {
             id: RULE_FORBIDDEN.to_owned(),
             name: "Payroll Spike".to_owned(),
+            kind: "alert",
             mart: "mart_secret".to_owned(),
             measure: "payroll".to_owned(),
             threshold: "50".to_owned(),
             target: FORBIDDEN_WEBHOOK.to_owned(),
             owner_id: owner.to_string(),
+            chart: String::new(),
+        },
+        // `SEC-109`: a chart alert is shared through its visible chart, so a
+        // non-owner `alert:write` user still sees it with `targetHidden: true`
+        // (while the owner's mart rules stay private to the owner).
+        StoredRule {
+            id: RULE_SHARED.to_owned(),
+            name: "Shared KPI alert".to_owned(),
+            kind: "alert",
+            mart: String::new(),
+            measure: String::new(),
+            threshold: "10".to_owned(),
+            target: SHARED_WEBHOOK.to_owned(),
+            owner_id: owner.to_string(),
+            chart: SHARED_CHART.to_owned(),
         },
     ];
 
@@ -426,55 +475,102 @@ async fn call_ai_tool(f: &Fixture, who: Uuid, tool: &str, args: Value, mode: &st
 async fn target_visibility_matrix_across_rest_and_assistant() {
     let f = fixture().await;
 
-    // Both `alert:read` and non-owner `alert:write` get `targetHidden: true`
-    // and never receive the webhook URLs on either surface.
-    for non_owner in [f.reader_same_tenant, f.writer_same_tenant] {
-        let (status, rest) = request_json(&f, non_owner, "GET", "/api/alerts", None).await;
-        assert_eq!(status, StatusCode::OK, "{rest}");
-        let rules = rest["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 2, "{rest}");
-        for rule in rules {
-            assert_eq!(rule["targetHidden"], json!(true), "{rule}");
-            assert!(rule.get("target").is_none(), "{rule}");
-        }
-        assert!(!rest.to_string().contains(SECRET_WEBHOOK), "{rest}");
-        assert!(!rest.to_string().contains(FORBIDDEN_WEBHOOK), "{rest}");
+    // `SEC-109`: a narrowed non-owner with `alert:read` only sees none of the
+    // owner's mart rules (even though `mart_allowed` is in reach); the
+    // non-owner `alert:write` user sees only the shared chart rule, still with
+    // `targetHidden: true` and never its webhook URL (`SEC-91`).
+    let (status, rest) = request_json(&f, f.reader_same_tenant, "GET", "/api/alerts", None).await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    assert_eq!(rest["rules"], json!([]), "{rest}");
+    let tool = call_ai_tool(
+        &f,
+        f.reader_same_tenant,
+        "list_alert_rules",
+        json!({}),
+        "ask",
+    )
+    .await;
+    assert_eq!(tool["outcome"], json!("executed"), "{tool}");
+    assert_eq!(tool["result"]["rules"], json!([]), "{tool}");
 
-        let tool = call_ai_tool(&f, non_owner, "list_alert_rules", json!({}), "ask").await;
-        assert_eq!(tool["outcome"], json!("executed"), "{tool}");
-        let tool_rules = tool["result"]["rules"].as_array().unwrap();
-        assert_eq!(tool_rules.len(), 2, "{tool}");
-        for rule in tool_rules {
-            assert_eq!(rule["targetHidden"], json!(true), "{rule}");
-            assert!(rule.get("target").is_none(), "{rule}");
-        }
-        assert!(!tool.to_string().contains(SECRET_WEBHOOK), "{tool}");
-        assert!(!tool.to_string().contains(FORBIDDEN_WEBHOOK), "{tool}");
+    let (status, rest) = request_json(&f, f.writer_same_tenant, "GET", "/api/alerts", None).await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    let rules = rest["rules"].as_array().unwrap();
+    let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids, vec![RULE_SHARED], "{rest}");
+    for rule in rules {
+        assert_eq!(rule["targetHidden"], json!(true), "{rule}");
+        assert!(rule.get("target").is_none(), "{rule}");
+    }
+    for secret in [SECRET_WEBHOOK, FORBIDDEN_WEBHOOK, SHARED_WEBHOOK] {
+        assert!(
+            !rest.to_string().contains(secret),
+            "{secret} leaked: {rest}"
+        );
     }
 
-    // Owner and Platform Admin (`*:*`) receive the stored targets on both
-    // surfaces.
+    let tool = call_ai_tool(
+        &f,
+        f.writer_same_tenant,
+        "list_alert_rules",
+        json!({}),
+        "ask",
+    )
+    .await;
+    assert_eq!(tool["outcome"], json!("executed"), "{tool}");
+    let tool_rules = tool["result"]["rules"].as_array().unwrap();
+    let tool_ids: Vec<&str> = tool_rules.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(tool_ids, vec![RULE_SHARED], "{tool}");
+    for rule in tool_rules {
+        assert_eq!(rule["targetHidden"], json!(true), "{rule}");
+        assert!(rule.get("target").is_none(), "{rule}");
+    }
+    for secret in [SECRET_WEBHOOK, FORBIDDEN_WEBHOOK, SHARED_WEBHOOK] {
+        assert!(
+            !tool.to_string().contains(secret),
+            "{secret} leaked: {tool}"
+        );
+    }
+
+    // Owner and Platform Admin (`*:*`) receive every rule with its stored
+    // targets on both surfaces.
     for privileged in [f.owner, f.admin] {
         let (status, rest) = request_json(&f, privileged, "GET", "/api/alerts", None).await;
         assert_eq!(status, StatusCode::OK, "{rest}");
-        assert!(rest.to_string().contains(SECRET_WEBHOOK), "{rest}");
-        assert!(rest.to_string().contains(FORBIDDEN_WEBHOOK), "{rest}");
+        for secret in [SECRET_WEBHOOK, FORBIDDEN_WEBHOOK, SHARED_WEBHOOK] {
+            assert!(
+                rest.to_string().contains(secret),
+                "{secret} missing: {rest}"
+            );
+        }
         for rule in rest["rules"].as_array().unwrap() {
             assert!(rule.get("targetHidden").is_none(), "{rule}");
         }
 
         let tool = call_ai_tool(&f, privileged, "list_alert_rules", json!({}), "ask").await;
         assert_eq!(tool["outcome"], json!("executed"), "{tool}");
-        assert!(tool.to_string().contains(SECRET_WEBHOOK), "{tool}");
-        assert!(tool.to_string().contains(FORBIDDEN_WEBHOOK), "{tool}");
+        for secret in [SECRET_WEBHOOK, FORBIDDEN_WEBHOOK, SHARED_WEBHOOK] {
+            assert!(
+                tool.to_string().contains(secret),
+                "{secret} missing: {tool}"
+            );
+        }
     }
 }
 
 #[tokio::test]
 async fn forbidden_mart_rules_and_incidents_are_completely_hidden() {
     let f = fixture().await;
+    // `SEC-109`: make `al_allowed` the narrowed user's own rule so the scope
+    // has one allowed-table rule to show beside the forbidden-table one.
+    {
+        let mut rules = f.fake.rules.lock().unwrap();
+        let allowed = rules.iter_mut().find(|r| r.id == RULE_ALLOWED).unwrap();
+        allowed.owner_id = f.narrowed_writer.to_string();
+    }
 
-    // `GET /api/alerts`: only `al_allowed`, never `al_forbidden`.
+    // `GET /api/alerts`: the owned allowed rule and the shared chart rule, never
+    // `al_forbidden` (another person's rule on a hidden mart) or its metadata.
     let (status, alerts) = request_json(&f, f.narrowed_writer, "GET", "/api/alerts", None).await;
     assert_eq!(status, StatusCode::OK, "{alerts}");
     let rule_ids: Vec<&str> = alerts["rules"]
@@ -483,10 +579,12 @@ async fn forbidden_mart_rules_and_incidents_are_completely_hidden() {
         .iter()
         .filter_map(|r| r["id"].as_str())
         .collect();
-    assert_eq!(rule_ids, vec![RULE_ALLOWED], "{alerts}");
+    assert!(rule_ids.contains(&RULE_ALLOWED), "{alerts}");
+    assert!(rule_ids.contains(&RULE_SHARED), "{alerts}");
+    assert!(!rule_ids.contains(&RULE_FORBIDDEN), "{alerts}");
     assert!(!alerts.to_string().contains("mart_secret"), "{alerts}");
 
-    // Assistant `list_alert_rules`: only `al_allowed`.
+    // Assistant `list_alert_rules`: same rule set, never the forbidden one.
     let tool = call_ai_tool(&f, f.narrowed_writer, "list_alert_rules", json!({}), "ask").await;
     let tool_ids: Vec<&str> = tool["result"]["rules"]
         .as_array()
@@ -494,7 +592,9 @@ async fn forbidden_mart_rules_and_incidents_are_completely_hidden() {
         .iter()
         .filter_map(|r| r["id"].as_str())
         .collect();
-    assert_eq!(tool_ids, vec![RULE_ALLOWED], "{tool}");
+    assert!(tool_ids.contains(&RULE_ALLOWED), "{tool}");
+    assert!(tool_ids.contains(&RULE_SHARED), "{tool}");
+    assert!(!tool_ids.contains(&RULE_FORBIDDEN), "{tool}");
 
     // `GET /api/overview/alerts`: omits both rule-backed and legacy incidents
     // on `serving.mart_secret`.
@@ -701,15 +801,89 @@ async fn incident_detail_hides_observed_numbers_from_non_owners_and_shows_them_t
     );
 }
 
+/// `SEC-109` (`LH-EXTRA-12`): another person's mart rule cannot be updated or
+/// deleted by id — by REST or the assistant — even by an `alert:write` holder
+/// whose table reach covers the mart; it answers as unknown (404) with no
+/// write and no way to take the rule over.
+#[tokio::test]
+async fn another_persons_mart_rule_cannot_be_changed_by_id_rest_or_assistant() {
+    let f = fixture().await;
+
+    let update = json!({
+        "id": RULE_ALLOWED,
+        "name": "Hijacked",
+        "type": "alert",
+        "mart": "mart_allowed",
+        "measure": "revenue",
+        "agg": "sum",
+        "op": ">",
+        "threshold": 1,
+        "channel": "webhook",
+        "target": NEW_WRITER_WEBHOOK,
+        "enabled": true,
+    });
+    let (status, body) =
+        request_json(&f, f.writer_same_tenant, "PUT", "/api/alerts", Some(update)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], json!("alert rule not found."), "{body}");
+
+    let (status, body) = request_json(
+        &f,
+        f.writer_same_tenant,
+        "DELETE",
+        &format!("/api/alerts?id={RULE_ALLOWED}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], json!("alert rule not found."), "{body}");
+
+    let tool = call_ai_tool(
+        &f,
+        f.writer_same_tenant,
+        "update_alert_rule",
+        json!({
+            "id": RULE_ALLOWED,
+            "name": "Hijacked by assistant",
+            "type": "alert",
+            "mart": "mart_allowed",
+            "measure": "revenue",
+            "agg": "sum",
+            "op": ">",
+            "threshold": 1,
+            "channel": "webhook",
+            "target": NEW_WRITER_WEBHOOK,
+            "enabled": true,
+            "confirmed": true,
+        }),
+        "build",
+    )
+    .await;
+    assert_eq!(tool["outcome"], json!("failed"), "{tool}");
+    assert_eq!(
+        tool["result"]["error"],
+        json!("alert rule not found."),
+        "{tool}"
+    );
+
+    let rules = f.fake.rules.lock().unwrap();
+    let stored = rules.iter().find(|r| r.id == RULE_ALLOWED).unwrap();
+    assert_eq!(stored.name, "Revenue Spike", "nothing was rewritten");
+    assert_eq!(stored.target, SECRET_WEBHOOK, "ownership and target stayed");
+    assert_eq!(stored.owner_id, f.owner.to_string());
+}
+
 #[tokio::test]
 async fn non_owner_test_run_refused_on_rest_and_assistant_without_reading_mart() {
     let f = fixture().await;
 
+    // `SEC-109`: the non-owner writer sees the shared chart rule but still
+    // may not test-run it (`SEC-91` owner-only), on REST and assistant alike.
     let (status, rest_err) = request_json(
         &f,
         f.writer_same_tenant,
         "POST",
-        &format!("/api/alerts/test?id={RULE_ALLOWED}"),
+        &format!("/api/alerts/test?id={RULE_SHARED}"),
         None,
     )
     .await;
@@ -719,7 +893,7 @@ async fn non_owner_test_run_refused_on_rest_and_assistant_without_reading_mart()
         &f,
         f.writer_same_tenant,
         "run_alert_rule",
-        json!({ "id": RULE_ALLOWED, "confirmed": true }),
+        json!({ "id": RULE_SHARED, "confirmed": true }),
         "build",
     )
     .await;
@@ -823,27 +997,25 @@ async fn unreachable_tenant_rules_and_incidents_are_hidden_and_refused() {
 }
 
 #[tokio::test]
-async fn editing_rule_with_hidden_target_preserves_target_and_owner_while_replacing_target_rebinds_owner()
+async fn editing_shared_chart_rule_with_hidden_target_preserves_target_and_owner_while_replacing_target_rebinds_owner()
  {
     let f = fixture().await;
 
-    // 1. Non-owner `alert:write` edits the rule's name while leaving `target`
-    // blank -> stored target AND owner are preserved, and the response does not
-    // leak the secret webhook URL.
+    // 1. Non-owner `alert:write` edits the shared chart rule's name while
+    // leaving `target` blank -> stored target AND owner are preserved, and the
+    // response does not leak the secret webhook URL (`SEC-91` + `SEC-109`).
     let (status, body) = request_json(
         &f,
         f.writer_same_tenant,
         "PUT",
         "/api/alerts",
         Some(json!({
-            "id": RULE_ALLOWED,
-            "name": "Revenue Spike Renamed",
+            "id": RULE_SHARED,
+            "name": "Shared KPI alert Renamed",
             "type": "alert",
-            "mart": "mart_allowed",
-            "measure": "revenue",
-            "agg": "sum",
-            "op": ">",
-            "threshold": 150,
+            "chart": SHARED_CHART,
+            "condition": "above",
+            "threshold": 15,
             "channel": "webhook",
             "target": "",
             "enabled": true,
@@ -853,14 +1025,14 @@ async fn editing_rule_with_hidden_target_preserves_target_and_owner_while_replac
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["rule"]["targetHidden"], json!(true), "{body}");
     assert!(body["rule"].get("target").is_none(), "{body}");
-    assert!(!body.to_string().contains(SECRET_WEBHOOK), "{body}");
+    assert!(!body.to_string().contains(SHARED_WEBHOOK), "{body}");
 
     // Verify what was actually stored in ClickHouse.
     {
         let rules = f.fake.rules.lock().unwrap();
-        let stored = rules.iter().find(|r| r.id == RULE_ALLOWED).unwrap();
-        assert_eq!(stored.name, "Revenue Spike Renamed");
-        assert_eq!(stored.target, SECRET_WEBHOOK);
+        let stored = rules.iter().find(|r| r.id == RULE_SHARED).unwrap();
+        assert_eq!(stored.name, "Shared KPI alert Renamed");
+        assert_eq!(stored.target, SHARED_WEBHOOK);
         assert_eq!(
             stored.owner_id,
             f.owner.to_string(),
@@ -874,7 +1046,7 @@ async fn editing_rule_with_hidden_target_preserves_target_and_owner_while_replac
         request_json(&f, f.writer_same_tenant, "GET", "/api/alerts", None).await;
     assert_eq!(list_s, StatusCode::OK, "{list_body}");
     assert!(
-        !list_body.to_string().contains(SECRET_WEBHOOK),
+        !list_body.to_string().contains(SHARED_WEBHOOK),
         "{list_body}"
     );
 
@@ -886,14 +1058,12 @@ async fn editing_rule_with_hidden_target_preserves_target_and_owner_while_replac
         "PUT",
         "/api/alerts",
         Some(json!({
-            "id": RULE_ALLOWED,
-            "name": "Revenue Spike Rebound",
+            "id": RULE_SHARED,
+            "name": "Shared KPI alert Rebound",
             "type": "alert",
-            "mart": "mart_allowed",
-            "measure": "revenue",
-            "agg": "sum",
-            "op": ">",
-            "threshold": 200,
+            "chart": SHARED_CHART,
+            "condition": "above",
+            "threshold": 20,
             "channel": "webhook",
             "target": NEW_WRITER_WEBHOOK,
             "enabled": true,
@@ -905,7 +1075,7 @@ async fn editing_rule_with_hidden_target_preserves_target_and_owner_while_replac
     assert!(body["rule"].get("targetHidden").is_none(), "{body}");
 
     let rules = f.fake.rules.lock().unwrap();
-    let stored = rules.iter().find(|r| r.id == RULE_ALLOWED).unwrap();
+    let stored = rules.iter().find(|r| r.id == RULE_SHARED).unwrap();
     assert_eq!(stored.target, NEW_WRITER_WEBHOOK);
     assert_eq!(stored.owner_id, f.writer_same_tenant.to_string());
 }

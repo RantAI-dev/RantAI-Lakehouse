@@ -503,6 +503,16 @@ mod tests {
         assert_eq!(value["firedAt"], "2026-01-01T00:00:00.000Z");
         assert_eq!(value["silencedUntil"], "2026-01-01T00:10:00.000Z");
     }
+
+    /// `AI-44` (QA `LH-RPT-1-09`): audit activity links to approvals name the
+    /// real console page, never the stale `/agents/approvals` address.
+    #[test]
+    fn approval_activity_links_to_the_real_approvals_page() {
+        assert_eq!(
+            activity_href("approval").as_deref(),
+            Some("/governance/approvals")
+        );
+    }
 }
 
 // ── Overview summary sources ────────────────────────────────────────────
@@ -593,7 +603,7 @@ fn activity_href(resource_kind: &str) -> Option<String> {
         "pipeline" | "pipeline_run" => "/pipelines",
         "connector" => "/connectors",
         "policy" => "/governance/policies",
-        "approval" => "/agents/approvals",
+        "approval" => "/governance/approvals",
         "saved_query" | "query" => "/query-studio/saved",
         _ => return None,
     };

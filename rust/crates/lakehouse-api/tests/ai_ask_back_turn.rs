@@ -204,6 +204,42 @@ async fn mock_clickhouse_with_metric() -> MockServer {
     ch
 }
 
+/// Sends one streamed chat turn and returns its NDJSON events.
+async fn chat_stream(llm: &MockServer, ch: &MockServer, question: &str) -> Vec<Value> {
+    let mut env = std::collections::HashMap::new();
+    env.insert("LLM_URL".to_owned(), llm.uri());
+    env.insert("CH_URL".to_owned(), ch.uri());
+    let TestApp { router, pool } = spin_up_with_env(&env).await;
+    let cookie = session_cookie_for_seeded_user(&pool, "fajar@meridian.example").await;
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ai/chat")
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "stream": true,
+                        "messages": [{ "role": "user", "content": question }],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("every line is one JSON event"))
+        .collect()
+}
+
 /// Sends one non-streamed chat turn and returns the response body.
 async fn chat(llm: &MockServer, ch: &MockServer, question: &str) -> Value {
     let mut env = std::collections::HashMap::new();
@@ -470,6 +506,93 @@ async fn a_rejected_ask_does_not_open_the_way_for_a_second_ask_after_a_query() {
     assert_eq!(trace[3]["result"]["error"], LATE_ASK_REFUSAL);
 }
 
+/// `AI-47` (QA `LH-BI-2-07`): a numeric question whose lookup finds no saved
+/// metric gets the no-match fact in the tool result, so the reply can state it
+/// before calling `run_sql`.
+#[tokio::test]
+async fn a_metric_lookup_with_no_match_tells_the_model_to_say_so_before_sql() {
+    let llm = mock_model(vec![
+        model_round(None, &[("call_1", "list_metrics", "{}")]),
+        model_round(
+            Some("No saved metric matches that question, so here is the SQL result."),
+            &[],
+        ),
+    ])
+    .await;
+    let ch = mock_clickhouse().await;
+
+    let body = chat(&llm, &ch, "Berapa total pengeluaran bulan ini?").await;
+
+    let trace = body["toolTrace"].as_array().expect("trace is a list");
+    assert_eq!(trace.len(), 1, "one lookup then the answer: {trace:?}");
+    assert_eq!(trace[0]["tool"], "list_metrics");
+    assert_eq!(trace[0]["ok"], true, "{trace:?}");
+    let note = trace[0]["result"]["note"]
+        .as_str()
+        .expect("the empty lookup carries a no-match note");
+    assert!(note.contains("No saved metric matches"), "{note}");
+    assert!(note.contains("before you write SQL"), "{note}");
+    assert!(note.contains("never call run_sql first"), "{note}");
+}
+
+/// `AI-47` (QA `LH-BI-2-07`) live retest follow-up: a model that looked for a
+/// metric, got nothing and then called `run_sql` without saying so produced no
+/// visible no-match sentence before the query. The loop now emits the fixed
+/// sentence as assistant text before the `run_sql` tool event and puts it in
+/// the final answer when the model omitted it.
+#[tokio::test]
+async fn a_run_sql_after_empty_metrics_says_no_saved_metric_before_the_query() {
+    let llm = mock_model(vec![
+        model_round(None, &[("call_1", "list_metrics", "{}")]),
+        model_round(
+            None,
+            &[(
+                "call_2",
+                "run_sql",
+                r#"{"sql":"SELECT count() AS n FROM serving.sample_rows"}"#,
+            )],
+        ),
+        model_round(Some("The table result is above."), &[]),
+    ])
+    .await;
+    let ch = mock_clickhouse().await;
+
+    let events = chat_stream(&llm, &ch, "What is the average jumlah in mart_wisman?").await;
+    let tool_pos = |name: &str| {
+        events
+            .iter()
+            .position(|e| e["type"] == "tool" && e["tool"] == name)
+    };
+    let list_pos = tool_pos("list_metrics").expect("list_metrics tool event");
+    let sql_pos = tool_pos("run_sql").expect("run_sql tool event");
+    let delta_pos = events
+        .iter()
+        .position(|e| {
+            e["type"] == "delta"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("No saved metric matches"))
+        })
+        .expect("no-match assistant delta");
+    assert!(
+        list_pos < delta_pos && delta_pos < sql_pos,
+        "no-match sentence must stream after list_metrics and before run_sql: {events:?}"
+    );
+    let last = events.last().expect("done event");
+    assert_eq!(last["type"], "done");
+    let answer = last["body"]["answer"].as_str().expect("answer");
+    assert!(
+        answer.contains("No saved metric matches this question"),
+        "final answer names the no-match fact: {answer}"
+    );
+    let trace = last["body"]["toolTrace"].as_array().expect("trace");
+    assert_eq!(
+        trace.iter().map(|s| s["tool"].as_str()).collect::<Vec<_>>(),
+        vec![Some("list_metrics"), Some("run_sql")],
+        "lookup then SQL: {trace:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_ask_after_a_successful_metric_lookup_is_accepted() {
     // `AI-17`: a lookup is not a query. `list_metrics` answers names and
@@ -569,9 +692,13 @@ async fn an_ask_after_a_lookup_followed_by_a_query_is_still_refused() {
     assert_eq!(trace[2]["tool"], "ask_user");
     assert_eq!(trace[2]["ok"], false);
     assert_eq!(trace[2]["result"]["error"], LATE_ASK_REFUSAL);
+    // `AI-47` (QA `LH-BI-2-07`): the empty `list_metrics` lookup above still
+    // names the no-match fact in the final reply when the model omitted it;
+    // the refused ask itself leaves the turn open.
     assert_eq!(
-        body["answer"], "Ada 5 baris.",
-        "the refused ask left the turn open: {body}"
+        body["answer"],
+        "No saved metric matches this question, so I will compute the figure directly from the data. Ada 5 baris.",
+        "the refused ask left the turn open with the AI-47 no-match fact: {body}"
     );
 }
 

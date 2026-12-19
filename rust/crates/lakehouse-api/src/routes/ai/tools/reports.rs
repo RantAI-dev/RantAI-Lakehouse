@@ -237,6 +237,70 @@ async fn email_note(state: &AppState) -> Option<&'static str> {
 
 // ── Arguments to the console's body ──────────────────────────────────────
 
+/// The product defaults for a report schedule the assistant leaves partly
+/// out (`AI-44`, QA `LH-RPT-1-08`): a new subscription in the console starts
+/// every Monday at 08:00 (`DEFAULT_SCHEDULE` in `schedule-fields.tsx`), so a
+/// call such as "every Monday as a PDF" that omits the hour gets 08:00, and
+/// the same defaults fill the other missing fields. The Confirm card reads
+/// the same helper so it states the time that will be saved.
+pub(in crate::routes) fn default_schedule_value(schedule: &Value) -> Value {
+    let Some(map) = schedule.as_object() else {
+        return schedule.clone();
+    };
+    let kind = map.get("kind").and_then(Value::as_str).unwrap_or("");
+    let mut out = map.clone();
+    if matches!(kind, "daily" | "weekly" | "monthly") && !out.contains_key("hour") {
+        out.insert("hour".to_owned(), json!(8));
+    }
+    if !out.contains_key("minute") {
+        out.insert("minute".to_owned(), json!(0));
+    }
+    if kind == "weekly" && !out.contains_key("weekday") {
+        out.insert("weekday".to_owned(), json!(1));
+    }
+    if kind == "monthly" && !out.contains_key("monthDay") {
+        out.insert("monthDay".to_owned(), json!(1));
+    }
+    Value::Object(out)
+}
+
+/// A report schedule in words for the Confirm card, after the product defaults
+/// are applied. `None` when the value is not a schedule the model described;
+/// the card then says "the same schedule" as before.
+pub(in crate::routes) fn schedule_phrase(schedule: &Value) -> Option<String> {
+    let schedule = default_schedule_value(schedule);
+    let kind = schedule.get("kind").and_then(Value::as_str)?;
+    let minute = schedule.get("minute").and_then(Value::as_u64).unwrap_or(0);
+    let hour = schedule.get("hour").and_then(Value::as_u64).unwrap_or(8);
+    match kind {
+        "hourly" => Some(format!("every hour at {minute:02} minutes past")),
+        "daily" => Some(format!("every day at {hour:02}:{minute:02}")),
+        "weekly" => {
+            let weekday = schedule.get("weekday").and_then(Value::as_u64).unwrap_or(1);
+            let day = match weekday {
+                1 => "Monday",
+                2 => "Tuesday",
+                3 => "Wednesday",
+                4 => "Thursday",
+                5 => "Friday",
+                6 => "Saturday",
+                7 => "Sunday",
+                _ => "weekday",
+            };
+            Some(format!("every {day} at {hour:02}:{minute:02}"))
+        }
+        "monthly" => {
+            let day = match schedule.get("monthDay") {
+                Some(Value::String(word)) if word == "last" => "the last day".to_owned(),
+                Some(Value::Number(n)) => format!("day {n}"),
+                _ => "day 1".to_owned(),
+            };
+            Some(format!("on {day} of every month at {hour:02}:{minute:02}"))
+        }
+        _ => None,
+    }
+}
+
 /// The subscription body the console's rules check, from the tool's flat
 /// arguments. Recipients: the person themselves unless `sendToMe` is false,
 /// plus the others named in `recipients`. `existing` supplies whatever an
@@ -248,7 +312,7 @@ fn input_from_args(
 ) -> Result<SubscriptionInput, String> {
     let given = |key: &str| args.contains_key(key);
     let schedule = match (args.get("schedule"), existing) {
-        (Some(s), _) => s.clone(),
+        (Some(s), _) => default_schedule_value(s),
         (None, Some(e)) => e
             .schedule()
             .map(schedule_json)

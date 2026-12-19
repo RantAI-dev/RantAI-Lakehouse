@@ -23,6 +23,16 @@ test("the new and edit addresses name the board, the chart, and only the paramet
   expect(chartEditHref("b1", "c1", {})).toBe("/dashboards/b1/charts/c1/edit")
   // A board or chart id that holds a slash stays one path segment.
   expect(chartNewHref("a/b")).toBe("/dashboards/a%2Fb/charts/new")
+
+  // BI-85 (QA LH-BI-6-25): the dashboard's unsaved filter rides along so the
+  // chart page returns to the same filter state.
+  const filters = encodeURIComponent(JSON.stringify([{ column: "region", values: ["Bali"] }]))
+  expect(chartNewHref("b1", { region: "eu" }, JSON.stringify([{ column: "region", values: ["Bali"] }]))).toBe(
+    `/dashboards/b1/charts/new?params=${encodeURIComponent('{"region":"eu"}')}&f=${filters}`,
+  )
+  expect(chartEditHref("b1", "c1", undefined, JSON.stringify([{ column: "region", values: ["Bali"] }]))).toBe(
+    `/dashboards/b1/charts/c1/edit?f=${filters}`,
+  )
 })
 
 test("the parameter values are read back from the address, and a broken one opens the form anyway", () => {

@@ -48,5 +48,14 @@ export function limitSentence(limit: TileLimit): string {
   return `Showing the first ${limit.value.toLocaleString("en-US")} rows, the limit set by your administrator.`
 }
 
+/**
+ * What a chart says when its own row limit cut the result (`BI-79`, QA
+ * `LH-BI-16-03`, `LH-BI-17-02`): a plain, fixed sentence, never raw query
+ * text.
+ */
+export function truncationSentence(limit: number): string {
+  return `Some rows were left out: this chart shows at most ${limit.toLocaleString("en-US")} rows.`
+}
+
 /** What a tile says after the person pressed Stop (feature decision 5). */
 export const STOPPED_SENTENCE = "Stopped"

@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "run_sql",
-      "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact table and column names are in the DATA MAP.",
+      "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact names are in the DATA MAP. Before numeric/aggregate questions, call list_metrics; if none matches, say no saved metric matches first.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -6183,7 +6183,7 @@
           },
           "schedule": {
             "type": "object",
-            "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute",
+            "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute. Omitted fields default to Monday, day 1, 08:00, minute 0.",
             "properties": {
               "kind": {
                 "type": "string",
@@ -6379,7 +6379,7 @@
           },
           "schedule": {
             "type": "object",
-            "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute",
+            "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute. Omitted fields default to Monday, day 1, 08:00, minute 0.",
             "properties": {
               "kind": {
                 "type": "string",

@@ -127,14 +127,23 @@ function body(v: number, fmt: ValueFormat, locale: string, autoDecimals: number,
   }
 }
 
-/** A currency in compact form: "Rp 1,23 M". The symbol and its place come from `Intl`; the scaled number carries the letter. */
+/**
+ * A currency in compact form: "Rp 1,23 M". The symbol and its place come from
+ * `Intl`; the scaled number carries the letter.
+ *
+ * `BI-80` (QA `LH-BI-17-01`): a compact Rupiah amount always uses Indonesian
+ * decimal punctuation ("Rp 3,01 M"), while keeping the configured decimal
+ * count; other currencies keep the deployment locale's separators.
+ */
 function compactCurrency(v: number, fmt: ValueFormat, locale: string): string {
   const { scaled, letter } = compactParts(v, fmt.decimals)
   const decimals = fmt.decimals ?? (letter ? 1 : undefined)
+  const currency = fmt.currency ?? "IDR"
+  const numberLocale = currency === "IDR" ? "id-ID" : locale
   const text = plainSpaces(
-    new Intl.NumberFormat(locale, {
+    new Intl.NumberFormat(numberLocale, {
       style: "currency",
-      currency: fmt.currency ?? "IDR",
+      currency,
       currencyDisplay: currencyDisplayOf(fmt),
       useGrouping: fmt.thousands !== false,
       ...(decimals === undefined ? {} : fraction(decimals, decimals)),

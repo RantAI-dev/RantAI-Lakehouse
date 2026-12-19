@@ -54,6 +54,7 @@ describe("compactKpiText: the value's short form under its own format", () => {
 
   it("keeps the currency, the prefix and the suffix", () => {
     expect(compactKpiText(1_234_567, { style: "currency", currency: "IDR" }, "id-ID")).toBe("Rp 1,2 M")
+    expect(compactKpiText(1_234_567, { style: "currency", currency: "IDR" }, "en-US")).toBe("Rp 1,2 M")
     expect(compactKpiText(13_330_172, { style: "number", suffix: " visits" }, "en-US")).toBe("13.3 M visits")
   })
 

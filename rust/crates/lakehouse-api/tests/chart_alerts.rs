@@ -827,11 +827,13 @@ async fn a_mart_rule_saved_by_a_writer_stores_that_writer_as_its_owner() {
     );
 }
 
-/// `BI-39` D2: a writer who saves somebody else's mart rule owns it from then
-/// on, and `watches_differ`'s `owner_id` starts its state over — the number is
-/// read as another person now.
+/// `SEC-109`: another `alert:write` user cannot update an owner's mart rule
+/// they don't own/share — it is as invisible as an unknown id (404), nothing
+/// is written, and the existing owner/state stay. (`BI-39` D2's ownership
+/// transfer still happens on shared chart rules; see the chart-rule test
+/// above.)
 #[tokio::test]
-async fn re_saving_a_mart_rule_by_another_writer_makes_them_its_owner_and_resets_its_state() {
+async fn another_writer_cannot_resave_a_mart_rule_they_do_not_share() {
     let f = fixture("owner@test.invalid").await;
     *f.fake.plain.lock().unwrap() = true;
     sqlx::query("INSERT INTO alert_rule_state (rule_id, state) VALUES ($1, 'firing')")
@@ -845,13 +847,12 @@ async fn re_saving_a_mart_rule_by_another_writer_makes_them_its_owner_and_resets
     body["id"] = json!(RULE);
     let (status, body) = send_alert(&f, engineer, "PUT", body).await;
 
-    assert_eq!(status, 200, "{body}");
-    let inserts = saved(&f);
-    assert_eq!(inserts.len(), 1, "{inserts:?}");
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], json!("alert rule not found."), "{body}");
     assert!(
-        inserts[0].contains(&engineer.to_string()),
-        "the editing person's id is the stored owner: {}",
-        inserts[0]
+        saved(&f).is_empty(),
+        "a hidden mart rule must not be written: {:?}",
+        saved(&f)
     );
     let state: Option<(String,)> =
         sqlx::query_as("SELECT state FROM alert_rule_state WHERE rule_id = $1")
@@ -859,7 +860,11 @@ async fn re_saving_a_mart_rule_by_another_writer_makes_them_its_owner_and_resets
             .fetch_optional(&f.app.pool)
             .await
             .unwrap();
-    assert!(state.is_none(), "a change of owner starts the state over");
+    assert_eq!(
+        state,
+        Some(("firing".to_owned(),)),
+        "a refused save leaves the owner's state untouched"
+    );
 }
 
 /// `BI-39` D5: a mart rule whose owner is disabled stops with the shared

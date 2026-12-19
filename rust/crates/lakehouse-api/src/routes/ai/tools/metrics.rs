@@ -122,7 +122,21 @@ async fn list_metrics(
     if listed.get("error").is_some() {
         return listed;
     }
-    json!({ "metrics": rows })
+    metrics_reply(&rows)
+}
+
+/// The list-metrics result. `AI-47` (QA `LH-BI-2-07`): when no saved metric
+/// exists the result says so in the model's own context, so the reply names
+/// that fact before it calls `run_sql` rather than mentioning it afterwards.
+fn metrics_reply(rows: &[Value]) -> Value {
+    let empty = rows.is_empty();
+    let mut out = json!({ "metrics": rows });
+    if empty {
+        out["note"] = json!(
+            "No saved metric matches this question. In your reply, say in one sentence that no saved metric exists before you write SQL with run_sql; never call run_sql first and mention it afterwards."
+        );
+    }
+    out
 }
 
 async fn describe_metric(
@@ -283,5 +297,28 @@ pub(super) async fn run(
             api_result_to_value(routes::delete(State(state.clone()), who, Query(q)).await).await
         }
         other => json!({ "error": format!("unknown tool: {other}") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// `AI-47`: an empty metric lookup tells the model the fact to state before
+    /// it writes SQL; a lookup with a metric carries no no-match note.
+    #[test]
+    fn an_empty_metric_lookup_carries_the_say_so_before_sql_note() {
+        let empty = metrics_reply(&[]);
+        assert_eq!(empty["metrics"], json!([]));
+        let note = empty["note"].as_str().expect("a no-match note");
+        assert!(note.contains("No saved metric matches"), "{note}");
+        assert!(note.contains("before you write SQL"), "{note}");
+        assert!(note.contains("never call run_sql first"), "{note}");
+
+        let found = metrics_reply(&[json!({ "name": "visitors" })]);
+        assert_eq!(found["metrics"].as_array().unwrap().len(), 1);
+        assert!(found.get("note").is_none(), "{found}");
     }
 }

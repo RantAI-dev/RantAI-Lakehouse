@@ -1544,6 +1544,22 @@ impl TurnClock {
     }
 }
 
+/// `AI-47` (QA `LH-BI-2-07`): the fixed assistant sentence emitted before
+/// `run_sql` when an empty `list_metrics` lookup in this turn found no saved
+/// metric and the model did not say so itself in visible text before the query.
+const NO_SAVED_METRIC_PREAMBLE: &str =
+    "No saved metric matches this question, so I will compute the figure directly from the data.";
+
+/// Whether visible assistant text already carries the no-match sentence
+/// (`AI-47`), in a few natural phrasings the model may write.
+fn mentions_no_saved_metric(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("no saved metric")
+        || lower.contains("no metric matches")
+        || lower.contains("no metrics match")
+        || (lower.contains("no metric") && (lower.contains("match") || lower.contains("exist")))
+}
+
 /// The agentic loop: ask the model, run the tools it calls (through
 /// [`gate::decide_by_name`]), feed the results back, until it answers
 /// without a tool call or [`MAX_ITER`] rounds pass. Returns the response
@@ -1579,6 +1595,11 @@ async fn run_chat(
     let mut chart_created = false;
     let mut repaired = false;
     let mut nudged = false;
+    // `AI-47` (QA `LH-BI-2-07`): whether this turn has a successful
+    // `list_metrics` lookup that found no saved metric, and whether the
+    // visible no-match sentence has already been said before `run_sql`.
+    let mut empty_metric_lookup = false;
+    let mut no_metric_before_sql = false;
     // `AI-17`: set when this turn's one rewrite has been spent, used or
     // discarded. The normal path can re-enter its answer block (the empty
     // answer nudge, the citation repair), and the budget-exhausted path
@@ -1638,6 +1659,12 @@ async fn run_chat(
         let mut calls: Vec<ToolCall> = msg.tool_calls.clone().unwrap_or_default();
         if let Some(content) = &msg.content {
             calls.extend(parse_minimax_tool_calls(content));
+        }
+        if !calls.is_empty() {
+            let preamble = strip_tool_xml(msg.content.as_deref().unwrap_or(""));
+            if mentions_no_saved_metric(&preamble) {
+                no_metric_before_sql = true;
+            }
         }
         if calls.is_empty() {
             let answer =
@@ -1702,6 +1729,17 @@ async fn run_chat(
             } else {
                 answer
             };
+            // `AI-47`: the final reply still names the no-match fact even if
+            // a small model omitted it; the promised pre-query delta was
+            // emitted before `run_sql` above (or the model wrote its own).
+            let answer = if empty_metric_lookup
+                && no_metric_before_sql
+                && !mentions_no_saved_metric(&answer)
+            {
+                format!("{NO_SAVED_METRIC_PREAMBLE} {answer}")
+            } else {
+                answer
+            };
             let annotated = citations::annotate_answer_in(&answer, &tool_trace, &conversation);
             let (numbers, omitted) = citations::flagged(&annotated);
             if !repaired && (!numbers.is_empty() || omitted) {
@@ -1742,6 +1780,27 @@ async fn run_chat(
 
         let mut xml_feedback: Vec<String> = Vec::new();
         for call in &calls {
+            // `AI-47` (QA `LH-BI-2-07`): when an empty `list_metrics` result
+            // is already in this turn and the model now calls `run_sql`
+            // without having written the no-match sentence itself, emit the
+            // fixed sentence as assistant text before the tool event. The
+            // server knows the lookup was empty, so this guarantees the order
+            // even when the model reasons silently through the note.
+            if call.function.name == "run_sql" && empty_metric_lookup && !no_metric_before_sql {
+                no_metric_before_sql = true;
+                if !report(
+                    progress,
+                    json!({ "type": "delta", "text": NO_SAVED_METRIC_PREAMBLE }),
+                ) {
+                    return Ok(chat_response_body(
+                        "",
+                        &tool_trace,
+                        build_run_id.as_deref(),
+                        chart_created,
+                        Some("stopped"),
+                    ));
+                }
+            }
             if !report(
                 progress,
                 json!({ "type": "tool", "tool": call.function.name }),
@@ -1879,6 +1938,17 @@ async fn run_chat(
             )
             .await;
             let ok = !matches!(&result, Value::Object(m) if m.contains_key("error"));
+            if call.function.name == "list_metrics" {
+                let empty = result
+                    .get("metrics")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+                let no_match = result
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.contains("No saved metric matches"));
+                empty_metric_lookup = ok && empty && no_match;
+            }
             tool_trace.push(json!({
                 "tool": call.function.name, "args": args, "ok": ok, "result": shown,
             }));

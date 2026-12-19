@@ -708,8 +708,18 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 // Updated by hand for AI-49 QA round 2: the rule now also forbids
 // paraphrasing or discussing the permission notes/internal rules and says to
 // apply them silently. (Before: `40559878...1df`.)
+// Updated by hand for `AI-47` (QA `LH-BI-2-07`): the shared named-metrics
+// rule now says to state in one sentence that no saved metric matches BEFORE
+// calling `run_sql` (+93 characters on the Ask suffix this chat sends). The
+// Build prompt's bytes move by the same rule, which this test does not hash.
+// (Before: `6074d947...1694`.)
+// Updated by hand for the `AI-47` gmktec retest follow-up: the rule covers
+// ANY numeric or aggregate question (even naming a table or column), the
+// empty `list_metrics` result note repeats the order, and `run_sql`'s tool
+// description asks for `list_metrics` + a no-match sentence before the call.
+// (Before: `64d5388f...642d`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "6074d947f6392a1660bef450753223756d1e6e0e8562752d311d9338f62d1694";
+    "b2f4c1a3e686703a08f507d2cc2b0082de60f2e6b0fa319d7e62b69f6b2820b9";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;

@@ -606,6 +606,50 @@ pub async fn last_deliveries(
         .await?)
 }
 
+/// One subscription's newest delivery that failed, for its owner's console
+/// notification (`RPT-4`, QA `LH-RPT-1-06`). `reason` is the stored product
+/// sentence.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct FailedDelivery {
+    /// `report_delivery.id`.
+    pub id: Uuid,
+    /// The subscription it belongs to.
+    pub subscription_id: Uuid,
+    /// The dashboard the subscription reports on.
+    pub board: String,
+    /// When the failed send began.
+    pub started_at: OffsetDateTime,
+    /// The fixed sentence stored with the failure.
+    pub reason: Option<String>,
+}
+
+/// Each of `owner_id`'s subscriptions whose newest delivery failed, newest
+/// failure first, at most `limit`. A subscription whose newest delivery was
+/// sent or skipped has no row.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] if the query fails.
+pub async fn latest_failed_for_owner(
+    pool: &PgPool,
+    owner_id: Uuid,
+    limit: i64,
+) -> Result<Vec<FailedDelivery>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT d.id, s.id AS subscription_id, s.board, d.started_at, d.reason \
+         FROM report_subscription s \
+         JOIN LATERAL (SELECT id, started_at, status, reason FROM report_delivery \
+                       WHERE subscription_id = s.id \
+                       ORDER BY started_at DESC, id DESC LIMIT 1) d ON TRUE \
+         WHERE s.owner_id = $1 AND d.status = 'failed' \
+         ORDER BY d.started_at DESC, d.id DESC LIMIT $2",
+    )
+    .bind(owner_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// What a send's end did to the subscription's failure count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FailureState {

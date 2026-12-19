@@ -178,13 +178,9 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the tenant gate's own fixed sentence (SEC-20's 404 or D6's 422), written in this repository",
     ),
     (
-        "support.rs",
-        "Err(SpecRunFailure::Gated(err)) => json!({ \"error\": err.to_string() }),",
-        "the tenant gate's own fixed sentence (SEC-20's 404 or D6's 422), written in this repository",
-    ),
-    (
         // `BI-45` (QA `LH-BI-5-01`): the assistant's reply for a save the gate
-        // refused. The same gate error `run_spec_sql` shows in its tile above.
+        // refused. The same gate error `run_spec_sql` shows in its tile above
+        // (`tile_failure_value`, shared with `run_chart_spec_sql` by BI-79).
         "support.rs",
         "SpecRunFailure::Gated(err) => json!({ \"error\": err.to_string() }),",
         "the tenant gate's own fixed sentence (SEC-20's 404 or D6's 422), written in this repository",

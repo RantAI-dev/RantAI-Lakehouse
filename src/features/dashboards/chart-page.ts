@@ -47,26 +47,38 @@ export function isBuiltInBoard(boardId: string): boolean {
 /** The query string the builder reads its preview parameters from. */
 const PARAMS_KEY = "params"
 
-function encodedParams(params: Record<string, ParamValue> | undefined): string {
-  if (!params || Object.keys(params).length === 0) return "";
-  return `?${PARAMS_KEY}=${encodeURIComponent(JSON.stringify(params))}`;
+function builderQuery(
+  params: Record<string, ParamValue> | undefined,
+  filters?: string | null
+): string {
+  const parts: string[] = [];
+  if (params && Object.keys(params).length > 0) {
+    parts.push(`${PARAMS_KEY}=${encodeURIComponent(JSON.stringify(params))}`);
+  }
+  // `BI-85` (QA `LH-BI-6-25`): the dashboard's unsaved filter rides in `?f=`;
+  // the builder returns to the same board state, so the chip and filter survive
+  // adding or editing a chart.
+  if (filters) parts.push(`f=${encodeURIComponent(filters)}`);
+  return parts.length ? `?${parts.join("&")}` : "";
 }
 
 /** `/dashboards/<board>/charts/new`. */
 export function chartNewHref(
   board: string,
-  params?: Record<string, ParamValue>
+  params?: Record<string, ParamValue>,
+  filters?: string | null
 ): string {
-  return `/dashboards/${encodeURIComponent(board)}/charts/new${encodedParams(params)}`;
+  return `/dashboards/${encodeURIComponent(board)}/charts/new${builderQuery(params, filters)}`;
 }
 
 /** `/dashboards/<board>/charts/<chartId>/edit`. */
 export function chartEditHref(
   board: string,
   chartId: string,
-  params?: Record<string, ParamValue>
+  params?: Record<string, ParamValue>,
+  filters?: string | null
 ): string {
-  return `/dashboards/${encodeURIComponent(board)}/charts/${encodeURIComponent(chartId)}/edit${encodedParams(params)}`;
+  return `/dashboards/${encodeURIComponent(board)}/charts/${encodeURIComponent(chartId)}/edit${builderQuery(params, filters)}`;
 }
 
 /**

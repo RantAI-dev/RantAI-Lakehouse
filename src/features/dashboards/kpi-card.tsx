@@ -34,6 +34,11 @@ export function KpiCard({ def, cell, caption }: { readonly def: TableDefFields &
   const dec = decimalsFor([r.value ?? 0, r.reference ?? 0, r.delta ?? 0, ...r.series]);
   const grain = isGrain(cell.grain) ? cell.grain : null;
   const label = (bucket: unknown) => (grain && bucket !== undefined ? bucketLabel(grain, bucket) : "");
+  // `BI-84` (QA `LH-BI-2-03`): an incomplete current period says so beside its label.
+  const periodLabel = (bucket: unknown) => {
+    const text = label(bucket);
+    return r.partial ? (text ? `${text} · partial` : "Partial period") : text;
+  };
   const Arrow = r.delta === null || r.delta === 0 ? Minus : r.delta > 0 ? ArrowUp : ArrowDown;
   return (
     // Owner QA 2026-11-15: one column as wide as the tile (`minmax(0,1fr)`), so every line is held to
@@ -45,7 +50,7 @@ export function KpiCard({ def, cell, caption }: { readonly def: TableDefFields &
         compact={r.value === null ? null : compactKpiText(r.value, def.format, numberLocale, dec)}
       />
       {(r.mode === "previous" || r.mode === "last_year") && r.value !== null ? (
-        <p className="mt-0.5 text-xs text-muted-foreground">{label(r.valueBucket)}</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">{periodLabel(r.valueBucket)}</p>
       ) : null}
       {r.delta !== null ? (
         <p className={cn("mt-1 inline-flex items-center justify-center gap-1 text-sm font-medium tabular-nums", TONE[r.tone])}>
@@ -63,7 +68,11 @@ export function KpiCard({ def, cell, caption }: { readonly def: TableDefFields &
           )}
         </p>
       ) : (r.mode === "previous" || r.mode === "last_year") && r.value !== null ? (
-        <p className="mt-1 text-xs text-muted-foreground">{r.mode === "last_year" ? "No data a year earlier." : "No earlier period to compare with."}</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {r.partial
+            ? "No like-for-like comparison for this partial period."
+            : r.mode === "last_year" ? "No data a year earlier." : "No earlier period to compare with."}
+        </p>
       ) : null}
       {r.mode === "last_year" && r.previous ? (
         <p className={cn("mt-0.5 inline-flex items-center justify-center gap-1 text-xs font-medium tabular-nums", TONE[r.previous.tone])} aria-label="Change against the previous period">

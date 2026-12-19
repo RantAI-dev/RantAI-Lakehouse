@@ -249,15 +249,17 @@ export function EmbedView({
   return (
     <ReportingProvider reporting={data?.reporting}>
     <SurfaceThemeProvider themeClass={boardLook.surfaceThemeClass}>
-    <div className={cn("min-h-screen", boardLook.className, look.transparent ? "!bg-transparent" : "bg-background")} style={boardLook.style}>
+    <div className={cn("min-h-screen w-full min-w-0", boardLook.className, look.transparent ? "!bg-transparent" : "bg-background")} style={boardLook.style}>
       {/* BI-64: the padding is inside the measured root, so the posted height is the
           content's whole height and the frame does not scroll by the padding. */}
       <div ref={measured} className="p-2">
       {jwt && data?.embedFilters?.length ? (
         <EmbedFilterBar jwt={jwt} filters={data.embedFilters} onChange={setViewerFilters} />
       ) : null}
+      {/* One column on phones like the console; the canvas measures its own
+          width and stacks under 640 px (`BI-81`, QA `LH-BI-26-02`). */}
       {state === "loading" ? (
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {[0, 1, 2, 3].map((i) => <div key={i} className="h-40 animate-pulse rounded-xl bg-muted/50" />)}
         </div>
       ) : items.length === 0 ? (

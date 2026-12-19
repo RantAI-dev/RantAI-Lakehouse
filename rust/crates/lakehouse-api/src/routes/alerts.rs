@@ -50,9 +50,15 @@ use crate::upstream_error;
 /// separate route, [`status`], so this body stays what the parity corpus
 /// recorded (`SRC-7` review SHOULD-FIX 3).
 ///
-/// `DEC-16` (QA `LH-SRC-7-04`, `SRC-42`): a rule's `target` is returned only
+/// `SEC-91` (QA `LH-SRC-7-04`, `SRC-42`): a rule's `target` is returned only
 /// to a caller who may manage the rule; everyone else gets the rule with
 /// `"targetHidden": true` ([`rule_json_for`]).
+///
+/// `SEC-109` (`LH-EXTRA-12`, `LH-GOV-7-03`): the list contains only the
+/// caller's own rules, rules shared through a visible chart/dashboard, or every
+/// rule for a Platform Admin (`*:*`) — [`visible_rules`] uses
+/// [`crate::routes::alert_scope::AlertScope::can_see_rule`] for both the REST
+/// list and the assistant's `list_alert_rules`.
 ///
 /// The `TypeScript` handler's `catch` returns a 500 with `e.message`
 /// (`alerts/route.ts`'s `GET`), unlike `POST`/`PUT` which return 400 for
@@ -363,8 +369,10 @@ pub async fn status(State(state): State<AppState>) -> ApiResult<ApiJson<AlertsSt
     }))
 }
 
-/// The rules of `rules` that `principal` may see (`SEC-91` / `LH-EXTRA-12`,
-/// superseding the kind-by-kind filters from `SRC-7`, `BI-19`, and `DATA-14`).
+/// `SEC-109` (`LH-EXTRA-12`, `LH-GOV-7-03`, `LH-BI-19-05`): the rules of `rules`
+/// that `principal` may see (`SEC-91`'s data reach plus ownership/sharing:
+/// own rules, chart alerts on visible charts, digests on visible dashboards,
+/// and every rule for `*:*`).
 ///
 /// Builds one [`crate::routes::alert_scope::AlertScope`] for the request and
 /// keeps only the rules where [`AlertScope::can_see_rule`] holds: every data
@@ -2285,9 +2293,9 @@ pub(crate) async fn authorise_rule_test(
     let Some(rule) = crate::routes::chart_alerts::stored_rule(state, id).await? else {
         return Err(ApiError::NotFound(RULE_NOT_FOUND.to_owned()));
     };
-    // D2.1 + SEC-91: the caller's unified AlertScope decides visibility first,
-    // so an id of a forbidden mart or another tenant's rule answers exactly as
-    // an unknown one (404).
+    // D2.1 + SEC-91: the caller's unified AlertScope decides data visibility
+    // first, so a rule on a forbidden mart or another tenant's rule answers
+    // exactly as an unknown one (404).
     let scope = crate::routes::alert_scope::AlertScope::for_request(
         state,
         Some(caller),
@@ -2296,7 +2304,7 @@ pub(crate) async fn authorise_rule_test(
         &[],
     )
     .await?;
-    if !scope.can_see_rule(&rule) {
+    if !scope.can_see_rule_for_incident(&rule) {
         return Err(ApiError::NotFound(RULE_NOT_FOUND.to_owned()));
     }
     // D2.2: the same scope check as an update or a delete (`SRC-7` D7).
@@ -2307,9 +2315,16 @@ pub(crate) async fn authorise_rule_test(
         rule.connector.as_deref(),
     )
     .await?;
-    // D2.3: `alert:write`, or their own chart rule.
+    // D2.3: `alert:write`, or their own chart rule. Checked before the
+    // ownership/sharing visibility below so a caller without the permission
+    // gets the same 403 as before (no ownership oracle).
     if !crate::routes::chart_alerts::may_manage(Some(caller), Some(&rule)) {
         return Err(ApiError::PermissionDenied("alert:write".to_owned()));
+    }
+    // `SEC-109`: another person's non-shared rule is not visible to a
+    // non-owner even when its data is in reach; answer as unknown (404).
+    if !scope.can_see_rule(&rule) {
+        return Err(ApiError::NotFound(RULE_NOT_FOUND.to_owned()));
     }
     // SEC-91 (amending DEC-16): `alert:write` is not an alert administrator;
     // only the rule's owner or `*:*` may execute a test run.
@@ -4358,6 +4373,10 @@ mod rule_scope_authorisation {
                     "enabled": "1", "created_at": "", "severity": "",
                     "pipeline": if existing.0.starts_with("pipeline_") { "pl-x" } else { "" },
                     "connector": existing.1,
+                    // `SEC-109`: the stored rule belongs to the test engineer,
+                    // so the own-rule operations below exercise their scope
+                    // (non-owner visibility is covered by the integration tests).
+                    "owner_id": Uuid::from_u128(7).to_string(),
                 }]
             })))
             .mount(&ch)
@@ -4827,7 +4846,7 @@ mod rule_scope_authorisation {
         pool: sqlx::PgPool,
     ) {
         let (state, _ch) = setup(&pool, ("quality_incident", "")).await;
-        let rule = |id: &str, kind: AlertKind| AlertRule {
+        let rule = |id: &str, kind: AlertKind, owner: Option<String>| AlertRule {
             id: id.to_owned(),
             name: id.to_owned(),
             kind,
@@ -4850,13 +4869,19 @@ mod rule_scope_authorisation {
             series: None,
             filters: Vec::new(),
             condition: None,
-            owner_id: None,
+            owner_id: owner,
             schedule: None,
             time_zone: None,
         };
         let rules = vec![
-            rule("quality", AlertKind::QualityIncident),
-            rule("plain", AlertKind::Alert),
+            rule("quality", AlertKind::QualityIncident, None),
+            // `SEC-109`: the engineer owns the plain rule; data reach alone is
+            // not enough to list another person's rule.
+            rule(
+                "plain",
+                AlertKind::Alert,
+                Some(Uuid::from_u128(7).to_string()),
+            ),
         ];
         let ids = |list: Vec<AlertRule>| list.into_iter().map(|r| r.id).collect::<Vec<_>>();
         let headers = HeaderMap::new();

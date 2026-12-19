@@ -37,6 +37,10 @@ export type Rows = {
   grainNotApplied?: GrainNotApplied | string;
   /** More buckets existed than the chart's limit; the latest are shown (BI-9). A pivot: more cells than it may return, so the first are shown (BI-16). */
   truncated?: boolean;
+  /** `BI-79`: the display limit that cut this result, so the tile can say rows were left out. */
+  truncatedLimit?: number;
+  /** `BI-79`: a scatter/bubble chart's full result for clustering; `rows` stays bounded by the display limit. */
+  clusterRows?: Record<string, unknown>[];
   /**
   /**
    * `BI-5` plan D6: set when the row limit cut this tile's result; the tile says "Showing the first N rows, the limit set by

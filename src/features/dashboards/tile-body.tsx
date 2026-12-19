@@ -39,7 +39,7 @@ import { ImageCard, WebCard } from "./content-cards";
 import { bulletOption, histogramOption } from "./type-b-option";
 import { ganttOption } from "./gantt-option";
 import { resolvePalette } from "@/lib/chart-palettes";
-import { limitSentence } from "@/lib/query-limits";
+import { limitSentence, truncationSentence } from "@/lib/query-limits";
 import { dataFromLabel } from "@/lib/result-cache";
 
 type Cell = Rows | TileFailure;
@@ -110,13 +110,21 @@ type TileBodyProps = {
 export function TileBody(props: TileBodyProps) {
   const reporting = useReporting();
   const cut = hasRows(props.cell) && props.cell.limitHit?.kind === "rows" ? limitSentence(props.cell.limitHit) : null;
+  // `BI-79`: the chart's own display limit cut its result. Kinds with their
+  // own footer sentence (pivot, histogram, Gantt) are left to those; every
+  // other chart, table and map says it here.
+  const ownSentence = props.spec.kind === "pivot" || props.spec.kind === "histogram" || props.spec.kind === "gantt";
+  const truncated = hasRows(props.cell) && props.cell.truncated && typeof props.cell.truncatedLimit === "number" && !ownSentence
+    ? truncationSentence(props.cell.truncatedLimit)
+    : null;
   // BI-4 part B (feature decision 5): "Data from 10:42", and "remembered" when it came from memory.
   const from = hasRows(props.cell) && !props.hideDataFrom ? dataFromLabel(props.cell.computedAt, reporting.timeZone, props.cell.remembered) : null;
-  if (!cut && !from) return <TileBodyOf {...props} />;
+  if (!cut && !truncated && !from) return <TileBodyOf {...props} />;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1"><TileBodyOf {...props} /></div>
       {cut ? <p className="px-1 pt-1 text-[11px] text-muted-foreground">{cut}</p> : null}
+      {truncated ? <p className="px-1 pt-1 text-[11px] text-muted-foreground" data-slot="truncated-note">{truncated}</p> : null}
       {from ? <p className="px-1 pt-1 text-[11px] text-muted-foreground" data-slot="data-from">{from}</p> : null}
     </div>
   );
@@ -212,7 +220,7 @@ function TileBodyOf({
     if (!hasRows(cell) || cell.rows.length === 0) {
       return <p className="grid h-full place-items-center text-xs text-muted-foreground">No data.</p>;
     }
-    return <GeoChart spec={spec} rows={cell.rows} dark={dark} onDataClick={onDataClick} format={def?.format} locale={reporting.numberLocale} byValue={def?.colors?.byValue} loadMap={loadMap} />;
+    return <GeoChart spec={spec} rows={cell.rows} dark={dark} onDataClick={onDataClick} format={def?.format} locale={reporting.numberLocale} byValue={def?.colors?.byValue} loadMap={loadMap} hideCappedNotice={typeof cell.truncatedLimit === "number"} />;
   }
 
   // BI-13: a chart with more questions on it draws all of them on one axis.
@@ -242,7 +250,7 @@ function TileBodyOf({
     const style = withMetricFormats(def as StyleFields | undefined, cell.metricFormats);
     const yCols = Array.isArray(spec.y) ? spec.y : [spec.y];
     const decimals = decimalsFor(rows.flatMap((r) => yCols.map((c) => Number(r[c] ?? 0))));
-    const built = buildOption({ ...spec, measureLabels }, rows, dark, { firstDay: calendarFirstDay(reporting.weekStart), style, locale, companyPalette: reporting.companyPalette });
+    const built = buildOption({ ...spec, measureLabels }, rows, dark, { firstDay: calendarFirstDay(reporting.weekStart), style, locale, companyPalette: reporting.companyPalette, clusterRows: cell.clusterRows });
     // The result column each series draws, in series order: a computed
     // reference line is drawn on the axis of the measure it describes
     // (`PR #199 review M BLOCKER 4`, decision M2).
@@ -261,7 +269,7 @@ function TileBodyOf({
     };
     const option = withReferenceLines(styled.option, cell.referenceLines, spec.kind === "hbar", dark, lineCtx, cols);
     // BI-17 part B: what the chart says under itself about a forecast or about clusters.
-    const forecastSentence = forecastNote(cell.referenceLines, lineCtx, spec.kind === "hbar") ?? clusterNote(spec, rows, style);
+    const forecastSentence = forecastNote(cell.referenceLines, lineCtx, spec.kind === "hbar") ?? clusterNote(spec, rows, style, cell.clusterRows);
     const chart = (
       <ChartView option={hideLegend ? { ...option, legend: { show: false } } : option} height="100%" live={live}
         optionDeps={[style, locale, decimals, dark, reporting.timeZone, reporting.companyPalette, cell.referenceLines, measureLabels, cell.truncated]}

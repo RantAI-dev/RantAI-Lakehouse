@@ -110,6 +110,14 @@ export function parseTimestamp(value: string): Date {
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(value)) {
     return new Date(`${value.replace(" ", "T")}Z`)
   }
+  // Rust `time`'s `OffsetDateTime::to_string()` writes an unpadded hour and a
+  // space before the offset ("2026-11-19 8:22:19.679267 +00:00:00"), which
+  // `new Date` rejects. Normalize that exact shape to ISO 8601.
+  const rust = /^(\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?) ([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value)
+  if (rust) {
+    const [, date, hour, minute, second, sign, offsetHour, offsetMinute] = rust
+    return new Date(`${date}T${hour.padStart(2, "0")}:${minute}:${second}${sign}${offsetHour}:${offsetMinute}`)
+  }
   return new Date(value)
 }
 

@@ -627,7 +627,7 @@ async fn authorise_incident(
             &[],
         )
         .await?;
-        if !scope.can_see_rule(&rule) {
+        if !scope.can_see_rule_for_incident(&rule) {
             return Ok(None);
         }
         let redacted_detail = (!scope.can_see_observed_value(&rule))
