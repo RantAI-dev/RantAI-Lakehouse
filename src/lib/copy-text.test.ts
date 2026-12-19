@@ -59,6 +59,34 @@ describe("copyText", () => {
     expect(await copyText("x")).toBe(false)
     expect(document.querySelector("textarea")).toBeNull()
   })
+
+  it("puts the fallback textarea inside an open menu when focus is held there (UX-13)", async () => {
+    setClipboard(undefined)
+    const menu = document.createElement("div")
+    menu.setAttribute("role", "menu")
+    const item = document.createElement("div")
+    item.setAttribute("role", "menuitem")
+    item.tabIndex = -1
+    menu.appendChild(item)
+    document.body.appendChild(menu)
+    item.focus()
+
+    const captured: { value: string; inMenu: boolean }[] = []
+    document.execCommand = mock((cmd: string) => {
+      const area = document.activeElement as HTMLTextAreaElement | null
+      captured.push({
+        value: area?.value ?? "",
+        inMenu: area?.closest('[role="menu"]') !== null,
+      })
+      return cmd === "copy"
+    }) as unknown as typeof document.execCommand
+    try {
+      expect(await copyText("a-user-id")).toBe(true)
+      expect(captured).toEqual([{ value: "a-user-id", inMenu: true }])
+    } finally {
+      menu.remove()
+    }
+  })
 })
 
 /**

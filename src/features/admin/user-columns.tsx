@@ -335,10 +335,14 @@ export function getUserColumns({
                   <span>View details</span>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
+                {/* UX-13 / QA LH-EXTRA-02: each row-menu copy confirms it
+                    worked (and `copyTextWithToast` reports an honest
+                    failure). Over plain http the textarea fallback lands
+                    inside this open menu, where focus is held. */}
                 {user.email ? (
                   <DropdownMenuItem
                     onClick={() => {
-                      void copyTextWithToast(user.email ?? "")
+                      void copyTextWithToast(user.email ?? "", "Email copied")
                     }}
                   >
                     <Copy className="size-4" />
@@ -347,7 +351,7 @@ export function getUserColumns({
                 ) : null}
                 <DropdownMenuItem
                   onClick={() => {
-                    void copyTextWithToast(user.username)
+                    void copyTextWithToast(user.username, "Username copied")
                   }}
                 >
                   <Copy className="size-4" />
@@ -355,7 +359,7 @@ export function getUserColumns({
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={() => {
-                    void copyTextWithToast(user.id)
+                    void copyTextWithToast(user.id, "User ID copied")
                   }}
                 >
                   <UserIcon className="size-4" />

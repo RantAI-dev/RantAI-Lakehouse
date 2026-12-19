@@ -31,7 +31,8 @@ mock.module("next/navigation", () => ({
 }))
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
+import { toast } from "sonner"
 import { AuthProvider } from "@/features/auth/auth-provider"
 import { TableProviders } from "@/components/app-shell/table-providers"
 import type { User } from "@/services"
@@ -893,5 +894,151 @@ describe("UsersPage email display (ADM-11 D2/D11)", () => {
     renderPage()
     await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
     expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(1)
+  })
+})
+
+describe("UsersPage row-menu copy (UX-13, QA LH-EXTRA-02)", () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  const originalExec = document.execCommand
+  const originalSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext")
+
+  const COPY_CASES = [
+    { name: /copy email/i, value: ROW.email ?? "", message: "Email copied" },
+    { name: /copy username/i, value: ROW.username, message: "Username copied" },
+    { name: /copy user id/i, value: ROW.id, message: "User ID copied" },
+  ]
+
+  afterEach(() => {
+    if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard)
+    else delete (navigator as unknown as Record<string, unknown>).clipboard
+    if (originalExec) document.execCommand = originalExec
+    else delete (document as unknown as Record<string, unknown>).execCommand
+    if (originalSecure) Object.defineProperty(globalThis, "isSecureContext", originalSecure)
+    else delete (globalThis as unknown as Record<string, unknown>).isSecureContext
+  })
+
+  async function openCopyAction(name: RegExp) {
+    fireEvent.pointerDown(screen.getByRole("button", { name: /user actions/i }))
+    const item = await screen.findByRole("menuitem", { name })
+    // A real click focuses the item, so focus is held in the menu while
+    // its onClick runs.
+    item.focus()
+    fireEvent.click(item)
+  }
+
+  it("copies email, username and user ID with the async clipboard API and confirms each", async () => {
+    setupFetch({})
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+
+    const writeText = mock(async (text: string) => {
+      void text
+    })
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    })
+    Object.defineProperty(globalThis, "isSecureContext", {
+      value: true,
+      configurable: true,
+    })
+    const exec = mock(() => true)
+    ;(document as unknown as Record<string, unknown>).execCommand = exec
+    const successes = spyOn(toast, "success").mockImplementation(() => 1)
+    const errors = spyOn(toast, "error").mockImplementation(() => 1)
+    try {
+      for (const action of COPY_CASES) {
+        writeText.mockClear()
+        successes.mockClear()
+        await openCopyAction(action.name)
+        await waitFor(() => expect(writeText.mock.calls).toEqual([[action.value]]))
+        await waitFor(() =>
+          expect(successes.mock.calls.map((call) => call[0])).toEqual([action.message])
+        )
+      }
+      expect(exec).not.toHaveBeenCalled()
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      successes.mockRestore()
+      errors.mockRestore()
+    }
+  })
+
+  it("copies the same values over plain http via the textarea fallback inside the open menu, with a success toast", async () => {
+    setupFetch({})
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    })
+    Object.defineProperty(globalThis, "isSecureContext", {
+      value: false,
+      configurable: true,
+    })
+    const captured: { value: string; inMenu: boolean }[] = []
+    ;(document as unknown as Record<string, unknown>).execCommand = mock(
+      (command: string) => {
+        const area = document.activeElement as HTMLTextAreaElement | null
+        captured.push({
+          value: area?.value ?? "",
+          inMenu: area?.closest('[role="menu"]') !== null,
+        })
+        return command === "copy"
+      }
+    )
+    const successes = spyOn(toast, "success").mockImplementation(() => 1)
+    const errors = spyOn(toast, "error").mockImplementation(() => 1)
+    try {
+      for (const action of COPY_CASES) {
+        successes.mockClear()
+        await openCopyAction(action.name)
+        await waitFor(() =>
+          expect(successes.mock.calls.map((call) => call[0])).toEqual([action.message])
+        )
+        expect(captured.at(-1)).toEqual({ value: action.value, inMenu: true })
+      }
+      expect(captured.map((entry) => entry.value)).toEqual(
+        COPY_CASES.map((action) => action.value)
+      )
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      successes.mockRestore()
+      errors.mockRestore()
+    }
+  })
+
+  it("shows the honest failure toast when the browser refuses the row-menu copy", async () => {
+    setupFetch({})
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    })
+    Object.defineProperty(globalThis, "isSecureContext", {
+      value: false,
+      configurable: true,
+    })
+    ;(document as unknown as Record<string, unknown>).execCommand = mock(() => false)
+    const successes = spyOn(toast, "success").mockImplementation(() => 1)
+    const errors = spyOn(toast, "error").mockImplementation(() => 1)
+    try {
+      await openCopyAction(/copy user id/i)
+      await waitFor(() => expect(errors).toHaveBeenCalledTimes(1))
+      expect(errors.mock.calls[0]?.[0]).toBe("Could not copy")
+      expect(errors.mock.calls[0]?.[1]?.description).toBe(
+        "The browser refused the copy. Select the text and copy it by hand."
+      )
+      expect(successes).not.toHaveBeenCalled()
+    } finally {
+      successes.mockRestore()
+      errors.mockRestore()
+    }
   })
 })
