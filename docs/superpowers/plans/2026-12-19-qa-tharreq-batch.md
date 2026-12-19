@@ -409,6 +409,57 @@ part of the final verification block before the PR.
   answer link; `AI-45` needs the live "Make this monthly" request
   (`LH-BI-9-09`).
 
+**gmktec retest 2026-12-19 17:49–17:58 WIB (Carol admin, browser-use on
+`f71e767f1`; staging waived by owner).** Evidence in
+`~/rantai/RantAI-Lakehouse/test-evidence/` per case.
+- `LH-RPT-1-08` (AI-44) **PASS**: Copilot Build "Send this dashboard to me
+  every Monday as a PDF." returned a `create_report_subscription`
+  needs-confirmation card with summary `every Monday at 08:00 (the report time
+  zone)`, no "That schedule is not valid."; Confirm executed and created
+  subscription `4ff73b4f-c75a-4340-9ef0-6dc006a0ad41` — weekly Monday 08:00
+  `Asia/Jakarta`, PDF A4 portrait, recipient Carol alone, `paused:false`.
+  Existing paused RPT subscription untouched.
+- `LH-RPT-1-09` (AI-44) **PASS**: Build "Send this dashboard every Monday at
+  09:00 as a PDF to Alice Analyst." called `find_report_recipients` then
+  `create_report_subscription` -> pending approval `appr-374157fc-e4af-4036-a6fe-f4cf837a5d57`
+  (`run-appr-1e916baf-997a-493c-9409-8e0138f92033`), no subscription executed.
+  Answer says waiting in Approvals (`/governance/approvals`); card link
+  `/governance/approvals?id=appr-...`; page 200 shows the pending row; no
+  `/agents/approvals` in answer/DOM/network. Requester Carol's Approve/Reject
+  disabled ("You asked for this action; someone else must approve it"), so
+  rejection is not available to the requester; approval remains pending and
+  the subscription list is still only the two existing items (no Alice/09:00
+  subscription).
+- `LH-BI-9-09` (AI-45) **PASS**: temporary chart `u_6dd22119` (source
+  `qa_bi84_daily`, line, title `QA AI45 Total revenue`, subtitle
+  `QA AI45 Total revenue per day`, X `tanggal`, grain day) updated via
+  Copilot Build "Make the QA AI45 Total revenue chart monthly." with
+  `update_chart` grain month, `updated:true`; reloaded dashboard API and tile
+  show subtitle `QA AI45 Total revenue per month` and no `per day`; temp chart
+  deleted afterwards, board/other chart/paused subscription untouched.
+- `LH-BI-2-07` (AI-47) **FAIL**: Ask "What is the average jumlah in
+  mart_wisman?" streamed status/reasoning → `run_sql` directly (`toolTrace:
+  [run_sql]` only), with no `list_metrics` call, no empty metric note, and no
+  pre-SQL sentence saying no saved metric exists; final SQL answer was
+  correct (11,569.68 across 720 rows) but decision 6's before-query statement
+  was missing. Evidence `LH-BI-2-07_final_answer_tool_steps.png`,
+  `LH-BI-2-07_ai_chat_events.txt`.
+
+**Review fix for AI-47 (`5a105781b`).** Widened the shared
+`named_metrics_first!` rule to ANY numeric/aggregate question (total, count,
+average, percentage, share, growth, ranking) and explicitly requires
+`list_metrics` even when the question names a table or column; strengthened
+the empty `list_metrics` result note to say no saved metric exists before
+`run_sql` and never after; added the same order to the `run_sql` tool
+description; updated `tool_schemas.json`, prompt hash and size pins. Checks:
+`ai_prompt_size::the_chat_prompt_and_its_tools_stay_under_the_owner_target` —
+pass (admin Build 80,758, admin Ask 21,733, viewer Build 34,834);
+`ai_sql_help::a_chat_with_no_allowlist_is_offered_today_s_tools_and_today_s_prompt`
+— pass (new hash `b2f4c1a3...20b9`); `routes::ai::registry::tests` — 44 passed,
+1 ignored (schema snapshot byte-identical); `routes::ai::prompt::tests` — 93
+passed; `tool-step.test.tsx` — 32 passed; eslint/fmt/diff-check clean.
+Deployed to gmktec at `5a105781b`; live AI-47 retest pending.
+
 ### Security track — `fix/qa-tharreq-sec` (`SEC-109`, `SEC-110`)
 
 **Developer handoff (child agent).** Commits `00e7db3dd` (SEC-109),
