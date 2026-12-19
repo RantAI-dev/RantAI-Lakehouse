@@ -509,6 +509,64 @@ block before the PR.
   `LH-BI-14-03`, `LH-BI-58-05` (SEC-110) still need the narrowed-role browser
   retest after deploy.
 
+**gmktec retest 2026-12-19 18:07–18:14 WIB (qa-sec / qa-sec-viewer / Carol
+admin, browser-use on `f71e767f1`; staging waived by owner) — all five PASS.**
+Fixtures: `qa-sec` role `QA SEC Narrow` (dashboard/catalog/lineage/alert read;
+only `serving.mart_wisman`), `qa-sec-viewer` Dashboard Viewer (`dashboard:read`
+only), Carol rule `al_16c917ae` on `mart_wisman` target
+`https://hooks.example.test/sec109`; created qa-sec own chart alert
+`al_60d0f960` (chart `u_b04f72a4`, email `qa-sec@lakehouse.test`) and left in
+place; paused RPT subscription untouched; ended signed back in as Carol SSO.
+Evidence: `C:\Users\kleop\lake-test\tharreq_evidence\` per case screenshots.
+- `LH-EXTRA-12` **PASS**: qa-sec `/api/auth/me` role `QA SEC Narrow` with only
+  dashboard/catalog/lineage/alert read; `GET /api/alerts` → 200 `{"rules":[]}`
+  (Carol rule `al_16c917ae`, owner `472bd9ae-...`, target
+  `https://hooks.example.test/sec109` absent); `/alerts?tab=rules` shows
+  `No results.` with no edit/delete/toggle/clickable Carol rule; PUT/DELETE
+  `al_16c917ae` as read-only qa-sec → 403
+  `{"error":"permission_denied: alert:write"}` and no mutation (non-owner
+  alert:write 404 covered by Rust tests). Evidence
+  `LH-EXTRA-12_rules_empty_no_carol.png`.
+- `LH-GOV-7-03` **PASS**: same narrowed-role alert surface; write attempts 403
+  `permission_denied: alert:write`; no mutation; Carol rule unchanged.
+  Evidence `LH-GOV-7-03_rules_empty_no_carol.png`.
+- `LH-BI-19-05` **PASS**: qa-sec chart tile menu has `Alert me…` and
+  `Where does this come from`; saved own-email chart alert via `POST /api/alerts`
+  → 200 rule `al_60d0f960` (`QA SEC Narrow` owner, chart `u_b04f72a4`,
+  condition any_rows, email target), visible success "Alert saved / It is sent
+  once when the value crosses the line, and once when it is back."; later
+  `GET /api/alerts` returns only own `al_60d0f960` with Carol rule/target still
+  absent. qa-sec-viewer `/api/auth/me` permissions only `dashboard:read`; chart
+  tile menu has no `Alert me…`; `GET /api/alerts` → 403
+  `permission_denied: alert:read, alert:write`. Evidence
+  `LH-BI-19-05_qasec_chart_menu_alert_me.png`,
+  `LH-BI-19-05_qasec_alert_saved.png`,
+  `LH-BI-19-05_qasec_rules_own_alert.png`,
+  `LH-BI-19-05_viewer_chart_menu_no_alert.png`.
+- `LH-BI-14-03` **PASS**: qa-sec `GET /api/governance/lineage?focus=serving.mart_kuliner`
+  → 404 `{"error":"Asset not found"}` and `?focus=serving.mart_nope` → identical
+  404; `?focus=serving.mart_wisman` → 200 supported:true with nodes
+  `chart:u_b04f72a4`, `dataset:wisman-bulanan`, `source:Badan Pusat Statistik`,
+  `table:serving.mart_wisman` (focus) and 3 edges. qa-sec-viewer
+  `GET /api/governance/lineage?focus=serving.mart_wisman` → 403
+  `permission_denied: lineage:read`; "Where does this come from" panel refusal
+  "Lineage needs the lineage permission; ask your administrator." Evidence
+  `LH-BI-14-03_qasec_lineage_forbidden.png`,
+  `LH-BI-14-03_qasec_lineage_allowed_wisman.png`,
+  `LH-BI-14-03_viewer_lineage_refusal.png`.
+- `LH-BI-58-05` **PASS**: qa-sec `POST /api/dashboard/specs/preview` for
+  `mart_kuliner` with wrong measure `no_such_column` and real measure
+  `jumlah_usaha` both returned identical 404
+  `{"error":"Gold mart 'mart_kuliner' not found in serving."}`; unknown
+  `mart_nope` returned 404 `{"error":"Gold mart 'mart_nope' not found in
+  serving."}` same shape; allowed `mart_wisman` dimension `negara` measure
+  `jumlah` returned 200 with 12 rows (e.g. Malaysia 1571564, Singapura 1438784,
+  Australia 1159316; truncated:false). Evidence
+  `LH-BI-58-05_preview_refusals_evidence.png`.
+- Carol control `GET /api/alerts`: includes unchanged `al_16c917ae` with target
+  `https://hooks.example.test/sec109` and `al_60d0f960`; evidence
+  `LH-GOV-7-03_carol_rules_both.png`, `LH-GOV-7-03_carol_dashboard_after.png`.
+
 ### Charts track — `fix/qa-tharreq-charts` (`BI-79`, `BI-80`, `BI-84`)
 
 **Developer handoff (child agent).** Commits `6178fef46` (BI-79),
@@ -555,6 +613,79 @@ final verification block before the PR.
 - [Observation] BI-80 reference-line preview fix covers the SQL-source preview
   route and disables entrance animation on replaced chart options; retest
   confirms the palette-change case on gmktec (`LH-BI-17-01`).
+
+**gmktec retest 2026-12-19 18:13–18:26 WIB (Carol admin, browser-use on
+`f71e767f1`; staging waived by owner) — 4 PASS, 1 FAIL (BI-84 fixed).**
+Temporary charts were deleted after verification; dashboard left with original
+Wisman chart only. Evidence in `C:\Users\kleop\lake-test\tharreq_evidence\`.
+- `LH-BI-16-03` (BI-79) **PASS** (temp chart `u_1f8d6601` deleted):
+  `qa_bi79_world` (21 countries) → Region map, World — countries, Region column
+  `negara`, Value sum `kunjungan`, limit 20. Builder preview showed "Some rows
+  were left out: this chart shows at most 20 rows." and "Showing the first 20
+  groups" (not `20 groups` as complete). Saved tile shows the fixed sentence
+  and dashboard API result has rowsLen 20, `truncated:true`,
+  `truncatedLimit:20`. Evidence `LH-BI-16-03_builder_preview.png`,
+  `LH-BI-16-03_saved_tile.png`.
+- `LH-BI-17-02` (BI-79) **PASS** (temp chart `u_66099599` deleted):
+  `qa_bi79_dates` Line, X `tanggal`, Value sum `nilai`, limit 20, order none.
+  Preview API returned 20 rows strictly ascending `2026-11-01` (110),
+  `2026-11-02` (120), … `2026-11-20` (300), `truncated:true`,
+  `truncatedLimit:20`; builder note shows truncation; saved dashboard result
+  first/last rows and rowCount/truncated confirm chronological order and tile
+  shows the truncation sentence. Evidence `LH-BI-17-02_builder_preview.png`,
+  `LH-BI-17-02_saved_tile.png`.
+- `LH-BI-17-03` (BI-79) **PASS** (temp chart `u_4a7ef49e` deleted):
+  `qa_bi79_points` Scatter, dimension `kota`, X metric sum `penjualan`, Y
+  metric sum `kunjungan`, clusters on, 3 groups. Preview API request included
+  `clusters:{"k":3}`, `limit:20`; response rows length 20, `clusterRows` length
+  30, `truncated:true`, `truncatedLimit:20`; preview/tile text "Clusters of
+  all 30 points; the first 20 shown." plus max-20 truncation sentence; legend
+  entries wrapped and fully visible (`Cluster 1 (n = 13; x̄ = 184, ȳ = 78)`,
+  `Cluster 2 (n = 9; x̄ = 265, ȳ = 148)`, `Cluster 3 (n = 8; x̄ = 168, ȳ = 153)`).
+  Evidence `LH-BI-17-03_builder_clusters_preview.png`,
+  `LH-BI-17-03_legend_closeup.png`, `LH-BI-17-03_saved_tile.png`.
+- `LH-BI-17-01` (BI-80) **PASS** (temp chart `u_1a38c911` deleted):
+  `mart_wisman` Bar, X `negara`, Value sum `jumlah`, limit 20; Style number
+  format Currency compact, decimals 2, currency IDR symbol Rp. Builder Y-axis
+  labels `Rp 1,80 M`, `Rp 1,50 M`, `Rp 1,20 M`, `Rp 900,00 K`, `Rp 600,00 K`,
+  `Rp 300,00 K`, `Rp 0,00` (commas); reference line kind A value 1000000 label
+  `Target` rendered dashed orange across full plot with label `Target Rp 1,00
+  M`; after palette Default → Bright line stayed full at same y/value/label,
+  350 ms and 2 s screenshots byte-identical; saved definition
+  `colors.palette="bright"`, `referenceLines:[{"label":"Target","value":1000000}]`;
+  reader tile shows same Y-axis and full-width reference line with Target Rp
+  1,00 M. Evidence `LH-BI-17-01_builder_rupiah_compact.png`,
+  `LH-BI-17-01_builder_reference_line_before_palette.png`,
+  `LH-BI-17-01_builder_palette_change_350ms.png`,
+  `LH-BI-17-01_builder_after_palette_bright.png`,
+  `LH-BI-17-01_saved_tile.png`, `LH-BI-17-01_saved_tile_full.png`,
+  `LH-BI-17-01_zoom_axis_labels.png`, `LH-BI-17-01_zoom_target_label.png`.
+- `LH-BI-2-03` (BI-84) **FAIL initially — real ClickHouse SQL bug**: builder on
+  `qa_bi84_daily` KPI Value sum `kunjungan`, Compare with Previous period / Date
+  column `tanggal` / Period Month. `POST /api/dashboard/specs/preview` returned
+  200 with `result.error` "This chart could not be loaded."/`errorId
+  "1ea33c2a43"` (also refs 45d31f38cd, 80c9069258, d18473f516, a733651c22,
+  234c5f8605); Create chart error ref `cee7a59013`; no chart created. API logs:
+  raw ClickHouse code 215 `NOT_AN_AGGREGATE`: `Column
+  'serving.qa_bi84_daily.tanggal' is not under aggregate function and not in
+  GROUP BY keys` in `SELECT date_trunc('month', tanggal) AS tanggal,
+  round(sum(kunjungan), 6) AS v FROM serving.qa_bi84_daily WHERE
+  date_trunc('month', tanggal) IS NOT NULL GROUP BY date_trunc('month',
+  tanggal)` — the SELECT alias `tanggal` shadowed the source column in
+  WHERE/GROUP BY on ClickHouse 26.8. Evidence
+  `LH-BI-2-03_builder_kpi_value.png`,
+  `LH-BI-2-03_builder_prev_period.png`,
+  `LH-BI-2-03_builder_create_db_error.png`.
+- **Review fix for BI-84 (`2b0db6cc3`)**: `kpi_trend_sql` now aggregates under
+  a distinct `__bi_kpi_bucket` alias and projects it to the requested date
+  column name one layer above (`__f`/`__s_proj`), so the source column is never
+  shadowed in WHERE/GROUP BY; updated the timestamp-week/timestamp-month and
+  `seen_at` SQL shape tests and added an assertion that the grouped alias is
+  not the source column. `cargo test -p lakehouse-bi --lib` — 687 pass, 0 fail,
+  4 ignored; `cargo fmt --all -- --check` — clean. Deploy + preview smoke and
+  browser retest pending. Fixture facts from the failed run: `qa_bi84_daily`
+  columns `tanggal Date`, `kunjungan UInt32`; 749 rows 2024-12-01..2026-12-19;
+  ClickHouse `toDate(now('Asia/Jakarta'))` = 2026-12-19.
 
 ## Out of scope
 
