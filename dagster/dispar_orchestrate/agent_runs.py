@@ -197,7 +197,7 @@ def run_agent_employee(context) -> dict[str, Any]:
       `waiting_approval` (a `WriteHigh` tool call inside the run is now
       sitting in the approvals inbox). All three are LOGGED, not raised:
       `waiting_approval` is a legitimate, expected pause — a human decides
-      later via `/agents/approvals` — and `failed` is the employee's OWN
+      later via `/governance/approvals` — and `failed` is the employee's OWN
       run failing (e.g. its prompt asked for something the LLM couldn't
       do), not this job failing to trigger it. This job's job is "did the
       trigger succeed", not "did the employee's task succeed".
