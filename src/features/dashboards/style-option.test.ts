@@ -301,3 +301,24 @@ describe("reference lines", () => {
     expect(out.yAxis[1]!.max).toBeUndefined()
   })
 })
+
+
+describe("reference lines after a palette change (BI-80, QA LH-BI-17-01)", () => {
+  test("the rebuilt option keeps the line at its value with the widened axis, as the reader draws it", () => {
+    const ctx = { values: () => [1200, 2400, 600], format: (_m: string | undefined, v: number) => String(Math.round(v)) }
+    const optionFor = (palette: string) => {
+      const style: StyleFields = { colors: { palette }, axes: { y: { title: "Visitors" } } }
+      const built = buildOption({ kind: "bar", x: "k", y: "v" } as never, rows, false, { style, locale: "en-US", companyPalette: [] })
+      const styled = styleOption(built, { kind: "bar", y: "v", style, locale: "en-US", decimals: 0, columns: ["v"], referenceLines: [{ value: 9000, label: "Goal" }] })
+      return withReferenceLines(styled.option, [{ value: 9000, label: "Goal" }], false, false, ctx, ["v"]) as unknown as {
+        series: { markLine?: { data: { yAxis: number; name: string }[]; label: { formatter: (p: { name?: string; value?: number }) => string } } }[]; yAxis: { max: (r: { max: number }) => number }
+      }
+    }
+    const before = optionFor("default")
+    const after = optionFor("muted")
+    expect(after.series[0]!.markLine?.data).toEqual([{ yAxis: 9000, name: "Goal" }])
+    expect(after.series[0]!.markLine?.label.formatter({ name: "Goal", value: 9000 })).toBe("Goal 9000")
+    expect(after.yAxis.max({ max: 2400 })).toBe(10000)
+    expect(after.series[0]!.markLine?.data).toEqual(before.series[0]!.markLine?.data)
+  })
+})

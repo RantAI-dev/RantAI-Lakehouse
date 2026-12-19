@@ -33,10 +33,14 @@ describe("EChart applies an option only when it changed", () => {
     expect(setOption).toHaveBeenCalledTimes(1)
   })
 
-  it("applies again when the chart really changes", () => {
+  it("applies again when the chart really changes, without replaying the entrance animation", () => {
     const { rerender } = render(<Tile target={1500000} tick={0} />)
     rerender(<Tile target={2000000} tick={1} />)
     expect(setOption).toHaveBeenCalledTimes(2)
+    // BI-80: a replaced option (a palette change in the builder preview) is a
+    // clean redraw, so the reference line is drawn whole at its final label.
+    expect((setOption.mock.calls[1] as unknown[])[0]).toMatchObject({ animation: false })
+    expect((setOption.mock.calls[0] as unknown[])[0]).not.toMatchObject({ animation: false })
   })
 })
 

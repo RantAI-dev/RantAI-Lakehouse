@@ -22,10 +22,21 @@ describe("formatValue", () => {
 
   // QA LH-BI-1-06 (BI-55, D12): the English number locale has no symbol for
   // IDR, so the console asks Intl for its narrow symbol, which is "Rp".
+  // BI-80 (QA LH-BI-17-01): a compact Rupiah amount keeps Indonesian decimal
+  // punctuation even in the English locale ("Rp 3,01 M", not "Rp 3.01 M").
   test("a rupiah amount reads Rp in the English number locale too", () => {
-    expect(formatValue(1234567.891, { style: "compact", currency: "IDR", decimals: 2 }, "en-US")).toBe("Rp 1.23 M")
-    expect(formatValue(-1234567.891, { style: "compact", currency: "IDR", decimals: 2 }, "en-US")).toBe("-Rp 1.23 M")
+    expect(formatValue(1234567.891, { style: "compact", currency: "IDR", decimals: 2 }, "en-US")).toBe("Rp 1,23 M")
+    expect(formatValue(-1234567.891, { style: "compact", currency: "IDR", decimals: 2 }, "en-US")).toBe("-Rp 1,23 M")
     expect(formatValue(1234, { style: "currency", currency: "IDR", decimals: 0 }, "en-US")).toBe("Rp 1,234")
+  })
+
+  test("compact IDR keeps Indonesian decimal separators and the configured decimal count (BI-80)", () => {
+    expect(formatValue(3_010_000, { style: "compact", currency: "IDR", decimals: 2 }, "en-US")).toBe("Rp 3,01 M")
+    expect(formatValue(1_200_000, { style: "compact", currency: "IDR", decimals: 2 }, "en-US")).toBe("Rp 1,20 M")
+    expect(formatValue(3_010_000, { style: "compact", currency: "IDR", decimals: 1 }, "id-ID")).toBe("Rp 3,0 M")
+    // Other currencies keep the deployment locale's own separators.
+    expect(formatValue(1_200_000, { style: "compact", currency: "USD", decimals: 2 }, "en-US")).toBe("$1.20 M")
+    expect(formatValue(1_200_000, { style: "compact", currency: "USD", decimals: 2 }, "id-ID")).toBe("US$1,20 M")
   })
 
   test("a rupiah amount shown as its code still reads IDR, and other currencies keep their symbol", () => {
@@ -89,6 +100,7 @@ describe("formatAxisValue", () => {
 
   test("a currency axis shortens large amounts and honours set decimals", () => {
     expect(formatAxisValue(2_500_000, { style: "currency", currency: "IDR" }, "id-ID")).toBe("Rp 2,5 M")
+    expect(formatAxisValue(2_500_000, { style: "currency", currency: "IDR" }, "en-US")).toBe("Rp 2,5 M")
     expect(formatAxisValue(2_500_000, { style: "currency", currency: "IDR", decimals: 0 }, "id-ID")).toBe("Rp 2.500.000")
     expect(formatCompactCurrency(1500, { style: "compact", currency: "USD" })).toBe("$1.5 K")
   })
