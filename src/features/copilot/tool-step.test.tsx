@@ -470,3 +470,24 @@ describe("an approval step links to the real approvals page (AI-44)", () => {
     expect(link.getAttribute("href")).not.toContain("/agents/approvals")
   })
 })
+
+describe("a metric lookup step with no match (AI-47)", () => {
+  it("shows the no-match note in the expanded step result", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "list_metrics",
+          args: {},
+          ok: true,
+          result: {
+            metrics: [],
+            note: "No saved metric matches this question. Say in one sentence that no saved metric exists before you write SQL with run_sql.",
+          },
+        }}
+      />,
+    )
+    fireEvent.click(container.querySelector("button")!)
+    expect(container.textContent).toContain("No saved metric matches this question")
+    expect(container.textContent).toContain("before you write SQL")
+  })
+})

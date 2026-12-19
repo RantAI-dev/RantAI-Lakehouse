@@ -470,6 +470,34 @@ async fn a_rejected_ask_does_not_open_the_way_for_a_second_ask_after_a_query() {
     assert_eq!(trace[3]["result"]["error"], LATE_ASK_REFUSAL);
 }
 
+/// `AI-47` (QA `LH-BI-2-07`): a numeric question whose lookup finds no saved
+/// metric gets the no-match fact in the tool result, so the reply can state it
+/// before calling `run_sql`.
+#[tokio::test]
+async fn a_metric_lookup_with_no_match_tells_the_model_to_say_so_before_sql() {
+    let llm = mock_model(vec![
+        model_round(None, &[("call_1", "list_metrics", "{}")]),
+        model_round(
+            Some("No saved metric matches that question, so here is the SQL result."),
+            &[],
+        ),
+    ])
+    .await;
+    let ch = mock_clickhouse().await;
+
+    let body = chat(&llm, &ch, "Berapa total pengeluaran bulan ini?").await;
+
+    let trace = body["toolTrace"].as_array().expect("trace is a list");
+    assert_eq!(trace.len(), 1, "one lookup then the answer: {trace:?}");
+    assert_eq!(trace[0]["tool"], "list_metrics");
+    assert_eq!(trace[0]["ok"], true, "{trace:?}");
+    let note = trace[0]["result"]["note"]
+        .as_str()
+        .expect("the empty lookup carries a no-match note");
+    assert!(note.contains("No saved metric matches"), "{note}");
+    assert!(note.contains("before you write SQL"), "{note}");
+}
+
 #[tokio::test]
 async fn an_ask_after_a_successful_metric_lookup_is_accepted() {
     // `AI-17`: a lookup is not a query. `list_metrics` answers names and
