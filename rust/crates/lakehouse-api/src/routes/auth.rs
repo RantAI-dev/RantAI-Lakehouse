@@ -4621,7 +4621,9 @@ mod tests {
             detail.as_deref(),
             Some("Single sign-on refused: the account is deactivated.")
         );
-        assert!(args.contains(&username), "{args}");
+        if !username.contains('@') {
+            assert!(args.contains(&username), "{args}");
+        }
         assert!(args.contains("deactivated-users-subject"), "{args}");
         assert!(
             !args.contains("rina@meridian.example") && !args.contains("id_token"),

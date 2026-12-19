@@ -1063,14 +1063,21 @@ impl OidcAuthenticator {
                         user_id = %app_user_id,
                         "OIDC sign-in refused: the linked account is deactivated"
                     );
+                    let mut args = serde_json::json!({
+                        "provider": self.provider_label,
+                        "subject": claims.sub,
+                        "userId": app_user_id.to_string(),
+                    });
+                    // ADM-28: never put an email address on the audit row;
+                    // a username that is itself an email is omitted.
+                    if !username.contains('@')
+                        && let Some(map) = args.as_object_mut()
+                    {
+                        map.insert("username".to_owned(), serde_json::json!(username));
+                    }
                     self.audit_login_refused(
                         "Single sign-on refused: the account is deactivated.",
-                        serde_json::json!({
-                            "provider": self.provider_label,
-                            "subject": claims.sub,
-                            "userId": app_user_id.to_string(),
-                            "username": username,
-                        }),
+                        args,
                         Some("user"),
                         Some(&app_user_id.to_string()),
                     )
@@ -1334,14 +1341,21 @@ impl OidcAuthenticator {
                 );
                 // QA LH-ADM-16-03 (`ADM-28`): the refusal names the target
                 // account (id and username), never the email or token.
+                let mut args = serde_json::json!({
+                    "provider": self.provider_label,
+                    "subject": claims.sub,
+                    "userId": id.to_string(),
+                });
+                // ADM-28: never put an email address on the audit row; a
+                // username that is itself an email is omitted.
+                if !username.contains('@')
+                    && let Some(map) = args.as_object_mut()
+                {
+                    map.insert("username".to_owned(), serde_json::json!(username));
+                }
                 self.audit_login_refused(
                     "Single sign-on refused: the account is deactivated.",
-                    serde_json::json!({
-                        "provider": self.provider_label,
-                        "subject": claims.sub,
-                        "userId": id.to_string(),
-                        "username": username,
-                    }),
+                    args,
                     Some("user"),
                     Some(&id.to_string()),
                 )
