@@ -642,9 +642,11 @@ mod tests {
         Ok(())
     }
 
-    /// `SEC-91` (`LH-EXTRA-12`): even within the same reachable catalog tenant,
-    /// a non-owner holding `alert:write` is refused from running someone else's
-    /// alert rule through the assistant, and the mart is never read.
+    /// `SEC-91` (`LH-EXTRA-12`) + `SEC-109`: even within the same reachable
+    /// catalog tenant, a non-owner holding `alert:write` is refused from
+    /// running someone else's mart alert rule through the assistant; `SEC-109`
+    /// makes another person's mart rule invisible (404 as unknown) and the mart
+    /// is never read.
     #[sqlx::test(migrations = "../../migrations")]
     async fn run_alert_rule_refuses_non_owner_alert_write(pool: sqlx::PgPool) -> sqlx::Result<()> {
         use lakehouse_auth::{PermissionSet, PrincipalId};
@@ -702,12 +704,7 @@ mod tests {
 
         let result = run_alert_rule(&state, Some(&non_owner), &args).await;
 
-        assert!(
-            result["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("Only the rule owner or a platform administrator")),
-            "{result}"
-        );
+        assert_eq!(result["error"], json!("alert rule not found."), "{result}");
         let asked = server
             .received_requests()
             .await

@@ -4373,6 +4373,10 @@ mod rule_scope_authorisation {
                     "enabled": "1", "created_at": "", "severity": "",
                     "pipeline": if existing.0.starts_with("pipeline_") { "pl-x" } else { "" },
                     "connector": existing.1,
+                    // `SEC-109`: the stored rule belongs to the test engineer,
+                    // so the own-rule operations below exercise their scope
+                    // (non-owner visibility is covered by the integration tests).
+                    "owner_id": Uuid::from_u128(7).to_string(),
                 }]
             })))
             .mount(&ch)
