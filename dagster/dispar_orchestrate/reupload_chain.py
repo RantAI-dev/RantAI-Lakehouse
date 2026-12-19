@@ -82,6 +82,7 @@ from dispar_orchestrate.authored_factory import (
     reupload_chain_graph,
     reupload_first_pipeline_entries,
 )
+from dispar_orchestrate.iso_timestamp import parse_iso_z_timestamp
 
 _LOGGER = logging.getLogger(__name__)
 AUTHORED_CHAIN_SENSOR_NAME = "authored_chain_sensor"
@@ -275,6 +276,25 @@ def _cursor(
         return None, None, {}
 
 
+def _prune_settled(
+    settled: dict[str, list[str]],
+    entries_by_pipeline: dict[str, dict[str, ChainEntry]],
+    open_root_ids: set[str],
+) -> dict[str, list[str]]:
+    """Keep only settled root ids still inside the active six-hour `open_roots`
+    window and belonging to a currently active chain pipeline (`BLD-28` /
+    PR #819 Opus review). A root that left the window can never be evaluated
+    again, so keeping its id only lets the cursor grow."""
+    pruned: dict[str, list[str]] = {}
+    for pipeline_id, items in settled.items():
+        if pipeline_id not in entries_by_pipeline:
+            continue
+        kept = [root_id for root_id in items if root_id in open_root_ids][-SETTLED_LIMIT:]
+        if kept:
+            pruned[pipeline_id] = kept
+    return pruned
+
+
 def _record_start_time(record: Any) -> float | None:
     """A run record's start time (Unix seconds), falling back to its creation
     or update timestamp for a queued run Dagster has not started yet."""
@@ -297,14 +317,10 @@ def _parse_trigger_created_at(raw: Any) -> float | None:
         text = raw.strip()
         if not text:
             return None
-        if text.endswith(("Z", "z")):
-            text = f"{text[:-1]}+00:00"
         try:
-            dt = datetime.fromisoformat(text)
+            dt = parse_iso_z_timestamp(text)
         except ValueError:
             return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
         val = dt.timestamp()
         return val if math.isfinite(val) else None
     return None
@@ -466,9 +482,13 @@ def build_authored_chain_sensor(
                     floors_by_pipeline[pid] = parsed_floors[pid]
                 else:
                     created_ts = created_at_by_pipeline.get(pid)
+                    # BLD-28 (PR #819 Opus review): tolerate up to 5 s of
+                    # clock skew when `createdAt` is slightly ahead of this
+                    # sensor's clock, so a just-created pipeline still gets
+                    # the new-pipeline grace instead of `floor = now`.
                     if (
                         created_ts is not None
-                        and 0.0 <= (now - created_ts) <= NEW_PIPELINE_CREATED_GRACE_SECONDS
+                        and -5.0 <= (now - created_ts) <= NEW_PIPELINE_CREATED_GRACE_SECONDS
                     ):
                         floors_by_pipeline[pid] = max(floor, created_ts)
                     else:
@@ -505,6 +525,14 @@ def build_authored_chain_sensor(
                 Root(run_id=record.dagster_run.run_id, table=table, end_time=end_time)
             )
 
+        # BLD-28 (PR #819 Opus review): prune each pipeline's `settled` list
+        # to root ids still present in the active six-hour `open_roots`
+        # window so the cursor cannot accumulate historical root ids forever.
+        open_root_ids = {root.run_id for root in open_roots}
+        settled_by_pipeline = _prune_settled(
+            settled_by_pipeline, entries_by_pipeline, open_root_ids
+        )
+
         # Keep only roots that are still unsettled and at/after the floor for
         # at least one pipeline (PR #819 G9 failure / BLD-14 P10).
         active_open_roots = [
@@ -519,11 +547,9 @@ def build_authored_chain_sensor(
         ]
 
         if not active_open_roots:
-            pruned_settled = {
-                pid: items[-SETTLED_LIMIT:]
-                for pid, items in settled_by_pipeline.items()
-                if pid in entries_by_pipeline and items
-            }
+            pruned_settled = _prune_settled(
+                settled_by_pipeline, entries_by_pipeline, open_root_ids
+            )
             if hasattr(context, "update_cursor"):
                 context.update_cursor(
                     json.dumps(
@@ -804,11 +830,9 @@ def build_authored_chain_sensor(
             if pipeline_waits:
                 all_waits.append(f"{pipeline_id}: {'; '.join(pipeline_waits)}")
 
-        pruned_settled = {
-            pid: items[-SETTLED_LIMIT:]
-            for pid, items in settled_by_pipeline.items()
-            if pid in entries_by_pipeline and items
-        }
+        pruned_settled = _prune_settled(
+            settled_by_pipeline, entries_by_pipeline, open_root_ids
+        )
         if hasattr(context, "update_cursor"):
             context.update_cursor(
                 json.dumps(

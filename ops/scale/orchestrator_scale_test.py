@@ -19,9 +19,10 @@ authored pipelines in two explicit modes:
 - `--mode compose` (live stack benchmark against a running Docker Compose stack):
   Connects to `API_URL` and `DAGSTER_URL`, verifies `/api/health`, inspects
   live Dagster GraphQL sensor inventory (asserting constant 3 authored sensors),
-  times `GET /api/pipelines/runnable` + `GET /api/pipelines/runnable/triggers`
-  and `POST /api/pipelines/runnable/lag-checks`, and optionally measures
-  code-location reload latency. Never fabricates results if the stack is down.
+  times `GET /api/pipelines/runnable` + `GET /api/pipelines/runnable/triggers`,
+  and only with `--include-lag-checks` also posts the live
+  `POST /api/pipelines/runnable/lag-checks` batch (which may launch real
+  pipeline runs). Never fabricates results if the stack is down.
 """
 
 from __future__ import annotations
@@ -429,7 +430,13 @@ def run_local(pipeline_count: int) -> dict[str, Any]:
     }
 
 
-def run_compose(api_url: str, dagster_url: str, token: str) -> dict[str, Any]:
+def run_compose(
+    api_url: str,
+    dagster_url: str,
+    token: str,
+    *,
+    include_lag_checks: bool = False,
+) -> dict[str, Any]:
     import requests
 
     api = api_url.rstrip("/")
@@ -454,15 +461,19 @@ def run_compose(api_url: str, dagster_url: str, token: str) -> dict[str, Any]:
     triggers_ms = (time.perf_counter() - t0) * 1000.0
     triggers_count = len(triggers_resp.json().get("pipelines", []))
 
-    t0 = time.perf_counter()
-    lag_resp = requests.post(
-        f"{api}/api/pipelines/runnable/lag-checks",
-        headers=headers,
-        json={},
-        timeout=30,
-    )
-    lag_resp.raise_for_status()
-    lag_ms = (time.perf_counter() - t0) * 1000.0
+    # BLD-28 (PR #819 Opus review): the live lag-checks endpoint evaluates
+    # every active pipeline and may launch real runs, so it is opt-in only.
+    lag_ms: float | None = None
+    if include_lag_checks:
+        t0 = time.perf_counter()
+        lag_resp = requests.post(
+            f"{api}/api/pipelines/runnable/lag-checks",
+            headers=headers,
+            json={},
+            timeout=30,
+        )
+        lag_resp.raise_for_status()
+        lag_ms = (time.perf_counter() - t0) * 1000.0
 
     # Query Dagster GraphQL for active sensor names and verify constant 3 authored sensors.
     gql_query = """
@@ -509,11 +520,17 @@ def run_compose(api_url: str, dagster_url: str, token: str) -> dict[str, Any]:
         "trigger_pipeline_count": triggers_count,
         "authored_sensor_count": len(sensor_names),
         "authored_sensors": sensor_names,
+        "include_lag_checks": include_lag_checks,
+        "lag_checks": (
+            "ran"
+            if include_lag_checks
+            else "skipped (pass --include-lag-checks to run live lag-checks)"
+        ),
         "timings_ms": {
             "health_ms": round(health_ms, 2),
             "runnable_ms": round(runnable_ms, 2),
             "triggers_ms": round(triggers_ms, 2),
-            "lag_checks_ms": round(lag_ms, 2),
+            "lag_checks_ms": round(lag_ms, 2) if lag_ms is not None else None,
             "dagster_graphql_ms": round(gql_ms, 2),
         },
     }
@@ -551,6 +568,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Orchestrator bearer token for --mode compose.",
     )
     parser.add_argument(
+        "--include-lag-checks",
+        action="store_true",
+        help=(
+            "In --mode compose, also run POST /api/pipelines/runnable/lag-checks "
+            "(may launch real pipeline runs). Off by default."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit raw JSON output only.",
@@ -560,7 +585,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "local":
         result = run_local(args.pipelines)
     else:
-        result = run_compose(args.api_url, args.dagster_url, args.token)
+        result = run_compose(
+            args.api_url,
+            args.dagster_url,
+            args.token,
+            include_lag_checks=args.include_lag_checks,
+        )
 
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))

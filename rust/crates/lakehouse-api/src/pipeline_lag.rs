@@ -2348,6 +2348,12 @@ pub const DEFAULT_BATCH_CONCURRENCY: usize = 4;
 /// before the next interval starts.
 pub const DEFAULT_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Extra grace after [`DEFAULT_BATCH_BUDGET`] for already-running lag checks
+/// to finish draining (`BLD-28` / PR #819 Opus review S1 follow-up). With the
+/// default 20 s budget the hard ceiling is 23 s, still under the consolidated
+/// `authored_lag_sensor`'s 25 s HTTP timeout.
+pub const BATCH_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Concurrency and wall-clock time budget for [`run_batch_with_config`].
 #[derive(Debug, Clone, Copy)]
 pub struct BatchConfig {
@@ -2544,6 +2550,10 @@ pub async fn run_batch_with_config(
     let concurrency = config.concurrency.max(1);
     let started_wall = tokio::time::Instant::now();
     let deadline = started_wall + config.budget;
+    // BLD-28 (PR #819 Opus review): the S1 drain must not wait forever for a
+    // stuck in-flight check, or the batched tick can outlive the consolidated
+    // sensor's 25 s HTTP timeout. Give in-flight checks 3 s past `deadline`.
+    let drain_deadline = deadline + BATCH_DRAIN_GRACE;
 
     let mut iter = pipelines.into_iter().peekable();
     let mut in_flight = FuturesUnordered::new();
@@ -2575,7 +2585,15 @@ pub async fn run_batch_with_config(
             // drain every already-running future cleanly instead of dropping
             // `in_flight` mid-commit and losing a `Run` decision whose
             // `requested_run_key` was already committed in `PostgreSQL`.
-            in_flight.next().await
+            // BLD-28: the drain itself is capped at `deadline + 3 s` so a
+            // stuck check cannot push the tick past the sensor's 25 s timeout.
+            match tokio::time::timeout_at(drain_deadline, in_flight.next()).await {
+                Ok(item) => item,
+                Err(_elapsed) => {
+                    budget_exhausted = true;
+                    break;
+                }
+            }
         } else {
             match tokio::time::timeout_at(deadline, in_flight.next()).await {
                 Ok(item) => item,
@@ -2615,7 +2633,15 @@ pub async fn run_batch_with_config(
         }
     }
 
-    let waiting = iter.count();
+    let abandoned_in_flight = in_flight.len();
+    drop(in_flight);
+    if abandoned_in_flight > 0 {
+        tracing::warn!(
+            abandoned_in_flight,
+            "target lag batch: drain ceiling reached; remaining in-flight checks will be retried next cycle"
+        );
+    }
+    let waiting = iter.count() + abandoned_in_flight;
 
     // BLD-24 D4a Opus R1 S2: re-filter `Decision::Run` pipeline IDs against
     // `status = 'ready'` in one SQL query so a pipeline paused mid-batch never
@@ -2712,6 +2738,18 @@ mod tests {
         fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
             self
         }
+    }
+
+    /// BLD-28 (PR #819 Opus review): the S1 drain ceiling is
+    /// `deadline + 3 s`, which with the default 20 s batch budget stays under
+    /// the consolidated lag sensor's 25 s HTTP timeout.
+    #[test]
+    fn batch_drain_ceiling_stays_under_the_sensor_http_timeout() {
+        assert_eq!(BATCH_DRAIN_GRACE, std::time::Duration::from_secs(3));
+        assert!(
+            DEFAULT_BATCH_BUDGET + BATCH_DRAIN_GRACE < std::time::Duration::from_secs(25),
+            "a drained batch tick must finish before the sensor's 25 s HTTP timeout"
+        );
     }
 
     /// BLD-2 review R4 SHOULD-FIX 4: `lock_timeout` (55P03) and
