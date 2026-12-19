@@ -452,6 +452,7 @@ async fn a_fabricated_engine_error_name_that_survives_repair_does_not_ship() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
+    let trace = body["toolTrace"].as_array().expect("trace is a list");
     let answer = body["answer"].as_str().unwrap_or_default();
     let trace_error = trace[0]["result"]["error"].as_str().unwrap_or_default();
     assert!(
