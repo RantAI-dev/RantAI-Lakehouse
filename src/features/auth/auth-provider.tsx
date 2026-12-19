@@ -230,17 +230,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const tokenOnlyPath = isTokenOnlyPath(pathname);
   React.useEffect(() => {
     // Token-only surfaces (`/embed/*`, `/public/*`, `/render/*`) have no
     // session to check; skip the `/api/auth/me` probe so an anonymous embed
     // does not log three 401s in the host console (`BI-81`, QA `LH-BI-26-02`).
-    if (isTokenOnlyPath(pathname)) {
+    if (tokenOnlyPath) {
       setUser(null);
       setStatus("unauthenticated");
       return;
     }
+    // Ordinary route changes inside the console must not re-probe the
+    // session on every navigation; only entering or leaving a token-only
+    // surface changes whether the one load applies.
     void load();
-  }, [load, pathname]);
+  }, [load, tokenOnlyPath]);
 
   // Redirect-to-login for protected paths. Skipped entirely on public
   // paths so `/public/dashboard/*` and `/embed/*` stay reachable logged
