@@ -23,8 +23,7 @@ use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::policy_engine::PolicyEngineObligations;
 use crate::routes::support::{
-    annotate_metric_labels, mart_columns, render_stored_spec, run_spec_sql, sources_for,
-    stored_chart_sql,
+    annotate_metric_labels, mart_columns, render_stored_spec, sources_for, stored_chart_sql,
 };
 use crate::state::AppState;
 use crate::upstream_error;
@@ -1609,10 +1608,11 @@ async fn render_board_payload(
                             let (id, mut val) = crate::routes::support::with_tile_rows(
                                 c.spec.kind,
                                 &filtered.sql,
-                                run_spec_sql(
+                                crate::routes::support::run_chart_spec_sql(
                                     ch,
                                     gate,
                                     &c.spec.id,
+                                    c,
                                     &filtered.sql,
                                     read_as,
                                     obligations,

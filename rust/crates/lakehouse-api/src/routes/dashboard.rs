@@ -37,8 +37,8 @@ use crate::routes::dashboard_organise::{
     require_editable_chart, snapshot, snapshot_as, visible_live_chart_board,
 };
 use crate::routes::support::{
-    effective_chart, is_numeric_type, mart_columns, render_stored_spec, run_spec_sql, sources_for,
-    stored_chart_sql, strip_non_ident,
+    effective_chart, is_numeric_type, mart_columns, render_stored_spec, run_chart_spec_sql,
+    run_spec_sql, sources_for, stored_chart_sql, strip_non_ident,
 };
 use crate::sql_guard::check_sql_source;
 use crate::state::AppState;
@@ -682,10 +682,11 @@ async fn get_body(
                 let (id, mut val) = crate::routes::support::with_tile_rows(
                     c.spec.kind,
                     &filtered.sql,
-                    run_spec_sql(
+                    run_chart_spec_sql(
                         ch,
                         gate,
                         &c.spec.id,
+                        c,
                         &filtered.sql,
                         read_as_ref,
                         obligations,
@@ -1247,10 +1248,11 @@ pub async fn specs_preview(
     let (_, mut result) = crate::routes::support::with_tile_rows(
         spec.spec.kind,
         &spec.spec.sql,
-        run_spec_sql(
+        run_chart_spec_sql(
             &state.clickhouse,
             &gate,
             &spec.spec.id,
+            &spec,
             &spec.spec.sql,
             &read_as,
             &obligations,
@@ -9337,6 +9339,7 @@ mod time_grain {
         let body = dashboard(&server, None, &TimeContext::default()).await;
         let tile = &body["results"]["c_month"];
         assert_eq!(tile["truncated"], json!(true), "{tile}");
+        assert_eq!(tile["truncatedLimit"], json!(3), "{tile}");
         let days: Vec<&str> = tile["rows"]
             .as_array()
             .unwrap()

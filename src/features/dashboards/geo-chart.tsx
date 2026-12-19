@@ -29,12 +29,14 @@ const CONTROL_BUTTON_CLASS = "border-border bg-background/85 shadow-xs backdrop-
  * pass their own token-based loader, so an anonymous viewer is never sent to
  * the login page (`PR #246 review BLOCKER 1`).
  */
-export function GeoChart({ spec, rows, dark, onDataClick, format, locale, byValue, loadMap }: {
+export function GeoChart({ spec, rows, dark, onDataClick, format, locale, byValue, loadMap, hideCappedNotice }: {
   spec: ChartRenderSpec; rows: Row[]; dark: boolean; onDataClick?: ChartClickHandler;
   /** BI-17: the chart's number format, the deployment's locale and the colour range of a map. */
   format?: ValueFormat; locale?: string; byValue?: string[];
   /** How an uploaded map's file is read (absent: the console's own route). */
   loadMap?: MapLoader;
+  /** `BI-79`: the tile shows the generic "rows were left out" sentence, so the fixed-limit notice is not repeated. */
+  hideCappedNotice?: boolean;
 }) {
   const mapId = resolveMapId(spec);
   const entry = mapEntry(mapId);
@@ -82,14 +84,15 @@ export function GeoChart({ spec, rows, dark, onDataClick, format, locale, byValu
   }
   // A different map or kind starts from its own fit: the old pan and zoom
   // are coordinates of another map.
-  return <ReadyMap key={`${spec.kind}:${mapId}`} spec={spec} rows={rows} dark={dark} onDataClick={onDataClick} format={format} locale={locale} byValue={byValue} />;
+  return <ReadyMap key={`${spec.kind}:${mapId}`} spec={spec} rows={rows} dark={dark} onDataClick={onDataClick} format={format} locale={locale} byValue={byValue} hideCappedNotice={hideCappedNotice} />;
 }
 
-function ReadyMap({ spec, rows, dark, onDataClick, format, locale, byValue }: {
+function ReadyMap({ spec, rows, dark, onDataClick, format, locale, byValue, hideCappedNotice }: {
   spec: ChartRenderSpec; rows: Row[]; dark: boolean; onDataClick?: ChartClickHandler;
   format?: ValueFormat; locale?: string; byValue?: string[];
+  hideCappedNotice?: boolean;
 }) {
-  const { option, notices } = React.useMemo(() => buildGeoOption(spec, rows, dark, { format, locale, byValue }), [spec, rows, dark, format, locale, byValue]);
+  const { option, notices } = React.useMemo(() => buildGeoOption(spec, rows, dark, { format, locale, byValue, hideCappedNotice }), [spec, rows, dark, format, locale, byValue, hideCappedNotice]);
   // A region is drilled by the spelling the column stores, which only the
   // rows know (geo-option.ts `regionNamesFor`); computed once per data load.
   const regionNames = React.useMemo(() => regionNamesFor(spec, rows), [spec, rows]);

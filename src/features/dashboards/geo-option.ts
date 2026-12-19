@@ -68,7 +68,7 @@ const POINT_RAMP = (dark: boolean) =>
 const HEAT_RAMP = ["#6366f1", "#0ea5e9", "#10b981", "#facc15", "#ef4444"];
 
 /** BI-17: how a map writes its numbers and, for the kinds that colour by value, which colours. */
-export type GeoLook = { format?: ValueFormat; locale?: string; byValue?: string[] };
+export type GeoLook = { format?: ValueFormat; locale?: string; byValue?: string[]; /** `BI-79`: the tile's own sentence already says a row limit cut the result. */ hideCappedNotice?: boolean };
 
 export function buildGeoOption(spec: GeoSpec, rows: Row[], dark: boolean, look: GeoLook = {}): GeoBuild {
   // With no format this is the console's own number writing, as before.
@@ -137,7 +137,7 @@ export function buildGeoOption(spec: GeoSpec, rows: Row[], dark: boolean, look: 
       title: "Latitude must be within -90 to 90 and longitude within -180 to 180.",
     });
   }
-  if (set.capped) {
+  if (set.capped && !look.hideCappedNotice) {
     // Said as the rule the query follows, not as a count of what is missing:
     // a result of exactly the limit cannot tell how many rows were cut.
     notices.push({ text: `The map shows the top ${limit.toLocaleString("en-US")} rows by value` });

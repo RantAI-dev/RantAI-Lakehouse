@@ -46,7 +46,7 @@ use crate::json::ApiJson;
 use crate::policy_engine::PolicyEngineObligations;
 use crate::routes::support::{
     SpecRunFailure, describe_trino_preview_columns, failure_as_api_error, render_stored_spec,
-    run_statement_limited, run_trino_preview, try_run_spec_sql,
+    run_statement_limited, run_trino_preview, try_run_chart_spec_sql,
 };
 use crate::sql_guard::{check_sql_source, check_sql_source_for_mode};
 use crate::state::AppState;
@@ -665,7 +665,9 @@ async fn preview_for_roles(
         // for the same roles again, exactly as a stored source's chart is.
         let read_as = crate::policy_engine::ReadAs::for_roles(roles, placeholders.clone());
         let mut rows =
-            match try_run_spec_sql(ch, gate, &chart.spec.sql, &read_as, obligations).await {
+            match try_run_chart_spec_sql(ch, gate, &chart, &chart.spec.sql, &read_as, obligations)
+                .await
+            {
                 Ok(rows) => rows,
                 Err(SpecRunFailure::Refused(message)) => json!({ "error": message }),
                 Err(SpecRunFailure::Tile(answer)) => answer,

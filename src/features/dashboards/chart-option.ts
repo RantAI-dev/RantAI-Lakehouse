@@ -74,6 +74,8 @@ export function buildOption(
     locale?: string;
     /** BI-17: the company palette (Admin > Settings). */
     companyPalette?: readonly string[];
+    /** `BI-79`: the full result for a scatter/bubble chart's clusters, when the tile shows only its row limit. */
+    clusterRows?: Row[];
   } = {},
 ): EChartsOption {
   // BI-8 review fix (SHOULD-FIX) R4: axis, tooltip and label numbers carry the
@@ -243,7 +245,8 @@ export function buildOption(
     const items = rows.map((r) => ({ name: categoryLabel(r[spec.x]), value: [num(r[xc]), num(r[yc]), sc ? num(r[sc]) : 0] }));
     const symbolSize = spec.kind === "bubble" && sc ? (d: unknown) => { const a = d as number[]; return 8 + 38 * Math.sqrt((a[2] ?? 0) / maxS); } : 12;
     // BI-17 part B (D5): one series per cluster, coloured by the palette and named in the legend with its size and centre.
-    const plan = clustersOf(spec, rows, opts.style);
+    // `BI-79` (QA LH-BI-17-03): clusters and their legend come from the full result; only the display limit's points are plotted.
+    const plan = clustersOf(spec, rows, opts.style, opts.clusterRows);
     const groups = plan && !("refused" in plan.result) ? plan.result : undefined;
     const series = groups
       ? groups.clusters.map((g, k) => ({
@@ -256,7 +259,18 @@ export function buildOption(
         const o = p as ItemP; const d = o.value;
         return `${escapeHtml(o.name)}<br/>${escapeHtml(labelOf(xc))}: <b>${fmtInt(d[0])}</b><br/>${escapeHtml(labelOf(yc))}: <b>${fmtInt(d[1])}</b>${sc ? `<br/>${escapeHtml(labelOf(sc))}: <b>${fmtInt(d[2])}</b>` : ""}`;
       } },
-      ...(groups ? { legend: { top: 0, type: "scroll", textStyle: { color: axis, fontSize: 11, ...LEGEND_TEXT }, tooltip: { show: true }, icon: "circle" }, grid: { ...base.grid, top: 34 } } : {}),
+      ...(groups ? {
+        legend: {
+          top: 0, left: 0, right: 0, type: "scroll" as const,
+          // `BI-79`: cluster names carry the size and centre; do not cap them at
+          // the shared 140 px legend width (which cut them off). Wrap the two
+          // parts onto two lines and let the legend page when there are many.
+          textStyle: { color: axis, fontSize: 11, lineHeight: 13 },
+          tooltip: { show: true }, icon: "circle",
+          formatter: (name: string) => name.replace("; ", ";\n"),
+        },
+        grid: { ...base.grid, top: 52 },
+      } : {}),
       xAxis: valAxis(labelOf(xc)), yAxis: valAxis(labelOf(yc)),
       series,
     } as EChartsOption;
@@ -557,14 +571,15 @@ function clusterPoints(spec: Pick<Renderable, "kind" | "y">, rows: Row[]): numbe
 }
 
 /** The clustering of a scatter or bubble chart that asks for it; undefined for any other chart. */
-export function clustersOf(spec: Pick<Renderable, "kind" | "y">, rows: Row[], style: StyleFields | undefined): ClusterPlan | undefined {
+export function clustersOf(spec: Pick<Renderable, "kind" | "y">, rows: Row[], style: StyleFields | undefined, clusterRows?: Row[]): ClusterPlan | undefined {
   if ((spec.kind !== "scatter" && spec.kind !== "bubble") || !style?.clusters) return undefined;
-  return planClusters(clusterPoints(spec, rows), style.clusters);
+  const source = clusterRows ?? rows;
+  return planClusters(clusterPoints(spec, source), style.clusters, source.length > rows.length ? rows.length : undefined);
 }
 
 /** The line under a chart with clusters: the points used, or why there are none (Q5 spirit: a sentence, not a guess). */
-export function clusterNote(spec: Pick<Renderable, "kind" | "y">, rows: Row[], style: StyleFields | undefined): string | undefined {
-  return clustersOf(spec, rows, style)?.note;
+export function clusterNote(spec: Pick<Renderable, "kind" | "y">, rows: Row[], style: StyleFields | undefined, clusterRows?: Row[]): string | undefined {
+  return clustersOf(spec, rows, style, clusterRows)?.note;
 }
 
 /** "Cluster 1 (n = 42; x̄ = 3, ȳ = 9)": the legend entry of a group. */

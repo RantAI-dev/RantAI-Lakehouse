@@ -235,19 +235,120 @@ pub(crate) async fn run_spec_sql(
 ) -> (String, Value) {
     let result = match try_run_spec_sql(ch, gate, sql, read_as, obligations).await {
         Ok(result) => result,
-        Err(SpecRunFailure::Refused(message)) => json!({ "error": message }),
-        Err(SpecRunFailure::Tile(answer)) => answer,
+        Err(failure) => tile_failure_value(failure),
+    };
+    (id.to_owned(), result)
+}
+
+/// A tile failure as the value stored in its own `results` slot: the fixed
+/// refusal sentence, the limit's own answer, or a fixed database sentence
+/// with a reference id (SEC-11: upstream text never reaches the response).
+fn tile_failure_value(failure: SpecRunFailure) -> Value {
+    match failure {
+        SpecRunFailure::Refused(message) => json!({ "error": message }),
+        SpecRunFailure::Tile(answer) => answer,
         // `SEC-50` slice 2 M3: the gate's own refusal, in the tile's own
         // error slot — the same sentence the route would have answered with,
         // so a tile that may not read its table says why.
-        Err(SpecRunFailure::Gated(err)) => json!({ "error": err.to_string() }),
+        SpecRunFailure::Gated(err) => json!({ "error": err.to_string() }),
         // SEC-11: a tile on a public or embed link is read by someone with
         // no sign-in; the database's text goes to the log under the id.
-        Err(SpecRunFailure::Clickhouse(err)) => {
+        SpecRunFailure::Clickhouse(err) => {
             upstream_error::report_ch(&upstream_error::TILE, &err).to_json()
         }
+    }
+}
+
+/// `run_spec_sql` for a stored chart (`BI-79`, QA `LH-BI-16-03`,
+/// `LH-BI-17-02`, `LH-BI-17-03`): asks the engine for one row more than the
+/// chart's trailing display limit, so a cut is told from an exact fit, trims
+/// back to the limit and marks the tile `truncated` with `truncatedLimit`.
+/// A scatter or bubble chart with clusters reads its full result (up to the
+/// install's chart row cap) into `clusterRows`, while `rows` keeps the
+/// display limit; the console computes clusters and their legend statistics
+/// over the full result and plots only the displayed points.
+pub(crate) async fn run_chart_spec_sql(
+    ch: &ChClient,
+    gate: &crate::routes::query::StatementGate<'_>,
+    id: &str,
+    chart: &store::StoredChartSpec,
+    sql: &str,
+    read_as: &crate::policy_engine::ReadAs,
+    obligations: &crate::policy_engine::PolicyEngineObligations<'_>,
+) -> (String, Value) {
+    let result = match try_run_chart_spec_sql(ch, gate, chart, sql, read_as, obligations).await {
+        Ok(result) => result,
+        Err(failure) => tile_failure_value(failure),
     };
     (id.to_owned(), result)
+}
+
+/// [`run_chart_spec_sql`] without the error classification, for callers that
+/// map a `SpecRunFailure` themselves (the SQL source preview).
+///
+/// # Errors
+///
+/// As [`try_run_spec_sql`].
+pub(crate) async fn try_run_chart_spec_sql(
+    ch: &ChClient,
+    gate: &crate::routes::query::StatementGate<'_>,
+    chart: &store::StoredChartSpec,
+    sql: &str,
+    read_as: &crate::policy_engine::ReadAs,
+    obligations: &crate::policy_engine::PolicyEngineObligations<'_>,
+) -> Result<Value, SpecRunFailure> {
+    let trailing = lakehouse_bi::builder::trailing_limit(sql);
+    let wants_clusters = matches!(
+        chart.spec.kind,
+        lakehouse_bi::specs::ChartKind::Scatter | lakehouse_bi::specs::ChartKind::Bubble
+    ) && chart.def.style.clusters.is_some();
+    let full_cap = if wants_clusters && trailing.is_some() {
+        crate::query_limits::QueryRun::current_or_detached()
+            .limits()
+            .await
+            .ok()
+            .map(|limits| limits.chart_rows)
+            .unwrap_or(2000)
+    } else {
+        0
+    };
+    let (executed, display_limit) = if wants_clusters
+        && let Some(limit) = trailing
+        && full_cap > limit
+        && let Some((more, _)) = lakehouse_bi::builder::with_trailing_limit(sql, full_cap)
+    {
+        (more, Some(limit))
+    } else if let Some(limit) = trailing
+        && let Some(more) = limit.checked_add(1)
+        && let Some((rewritten, _)) = lakehouse_bi::builder::with_trailing_limit(sql, more)
+    {
+        (rewritten, Some(limit))
+    } else {
+        (sql.to_owned(), None)
+    };
+    let mut result = try_run_spec_sql(ch, gate, &executed, read_as, obligations).await?;
+    let Some(limit) = display_limit else {
+        return Ok(result);
+    };
+    let mut cluster_rows: Option<Vec<Value>> = None;
+    let mut cut = false;
+    if let Some(Value::Array(rows)) = result.get_mut("rows") {
+        if rows.len() > limit as usize {
+            cut = true;
+            if wants_clusters {
+                cluster_rows = Some(rows.clone());
+            }
+            rows.truncate(limit as usize);
+        }
+    }
+    if cut && let Value::Object(map) = &mut result {
+        map.insert("truncated".to_owned(), json!(true));
+        map.insert("truncatedLimit".to_owned(), json!(limit));
+        if let Some(all) = cluster_rows {
+            map.insert("clusterRows".to_owned(), Value::Array(all));
+        }
+    }
+    Ok(result)
 }
 
 /// Why [`try_run_spec_sql`] produced no rows. Kept apart so a caller whose
@@ -1131,6 +1232,9 @@ pub(crate) fn annotate_grain(
     if cut {
         *rows = objects.into_iter().map(Value::Object).collect();
         tile.insert("truncated".to_owned(), json!(true));
+        // `BI-79`: the limit that cut the buckets, so the console can show
+        // the plain sentence with the same number as the header marker.
+        tile.insert("truncatedLimit".to_owned(), json!(limit));
     }
 }
 
@@ -2555,6 +2659,144 @@ mod region_of_refusal {
         assert_eq!(
             enforcement_message_for(lookup, &unparseable),
             crate::policy_engine::enforcement_error_message(&unparseable)
+        );
+    }
+}
+
+/// `BI-79` (QA `LH-BI-16-03`, `LH-BI-17-02`, `LH-BI-17-03`): a chart's
+/// display limit is asked for one row more and a cut is marked; a scattered
+/// chart with clusters reads its full result into `clusterRows` while `rows`
+/// stays at the display limit.
+#[cfg(test)]
+mod chart_tile_limits {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::policy_engine::PolicyEngineObligations;
+    use crate::sql_rewrite::PlaceholderValues;
+    use lakehouse_bi::specs::ChartSource;
+    use lakehouse_bi::store::{ChartInput, ChartSpec, StoredChartSpec};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn chart(kind: &str) -> StoredChartSpec {
+        let def: ChartInput = serde_json::from_value(json!({
+            "title": "T", "kind": kind, "mart": "mart_x", "dimension": "d",
+            "measures": if kind == "scatter" { json!(["x", "y"]) } else { json!(["v"]) },
+            "aggregate": "sum",
+            "clusters": if kind == "scatter" { json!({"k": "auto"}) } else { Value::Null },
+        }))
+        .unwrap();
+        let spec: ChartSpec = serde_json::from_value(json!({
+            "id": "c_1", "title": "T", "kind": kind, "mart": "mart_x",
+            "sql": "SELECT 1", "x": "d",
+            "y": if kind == "scatter" { json!(["x", "y"]) } else { json!("v") },
+        }))
+        .unwrap();
+        StoredChartSpec {
+            spec,
+            source: ChartSource::Ui,
+            board: "b1".to_owned(),
+            def,
+            has_year: false,
+            created_by: None,
+            created_at: None,
+        }
+    }
+
+    fn rows(n: usize) -> Value {
+        let data: Vec<Value> = (0..n)
+            .map(|i| json!({ "d": format!("2026-01-{:02}", i + 1), "v": i }))
+            .collect();
+        json!({
+            "meta": [{ "name": "d", "type": "String" }, { "name": "v", "type": "UInt64" }],
+            "data": data,
+            "rows": n,
+        })
+    }
+
+    async fn run(server: &MockServer, chart: &StoredChartSpec, sql: &str) -> Value {
+        let ch = ChClient::new(server.uri(), "default".to_owned(), String::new());
+        let state = crate::state::AppState::without_a_database();
+        let obligations = PolicyEngineObligations::new(None, &ch);
+        let (_, value) = run_chart_spec_sql(
+            &ch,
+            &crate::routes::query::StatementGate::unrestricted(&state),
+            "c_1",
+            chart,
+            sql,
+            &crate::policy_engine::ReadAs::for_roles(&[], PlaceholderValues::none()),
+            &obligations,
+        )
+        .await;
+        value
+    }
+
+    #[tokio::test]
+    async fn a_chart_at_its_display_limit_is_asked_for_one_more_and_marked_cut_only_when_more_come_back()
+     {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows(3)))
+            .mount(&server)
+            .await;
+        let sql =
+            "SELECT d, round(sum(v), 6) AS v FROM serving.mart_x GROUP BY d ORDER BY d LIMIT 2";
+        let value = run(&server, &chart("bar"), sql).await;
+        assert_eq!(value["rows"].as_array().unwrap().len(), 2, "{value}");
+        assert_eq!(value["truncated"], json!(true), "{value}");
+        assert_eq!(value["truncatedLimit"], json!(2), "{value}");
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .find(|body| body.contains("GROUP BY d"))
+            .expect("the chart statement was sent");
+        assert!(sent.contains("LIMIT 3"), "one row more is asked: {sent}");
+    }
+
+    #[tokio::test]
+    async fn a_result_that_fits_exactly_is_not_marked_cut() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows(2)))
+            .mount(&server)
+            .await;
+        let sql =
+            "SELECT d, round(sum(v), 6) AS v FROM serving.mart_x GROUP BY d ORDER BY d LIMIT 2";
+        let value = run(&server, &chart("bar"), sql).await;
+        assert_eq!(value["rows"].as_array().unwrap().len(), 2);
+        assert!(value.get("truncated").is_none(), "{value}");
+        assert!(value.get("truncatedLimit").is_none(), "{value}");
+    }
+
+    #[tokio::test]
+    async fn scatter_clusters_read_the_full_result_and_keep_the_display_limit_on_rows() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows(5)))
+            .mount(&server)
+            .await;
+        let sql =
+            "SELECT d, round(sum(v), 6) AS v FROM serving.mart_x GROUP BY d ORDER BY d LIMIT 2";
+        let value = run(&server, &chart("scatter"), sql).await;
+        assert_eq!(value["rows"].as_array().unwrap().len(), 2, "{value}");
+        assert_eq!(value["clusterRows"].as_array().unwrap().len(), 5, "{value}");
+        assert_eq!(value["truncated"], json!(true), "{value}");
+        assert_eq!(value["truncatedLimit"], json!(2), "{value}");
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .find(|body| body.contains("GROUP BY d"))
+            .expect("the chart statement was sent");
+        assert!(
+            sent.contains("LIMIT 2000"),
+            "the full result is read: {sent}"
         );
     }
 }

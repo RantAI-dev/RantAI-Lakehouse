@@ -145,7 +145,7 @@ type PreviewRows = { columns: string[]; rows: Record<string, unknown>[]; truncat
 type Preview = {
   previewRows?: PreviewRows | null;
   spec: ChartRenderSpec & { text?: string; caption?: string };
-  result: { columns: string[]; rows: Record<string, unknown>[] } | TileFailure;
+  result: { columns: string[]; rows: Record<string, unknown>[]; truncated?: boolean; truncatedLimit?: number } | TileFailure;
 };
 
 /**
@@ -477,6 +477,10 @@ export function ChartBuilder({
    */
   function pickKind(next: ChartKind) {
     if (next === kind) return;
+    const timeAxis = next === "line" || next === "area" || next === "calendar";
+    if (timeAxis && (dimensionKind === "date" || dimensionKind === "datetime") && shape.sortChoice === "order:desc") {
+      setShape((d) => ({ ...d, sortChoice: "order:none" }));
+    }
     const patch = carryOverOnKindSwitch({
       from: kind, to: next, rowsMode, dimension, breakdown, grain: grain && grainOptions.includes(grain) ? grain : "",
       dimensionBin: binPayload(shape.bin), breakdownBin: binPayload(shape.breakdownBin), groupings: shape.groupings,
@@ -547,12 +551,19 @@ export function ChartBuilder({
   const isNumber = (column: string) => fields?.kinds?.[column] === "number";
   function pickDimension(column: string) {
     setDimension(column);
+    const pickedKind = fields?.kinds?.[column];
+    // `BI-79` (QA `LH-BI-17-02`): a line/area/calendar chart over dates keeps
+    // chronological order; its default sort is by date, not highest value.
+    const timeAxis = kind === "line" || kind === "area" || kind === "calendar";
+    const dateAxis = pickedKind === "date" || pickedKind === "datetime";
     // BI-10 review fix (SHOULD-FIX) R1: bins read best in bin order, as dates do; the
     // editor can still change it. Only the untouched default is replaced.
     setShape((d) => ({
       ...d,
       bin: binKind && isNumber(column) ? d.bin ?? startingBin : null,
-      sortChoice: binKind && isNumber(column) && d.bin === null && d.sortChoice === "order:desc" ? "order:none" : d.sortChoice,
+      sortChoice: (binKind && isNumber(column) && d.bin === null) || (timeAxis && dateAxis)
+        ? (d.sortChoice === "order:desc" ? "order:none" : d.sortChoice)
+        : d.sortChoice,
     }));
   }
   function pickBreakdown(column: string) {
@@ -1744,9 +1755,13 @@ export function ChartBuilder({
         const n = resultRows.rows.length;
         const noun = rowsMode ? (n === 1 ? "row" : "rows") : isGantt ? (n === 1 ? "task" : "tasks") : n === 1 ? "group" : "groups";
         const before = preview?.previewRows;
-        return before && before.rows.length > n
-          ? `Showing ${formatLocaleNumber(n)} of ${before.truncated ? "more than " : ""}${formatLocaleNumber(before.rows.length)} ${noun}`
-          : `${formatLocaleNumber(n)} ${noun}`;
+        if (before && before.rows.length > n) {
+          return `Showing ${formatLocaleNumber(n)} of ${before.truncated ? "more than " : ""}${formatLocaleNumber(before.rows.length)} ${noun}`;
+        }
+        // `BI-79` (QA `LH-BI-16-03`): a result cut by the chart's row limit is
+        // not the whole result; say it is the first N, never just "20 groups".
+        if (resultRows.truncated === true) return `Showing the first ${formatLocaleNumber(n)} ${noun}`;
+        return `${formatLocaleNumber(n)} ${noun}`;
       })();
 
   const previewBody = showRows ? (
