@@ -171,6 +171,22 @@ export function ruleScope(
   return connectors.find((c) => c.id === rule.connector)?.name ?? rule.connector
 }
 
+/**
+ * `SEC-109` (`LH-EXTRA-12`, `LH-GOV-7-03`): whether the signed-in caller may
+ * edit, toggle or delete `rule`, mirroring the API's `chart_alerts::may_manage`:
+ * `alert:write`, or the owner of a chart alert (`rule.chart` with the caller's
+ * id as `ownerId`). A read-only owner of a mart/digest rule, or a non-owner
+ * with only `alert:read`, sees the rule without management actions because the
+ * server refuses those writes with 403.
+ */
+export function mayManageRule(
+  rule: Pick<AlertRule, "chart" | "ownerId">,
+  options: { readonly canWrite: boolean; readonly userId?: string | null }
+): boolean {
+  if (options.canWrite) return true
+  return Boolean(rule.chart) && Boolean(options.userId) && rule.ownerId === options.userId
+}
+
 type RuleColumnsOptions = {
   readonly onEdit: (rule: Rule) => void
   readonly onToggle: (rule: Rule) => void
@@ -186,25 +202,35 @@ type RuleColumnsOptions = {
    * and may NOT test-run another user's rule.
    */
   readonly canWrite?: boolean
+  /** `SEC-109`: the signed-in user's id, for own-chart-rule management. */
+  readonly userId?: string | null
 }
 
 export function getRuleColumns(options: RuleColumnsOptions): ColumnDef<Rule>[] {
-  const { onEdit, onToggle, onRun, onDelete, busy, boards, connectors, canWrite = false } = options
+  const { onEdit, onToggle, onRun, onDelete, busy, boards, connectors, canWrite = false, userId = null } = options
+  const canManageRule = (rule: Rule) => mayManageRule(rule, { canWrite, userId })
 
   return [
     {
       id: "name",
       accessorKey: "name",
       header: "Rule Name",
-      cell: ({ row }) => (
-        <button
-          type="button"
-          className="text-left font-medium hover:underline focus:outline-none"
-          onClick={() => onEdit(row.original)}
-        >
-          {row.original.name}
-        </button>
-      ),
+      cell: ({ row }) => {
+        // `SEC-109`: only a manageable rule's name opens its editor; another
+        // person's visible rule is plain text, never a dead edit link.
+        if (!canManageRule(row.original)) {
+          return <span className="font-medium">{row.original.name}</span>
+        }
+        return (
+          <button
+            type="button"
+            className="text-left font-medium hover:underline focus:outline-none"
+            onClick={() => onEdit(row.original)}
+          >
+            {row.original.name}
+          </button>
+        )
+      },
       enableColumnFilter: true,
       meta: {
         label: "Rule Name",
@@ -335,12 +361,10 @@ export function getRuleColumns(options: RuleColumnsOptions): ColumnDef<Rule>[] {
       header: "Status",
       cell: ({ row }) => {
         const r = row.original
-        // `SEC-91` (amending `DEC-16`): a caller may toggle a rule when they
-        // hold `alert:write` OR when the API returned its target (they own the
-        // chart rule or are Platform Admin `*:*`). A non-owner with
-        // `alert:read` only has neither, so the switch is omitted.
-        const canManage = canWrite || r.targetHidden !== true
-        if (!canManage) {
+        // `SEC-109`: a switch is offered only when the caller may manage the
+        // rule (the API's own `may_manage`): `alert:write` or the owner of a
+        // chart alert. Target hiding alone is not a management grant.
+        if (!canManageRule(r)) {
           return (
             <span className="text-xs text-muted-foreground">
               {r.enabled ? "Active" : "Disabled"}
@@ -371,12 +395,12 @@ export function getRuleColumns(options: RuleColumnsOptions): ColumnDef<Rule>[] {
       header: () => <span className="sr-only">Actions</span>,
       cell: ({ row }) => {
         const r = row.original
-        // `SEC-91` (amending `DEC-16`): editing and deleting need `alert:write`
-        // (or owning a chart rule, where the target is returned). Test-running
-        // is restricted strictly to the rule owner or Platform Admin (`*:*`) —
-        // the exact same condition under which the API exposes the target
-        // (`targetHidden !== true`).
-        const canManage = canWrite || r.targetHidden !== true
+        // `SEC-109`: Edit / Delete only for rules the caller may actually
+        // manage (the API's `may_manage`), never for another person's rule
+        // just because it is visible. Test-running remains strictly the rule
+        // owner or Platform Admin (`*:*`), the same condition under which the
+        // API exposes the target (`targetHidden !== true`).
+        const canManage = canManageRule(r)
         const canTestRun = r.targetHidden !== true
         if (!canManage) return null
 

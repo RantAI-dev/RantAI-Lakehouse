@@ -55,7 +55,8 @@ afterEach(() => {
 
 beforeEach(() => {
   pushed = []
-  permissions = []
+  // Most cases exercise the manager form; a read-only case overrides this.
+  permissions = ["alert:write"]
 })
 
 const RULE: AlertRule = {
@@ -202,6 +203,7 @@ describe("the alert rule page (WEB-7 T7)", () => {
   // a caller who may not manage it, and the page says so instead of rendering a
   // form whose Save the API would refuse.
   it("says a rule whose target is hidden cannot be changed", async () => {
+    permissions = []
     stubReads([{ ...RULE, target: undefined, targetHidden: true }])
     render(<AlertRulePage ruleId="al_1234" />)
 
@@ -215,8 +217,31 @@ describe("the alert rule page (WEB-7 T7)", () => {
     expect(screen.getByText("Back to Alerts").closest("a")?.getAttribute("href")).toBe("/alerts?tab=rules")
   })
 
-  it("still renders the form for a rule whose target is returned", async () => {
+  it("still renders the form for a caller who may manage the rule", async () => {
+    permissions = ["alert:write"]
     stubReads([RULE])
+    render(<AlertRulePage ruleId="al_1234" />)
+
+    expect(await screen.findByRole("button", { name: "Save" })).toBeDefined()
+    expect(screen.queryByText("You cannot change this rule")).toBeNull()
+  })
+
+  // `SEC-109`: an owner of a mart rule without alert:write cannot update it
+  // (the API's may_manage is alert:write or own chart rule), so the edit page
+  // offers no Save button; an own chart rule remains editable without it.
+  it("says a read-only owner of a mart rule cannot change it", async () => {
+    permissions = ["alert:read"]
+    stubReads([{ ...RULE, ownerId: "u1" }])
+    render(<AlertRulePage ruleId="al_1234" />)
+
+    expect(await screen.findByText("You cannot change this rule")).toBeDefined()
+    expect(screen.getByText("Changing this rule needs the alert:write permission.")).toBeDefined()
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull()
+  })
+
+  it("lets the owner of a chart rule edit it without alert:write", async () => {
+    permissions = ["alert:read"]
+    stubReads([{ ...RULE, chart: "c1", condition: "above", ownerId: "u1" }])
     render(<AlertRulePage ruleId="al_1234" />)
 
     expect(await screen.findByRole("button", { name: "Save" })).toBeDefined()

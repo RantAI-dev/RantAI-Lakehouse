@@ -347,8 +347,8 @@ async fn testing_an_alert_is_signed_in_at_the_router_and_asks_for_alert_write() 
         own.status()
     );
 
-    // `SEC-91`: a non-owner holding `alert:write` is refused test-running
-    // another user's rule.
+    // `SEC-91` + `SEC-109`: a non-owner holding `alert:write` cannot see or
+    // test-run another user's mart rule; it answers as an unknown id (404).
     let non_owner = request_with_cookie(
         &router,
         "POST",
@@ -358,8 +358,8 @@ async fn testing_an_alert_is_signed_in_at_the_router_and_asks_for_alert_write() 
     .await;
     assert_eq!(
         non_owner.status(),
-        StatusCode::FORBIDDEN,
-        "a non-owner with alert:write must be refused test-run"
+        StatusCode::NOT_FOUND,
+        "a non-owner with alert:write must not see another user's mart rule to test-run it"
     );
 
     // The owner (`bayu`) holds `alert:write` and owns `al_plain`, so the guard

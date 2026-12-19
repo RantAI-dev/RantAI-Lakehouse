@@ -323,6 +323,81 @@ async fn a_caller_with_lineage_read_only_is_told_no_chart_names() {
     assert_eq!(named["charts"][0]["chartTitle"], json!("Visitors"));
 }
 
+/// `SEC-110` (`LH-BI-14-03`): a forbidden mart and an unknown mart answer the
+/// same fixed `404 Asset not found`, and the forbidden focus reads no lineage
+/// row (no dataset, source, chart or dashboard name can leak).
+#[tokio::test]
+async fn a_forbidden_mart_focus_is_the_same_fixed_404_as_an_unknown_one_before_reading_rows() {
+    let stack = Stack::start().await;
+    rows(
+        &stack.ch,
+        "FROM console.bi_chart",
+        vec![chart_row("c_1", "Visitors", "default", "ui")],
+    )
+    .await;
+    let user =
+        create_principal_with_permissions(&stack.app.pool, "lineage:read,dashboard:read").await;
+    in_the_catalog_tenant(&stack.app.pool, user).await;
+    let role: uuid::Uuid =
+        sqlx::query_scalar("SELECT role_id FROM app_user_role WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&stack.app.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE role SET read_scope = 'listed' WHERE id = $1")
+        .bind(role)
+        .execute(&stack.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM role_read_grant WHERE role_id = $1")
+        .bind(role)
+        .execute(&stack.app.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_read_grant (role_id, schema_name, table_name) VALUES ($1, 'serving', 'mart_visits')",
+    )
+    .bind(role)
+    .execute(&stack.app.pool)
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_user(&stack.app.pool, user).await;
+
+    // The allowed table still draws its graph.
+    let (status, body) = stack
+        .get(&cookie, "/api/governance/lineage?focus=serving.mart_visits")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["nodes"]
+            .to_string()
+            .contains("table:serving.mart_visits"),
+        "{body}"
+    );
+
+    // The forbidden mart is the unknown-table 404, before any lineage read.
+    let before = stack.ch.received_requests().await.unwrap().len();
+    let (status, hidden) = stack
+        .get(&cookie, "/api/governance/lineage?focus=serving.mart_secret")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+    assert_eq!(hidden, json!({ "error": "Asset not found" }), "{hidden}");
+    assert_eq!(
+        stack.ch.received_requests().await.unwrap().len(),
+        before,
+        "a forbidden focus must not read lineage rows from ClickHouse"
+    );
+
+    // An unrestricted caller's unknown mart answers the exact same body (and
+    // never falls back to the old empty-graph note for a table-shaped focus).
+    let admin = stack.caller("*:*").await;
+    let (status, unknown) = stack
+        .get(&admin, "/api/governance/lineage?focus=serving.mart_nope")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown, hidden, "unknown and forbidden tables answer alike");
+}
+
 /// `SEC-54`: `used_by` resolves the caller's active tenant through the
 /// standard `tenant_scope::resolve` helper. A principal of two tenants must
 /// see the shared catalog's charts when `X-Tenant` selects the catalog's

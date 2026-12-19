@@ -775,22 +775,95 @@ async fn held_by_others(
         .collect())
 }
 
+/// The table key (`schema.table`) a focus names when the caller focused a
+/// warehouse table directly: `serving.x`, `gold.x`, `silver.x`, `bronze.x`,
+/// `table:serving.x`, `iceberg:gold.x`, `bronze:x`.
+///
+/// `SEC-110` (`LH-BI-14-03`): a table-shaped focus is gated before any
+/// lineage row is read. Dataset slugs, chart ids/titles and bare names are not
+/// table-shaped here; their existing tenant/access filtered drawing remains.
+fn focus_table_key(focus: &str) -> Option<String> {
+    let f = focus.trim().to_lowercase();
+    if f.is_empty() {
+        return None;
+    }
+    let raw = if let Some(rest) = f.strip_prefix("table:") {
+        rest
+    } else if let Some(rest) = f.strip_prefix("iceberg:") {
+        rest
+    } else {
+        f.as_str()
+    };
+    if let Some(table) = raw.strip_prefix("bronze:") {
+        return (!table.is_empty()
+            && !table.contains('.')
+            && table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then(|| format!("bronze.{table}"));
+    }
+    let (zone, table) = if let Some(rest) = raw.strip_prefix("gold.") {
+        ("serving", rest)
+    } else if let Some(rest) = raw.strip_prefix("serving.") {
+        ("serving", rest)
+    } else if let Some(rest) = raw.strip_prefix("silver.") {
+        ("silver", rest)
+    } else {
+        ("bronze", raw.strip_prefix("bronze.")?)
+    };
+    (!table.is_empty()
+        && !table.contains('.')
+        && table
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then(|| format!("{zone}.{table}"))
+}
+
 /// The recorded lineage around `focus` for `principal` (see the module
-/// doc). An empty or unknown focus returns an empty graph with a note, so
-/// the response never depends on which data a deployment holds.
+/// doc). An empty or unknown non-table focus returns an empty graph with a
+/// note, so the response never depends on which data a deployment holds.
+///
+/// `SEC-110`: a table-shaped focus is checked against `GOV-7` table access
+/// and `SEC-20` tenant reach before any lineage row is read, and a denied or
+/// unknown table answers the same fixed `404 Asset not found` as the catalog
+/// does — never a graph with dataset, source, chart or dashboard names.
 ///
 /// # Errors
 ///
 /// [`ApiError::NotFound`] when `X-Tenant` names a tenant the caller does
-/// not belong to, and [`ApiError::Unavailable`] when the shared-catalog
-/// rule cannot be evaluated or an upload table's claim cannot be read: all
-/// from the same helpers the catalog and connector routes use.
+/// not belong to, or when a table-shaped focus is hidden/unknown;
+/// [`ApiError::Unavailable`] when the shared-catalog rule cannot be evaluated
+/// or an upload table's claim cannot be read: all from the same helpers the
+/// catalog and connector routes use.
 pub(crate) async fn build(
     state: &AppState,
     principal: &Principal,
     headers: &HeaderMap,
     focus: &str,
 ) -> Result<Value, ApiError> {
+    // `SEC-110` (`LH-BI-14-03`): check the focused table's access and tenant
+    // reach BEFORE `assemble` reads any lineage row. A forbidden mart and an
+    // unknown one answer the same fixed 404 from the catalog.
+    let table_focus = focus_table_key(focus);
+    let pre_access = if let Some(key) = table_focus.as_deref() {
+        let access = crate::routes::catalog::table_access_for(state, principal).await?;
+        if !access.allows_key(key) {
+            return Err(ApiError::NotFound(
+                crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+            ));
+        }
+        let reach = crate::routes::query::resolve_reach(state, principal, headers).await?;
+        let reachable =
+            crate::routes::query::reachable_names(state, reach, &[key.to_owned()]).await?;
+        if !reachable.contains(key) {
+            return Err(ApiError::NotFound(
+                crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+            ));
+        }
+        Some(access)
+    } else {
+        None
+    };
     let Assembled {
         mut g,
         tenant,
@@ -820,10 +893,19 @@ pub(crate) async fn build(
     // merely because a hidden table reached it. Only table-shaped node ids
     // (`table:`, `iceberg:`, `bronze:`) name a table; a dataset, chart,
     // metric, source or pipeline node is not a table read.
-    let access = crate::routes::catalog::table_access_for(state, principal).await?;
+    let access = match pre_access {
+        Some(access) => access,
+        None => crate::routes::catalog::table_access_for(state, principal).await?,
+    };
     hide_unreadable(&mut g, &access);
     let start = matches_focus(&g, focus);
     if start.is_empty() {
+        if table_focus.is_some() {
+            // Same fixed body as a forbidden table: unknown is not an oracle.
+            return Err(ApiError::NotFound(
+                crate::routes::catalog::ASSET_NOT_FOUND.to_owned(),
+            ));
+        }
         return Ok(empty(format!("no recorded lineage mentions {focus}")));
     }
     let mut keep = reachable(&g, &start);

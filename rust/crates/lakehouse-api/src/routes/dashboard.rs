@@ -1144,6 +1144,69 @@ async fn preview_input(
         .map_err(|_err| ApiError::BadRequest("body JSON is invalid".to_owned()))
 }
 
+/// `SEC-110` (`LH-BI-14-03`): the marts a preview reads, from the caller's
+/// definition. Static tiles read no table; a chart over a SQL source reads its
+/// marts through the source gate, but joined/layer marts are still checked.
+fn preview_marts(input: &ChartInput) -> Vec<String> {
+    if input.kind.is_static() {
+        return Vec::new();
+    }
+    let mut marts = Vec::new();
+    let mut push = |mart: &str| {
+        let mart = mart.trim();
+        if !mart.is_empty() && !marts.iter().any(|m: &String| m.eq_ignore_ascii_case(mart)) {
+            marts.push(mart.to_owned());
+        }
+    };
+    if input
+        .sql_source
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        push(&input.mart);
+    }
+    for join in input.shape.joins_list() {
+        push(&join.mart);
+    }
+    for layer in input.shape.layers_list() {
+        if layer
+            .sql_source
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            push(&layer.mart);
+        }
+    }
+    marts
+}
+
+/// `SEC-110` (`LH-BI-58-05`): every mart the preview names must be readable
+/// (`GOV-7`) BEFORE any metric/column validation (`spec_from_input` reads
+/// columns there). A hidden mart answers the same fixed `404` as an unknown
+/// one; a wrong column name can therefore never turn a forbidden mart into a
+/// 400 validation oracle. The tenant statement gate continues to run before
+/// execution, as before.
+async fn preview_marts_visible(
+    state: &AppState,
+    principal: &Principal,
+    input: &ChartInput,
+) -> Result<(), ApiError> {
+    let marts = preview_marts(input);
+    if marts.is_empty() {
+        return Ok(());
+    }
+    let access = crate::routes::catalog::table_access_for(state, principal).await?;
+    for mart in &marts {
+        let key = serving_key(mart);
+        if !access.allows_key(&key) {
+            return Err(mart_not_found(mart));
+        }
+    }
+    Ok(())
+}
+
 /// `BI-19` B2 re-review S4-b: the preview reads the named source's rows, so a
 /// hidden source is the unknown-source answer here too. A drill rebuilds a
 /// saved chart's own definition (the dashboard governs it, and `drill_input`
@@ -1193,6 +1256,9 @@ pub async fn specs_preview(
     let sent_params = raw.as_object_mut().and_then(|o| o.remove("params"));
     let is_drill = raw.get("drillOf").is_some();
     let input = preview_input(&state, &principal, raw).await?;
+    // `SEC-110`: the mart table-access gate runs before params/metric/column
+    // validation, so a hidden mart and an unknown one answer the same 404.
+    preview_marts_visible(&state, &principal, &input).await?;
     let time = crate::routes::settings::time_context(&state).await?;
     let loaded = if sent_params.is_some() || input.uses_params() {
         let text = sent_params.as_ref().map(ToString::to_string);
@@ -1213,7 +1279,7 @@ pub async fn specs_preview(
         _ => time,
     };
     preview_sources_visible(&state, &principal, &input, is_drill).await?;
-    let spec = store::spec_from_input(
+    let spec = match store::spec_from_input(
         &state.clickhouse,
         &input,
         ChartSource::Ui,
@@ -1222,7 +1288,19 @@ pub async fn specs_preview(
         &time,
     )
     .await
-    .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))?;
+    {
+        Ok(spec) => spec,
+        // `SEC-110`: an unknown mart is the same fixed 404 as a forbidden one
+        // (and before any column validation can turn it into a 400 oracle).
+        Err(lakehouse_bi::store::BiError::Validation(msg))
+            if msg.starts_with("Gold mart '") && msg.ends_with("' not found in serving.") =>
+        {
+            return Err(ApiError::NotFound(msg).into());
+        }
+        Err(err) => {
+            return Err(crate::routes::dashboard_folders::classify_bi_error(&err).into());
+        }
+    };
     let placeholders = crate::sql_rewrite::PlaceholderValues {
         principal_id: Some(principal.id.uuid().to_string()),
         principal_tenant_ids: principal

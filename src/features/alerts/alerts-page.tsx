@@ -69,7 +69,7 @@ export function AlertsPage() {
   // QA TC-1696 (SRC-40 D9): the page "New rule" opens takes `alert:write`
   // (`nav-config.ts`), and the API refuses the save for anyone else, so the
   // button is offered only to a person who may use it.
-  const { hasPermission } = useAuth();
+  const { hasPermission, user } = useAuth();
   const state = useService((s) => alertRuleService.listRules(s), []);
   // D9: says whether run reports can arrive at all. If it cannot be read, no
   // notice is shown (the rules list reports its own failure).
@@ -132,9 +132,10 @@ export function AlertsPage() {
         boards,
         connectors,
         canWrite,
+        userId: user?.id ?? null,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [toggleAction.status, runAction.status, boards, connectors, canWrite]
+    [toggleAction.status, runAction.status, boards, connectors, canWrite, user?.id]
   )
 
   const tableUrlState = useTableUrlState(RULE_QUERY_KEYS)

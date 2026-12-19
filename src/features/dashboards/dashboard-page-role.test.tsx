@@ -154,6 +154,63 @@ describe("DashboardPage date grouping mark (QA LH-BI-9-05)", () => {
   })
 })
 
+describe("DashboardPage tile menu: Alert me permission (SEC-109, LH-BI-19-05)", () => {
+  const chart = {
+    id: "c_1", title: "Visitors", kind: "kpi", mart: "mart_x", x: "", y: "visitors",
+    source: "ui", span: 1,
+    def: { title: "Visitors", kind: "kpi", mart: "mart_x", measures: ["visitors"] },
+  }
+
+  function mount(permissions: string[]) {
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) {
+        return Promise.resolve(json({
+          id: "u_1", name: "Person", email: "me@example.test", roles: ["Dashboard Viewer"],
+          permissions, tenants: [],
+        }))
+      }
+      if (path.startsWith("/api/dashboard?")) {
+        return Promise.resolve(json({
+          board: "b_1", boardName: "Board", boards: [{ id: "b_1", name: "Board" }],
+          charts: [chart], kpis: [], filterColumns: [],
+          results: { c_1: { columns: ["v"], rows: [{ v: 1 }] } },
+          layout: { c_1: { x: 0, y: 0, w: 6, h: 4 } }, canDownload: true,
+        }))
+      }
+      if (path.includes("/api/dashboard/folders")) return Promise.resolve(json([]))
+      if (path.includes("/api/dashboard/shortcuts")) return Promise.resolve(json({ favourites: [], recent: [] }))
+      if (path.includes("/api/alerts/mine")) return Promise.resolve(json({ rules: [] }))
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    render(
+      <AuthProvider>
+        <TableProviders>
+          <DashboardPage boardId="b_1" />
+        </TableProviders>
+      </AuthProvider>,
+    )
+  }
+
+  it("hides Alert me… from a Dashboard Viewer without alert:read or alert:write", async () => {
+    mount(["dashboard:read"])
+    fireEvent.click(await screen.findByLabelText("Actions for Visitors"))
+    expect(await screen.findByText("View data")).toBeTruthy()
+    expect(screen.queryByText("Alert me…")).toBeNull()
+  })
+
+  it("offers Alert me… to a caller with alert:read or alert:write", async () => {
+    for (const permission of ["alert:read", "alert:write"]) {
+      mount(["dashboard:read", permission])
+      fireEvent.click(await screen.findByLabelText("Actions for Visitors"))
+      expect(await screen.findByText("Alert me…")).toBeTruthy()
+      cleanup()
+      mock.restore()
+      window.localStorage.clear()
+    }
+  })
+})
+
 // `BI-48` (QA `LH-BI-6-40`): a chart tile's menu copies the chart — a new chart
 // on the same dashboard from the stored definition, titled "<title> (copy)",
 // placed directly below the original.

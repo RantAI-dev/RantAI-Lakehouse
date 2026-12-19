@@ -298,10 +298,79 @@ impl AlertScope {
         self.table_access.allows_key(canonical_key) && self.reachable_tables.contains(canonical_key)
     }
 
-    /// `SEC-91` question (a): whether `rule` may appear in lists or be acted
-    /// on by the caller. Unresolvable dependencies fail closed (`false`).
+    /// `SEC-109` (`LH-EXTRA-12`, `LH-GOV-7-03`, `LH-BI-19-05`): whether `rule`
+    /// may appear in a rule list or be read, updated, deleted or test-run by
+    /// the caller.
+    ///
+    /// The caller must first be able to see the rule's data ([`Self::can_see_rule_data`]):
+    /// the old `SEC-91` table/metadata reach. On top of that, `SEC-109` limits
+    /// the rules themselves:
+    ///
+    /// - the rule's **owner** sees their own rule;
+    /// - a **chart alert** is shared through its visible chart (the existing
+    ///   `BI-19` rule: another `alert:write` holder who can view the chart);
+    /// - a **digest** is shared through its visible dashboard (`GOV-17`);
+    /// - a Platform Admin (`*:*`) sees every rule (handled in
+    ///   [`Self::can_see_rule_data`]).
+    ///
+    /// Mart, metric, freshness, connector and pipeline rules are not shared
+    /// through a table being in reach; a narrowed `alert:read` user must not
+    /// receive another person's rule just because they can read the table it
+    /// watches. Incidents keep `SEC-91`'s wider data visibility through
+    /// [`Self::can_see_rule_for_incident`]; this strict rule visibility governs
+    /// the rule surfaces and assistant alert tools.
     #[must_use]
     pub(crate) fn can_see_rule(&self, rule: &AlertRule) -> bool {
+        if !self.can_see_rule_data(rule) {
+            return false;
+        }
+        if self.unrestricted {
+            return true;
+        }
+        if self.caller_id.is_none() {
+            return false;
+        }
+        match rule.kind {
+            // The dashboard itself is the sharing boundary for a digest.
+            AlertKind::Digest => true,
+            // A chart alert is shared only through a visible chart (checked in
+            // `can_see_alert_rule`); a mart/metric alert belongs to its owner.
+            AlertKind::Alert => {
+                if rule.chart.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                    true
+                } else {
+                    self.is_owner(rule)
+                }
+            }
+            // Owned operational rules: no implicit team visibility from table
+            // reach (`SEC-109`). Quality rules remain platform-admin only
+            // (`DATA-14`, already refused by `can_see_rule_data`).
+            AlertKind::Freshness
+            | AlertKind::PipelineFailure
+            | AlertKind::PipelineSlow
+            | AlertKind::PipelineLate
+            | AlertKind::PipelineVolumeDrop
+            | AlertKind::PipelineBehindTarget
+            | AlertKind::ConnectorFailure
+            | AlertKind::ConnectorRepeatedFailure
+            | AlertKind::ConnectorDisabled
+            | AlertKind::ConnectorSchemaChange
+            | AlertKind::ConnectorSuccess
+            | AlertKind::ConnectorLag
+            | AlertKind::UploadFailure => self.is_owner(rule),
+            AlertKind::QualityIncident => false,
+        }
+    }
+
+    /// `SEC-91` (`LH-EXTRA-12`): whether `rule`'s data is in the caller's
+    /// reach (table access + tenant reach, dashboard/chart visibility,
+    /// connector tenant membership, pipeline ownership). This is the
+    /// pre-`SEC-109` visibility rule; incidents keep it through
+    /// [`Self::can_see_rule_for_incident`] so an allowed table's incidents stay
+    /// visible (redacted for non-owners) as `SEC-91` requires, while rule lists
+    /// and management use the stricter [`Self::can_see_rule`].
+    #[must_use]
+    fn can_see_rule_data(&self, rule: &AlertRule) -> bool {
         if self.unrestricted {
             return true;
         }
@@ -459,12 +528,22 @@ impl AlertScope {
         }
     }
 
+    /// `SEC-91` (`LH-EXTRA-12`): the data-reach visibility incidents and
+    /// notifications keep after `SEC-109` narrowed rule lists. A rule-backed
+    /// incident is still visible when the caller can reach the rule's data
+    /// (observed values redacted by [`Self::sanitize_incident`]); the rule
+    /// itself is not listed or manageable unless [`Self::can_see_rule`] holds.
+    #[must_use]
+    pub(crate) fn can_see_rule_for_incident(&self, rule: &AlertRule) -> bool {
+        self.can_see_rule_data(rule)
+    }
+
     /// `SEC-91`: whether an `alert_instance` row (`GET /api/overview/alerts`,
     /// `GET /api/notifications`, and ack/resolve/silence) is visible to this
     /// caller.
     ///
     /// - When `item.rule_id` is `Some(id)`: look up the rule in `rules`; if
-    ///   missing or `!can_see_rule(rule)`, hide it (fail closed).
+    ///   missing or `!can_see_rule_for_incident(rule)`, hide it (fail closed).
     /// - When `item.rule_id` is `None` (seeded demo rows from `0012` or legacy
     ///   unlinked rows): if `item.affected` names a qualified `schema.table`
     ///   (e.g. `serving.mart_customer_segment` or `rt.orders_flow_mv`), require
@@ -484,7 +563,7 @@ impl AlertScope {
         if let Some(rule_id) = item.rule_id.as_deref() {
             return rules
                 .get(rule_id)
-                .is_some_and(|rule| self.can_see_rule(rule));
+                .is_some_and(|rule| self.can_see_rule_for_incident(rule));
         }
         if let Some(table_key) = incident_affected_table_key(&item.affected) {
             return self.table_readable_and_reachable(&table_key);
@@ -901,7 +980,7 @@ mod tests {
     }
 
     fn pipeline_rule(pipeline: &str) -> AlertRule {
-        let mut rule = mart_rule(None);
+        let mut rule = mart_rule(Some(&Uuid::from_u128(1).to_string()));
         rule.id = format!("al_pipe_{pipeline}");
         rule.kind = AlertKind::PipelineFailure;
         rule.mart = None;
@@ -930,6 +1009,25 @@ mod tests {
             visible_charts: None,
             own_connectors: HashSet::new(),
             authored_pipelines,
+        }
+    }
+
+    /// A narrowed non-admin scope whose data reach includes `mart_orders`, a
+    /// connector, the default board and chart `c1`.
+    fn full_data_reach_scope() -> AlertScope {
+        AlertScope {
+            unrestricted: false,
+            caller_id: Some(Uuid::from_u128(1).to_string()),
+            has_alert_write: true,
+            table_access: TableAccess::All,
+            reach: TenantReach::All,
+            reachable_tables: HashSet::from(["serving.mart_orders".to_owned()]),
+            metrics: None,
+            sql_sources: None,
+            visible_boards: Some(HashSet::from([DEFAULT_BOARD_ID.to_owned()])),
+            visible_charts: Some(HashSet::from(["c1".to_owned()])),
+            own_connectors: HashSet::from(["conn-1".to_owned()]),
+            authored_pipelines: AuthoredPipelinesIndex::Absent,
         }
     }
 
@@ -1008,5 +1106,70 @@ mod tests {
         let absent_scope = catalog_member_scope(tenant_a, AuthoredPipelinesIndex::Absent);
         assert!(absent_scope.can_see_pipeline_rule(&shared_dagster_job));
         assert!(absent_scope.can_see_pipeline_rule(&wildcard));
+    }
+
+    /// `SEC-109`: holding table reach (or connector membership) is not enough
+    /// to list another person's rule. A narrowed non-owner sees only shared
+    /// chart alerts and digests (targets still hidden); owners see their own
+    /// rules and `*:*` sees every rule.
+    #[test]
+    fn narrowed_non_owner_sees_only_own_shared_owner_and_admin_rules() {
+        let other = Uuid::from_u128(2).to_string();
+        let me = Uuid::from_u128(1).to_string();
+        let scope = full_data_reach_scope();
+
+        let mart_other = mart_rule(Some(&other));
+        let mart_mine = mart_rule(Some(&me));
+        assert!(!scope.can_see_rule(&mart_other));
+        assert!(scope.can_see_rule_for_incident(&mart_other));
+        assert!(scope.can_see_rule(&mart_mine));
+
+        let mut connector = mart_rule(Some(&other));
+        connector.kind = AlertKind::ConnectorFailure;
+        connector.mart = None;
+        connector.measure = None;
+        connector.connector = Some("conn-1".to_owned());
+        assert!(!scope.can_see_rule(&connector));
+        connector.owner_id = Some(me);
+        assert!(scope.can_see_rule(&connector));
+
+        let pipeline_other = {
+            let mut rule = pipeline_rule("*");
+            rule.owner_id = Some(other.clone());
+            rule
+        };
+        assert!(!scope.can_see_rule(&pipeline_other));
+        let pipeline_mine = pipeline_rule("*");
+        assert!(scope.can_see_rule(&pipeline_mine));
+
+        let mut quality = mart_rule(Some(&other));
+        quality.kind = AlertKind::QualityIncident;
+        quality.mart = None;
+        quality.asset = Some("*".to_owned());
+        assert!(!scope.can_see_rule(&quality));
+
+        // Shared through a visible chart / dashboard: listed, target hidden.
+        let mut chart = mart_rule(Some(&other));
+        chart.chart = Some("c1".to_owned());
+        assert!(scope.can_see_rule(&chart));
+        assert!(!scope.can_see_target(&chart));
+        let mut digest = mart_rule(Some(&other));
+        digest.kind = AlertKind::Digest;
+        digest.mart = None;
+        digest.measure = None;
+        assert!(scope.can_see_rule(&digest));
+        assert!(!scope.can_see_target(&digest));
+
+        let admin = AlertScope::unrestricted_for(&make_principal("*:*", 3));
+        for rule in [
+            &mart_other,
+            &connector,
+            &pipeline_other,
+            &quality,
+            &chart,
+            &digest,
+        ] {
+            assert!(admin.can_see_rule(rule), "{rule:?}");
+        }
     }
 }
