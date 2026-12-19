@@ -221,9 +221,13 @@ fn size(text: &str) -> (usize, usize) {
 /// permission notes/internal rules and says to apply them silently (+57 on
 /// each variant). Measured: admin Build 80,393, admin Ask 21,376, viewer
 /// Build 34,631.
-const ADMIN_BUILD_CEILING: usize = 80_393;
+/// `AI-44` (QA `LH-RPT-1-09`): the Build prompt's two approvals links moved
+/// from `/agents/approvals` to `/governance/approvals` (+8 on the Build
+/// variants). Measured: admin Build 80,401, admin Ask 21,376, viewer Build
+/// 34,639.
+const ADMIN_BUILD_CEILING: usize = 80_401;
 const ADMIN_ASK_CEILING: usize = 21_376;
-const VIEWER_BUILD_CEILING: usize = 34_631;
+const VIEWER_BUILD_CEILING: usize = 34_639;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

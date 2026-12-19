@@ -446,3 +446,27 @@ describe("set_pipeline_target_lag's confirmed result (AI-50)", () => {
     expect(container.textContent).not.toContain("Target lag set for")
   })
 })
+
+describe("an approval step links to the real approvals page (AI-44)", () => {
+  it("points View in Approvals at /governance/approvals with the approval id", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "delete_report_subscription",
+          args: { id: "sub-1" },
+          ok: true,
+          result: {
+            needs_approval: true,
+            approval_id: "appr-44",
+            run_id: "r1",
+            summary: "Deletes scheduled report sub-1 permanently.",
+          },
+        }}
+      />,
+    )
+    fireEvent.click(container.querySelector("button")!)
+    const link = screen.getByRole("link", { name: /View in Approvals/ }) as HTMLAnchorElement
+    expect(link.getAttribute("href")).toBe("/governance/approvals?id=appr-44")
+    expect(link.getAttribute("href")).not.toContain("/agents/approvals")
+  })
+})
