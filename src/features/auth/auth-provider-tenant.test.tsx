@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
 // AppRouter context that a bare happy-dom environment has not got. Stubbed at
 // the module boundary before any import resolves, as
 // `components/app-shell/tenant-switcher.test.tsx` does it.
+let pathname = "/"
 mock.module("next/navigation", () => ({
-  usePathname: () => "/",
+  usePathname: () => pathname,
   useRouter: () => ({
     push: () => {},
     replace: () => {},
@@ -101,6 +102,7 @@ describe("AuthProvider and the stored tenant (ADM-15)", () => {
 
   beforeEach(() => {
     seen = []
+    pathname = "/"
     localStorage.clear()
     sessionAnswer = () => person(A)
     logoutAnswer = null
@@ -266,6 +268,21 @@ describe("AuthProvider and the stored tenant (ADM-15)", () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(hero()).toBe("a2")
     expect(localStorage.getItem(ACTIVE_TENANT_STORAGE_KEY)).toBe("a2")
+  })
+
+  it("token-only public/embed pages never probe GET /api/auth/me (BI-81, LH-BI-26-02)", async () => {
+    for (const path of ["/embed/signed/tok", "/embed/dashboard/tok", "/public/dashboard/tok", "/render/dashboard/tok"]) {
+      pathname = path
+      seen = []
+      const view = render(
+        <AuthProvider>
+          <Harness />
+        </AuthProvider>,
+      )
+      await waitFor(() => expect(screen.getByTestId("status").textContent).toBe("unauthenticated"))
+      expect(seen.filter((s) => s.url.includes("/api/auth/me"))).toEqual([])
+      view.unmount()
+    }
   })
 
   it("resolveActiveTenant keeps a tenant that is the person's, else takes the first, else none", () => {

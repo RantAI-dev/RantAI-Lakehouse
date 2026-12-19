@@ -100,3 +100,26 @@ export function relativeTime(unixSeconds: number, nowMs: number = Date.now()): s
   if (seconds < 86_400) return plural(Math.floor(seconds / 3600), "hour")
   return plural(Math.floor(seconds / 86_400), "day")
 }
+
+/**
+ * The Unix-ms expiry a sample embed token carries in its JWT `exp` claim, or
+ * `null` when the string is not a readable three-part JWT with a numeric
+ * `exp` (an opaque fixture or an older token: the server still decides).
+ */
+export function sampleTokenExpiry(token: string): number | null {
+  const parts = token.split(".")
+  if (parts.length !== 3) return null
+  try {
+    const payload = parts[1].replace(/-/g, "+").replace(/_/g, "/")
+    const padded = payload + "=".repeat((4 - (payload.length % 4)) % 4)
+    const json = JSON.parse(atob(padded)) as { exp?: unknown }
+    return typeof json.exp === "number" && Number.isFinite(json.exp) ? json.exp * 1000 : null
+  } catch {
+    return null
+  }
+}
+
+/** Whether a sample token with [sampleTokenExpiry] is at or past its expiry. */
+export function sampleTokenExpired(expiresAtMs: number | null, nowMs: number = Date.now()): boolean {
+  return expiresAtMs !== null && expiresAtMs <= nowMs
+}

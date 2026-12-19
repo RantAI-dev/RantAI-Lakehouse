@@ -16,7 +16,7 @@ import { PublicLinkPanel } from "./public-link-panel";
 import { PeoplePanel } from "./people-panel";
 import { AllowedSitesEditor, WithdrawTokens } from "./embed-access-panel";
 import { Input } from "@/components/ui/input";
-import { tokenRules } from "./share-embed";
+import { sampleTokenExpired, sampleTokenExpiry, tokenRules } from "./share-embed";
 import { EmbedSettingsPanel } from "./embed-settings-panel";
 
 async function putBoard(body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -39,13 +39,17 @@ const EMPTY_INFO: EmbedInfo = {
 };
 
 /** `null` when the state could not be loaded (not the same as "not configured"). */
-async function fetchEmbedInfo(board: string): Promise<EmbedInfo | null> {
+async function fetchEmbedInfo(board: string, chart?: string): Promise<EmbedInfo | null> {
   try {
-    return await dashboardService.getEmbedInfo(board);
+    return await dashboardService.getEmbedInfo(board, undefined, chart);
   } catch {
     return null;
   }
 }
+
+type EmbedTarget = "dashboard" | "chart";
+type SampleToken = { token: string; expiresAt: number | null; selection: string };
+type SampleState = "idle" | "loading" | "ready" | "failed";
 
 /** Public link, iframe embed and signed embedding for one user dashboard. */
 export function ShareDialog({
@@ -60,37 +64,93 @@ export function ShareDialog({
 }) {
   const [info, setInfo] = React.useState<EmbedInfo>(EMPTY_INFO);
   const [infoState, setInfoState] = React.useState<"loading" | "ready" | "failed">("loading");
+  const [target, setTarget] = React.useState<EmbedTarget>("dashboard");
+  const [chart, setChart] = React.useState("");
+  const selection = target === "chart" ? `chart:${chart}` : "dashboard";
+  const [sample, setSample] = React.useState<SampleToken | null>(null);
+  const [sampleState, setSampleState] = React.useState<SampleState>("idle");
+  const [sampleNonce, setSampleNonce] = React.useState(0);
+  const [now, setNow] = React.useState(() => Date.now());
+  const infoLoaded = React.useRef(false);
   const embedEnabled = info.enabled;
-  const sampleToken = info.sampleToken ?? "";
   const [busy, setBusy] = React.useState(false);
   const [embedError, setEmbedError] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState<string | false>(false);
   const [copyFailed, setCopyFailed] = React.useState(false);
 
-  // Read the board's current sharing state each time the dialog opens.
+  // Reset the selection and the loaded state whenever the dialog closes or
+  // changes board, so the next open starts on the dashboard and never flashes
+  // the previous board's sample token.
+  React.useEffect(() => {
+    infoLoaded.current = false;
+    setTarget("dashboard");
+    setChart("");
+    setSample(null);
+    setSampleState("idle");
+    setInfo(EMPTY_INFO);
+    setInfoState("loading");
+  }, [board, open]);
+
   React.useEffect(() => {
     if (!open) return;
+    const chooseChart = target === "chart";
+    const chartId = chooseChart ? chart : "";
+    const noChartYet = chooseChart && !chartId;
     let cancelled = false;
     setCopied(false);
     setEmbedError(null);
-    setInfoState("loading");
+    setSample(null);
+    setSampleState(noChartYet ? "idle" : "loading");
     void (async () => {
-      const loaded = await fetchEmbedInfo(board);
+      // `BI-81`: the sample token names the selected resource (the dashboard,
+      // or the chosen chart) and changes with the selection. When One chart is
+      // chosen but no chart is picked yet, refresh the board settings with no
+      // chart but do not offer the dashboard token as the sample.
+      const loaded = await fetchEmbedInfo(board, noChartYet ? undefined : chartId || undefined);
       if (cancelled) return;
-      setInfo(loaded ?? EMPTY_INFO);
-      setInfoState(loaded ? "ready" : "failed");
+      if (!loaded) {
+        if (!infoLoaded.current) {
+          setInfo(EMPTY_INFO);
+          setInfoState("failed");
+        }
+        setSample(null);
+        setSampleState("failed");
+        return;
+      }
+      infoLoaded.current = true;
+      setInfo(loaded);
+      setInfoState("ready");
+      if (noChartYet) { setSample(null); setSampleState("idle"); return; }
+      if (loaded.sampleToken) {
+        setSample({ token: loaded.sampleToken, expiresAt: sampleTokenExpiry(loaded.sampleToken), selection });
+        setSampleState("ready");
+        setNow(Date.now());
+      } else {
+        setSample(null);
+        setSampleState("idle");
+      }
     })();
     return () => { cancelled = true; };
-  }, [open, board]);
+  }, [open, board, target, chart, sampleNonce, selection]);
+
+  // Tick at the sample token's `exp` so an expired token stops being offered
+  // as valid even while the dialog stays open.
+  React.useEffect(() => {
+    const expiresAt = sample?.expiresAt ?? null;
+    if (expiresAt === null) return;
+    const left = expiresAt - Date.now();
+    if (left <= 0) { setNow(Date.now()); return; }
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(left + 50, 2_147_000_000));
+    return () => clearTimeout(timer);
+  }, [sample?.expiresAt, sample?.token]);
 
   async function setEmbed(enable: boolean) {
     setBusy(true);
     setEmbedError(null);
     try {
       await putBoard({ id: board, embed: enable });
-      const loaded = await fetchEmbedInfo(board);
-      setInfo(loaded ?? EMPTY_INFO);
-      setInfoState(loaded ? "ready" : "failed");
+      // Re-read the state and mint a fresh sample for the current selection.
+      setSampleNonce((n) => n + 1);
     } catch (err) {
       setEmbedError(err instanceof Error ? err.message : "Could not update signed embedding.");
     } finally { setBusy(false); }
@@ -106,9 +166,21 @@ export function ShareDialog({
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const signedPreviewUrl = sampleToken ? `${origin}/embed/signed/${sampleToken}` : "";
+  const chooseChartFirst = target === "chart" && !chart;
+  // A token minted for another selection is never shown as current, even on
+  // the render before the selection effect clears it.
+  const shownSample = sample !== null && sample.selection === selection ? sample : null;
+  const samplePending = sampleState === "loading" || (sample !== null && shownSample === null);
+  const sampleExpired = shownSample !== null && sampleTokenExpired(shownSample.expiresAt, now);
+  const sampleValid = sampleState === "ready" && shownSample !== null && !sampleExpired;
+  const signedPreviewUrl = sampleValid && shownSample ? `${origin}/embed/signed/${shownSample.token}` : "";
   const notConfigured = infoState === "ready" && !info.supported && (!info.reason || info.reason === "embedding is not configured");
   const unsupportedReason = infoState === "ready" && !info.supported && !notConfigured ? info.reason : undefined;
+  // The panel's preview and snippet must never use a stale/expired token.
+  const panelInfo = React.useMemo<EmbedInfo>(
+    () => ({ ...info, sampleToken: sampleValid && shownSample ? shownSample.token : undefined }),
+    [info, shownSample, sampleValid],
+  );
 
   const copyLabel = (k: string, label: string) => (
     <>
@@ -160,20 +232,48 @@ export function ShareDialog({
                 <p className="text-[11px] text-muted-foreground">{tokenRules(info.maxLifetimeSeconds)}</p>
 
                 <div className="space-y-1">
-                  <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Sample token (valid 1 hour)</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                      {sampleExpired ? "Sample token (expired)" : "Sample token (valid 1 hour)"}
+                    </p>
+                    {chooseChartFirst ? null : (
+                      <Button size="sm" variant="ghost" disabled={samplePending}
+                        onClick={() => setSampleNonce((n) => n + 1)}>Regenerate</Button>
+                    )}
+                  </div>
+                  {chooseChartFirst ? (
+                    <p className="text-[11px] text-muted-foreground">Choose a chart to create the sample token.</p>
+                  ) : sampleState === "failed" && !samplePending ? (
+                    <p role="alert" className="text-[11px] text-destructive">Could not create a sample token. Try again.</p>
+                  ) : samplePending ? (
+                    <p role="status" className="text-[11px] text-muted-foreground">Creating a sample token…</p>
+                  ) : shownSample ? (
+                  <>
                   <div className="flex items-center gap-2">
-                    <Input readOnly value={sampleToken} aria-label="Sample token"
+                    <Input readOnly value={shownSample.token} aria-label="Sample token"
+                      aria-invalid={sampleExpired || undefined}
                       className="truncate font-mono text-[11px]" onFocus={(e) => e.currentTarget.select()} />
-                    <Button size="sm" variant="outline" disabled={!sampleToken} onClick={() => void copyText(sampleToken, "token")}>
+                    <Button size="sm" variant="outline" disabled={!sampleValid}
+                      onClick={() => { if (sampleValid && shownSample) void copyText(shownSample.token, "token"); }}>
                       {copyLabel("token", "Copy token")}
                     </Button>
                     {signedPreviewUrl ? (
                       <a href={signedPreviewUrl} target="_blank" rel="noopener noreferrer" className="shrink-0 text-xs font-medium text-primary hover:underline">Preview ↗</a>
                     ) : null}
                   </div>
+                  {sampleExpired ? (
+                    <p role="status" className="text-[11px] text-amber-600 dark:text-amber-400">
+                      This sample token has expired. Regenerate it before copying or previewing.
+                    </p>
+                  ) : null}
+                  </>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">No sample token to preview.</p>
+                  )}
                 </div>
 
-                <EmbedSettingsPanel board={board} info={info} origin={origin} canWrite={canWrite} onInfo={setInfo} />
+                <EmbedSettingsPanel board={board} info={panelInfo} origin={origin} canWrite={canWrite} onInfo={setInfo}
+                  target={target} chart={chart} onTargetChange={setTarget} onChartChange={setChart} />
               </div>
             ) : null}
 

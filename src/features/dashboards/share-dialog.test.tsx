@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { chooseOption } from "@/components/patterns/select-field.testing"
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
 import { ShareDialog } from "./share-dialog"
 
@@ -355,3 +356,99 @@ describe("ShareDialog: embed publisher coverage guard (SEC-90)", () => {
   })
 })
 
+
+function jwtWithExp(expSeconds: number, tag: string): string {
+  const b64u = (value: unknown) =>
+    btoa(JSON.stringify(value)).replace(/=+$/g, "").replace(/\+/g, "-").replace(/\//g, "_")
+  return `${b64u({ alg: "HS256" })}.${b64u({ exp: expSeconds, tag })}.sig`
+}
+
+function stubChartSamples(sample: (chart: string | null) => string): string[] {
+  const calls: string[] = []
+  global.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.startsWith("/api/dashboard/embed-info")) {
+      calls.push(url)
+      const chart = new URL(url, "http://localhost").searchParams.get("chart")
+      return json({ ...INFO, sampleToken: sample(chart) })
+    }
+    if (url.startsWith("/api/dashboard/specs")) {
+      return json({ charts: [
+        { id: "u_1", title: "Chart A", board: "b_1", kind: "bar" },
+        { id: "u_2", title: "Chart B", board: "b_1", kind: "line" },
+      ] })
+    }
+    if (url === "/api/dashboard/boards" && url.includes("GET")) return json({ boards: [{ id: "b_1", publicToken: "" }] })
+    if (url.startsWith("/api/dashboard/access")) {
+      return json({ kind: "board", id: "b_1", yourLevel: "manage", restricted: false, rules: [], inherited: [], restrictedAbove: [] })
+    }
+    return json({ ok: true })
+  }) as unknown as typeof fetch
+  return calls
+}
+
+describe("ShareDialog: one-chart sample token and expiry (BI-81, QA LH-BI-26-01)", () => {
+  it("names the chosen chart and refreshes the sample when the chart or target changes", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const tokens = {
+      dashboard: jwtWithExp(nowSeconds + 3600, "dashboard"),
+      u_1: jwtWithExp(nowSeconds + 3600, "chart-a"),
+      u_2: jwtWithExp(nowSeconds + 3600, "chart-b"),
+    }
+    const calls = stubChartSamples((chart) => (chart === null ? tokens.dashboard : tokens[chart as keyof typeof tokens]))
+    open()
+    expect(((await screen.findByLabelText("Sample token")) as HTMLInputElement).value).toBe(tokens.dashboard)
+
+    fireEvent.click(screen.getByLabelText("One chart"))
+    await screen.findByText("Choose a chart to create the sample token.")
+    expect(screen.queryByLabelText("Sample token")).toBeNull()
+    const picker = await screen.findByRole("combobox", { name: "Chart" })
+    await act(async () => {})
+    chooseOption(picker, "Chart A")
+    await waitFor(() =>
+      expect(((screen.getByLabelText("Sample token")) as HTMLInputElement).value).toBe(tokens.u_1),
+    )
+    expect(screen.getByText(/Preview/).getAttribute("href")).toContain(`/embed/signed/${tokens.u_1}`)
+    expect(calls).toContain("/api/dashboard/embed-info?board=b_1&chart=u_1")
+
+    chooseOption(screen.getByRole("combobox", { name: "Chart" }), "Chart B")
+    await waitFor(() =>
+      expect(((screen.getByLabelText("Sample token")) as HTMLInputElement).value).toBe(tokens.u_2),
+    )
+    expect(screen.getByText(/Preview/).getAttribute("href")).toContain(`/embed/signed/${tokens.u_2}`)
+    expect(calls).toContain("/api/dashboard/embed-info?board=b_1&chart=u_2")
+
+    fireEvent.click(screen.getByLabelText("Dashboard"))
+    await waitFor(() =>
+      expect(((screen.getByLabelText("Sample token")) as HTMLInputElement).value).toBe(tokens.dashboard),
+    )
+    expect(calls.at(-1)).toBe("/api/dashboard/embed-info?board=b_1")
+  })
+
+  it("marks an expired sample token expired, blocks Copy and Preview, and regenerates it", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const expired = jwtWithExp(nowSeconds - 300, "old")
+    const fresh = jwtWithExp(nowSeconds + 3600, "new")
+    let mints = 0
+    stubChartSamples(() => {
+      mints += 1
+      return mints === 1 ? expired : fresh
+    })
+    open()
+    const field = (await screen.findByLabelText("Sample token")) as HTMLInputElement
+    expect(field.value).toBe(expired)
+    expect(screen.getByText(/This sample token has expired/)).toBeDefined()
+    expect((screen.getByRole("button", { name: /Copy token/ }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByText(/Preview ↗/)).toBeNull()
+    expect(screen.queryByRole("button", { name: "Show preview" })).toBeNull()
+
+    fireEvent.click(screen.getByRole("button", { name: "Regenerate" }))
+    await waitFor(() =>
+      expect(((screen.getByLabelText("Sample token")) as HTMLInputElement).value).toBe(fresh),
+    )
+    expect(screen.queryByText(/This sample token has expired/)).toBeNull()
+    expect((screen.getByRole("button", { name: /Copy token/ }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByText(/Preview ↗/).getAttribute("href")).toContain(`/embed/signed/${fresh}`)
+    expect(mints).toBe(2)
+  })
+})

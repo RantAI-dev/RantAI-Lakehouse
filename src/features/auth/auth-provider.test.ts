@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
-import { canBuildAssistant, isPublicPath } from "./auth-provider"
+import { canBuildAssistant, isPublicPath, isTokenOnlyPath } from "./auth-provider"
 
 // WEB-5 D11: the landing page moved to its own site (`site/`); the console
 // has no `/landing` route, so the path is no longer public.
@@ -47,5 +47,14 @@ test("canBuildAssistant needs assistant:use and at least one write permission th
     "governance:write",
   ]) {
     assert.equal(canBuildAssistant(grants("assistant:use", write)), true, write)
+  }
+})
+
+test("isTokenOnlyPath skips the session probe on public/embed/render surfaces but not login", () => {
+  for (const path of ["/public/dashboard/tok", "/embed/signed/jwt", "/embed/dashboard/tok", "/render/dashboard/tok"]) {
+    assert.equal(isTokenOnlyPath(path), true, path)
+  }
+  for (const path of ["/login", "/", "/dashboards/b", "/landing"]) {
+    assert.equal(isTokenOnlyPath(path), false, path)
   }
 })
