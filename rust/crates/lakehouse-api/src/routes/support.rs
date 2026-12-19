@@ -307,8 +307,7 @@ pub(crate) async fn try_run_chart_spec_sql(
             .limits()
             .await
             .ok()
-            .map(|limits| limits.chart_rows)
-            .unwrap_or(2000)
+            .map_or(2000, |limits| limits.chart_rows)
     } else {
         0
     };
@@ -332,14 +331,14 @@ pub(crate) async fn try_run_chart_spec_sql(
     };
     let mut cluster_rows: Option<Vec<Value>> = None;
     let mut cut = false;
-    if let Some(Value::Array(rows)) = result.get_mut("rows") {
-        if rows.len() > limit as usize {
-            cut = true;
-            if wants_clusters {
-                cluster_rows = Some(rows.clone());
-            }
-            rows.truncate(limit as usize);
+    if let Some(Value::Array(rows)) = result.get_mut("rows")
+        && rows.len() > limit as usize
+    {
+        cut = true;
+        if wants_clusters {
+            cluster_rows = Some(rows.clone());
         }
+        rows.truncate(limit as usize);
     }
     if cut && let Value::Object(map) = &mut result {
         map.insert("truncated".to_owned(), json!(true));
