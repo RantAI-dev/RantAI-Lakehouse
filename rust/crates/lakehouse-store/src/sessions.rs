@@ -21,9 +21,11 @@
 //! admin permission"), so a hash in the wire shape would be a path to
 //! session takeover.
 //!
-//! `created_ip` is always `null`: the API has no trusted source for the
-//! client's address, so a session records nothing rather than a wrong
-//! address (`ADM-14` decision D10; `SEC-82` may change this).
+//! `created_ip` is the normalized client address recorded at sign-in when
+//! the deployment's trusted proxy named one (`ADM-29`,
+//! `routes::auth::login` and `routes::auth::oidc_callback` pass it to
+//! `session::create_session`), and `null` for an older session or a request
+//! whose source is genuinely unknown — never a fabricated placeholder.
 //! `user_agent` is the browser as it named
 //! itself at sign-in (`routes::auth::login` and `routes::auth::oidc_callback`
 //! pass it to `session::create_session`), and `null` for a session older than
@@ -65,10 +67,10 @@ pub struct SessionRow {
     /// live, so the column is constant `NULL` for every row and would only
     /// add noise).
     pub expires_at: String,
-    /// `session.created_ip` — always `null`: the API has no trusted source
-    /// for the client's address (`ADM-14` decision D10; `SEC-82` may change
-    /// this), so a session records nothing rather than a wrong address. See
-    /// the module doc comment.
+    /// `session.created_ip` — the normalized client address recorded at
+    /// sign-in when the deployment's trusted proxy named one (`ADM-29`), and
+    /// `null` for an older session or a genuinely unknown source. See the
+    /// module doc comment.
     pub created_ip: Option<String>,
     /// `session.user_agent` — the browser as it named itself at sign-in
     /// (`ADM-14` decision D9), `null` for a session older than that change.

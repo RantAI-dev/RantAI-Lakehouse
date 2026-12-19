@@ -91,9 +91,9 @@ export function SessionsPanel() {
         </span>
       ),
     },
-    // ADM-14 D10 (QA LH-SEC-5-01): "Not recorded" for the address the API
-    // has no trusted source for. `SEC-82` may change this; the page must not
-    // show a wrong address in the meantime.
+    // ADM-29 (QA LH-SEC-5-01, LH-ADM-19-02): the normalized client address
+    // recorded at sign-in; "Not recorded" only when the API genuinely had no
+    // client address to record.
     { key: "ip", header: "IP", render: (r) => r.createdIp ?? "Not recorded" },
     {
       key: "ua",

@@ -530,9 +530,9 @@ async fn a_lock_is_listed_in_the_audit_log_as_the_sign_in_forms_and_not_the_assi
 /// saw for one administrator are six sign-ins, not one sign-in that
 /// repeats.
 ///
-/// The network address stays unrecorded (`ADM-14` D10; `SEC-82` may change
-/// that): the API has no trusted source for it, so the created session's
-/// `created_ip` is `null` whatever the request's peer or headers were.
+/// This one-shot request has no peer address (`ClientSource` uses its
+/// unknown bucket), so the created session's `created_ip` stays `null`
+/// (`ADM-29`: nothing is invented when the source is genuinely unknown).
 #[tokio::test]
 async fn a_sign_in_records_the_browser_and_creates_exactly_one_session() {
     let TestApp { router, pool } = spin_up_with_env(&env_with(MAX_FAILURES, "300")).await;
@@ -560,7 +560,7 @@ async fn a_sign_in_records_the_browser_and_creates_exactly_one_session() {
     assert_eq!(
         created_ip.as_deref(),
         None,
-        "the session records no network address (ADM-14 D10; SEC-82 may change this)"
+        "an unknown source records no network address (ADM-29)"
     );
 }
 

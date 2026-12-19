@@ -24,6 +24,8 @@
 //!   the caller's; the console's `/api` rewrite forwards a client-supplied
 //!   header verbatim, so listing it would let a caller choose its own
 //!   source (`SEC-82`).
+//! * When a trusted peer sends no usable `X-Forwarded-For`, its
+//!   `X-Real-IP` is read with the same address parsing (`ADM-29`).
 //! * No header, no usable header, or a header whose entries are all
 //!   trusted: the source is the peer.
 //! * An empty trusted list trusts no header at all (fail closed).
@@ -59,6 +61,11 @@ use crate::state::AppState;
 /// `http` 1.x has no constant for it (`FORWARDED` is the RFC 7239
 /// header, a different one), so the name is spelled out.
 const FORWARDED_FOR: &str = "x-forwarded-for";
+
+/// The single-address proxy header some reverse proxies send beside
+/// `X-Forwarded-For` (`ADM-29`). Read only from a trusted peer, and only when
+/// `X-Forwarded-For` did not name a source.
+const REAL_IP: &str = "x-real-ip";
 
 /// The source of a request whose peer address the API cannot see.
 ///
@@ -243,20 +250,40 @@ pub fn resolve(
     forwarded_for: Option<&str>,
     trusted: &TrustedProxies,
 ) -> String {
+    resolve_with_real_ip(peer, forwarded_for, None, trusted)
+}
+
+/// [`resolve`] with the `X-Real-IP` fallback a trusted proxy may send
+/// (`ADM-29`). The real-ip header is read only from a trusted peer and only
+/// when `X-Forwarded-For` named no source; an untrusted peer never has
+/// either header read.
+fn resolve_with_real_ip(
+    peer: Option<SocketAddr>,
+    forwarded_for: Option<&str>,
+    real_ip: Option<&str>,
+    trusted: &TrustedProxies,
+) -> String {
     let Some(peer) = peer else {
         return UNKNOWN_SOURCE.to_owned();
     };
     let peer_ip = crate::internal_hosts::canonical(&peer.ip());
-    // A peer nobody vouched for IS the source, and its header is never
+    // A peer nobody vouched for IS the source, and its headers are never
     // read. An empty trusted list vouches for nobody, so with it the
-    // header is never trusted either (fail closed).
+    // headers are never trusted either (fail closed).
     if !trusted.is_trusted(&peer_ip) {
         return peer_ip.to_string();
     }
-    match forwarded_for.and_then(|header| rightmost_untrusted(header, trusted)) {
-        Some(source) => source.to_string(),
-        None => peer_ip.to_string(),
+    if let Some(source) = forwarded_for.and_then(|header| rightmost_untrusted(header, trusted)) {
+        return source.to_string();
     }
+    if let Some(source) = real_ip
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(parse_forwarded_entry)
+    {
+        return source.to_string();
+    }
+    peer_ip.to_string()
 }
 
 /// The right-most entry of `X-Forwarded-For` that is not itself trusted.
@@ -318,6 +345,15 @@ impl ClientSource {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The address to record on a new session (`ADM-29`), or `None` when
+    /// the source is genuinely unknown (no peer and no trusted header).
+    /// Always a normalized IPv4 or IPv6 literal: callers never store the
+    /// [`UNKNOWN_SOURCE`] bucket as if it were an address.
+    #[must_use]
+    pub fn recorded_ip(&self) -> Option<&str> {
+        self.0.parse::<IpAddr>().ok().map(|_| self.0.as_str())
+    }
 }
 
 impl FromRequestParts<AppState> for ClientSource {
@@ -335,8 +371,12 @@ impl FromRequestParts<AppState> for ClientSource {
             .headers
             .get(FORWARDED_FOR)
             .and_then(|value| value.to_str().ok());
+        let real_ip = parts
+            .headers
+            .get(REAL_IP)
+            .and_then(|value| value.to_str().ok());
         let trusted = state.trusted_proxies.read().await;
-        let source = resolve(peer, forwarded_for, &trusted);
+        let source = resolve_with_real_ip(peer, forwarded_for, real_ip, &trusted);
         // `SEC-75` step 4 (plan `adm-130`): one debug line per request
         // so a real stack can prove what the API saw as the source —
         // through the console's `/api` proxy and straight to the API
@@ -477,6 +517,58 @@ mod tests {
             resolve(Some(addr("192.0.2.10:1")), None, &proxies),
             "192.0.2.10"
         );
+    }
+
+    /// `ADM-29`: a trusted proxy's `X-Real-IP` is a fallback when
+    /// `X-Forwarded-For` named no source; an untrusted peer's is ignored,
+    /// and an IPv4-mapped IPv6 address normalizes to IPv4.
+    #[test]
+    fn real_ip_is_read_only_from_a_trusted_peer_and_normalizes_addresses() {
+        let proxies = trusted("192.0.2.0/24");
+        assert_eq!(
+            resolve_with_real_ip(
+                Some(addr("192.0.2.10:1")),
+                None,
+                Some("::ffff:203.0.113.7"),
+                &proxies
+            ),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            resolve_with_real_ip(
+                Some(addr("192.0.2.10:1")),
+                None,
+                Some("[2001:db8::1]:443"),
+                &proxies
+            ),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            resolve_with_real_ip(
+                Some(addr("198.51.100.9:1")),
+                None,
+                Some("203.0.113.7"),
+                &proxies
+            ),
+            "198.51.100.9",
+            "an untrusted peer's X-Real-IP is never read"
+        );
+    }
+
+    /// `ADM-29`: the recorded session address is a real normalized IP, or
+    /// nothing for the unknown bucket — never the literal "unknown".
+    #[test]
+    fn recorded_ip_is_none_for_the_unknown_bucket() {
+        assert_eq!(ClientSource::new(UNKNOWN_SOURCE).recorded_ip(), None);
+        assert_eq!(
+            ClientSource::new("203.0.113.7").recorded_ip(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(
+            ClientSource::new("2001:db8::1").recorded_ip(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(ClientSource::new("not-an-ip").recorded_ip(), None);
     }
 
     #[test]

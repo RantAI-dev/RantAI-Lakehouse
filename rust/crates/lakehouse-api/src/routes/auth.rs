@@ -487,10 +487,10 @@ pub async fn login(
 /// session cookie.
 ///
 /// It is a helper of its own so that the ORDER of these steps stays
-/// readable in one place. The session deliberately records no network
-/// address (`ADM-14` D10; `SEC-82` may change that) and the audit row is
-/// written only after the session exists; a reader who has to scroll
-/// through the whole route to see that order will eventually break it.
+/// readable in one place. The session records the client address the
+/// deployment's trusted proxy saw when one is known (`ADM-29`), and the
+/// audit row is written only after the session exists; a reader who has to
+/// scroll through the whole route to see that order will eventually break it.
 ///
 /// # Errors
 ///
@@ -499,9 +499,7 @@ pub async fn login(
 async fn complete_sign_in(
     state: &AppState,
     pool: &PgPool,
-    // Kept in the signature: callers pass it positionally; the address is
-    // deliberately not recorded (`ADM-14` D10; `SEC-82`).
-    _source: &ClientSource,
+    source: &ClientSource,
     headers: &HeaderMap,
     principal: Principal,
     key: &str,
@@ -521,11 +519,11 @@ async fn complete_sign_in(
         pool,
         user_id,
         session::DEFAULT_SESSION_TTL,
-        // `ADM-14` D10: the API has no trusted source for the client's
-        // address, so the session records none and the Sessions page says
-        // "Not recorded" rather than showing a wrong address. `SEC-82` may
-        // change this.
-        None,
+        // `ADM-29` (QA `LH-SEC-5-01`, `LH-ADM-19-02`): the client address
+        // comes from the trusted proxy headers (`crate::client_source`),
+        // normalized; genuinely unknown requests record nothing rather than
+        // inventing an address.
+        source.recorded_ip(),
         session_user_agent(headers).as_deref(),
         &[],
     )
@@ -952,9 +950,9 @@ pub struct SessionView {
 ///
 /// `user_agent` is the browser as it named itself at sign-in (`ADM-14`
 /// decision D9), and `null` for a session older than that change.
-/// `created_ip` is always `null`: the API has no trusted source for the
-/// client's address, so the page says "Not recorded" rather than showing a
-/// wrong one (`ADM-14` D10; `SEC-82` may change this); see
+/// `created_ip` is the client address recorded at sign-in when the
+/// deployment's trusted proxy named one (`ADM-29`; `crate::client_source`),
+/// normalized, and `null` only when the source is genuinely unknown; see
 /// `lakehouse_store::sessions::SessionRow`'s own doc comment.
 ///
 /// `current` is `true` on the row the presented cookie belongs to
@@ -1616,9 +1614,7 @@ impl ExchangeFailure {
 )]
 pub async fn oidc_callback(
     State(state): State<AppState>,
-    // Kept in the signature: callers pass it positionally; the address is
-    // deliberately not recorded (`ADM-14` D10; `SEC-82`).
-    _source: ClientSource,
+    source: ClientSource,
     Query(query): Query<OidcCallbackQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -1790,11 +1786,9 @@ pub async fn oidc_callback(
         pool,
         user_id,
         session::DEFAULT_SESSION_TTL,
-        // `ADM-14` D10: the API has no trusted source for the client's
-        // address, so the session records none and the Sessions page says
-        // "Not recorded" rather than showing a wrong address. `SEC-82` may
-        // change this; the password sign-in does the same.
-        None,
+        // `ADM-29` (QA `LH-SEC-5-01`, `LH-ADM-19-02`): same normalized
+        // trusted-proxy client address as the password sign-in.
+        source.recorded_ip(),
         session_user_agent(&headers).as_deref(),
         &login.mapped_role_names,
     )
@@ -3936,9 +3930,10 @@ mod tests {
             "expected the flow cookie to be cleared even on success: {set_cookies:?}"
         );
 
-        // QA LH-SEC-5-01 (ADM-14 D9/D10): the single sign-on callback
-        // records the browser it came from but no network address — the API
-        // has no trusted source for it (`SEC-82` may change that).
+        // QA LH-SEC-5-01 (ADM-14 D9 / ADM-29): the single sign-on callback
+        // records the browser it came from; this direct test call has no
+        // peer address (`ClientSource` unknown bucket), so `created_ip`
+        // stays null rather than inventing one.
         let (count, user_agent, created_ip): (i64, Option<String>, Option<String>) =
             sqlx::query_as("SELECT count(*), max(user_agent), max(created_ip) FROM session")
                 .fetch_one(&pool)
@@ -3948,7 +3943,7 @@ mod tests {
         assert_eq!(
             created_ip.as_deref(),
             None,
-            "the session records no network address (ADM-14 D10; SEC-82 may change this)"
+            "an unknown source records no network address (ADM-29)"
         );
         Ok(())
     }
