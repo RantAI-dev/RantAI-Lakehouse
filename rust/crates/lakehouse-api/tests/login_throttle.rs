@@ -436,14 +436,17 @@ async fn the_lock_sets_exactly_one_audit_event_naming_neither_the_email_nor_the_
     // first 12 hex characters of the identifier's unsalted SHA-256 in
     // `resource_id` — the hash a reader could match against guessed emails,
     // and a prefix of the hash of a password typed into the identifier box.
-    // The old assertion here described that leak.
-    assert!(
-        row["resource_kind"].is_null(),
-        "the lock row names no resource kind at all"
+    // QA LH-ADM-11-06 (`ADM-28`): when the identifier resolved to an
+    // account, the lock row now names that target user by id — never the
+    // email, identifier or password/hash.
+    assert_eq!(
+        row["resource_kind"], "user",
+        "the lock row names the locked account"
     );
-    assert!(
-        row["resource_id"].is_null(),
-        "the lock row holds no id, not even a hash prefix of the identifier"
+    assert_eq!(
+        row["resource_id"],
+        seeded_user_id(&pool).await.to_string().as_str(),
+        "the lock row holds the target user id, never a hash prefix of the identifier"
     );
     assert_eq!(
         row["detail"].as_str(),

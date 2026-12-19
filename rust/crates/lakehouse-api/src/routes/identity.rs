@@ -347,12 +347,15 @@ pub async fn create_user(
     if let Err(refusal) = refuse_unrestricted_grant(&principal, &resolved) {
         // SEC-93 / QA LH-ADM-16-04: the refused grant is audited before the
         // transaction rolls back; the caller still gets the rule's own 404.
+        // QA LH-ADM-16-06 (`ADM-28`): a denied invite names the username and
+        // role that were attempted, so the target can be traced even though
+        // no account was created and there is no target id yet.
         record_identity_refusal(
             &state,
             &principal,
             "identity.user.invite",
             None,
-            serde_json::json!({ "roles": granted }),
+            serde_json::json!({ "username": &input.username, "roles": granted }),
             "the requested role grants the unrestricted permission",
         )
         .await;
