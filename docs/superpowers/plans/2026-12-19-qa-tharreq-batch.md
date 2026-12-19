@@ -190,6 +190,67 @@ it stays in the remaining 15 tickets unless the owner pulls it forward.
   paths). Finally run the full verification block, open a PR to `main`, merge
   only when CI is green, update `docs/core/BACKLOG.md` and Lark to Done.
 
+## Track handoffs and review
+
+### Dashboard UI track — `fix/qa-tharreq-dashboard-ui` (`BI-81`, `BI-85`, `DATA-84`)
+
+**Developer handoff (child agent).** Commits `e874ca4cb` (BI-81), `aba40b28c`
+(BI-85), `27fc0c1a9` (DATA-84).
+
+Checks run:
+- `bun test <19 touched/related test files>` — 155 pass, 0 fail, 512 expect calls.
+- `bun --bun eslint <all changed files>` — passed.
+- `bun run typecheck` — failed only on pre-existing missing `@tiptap/*`
+  imports in untouched report-editor files (`report-editor-*`,
+  `report-chart-shelf`); no errors in files touched by this branch.
+- `git diff --check` — clean.
+- Not verified: full Rust workspace (no Rust files touched), full
+  `bun run test` / `bun run lint`, browser/gmktec/staging.
+
+**Review (orchestrator).** Merged into `fix/qa-tharreq-20261219` at
+`5ae3d8b5d`.
+- [BLOCKER fixed] `35fd3bc80`: the token-only skip added to `AuthProvider`'s
+  effect made it depend on `pathname`, so every normal console navigation
+  re-probed `GET /api/auth/me`. The effect now depends only on
+  `isTokenOnlyPath(pathname)`: `/embed`, `/public`, `/render` skip the probe
+  and ordinary routes load once on entry. Re-ran `bun test` on the 9
+  auth/dashboard/lineage test files — 81 pass, 0 fail, 281 expect calls;
+  `bunx eslint` on all touched files — clean.
+- [Observation, accepted] The Connections table keeps the API's raw edge row
+  order while showing all three correct edges with the right direction/kind;
+  the Graph strip is now in topological flow order. Ticket scope is the Graph
+  strip; recorded in retest evidence.
+- [Observation, accepted] In Chart Builder before saving, the new chart
+  preview showed `12 groups` while the saved dashboard chart applied the
+  unsaved `negara is Jepang` filter. The ticket's required chip/URL/saved-chart
+  behavior passes; noted for follow-up.
+- [Observation] gmktec deploy at `35fd3bc80`: API and console healthy on
+  `:3010`/`:3002`; Dagster stays `9d019926c` (API/Dagster op-source mismatch
+  warning remains).
+
+**gmktec retest (2026-12-19 14:25–14:35 +07:00, Carol admin, browser-use;
+staging waived by product owner).** Evidence:
+`C:\Users\kleop\lake-test\tharreq_evidence\` (16 files).
+- `LH-BI-26-01` (BI-81) **PASS**: Signed embedding enabled; Dashboard sample
+  token payload `resource: {"dashboard":"b_f9ce2093"}`; switching to One chart
+  and `u_b04f72a4` produced `resource: {"chart":"u_b04f72a4"}`, exp−iat=3600.
+  Advancing `Date.now` by +2h showed `SAMPLE TOKEN (EXPIRED)`,
+  `aria-invalid="true"`, Copy disabled, Preview removed, expired message;
+  Regenerate restored a valid token.
+- `LH-BI-26-02` (BI-81) **PASS**: 390×844 viewport, no horizontal overflow,
+  single-column tile stack (x=17 y=50 w=356 h=749); reload network capture 78
+  requests, 0 `/api/auth/me`, 0 401s; embed data/frame calls 200.
+  Evidence `LH-BI-26-02_embed_390px.png`, `LH-BI-26-02_embed_network.txt`.
+- `LH-BI-6-25` (BI-85) **PASS**: unsaved filter `negara is Jepang` chip and
+  `?f=` URL preserved into Add chart, after Cancel/Back and after saving a new
+  chart; both charts rendered filtered (builder preview observation above).
+  Test chart deleted and filter reset.
+- `LH-BI-14-02` + `LH-BLD-15-08` (DATA-84) **PASS with Connections note**:
+  Graph strip ordered upload `qa-bld37-source.csv` → Bronze → Silver → FOCUS
+  `serving.qa_bld37_gold`; Graph box includes both pipelines; Connections
+  lists all 3 edges correctly (row order observation above); no downstream
+  chart exists. Evidence `LH-BLD-15-08_*.png`.
+
 ## Out of scope
 
 - `SEC-108` and the other 14 "Dulu tanpa owner, sekarang Evan" tickets; they
