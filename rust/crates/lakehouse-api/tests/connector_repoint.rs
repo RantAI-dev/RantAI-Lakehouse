@@ -679,21 +679,59 @@ async fn a_kafka_connector_with_no_authentication_is_re_pointed_without_a_creden
     seed_kafka(
         &fx.app.pool,
         "conn-sec25-kafka-none",
-        &kafka_spec(&none, "broker-a:9092"),
+        &kafka_spec(&none, "203.0.113.10:9092"),
     )
     .await;
 
     let (status, body) = put_spec(
         &fx,
         "conn-sec25-kafka-none",
-        kafka_spec(&none, "broker-b:9093"),
+        kafka_spec(&none, "203.0.113.11:9093"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         dial_of(&fx.app.pool, "conn-sec25-kafka-none").await["bootstrapServers"],
-        json!(["broker-b:9093"])
+        json!(["203.0.113.11:9093"])
     );
+}
+
+/// `SEC-108`: a `PUT .../credential` carrying a Kafka dial with an internal
+/// bootstrap server is refused by the address check before any credential is
+/// resolved or saved; the stored dial stays as it was.
+#[tokio::test]
+async fn a_kafka_credential_dial_change_to_an_internal_bootstrap_is_refused() {
+    let fx = fixture(false).await;
+    let sasl = json!({ "type": "sasl_plain", "username": "lakehouse" });
+    seed_kafka(
+        &fx.app.pool,
+        "conn-sec108-kafka-cred",
+        &kafka_spec(&sasl, "203.0.113.10:9092"),
+    )
+    .await;
+    let before = dial_of(&fx.app.pool, "conn-sec108-kafka-cred").await;
+
+    let (status, body) = send(
+        &fx,
+        "PUT",
+        "/api/connectors/conn-sec108-kafka-cred/credential",
+        Some(json!({
+            "primary": { "kind": "password", "value": "throwaway-password" },
+            "dial": kafka_spec(&sasl, "[::1]:9092")["dial"].clone(),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        json!(lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED),
+        "{body}"
+    );
+    assert_eq!(
+        dial_of(&fx.app.pool, "conn-sec108-kafka-cred").await,
+        before
+    );
+    assert_eq!(stored_files(&fx), 0, "nothing may be saved");
 }
 
 /// The other half: a Kafka connector that DOES sign in (SASL/PLAIN reads one
@@ -706,7 +744,7 @@ async fn a_kafka_connector_with_sasl_still_needs_its_credential_to_re_point() {
     seed_kafka(
         &fx.app.pool,
         "conn-sec25-kafka-sasl",
-        &kafka_spec(&sasl, "broker-a:9092"),
+        &kafka_spec(&sasl, "203.0.113.10:9092"),
     )
     .await;
     let before = dial_of(&fx.app.pool, "conn-sec25-kafka-sasl").await;
@@ -714,7 +752,7 @@ async fn a_kafka_connector_with_sasl_still_needs_its_credential_to_re_point() {
     let (status, body) = put_spec(
         &fx,
         "conn-sec25-kafka-sasl",
-        kafka_spec(&sasl, "broker-b:9093"),
+        kafka_spec(&sasl, "203.0.113.11:9093"),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");

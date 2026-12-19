@@ -971,15 +971,50 @@ def test_the_stream_consumer_reads_a_new_group_from_the_start_of_the_topic(monke
         connector_id="conn-x",
         spec={
             "topic": "orders",
-            "bootstrapServers": ["broker:9092"],
+            "bootstrapServers": ["203.0.113.10:9092"],
             "groupId": "g",
             "auth": {"type": "none"},
         },
         secrets={},
         source_objects=[{"name": "orders", "target": "kafka_orders"}],
+        resolve_checked=lambda host, port: (host, port),
     )
     assert [kwargs["auto_offset_reset"] for kwargs in built] == ["earliest"]
     assert built[0]["enable_auto_commit"] is False
+
+
+def test_an_owned_stream_consumer_refuses_an_internal_bootstrap_before_construction(monkeypatch) -> None:
+    """`SEC-108` (QA `LH-SEC-15-07`): the API checks on save, and the Dagster
+    load re-checks every bootstrap server before constructing a consumer; a
+    refusal is recorded `rejected` and no consumer is built."""
+    import dispar_orchestrate.ingest_factory as f
+
+    def never(**_kwargs):
+        raise AssertionError("KafkaConsumer must not be constructed for a refused bootstrap server")
+
+    recorded: list = []
+    monkeypatch.setattr(f, "KafkaConsumer", never)
+    monkeypatch.setattr(f, "record_ingest_run", lambda **kw: recorded.append(kw))
+
+    def refuse(host, port):
+        raise f.ssrf_guard.SsrfBlocked(f"refusing to dial {host!r}")
+
+    with pytest.raises(f.ssrf_guard.SsrfBlocked):
+        run_kafka_stream_batch(
+            connector_id="conn-x",
+            spec={
+                "topic": "orders",
+                "bootstrapServers": ["::1"],
+                "groupId": "g",
+                "auth": {"type": "none"},
+            },
+            secrets={},
+            source_objects=[{"name": "orders", "target": "kafka_orders"}],
+            resolve_checked=refuse,
+        )
+    assert len(recorded) == 1
+    assert recorded[0]["status"] == "rejected"
+    assert recorded[0]["rows"] is None
 
 
 def _stub_stream_batch(monkeypatch, *, rows, sink) -> list:
@@ -2533,6 +2568,7 @@ def _run(f, spec, consumer, *, owned=False):
         secrets={},
         source_objects=[{"name": "orders", "target": "kafka_orders"}],
         consumer=None if owned else consumer,
+        resolve_checked=lambda host, port: (host, port),
     )
 
 

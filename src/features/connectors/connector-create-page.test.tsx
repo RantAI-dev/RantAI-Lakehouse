@@ -869,6 +869,77 @@ describe("ConnectorCreatePage, Kafka", () => {
     expect((spec?.body as { adapter: string; ingestMode: string }).adapter).toBe("kafka")
     expect((spec?.body as { ingestMode: string }).ingestMode).toBe("stream")
   })
+
+  // QA LH-SEC-15-07 (SEC-108): the API now checks every Kafka bootstrap
+  // server with the internal-address guard. The wizard must show that fixed
+  // refusal and not claim the connection settings were saved or test it.
+  it("shows the internal-address refusal and does not test when a Kafka bootstrap server is internal", async () => {
+    const REFUSAL =
+      "This address is internal and connection tests to it are blocked. Ask your operator if it should be allowed."
+    const calls = stubFetch(
+      (url, method) => {
+        if (url.endsWith("/api/connectors") && method === "POST") {
+          return json(
+            {
+              id: "conn-events-k3x9",
+              name: "events",
+              type: "Kafka",
+              direction: "source",
+              health: "unknown",
+              environment: "production",
+              tenant: "Acme Co",
+              lastTestAt: null,
+              lastActivityAt: null,
+              lastRunSuccessAt: null,
+              lastRunFailureAt: null,
+              failureStreak: 0,
+              schemaChangePolicy: "apply_non_breaking",
+              pausedReason: null,
+              pausedAt: null,
+              capabilities: [],
+              owner: "Current user",
+              credential: { primary: null, secondary: null },
+              credentialStored: false,
+            },
+            201
+          )
+        }
+        if (url.includes("/ingest-spec") && method === "PUT") {
+          return json({ error: REFUSAL }, 400)
+        }
+        if (url.includes("/test")) {
+          return json({ ok: true, supported: true, latencyMs: 12, message: "ok", testedAt: "2026-01-01T00:00:00.000Z" })
+        }
+        return null
+      },
+      [{ name: "Kafka", adapter: "kafka", supported: true, docsUrl: null, unsupportedReason: null }]
+    )
+    const page = renderPage()
+    await waitFor(() =>
+      expect(page.getByRole("radio", { name: /Kafka/ }).getAttribute("aria-checked")).toBe("true")
+    )
+    fireEvent.change(page.getByLabelText("Name"), { target: { value: "events" } })
+    fireEvent.click(page.getByRole("button", { name: "Next" }))
+    await waitFor(() => page.getByLabelText("Bootstrap server 1"))
+    fireEvent.change(page.getByLabelText("Bootstrap server 1"), { target: { value: "::1" } })
+    fireEvent.change(page.getByLabelText("Topic"), { target: { value: "events" } })
+    fireEvent.change(page.getByLabelText("Consumer group id"), { target: { value: "lakehouse-events" } })
+    fireEvent.change(page.getByLabelText("SASL username"), { target: { value: "lakehouse" } })
+    fireEvent.change(page.getByLabelText("Password"), { target: { value: "s3cret-pass" } })
+    fireEvent.click(page.getByRole("button", { name: "Next" }))
+    await waitFor(() => page.getByLabelText("Residency"))
+    fireEvent.change(page.getByLabelText("Residency"), { target: { value: "in-region" } })
+    fireEvent.click(page.getByRole("button", { name: "Next" }))
+    fireEvent.click(page.getByRole("button", { name: "Create connector" }))
+
+    await waitFor(() =>
+      expect(page.getByText(/The connection test was not run: the connection settings could not be saved/)).toBeDefined()
+    )
+    expect(page.getByText(new RegExp(REFUSAL))).toBeDefined()
+    const spec = calls.find((c) => c.url.includes("/ingest-spec") && c.method === "PUT")
+    expect((spec?.body as { dial: { bootstrapServers: string[] } }).dial.bootstrapServers).toEqual(["::1"])
+    expect(calls.filter((c) => c.url.includes("/test"))).toEqual([])
+  })
 })
 
 // QA LH-SEC-15-02 (SEC-99): the REST api_key header name is required, and a
