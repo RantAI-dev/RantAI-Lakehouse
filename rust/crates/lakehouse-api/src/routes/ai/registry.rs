@@ -353,7 +353,7 @@ fn with_shape_properties(mut schema: Value) -> Value {
 
 fn run_sql_schema() -> Value {
     json!({ "type": "function", "function": { "name": "run_sql",
-        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact table and column names are in the DATA MAP. Before calling this for any numeric or aggregate question, call list_metrics; if none matches, say in one sentence that no saved metric matches before this call.",
+        "description": "Run a read-only ClickHouse SELECT and return its rows. Use it for every number you report. Query Gold (serving.mart_*), Silver (silver.<table>), or Bronze (icecat_api.`bronze.<table>`). Compute totals, percentages, growth and rankings in SQL. Exact names are in the DATA MAP. Before numeric/aggregate questions, call list_metrics; if none matches, say no saved metric matches first.",
         "parameters": { "type": "object",
             "properties": { "sql": { "type": "string", "description": "A ClickHouse SELECT statement" },
                 "parameters": { "type": "object", "description": "Number or text for each {{name}} in sql; {start,end} dates for {{name.start}} and {{name.end}}." } },
@@ -2029,7 +2029,7 @@ fn export_chart_schema() -> Value {
 
 /// The schedule, flat, as the console's form sends it (`RPT-1` feature decision 4).
 fn report_schedule_property() -> Value {
-    json!({ "type": "object", "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute. Omitted fields use the product defaults: Monday, day 1, 08:00 and minute 0.",
+    json!({ "type": "object", "description": "when it is sent, in the time zone given (default: the report time zone). kind hourly: minute; daily: hour, minute; weekly: weekday 1 (Monday) to 7 (Sunday), hour, minute; monthly: monthDay 1 to 28 or \"last\", hour, minute. Omitted fields default to Monday, day 1, 08:00, minute 0.",
         "properties": {
             "kind": { "type": "string", "enum": ["hourly", "daily", "weekly", "monthly"] },
             "minute": { "type": "integer", "minimum": 0, "maximum": 59 },

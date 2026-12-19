@@ -1,6 +1,6 @@
 # QA fixes 2026-12-18: Tharreq's twelve tickets (Dashboards, Alerts/Lineage, Copilot, Reports)
 
-Base: `origin/main` at `31fcfbdfa` (2026-12-19). Integration branch
+Base: `origin/main` at `31fcfbdfa` (2026-12-19). Merged as [PR #882](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/882) on 2026-12-19 (merge commit `23c8852a2`) after full CI green (51 passed, 1 skipped, 0 failed; required `ci-required` success); all 20 QA cases Pass on gmktec; staging waived by product owner (gmktec acceptance). Integration branch
 `fix/qa-tharreq-20261219`; this plan is its first commit. Each track below
 works on its own branch off this commit; the orchestrator merges finished
 tracks one at a time into the integration branch, deploys gmktec, sends
@@ -771,6 +771,42 @@ Wisman chart only. Evidence in `C:\Users\kleop\lake-test\tharreq_evidence\`.
   - Cleanup: both temporary KPI charts deleted; board left with original
     Wisman chart only; paused RPT subscription `bae15aad-...` confirmed
     `paused:true, consecutiveFailures:5`, pausedReason unchanged.
+
+## Final verification (2026-12-19)
+
+- Full local Rust run on `3b83f56b3` (`cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
+  `cargo test --workspace`, log `/tmp/opencode/tharreq-full-verification-final2.log`):
+  fmt and clippy passed; all workspace suites green except
+  `lakehouse-api --test it` **2,278 passed / 2 failed / 6 ignored**. The two
+  failures were caused by the Tharreq AI-47/AI-44 changes:
+  - `ai_ask_back_turn::an_ask_after_a_lookup_followed_by_a_query_is_still_refused`
+    still expected the pre-AI-47 answer without the fixed no-match sentence
+    that `9e3bcd17b` now prepends when the model omitted it.
+  - `ai_build_tool_list::the_offered_tools_of_a_build_turn_fit_a_small_context`
+    measured 60,063 characters against the 60,000-character bar after
+    AI-44/AI-47 added the schedule-default and metric-lookup wording to the
+    tool schemas.
+- Fix `bd7d65993` (on final tree): align the late-ask test expectation with
+  AI-47 (QA `LH-BI-2-07`); trim the AI-47 `run_sql` description and AI-44
+  schedule-default description without losing the rules, and update
+  `tests/fixtures/tool_schemas.json`.
+- Re-run on the final commit:
+  - `cargo fmt --all -- --check` -> clean.
+  - `cargo test -p lakehouse-api --lib tool_schemas_snapshot_is_byte_identical`
+    -> 1 passed, 0 failed.
+  - `cargo test -p lakehouse-api --test it ai_build_tool_list::the_offered_tools_of_a_build_turn_fit_a_small_context`
+    -> 1 passed, 0 failed (offered tools now under the 60,000-char bar).
+  - `cargo test -p lakehouse-api --test it ai_ask_back_turn::` -> 14 passed,
+    0 failed (including the fixed late-ask test and AI-47 preamble tests).
+  - `cargo test -p lakehouse-api --test it ai_prompt_size::` -> 1 passed,
+    1 ignored; `ai_sql_help::` -> 30 passed, 0 failed.
+- Bluefin was unreachable during the final run (SSH timeout under load); the
+  full workspace test on the final commit ran in PR CI: **51 checks passed,
+  1 skipped (`Site`), 0 failed; required `ci-required` success**. PR #882
+  merged to `main` at `23c8852a2` (2026-12-19). Frontend scoped suites/lint
+  and the Python import guards from earlier handoffs remain unchanged by this
+  final Rust-only commit.
 
 ## Out of scope
 
