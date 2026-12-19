@@ -872,21 +872,30 @@ export function ChartBuilder({
   const panelColumns: PanelColumn[] = fields ? [...new Set([
     ...fields.dimensions, ...fields.measures,
     ...(takesMetrics ? (fields.metrics ?? []).map((m) => metricColumn(m.name)) : []),
-  ])].filter((name) => !slotParam(name)).map((name) => ({
-    name,
-    group: isMetricColumn(name) ? "number" : columnGroup(fields.kinds?.[name] ?? (fields.measures.includes(name) ? "number" : "text")),
-    table: joinedAlias(name),
-    role: takesX && name === dimension ? (isGantt ? "Task" : "X axis")
-      : !noMeasures && measureRows.some((r) => r.column === name) ? "Value"
-      : canBreakdown && name === breakdown ? (isGantt ? "Group" : "Split")
-      : null,
-    offers: {
-      x: takesX && xChoices.includes(name),
-      value: !noMeasures && measureColumns.includes(name),
-      split: canBreakdown && !rules.breakdownLocked && breakdownChoices.includes(name),
-      filter: rules.filters && columnChoices.some((c) => c.name === name),
-    },
-  })) : [];
+  ])].filter((name) => !slotParam(name)).map((name) => {
+    const group = isMetricColumn(name) ? "number" : columnGroup(fields.kinds?.[name] ?? (fields.measures.includes(name) ? "number" : "text"));
+    // BI-82: a date column can become the date-group split even while it is
+    // the X axis; choosing that role moves it from X axis to split.
+    const splitOffered =
+      canBreakdown &&
+      !rules.breakdownLocked &&
+      (breakdownChoices.includes(name) || (group === "date" && name === dimension));
+    return {
+      name,
+      group,
+      table: joinedAlias(name),
+      role: takesX && name === dimension ? (isGantt ? "Task" : "X axis")
+        : !noMeasures && measureRows.some((r) => r.column === name) ? "Value"
+        : canBreakdown && name === breakdown ? (isGantt ? "Group" : "Split")
+        : null,
+      offers: {
+        x: takesX && xChoices.includes(name),
+        value: !noMeasures && measureColumns.includes(name),
+        split: splitOffered,
+        filter: rules.filters && columnChoices.some((c) => c.name === name),
+      },
+    };
+  }) : [];
   // A filter asked for from the panel opens in the filters, which the sort-and-filter section shows.
   const [filterAsk, setFilterAsk] = React.useState<{ column: string; n: number } | null>(null);
   function applyColumnUse(name: string, use: ColumnUse) {
@@ -898,6 +907,9 @@ export function ChartBuilder({
       // The first value, with the chart's default aggregate.
       setMeasureRows((rows) => [{ column: name, aggregate: "" }, ...rows.slice(1)]);
     } else if (use === "split") {
+      // Moving the current X-axis date column to the date-group split
+      // clears the X axis first; dimension and split stay different columns.
+      if (name === dimension) pickDimension("");
       pickBreakdown(name);
     } else {
       setTab("sort");

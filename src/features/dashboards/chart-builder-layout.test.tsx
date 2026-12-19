@@ -271,6 +271,18 @@ describe("the data panel (BI-58 T2, spec T4)", () => {
     await waitFor(() => expect(within(panel).getByRole("button", { name: "begins, X axis" })).toBeTruthy())
   })
 
+  it("offers the date-group split on a date column already used as the X axis (BI-82, LH-BI-58-01)", async () => {
+    renderBuilder(SAVED.line)
+    const panel = screen.getByRole("complementary", { name: "Data" })
+    await within(panel).findByRole("group", { name: "Dates" })
+    fireEvent.click(within(panel).getByRole("button", { name: "begins, X axis" }))
+    const menu = await screen.findByRole("menu")
+    const labels = [...menu.querySelectorAll("[role=menuitem]")].map((i) => i.textContent)
+    expect(labels).toContain("Use as split (date group)")
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Use as split (date group)" }))
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "begins, Split" })).toBeTruthy())
+  })
+
   it("applies a date column as the date group split (BI-82)", async () => {
     renderBuilder(SAVED.bar)
     const panel = screen.getByRole("complementary", { name: "Data" })
