@@ -152,6 +152,12 @@ export async function proxy(request: NextRequest) {
   if (embedTransparent) requestHeaders.set(EMBED_TRANSPARENT_HEADER, "1")
   const response = NextResponse.next({ request: { headers: requestHeaders } })
   response.headers.set(CSP_HEADER, policy)
+  // `SEC-112` (QA `LH-WEB-15-04`): every console page response declares its
+  // content types (no MIME sniffing) and keeps cross-origin referrers to the
+  // origin only. The PDF print view overrides Referrer-Policy to
+  // `no-referrer` below because its address carries a render token.
+  response.headers.set("X-Content-Type-Options", "nosniff")
+  response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin")
   if (isRenderPath(pathname)) {
     for (const [name, value] of Object.entries(renderHeaders())) response.headers.set(name, value)
   }

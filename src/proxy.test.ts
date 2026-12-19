@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test"
 import { NextRequest } from "next/server"
+import nextConfig from "../next.config"
 import { config, proxy, renderHeaders } from "./proxy"
 
 describe("the PDF print view's headers (BI-1, plan D4)", () => {
@@ -70,5 +71,67 @@ describe("the PDF print view's headers (BI-1, plan D4)", () => {
     for (const [name, value] of Object.entries(renderHeaders())) {
       expect(image.headers.get(name)).toBe(value)
     }
+  })
+})
+
+// QA LH-WEB-15-04 (SEC-112): Next must not advertise itself, and every
+// console page response carries nosniff and a same-origin referrer policy
+// beside its CSP.
+describe("console security headers (SEC-112)", () => {
+  it("turns off Next's x-powered-by header", () => {
+    expect(nextConfig.poweredByHeader).toBe(false)
+  })
+
+  it("sets nosniff and strict-origin-when-cross-origin on /login and /", async () => {
+    const originalFetch = global.fetch
+    global.fetch = (async () =>
+      new Response(JSON.stringify({ contentSites: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch
+    try {
+      for (const path of ["/login", "/"]) {
+        const response = await proxy(new NextRequest(`http://console.test:3000${path}`))
+        expect(response.headers.get("x-content-type-options")).toBe("nosniff")
+        expect(response.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin")
+        const csp = response.headers.get("content-security-policy") ?? ""
+        expect(csp).toContain("frame-ancestors 'none'")
+      }
+    } finally {
+      global.fetch = originalFetch
+    }
+  })
+
+  it("sets nosniff on embedded pages while keeping the embed frame policy", async () => {
+    const originalFetch = global.fetch
+    global.fetch = (async () =>
+      new Response(JSON.stringify({ origins: [], contentSites: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch
+    try {
+      const response = await proxy(
+        new NextRequest("http://console.test:3000/embed/dashboard/x"),
+      )
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff")
+      expect(response.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin")
+      // The embed page keeps its own frame policy (with no allowed sites the
+      // builder answers `frame-ancestors 'self'`), plus the CSP it always had.
+      expect(response.headers.get("content-security-policy")).toContain("frame-ancestors")
+    } finally {
+      global.fetch = originalFetch
+    }
+  })
+
+  it("keeps no-referrer and adds nosniff on the PDF print view", async () => {
+    const response = await proxy(new NextRequest("http://console.test:3000/render/dashboard/a.b.c"))
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer")
+  })
+
+  it("keeps the /api rewrite out of the page middleware", () => {
+    const source = (config.matcher[0] as { source: string }).source
+    const re = new RegExp(`^${source}$`)
+    expect(re.test("/api/auth/me")).toBe(false)
   })
 })
