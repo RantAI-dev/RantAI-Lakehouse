@@ -1498,6 +1498,14 @@ fn list_pipeline_runs_schema() -> Value {
             "required": ["id"] } } })
 }
 
+fn get_pipeline_run_logs_schema() -> Value {
+    json!({ "type": "function", "function": { "name": "get_pipeline_run_logs",
+        "description": "Read a bounded, redacted slice of one pipeline run's log (by runId from list_pipeline_runs): its error lines and newest lines. Use it to explain why a run failed.",
+        "parameters": { "type": "object", "properties": {
+            "runId": { "type": "string", "description": "run id from list_pipeline_runs" } },
+            "required": ["runId"] } } })
+}
+
 fn trigger_pipeline_schema() -> Value {
     // R4 plan 2c: `runConfig` is an OPTIONAL JSON object of run-time
     // config the job accepts (the same shape `POST /api/pipelines/{id}/
@@ -2719,6 +2727,14 @@ pub static TOOLS: &[ToolSpec] = &[
         risk: Risk::Read,
         permission: "pipeline:read",
     },
+    // `AI-51`: the run-log read for "Ask why" on a failed pipeline, under
+    // the same `pipeline:read` permission as the other pipeline reads.
+    ToolSpec {
+        name: "get_pipeline_run_logs",
+        schema: get_pipeline_run_logs_schema,
+        risk: Risk::Read,
+        permission: "pipeline:read",
+    },
     ToolSpec {
         name: "trigger_pipeline",
         schema: trigger_pipeline_schema,
@@ -3363,8 +3379,9 @@ mod tests {
         // + the three dashboard-sharing tools (`AI-11`: `create_public_link`,
         // `revoke_public_link`, `list_dashboard_access`) + `undo_last_change`
         // (`AI-21`, which takes the board back to before the assistant's last change)
-        // + `list_quality_incidents` (`AI-16`, quality part).
-        assert_eq!(tool_schemas().len(), 128);
+        // + `list_quality_incidents` (`AI-16`, quality part)
+        // + `get_pipeline_run_logs` (`AI-51`, QA `LH-WEB-17-03`).
+        assert_eq!(tool_schemas().len(), 129);
     }
 
     /// `RPT-1` (with `AI-10`): the report tools have the console's permission,
@@ -4583,6 +4600,7 @@ mod tests {
             ("delete_connector", Risk::WriteHigh, "connector:manage"),
             ("list_pipelines", Risk::Read, "pipeline:read"),
             ("list_pipeline_runs", Risk::Read, "pipeline:read"),
+            ("get_pipeline_run_logs", Risk::Read, "pipeline:read"),
             ("trigger_pipeline", Risk::WriteLow, "pipeline:write"),
             ("retry_pipeline_run", Risk::WriteLow, "pipeline:write"),
             ("pause_pipeline", Risk::WriteHigh, "pipeline:write"),

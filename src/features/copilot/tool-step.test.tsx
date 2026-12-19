@@ -318,6 +318,36 @@ describe("a run_saved_query step shows the values it ran with (QS-5)", () => {
   })
 })
 
+describe("get_pipeline_run_logs rendering (AI-51)", () => {
+  it("labels the run log tool and shows the bounded lines and note", () => {
+    const { container } = render(
+      <ToolStepCard
+        step={{
+          tool: "get_pipeline_run_logs",
+          args: { runId: "run-1" },
+          ok: true,
+          result: {
+            runId: "run-1",
+            lines: [
+              { ts: 1, level: "ERROR", stepKey: "op", message: "root cause" },
+              { ts: 2, level: "INFO", stepKey: "op", message: "latest line" },
+            ],
+            truncated: true,
+            note: "Showing the error lines and newest lines of the run log here; the full log is on the pipeline run page.",
+          },
+        }}
+      />,
+    )
+    expect(container.textContent).toContain("Pipeline run log")
+    fireEvent.click(screen.getByRole("button"))
+    expect(container.textContent).toContain("2 log lines · bounded")
+    expect(container.textContent).toContain("ERROR")
+    expect(container.textContent).toContain("root cause")
+    expect(container.textContent).toContain("latest line")
+    expect(container.textContent).toContain("full log is on the pipeline run page")
+  })
+})
+
 describe("set_pipeline_target_lag's confirmed result (AI-50)", () => {
   it("shows a short line with the pipeline and interval instead of raw JSON", () => {
     const { container } = render(

@@ -251,6 +251,7 @@ pub(in crate::routes) async fn run_tool(
         "delete_connector" => connectors::delete_connector(state, principal, args).await,
         "list_pipelines" => pipelines::list_pipelines(state, principal).await,
         "list_pipeline_runs" => pipelines::list_pipeline_runs(state, principal, args).await,
+        "get_pipeline_run_logs" => pipelines::get_pipeline_run_logs(state, principal, args).await,
         "trigger_pipeline" => pipelines::trigger_pipeline(state, principal, args).await,
         "retry_pipeline_run" => pipelines::retry_pipeline_run(state, principal, args).await,
         "pause_pipeline" => pipelines::pause_pipeline(state, principal, args).await,

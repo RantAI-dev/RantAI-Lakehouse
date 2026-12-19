@@ -1606,7 +1606,7 @@ fn run_with_steps_to_json(r: &lakehouse_dagster::RunWithSteps) -> Value {
 /// can echo arbitrarily large payloads (a misbehaving op printing a full
 /// row), and an unbounded page size would let one request pull an entire
 /// run's log history into a single response.
-const MAX_LOG_LINES_PER_PAGE: u32 = 500;
+pub(crate) const MAX_LOG_LINES_PER_PAGE: u32 = 500;
 
 /// `GET /api/pipelines/{id}/runs/{runId}/logs?cursor=&limit=` — a bounded,
 /// monotonic page of log lines (WS4 item C4). `limit` is clamped to
@@ -1707,8 +1707,8 @@ pub async fn run_logs(
 
 #[derive(Debug, Deserialize)]
 pub struct LogsQuery {
-    cursor: Option<String>,
-    limit: Option<u32>,
+    pub(crate) cursor: Option<String>,
+    pub(crate) limit: Option<u32>,
 }
 
 fn run_to_json(r: &DgRun, pipeline_id: &str, max_duration_seconds: Option<i32>) -> Value {

@@ -2798,18 +2798,18 @@ async fn request_approval(
     }
 }
 
-/// Builds the `/api/ai/chat` response body, matching the TypeScript's
-/// `{ answer, toolTrace, buildRunId, chartCreated, note? }` object literal:
-/// when `build_run_id` is `None` (the TS-side `undefined`), the key is
-/// omitted entirely rather than serialized as `null` — `JSON.stringify`
-/// drops `undefined`-valued object keys, so a bare `Option<String>` field
-/// in a `json!` macro call (which always emits `null`) would diverge.
 /// The fixed reply that replaces an answer still naming an engine or
 /// database error no tool result states after the one repair round
 /// (`AI-48`; QA `LH-AI-33-01`). It names no engine, error code or error name
 /// itself, so the guard has nothing to flag.
 const ENGINE_ERROR_GUARD_REPLY: &str = "The tool call failed. Its result above gives the fixed message and reference; I cannot add engine or database error details the tool did not return.";
 
+/// Builds the `/api/ai/chat` response body, matching the TypeScript's
+/// `{ answer, toolTrace, buildRunId, chartCreated, note? }` object literal:
+/// when `build_run_id` is `None` (the TS-side `undefined`), the key is
+/// omitted entirely rather than serialized as `null` — `JSON.stringify`
+/// drops `undefined`-valued object keys, so a bare `Option<String>` field
+/// in a `json!` macro call (which always emits `null`) would diverge.
 fn chat_response_body(
     answer: &str,
     tool_trace: &[Value],
@@ -3850,8 +3850,12 @@ mod tests {
     /// that a failed tool's answer repeats only the error sentence and
     /// reference the tool result gives, never an engine/database error name
     /// the tool did not state. (`4038`, `0xe067_8bb3_0f04_9590`.)
-    const BASE_LEN_BEFORE_ASK_BACK: usize = 4038;
-    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0xe067_8bb3_0f04_9590;
+    ///
+    /// `AI-51` (QA `LH-WEB-17-03`): the shared base prompt gained the
+    /// pipeline-failure line naming `list_pipelines`, `list_pipeline_runs`
+    /// and `get_pipeline_run_logs`. (`4261`, `0x1993_e4ed_8ea1_a55e`.)
+    const BASE_LEN_BEFORE_ASK_BACK: usize = 4261;
+    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0x1993_e4ed_8ea1_a55e;
 
     const WORDS_HEADER: &str = "\n\nTHIS USER'S WORDS\n";
 

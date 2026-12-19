@@ -815,8 +815,12 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 // the tool result gives, never an engine/database error name such as
 // `DB::Exception` or `UNKNOWN_TABLE` that the tool did not state (+179
 // characters). (Before: `b2f4c1a3...20b9`.)
+// Updated by hand for `AI-51` (QA `LH-WEB-17-03`): the shared base prompt
+// gained the pipeline-failure line naming `list_pipelines`,
+// `list_pipeline_runs` and `get_pipeline_run_logs` (+223 characters).
+// (Before: `1f67e482...c3a`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "1f67e482c121830343313c4cb1a19f0d7a3a92e95b539697633b249c60429c3a";
+    "9113acd1df08e208e596beb5f1cf4bfd4e676430c8c6ffbf7c5536288b8b7ecf";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;

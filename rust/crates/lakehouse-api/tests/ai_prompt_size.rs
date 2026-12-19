@@ -236,9 +236,14 @@ fn size(text: &str) -> (usize, usize) {
 /// base, so all three totals move by the same 179). Measured by exact delta
 /// from the measured totals above: admin Build 80,937, admin Ask 21,912,
 /// viewer Build 35,013.
-const ADMIN_BUILD_CEILING: usize = 80_937;
-const ADMIN_ASK_CEILING: usize = 21_912;
-const VIEWER_BUILD_CEILING: usize = 35_013;
+/// `AI-51` (QA `LH-WEB-17-03`): the shared base gained the pipeline-failure
+/// line naming the log tool (+223 characters in the shared base; the new tool
+/// is not offered for this chart question, so the tools array is unchanged).
+/// Measured by exact delta: admin Build 81,160, admin Ask 22,135, viewer
+/// Build 35,236.
+const ADMIN_BUILD_CEILING: usize = 81_160;
+const ADMIN_ASK_CEILING: usize = 22_135;
+const VIEWER_BUILD_CEILING: usize = 35_236;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {
