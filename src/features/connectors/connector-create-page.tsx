@@ -209,8 +209,6 @@ export function ConnectorCreatePage() {
   // with an empty or non-token header name, so the form does not let it get
   // that far (the server answers 400 for the same field).
   const restHeaderIssue = apiKeyHeaderProblem(adapter, dial)
-  const restAuthHeader = (dial?.auth as { header?: unknown } | undefined)?.header
-  const restHeader = typeof restAuthHeader === "string" ? restAuthHeader : ""
 
   const canProceed =
     (step === 0 && Boolean(name.trim() && selectedType?.supported)) ||
@@ -511,8 +509,9 @@ export function ConnectorCreatePage() {
               ) : null}
               {/* QA `LH-SEC-15-02` (`SEC-99`): show the header-name problem
                   while it is true, including the empty case, because the
-                  field is required and the placeholder is only an example. */}
-              {restHeaderIssue !== null && restHeader !== "" ? (
+                  field is required and the placeholder is only an example.
+                  `SRC-79`: an empty field must say why Next is disabled. */}
+              {restHeaderIssue !== null ? (
                 <p role="alert" className="text-xs text-destructive">
                   {restHeaderIssue}
                 </p>

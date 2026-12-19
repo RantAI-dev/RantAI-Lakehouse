@@ -101,8 +101,20 @@ export function connectionReviewItems(adapter: string | null, dial: Record<strin
       ]
     case "rest": {
       const endpoints = Array.isArray(d.endpoints)
-        ? (d.endpoints as { path?: unknown }[]).map((e) => text(e.path)).filter(Boolean)
+        ? (d.endpoints as { path?: unknown; recordsPath?: unknown }[])
         : []
+      const paths = endpoints.map((e) => text(e.path)).filter(Boolean)
+      // QA `LH-SEC-15-02` retest (`SRC-79`): the Records path is edited in the
+      // REST dial form, so it belongs in the review diff too; an edit that
+      // only changes it used to leave Review / Confirm changes empty.
+      const recordsPaths = endpoints
+        .map((e) => {
+          const path = text(e.path)
+          const recordsPath = text(e.recordsPath)
+          if (!recordsPath) return ""
+          return path ? `${path}: ${recordsPath}` : recordsPath
+        })
+        .filter(Boolean)
       const auth = d.auth as { type?: unknown; header?: unknown } | undefined
       return [
         { label: "Base URL", value: text(d.baseUrl) },
@@ -112,7 +124,8 @@ export function connectionReviewItems(adapter: string | null, dial: Record<strin
         // The name is configuration; the key itself is the connector's secret
         // and is never in `dial`, so nothing here can echo it.
         ...(auth?.type === "api_key" ? [{ label: "API key header", value: text(auth.header) }] : []),
-        { label: "Endpoints", value: endpoints.join(", ") },
+        { label: "Endpoints", value: paths.join(", ") },
+        { label: "Records path", value: recordsPaths.join(", ") },
         { label: "Pagination", value: text((d.pagination as { type?: unknown } | undefined)?.type) || "none" },
       ]
     }

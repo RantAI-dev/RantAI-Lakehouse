@@ -894,13 +894,17 @@ describe("the REST api_key header name is required before create", () => {
     // The placeholder "X-API-Key" is an example; the field is empty until typed.
     expect((page.getByLabelText("Header name") as HTMLInputElement).value).toBe("")
     expect(next().disabled).toBe(true)
+    // `SRC-79`: the empty required field says why Next is disabled.
+    expect(page.getByText(/Header name is required/)).toBeDefined()
 
     fireEvent.change(page.getByLabelText("Header name"), { target: { value: "X API Key" } })
+    expect(page.queryByText(/Header name is required/)).toBeNull()
     expect(page.getByText(/not a valid HTTP header name/)).toBeDefined()
     expect(next().disabled).toBe(true)
 
     fireEvent.change(page.getByLabelText("Header name"), { target: { value: "X-API-Key" } })
     expect(page.queryByText(/not a valid HTTP header name/)).toBeNull()
+    expect(page.queryByText(/Header name is required/)).toBeNull()
     expect(next().disabled).toBe(false)
   })
 })
