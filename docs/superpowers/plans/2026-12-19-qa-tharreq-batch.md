@@ -460,6 +460,36 @@ pass (admin Build 80,758, admin Ask 21,733, viewer Build 34,834);
 passed; `tool-step.test.tsx` — 32 passed; eslint/fmt/diff-check clean.
 Deployed to gmktec at `5a105781b`; live AI-47 retest pending.
 
+**AI-47 retest at `5a105781b` (2026-12-19 19:10–19:12 WIB, Carol admin, fresh
+Ask chat, session `c_db66c022`) — FAIL on event order criterion 2.**
+Evidence `LH-BI-2-07_ai47_fix_visible_timeline.png`,
+`LH-BI-2-07_ai47_fix_ndjson_events.txt` (also synced to
+`shiro@100.99.199.33:~/rantai/RantAI-Lakehouse/test-evidence/`).
+- Criterion 1 PASS: `list_metrics` called twice before `run_sql` (with
+  `mart_wisman` and no args), both returned `metrics:[]` + exact no-match note.
+- Criterion 2 FAIL: no delta/visible assistant text before `run_sql`; the
+  "No saved metric matches this..." sentence appears only after `run_sql` in
+  delta/final answer, and the pre-SQL mention exists only in the internal
+  reasoning event. Visible timeline: Thought → List metrics → List metrics →
+  SQL query (`avg(jumlah)` from `serving.mart_wisman`) → final answer.
+- Criterion 3 PASS: final answer 11,569.68 across 720 rows, total 8,330,172,
+  explicitly says no saved metric matches.
+
+**Review fix for AI-47 event order (`9e3bcd17b`).** The chat loop now tracks a
+successful `list_metrics` result with empty metrics + no-match note; when the
+model calls `run_sql` without having written a no-match sentence in visible
+assistant content, the loop emits the fixed sentence
+`No saved metric matches this question, so I will compute the figure directly
+from the data.` as a `delta` event BEFORE the `tool run_sql` event, and
+prepends it to the final answer if the model omitted it. Added streaming
+regression test
+`ai_ask_back_turn::a_run_sql_after_empty_metrics_says_no_saved_metric_before_the_query`
+— pass (asserts list_metrics tool event < no-match delta < run_sql tool event,
+and final answer names no-match fact); existing
+`ai_ask_back_turn::a_metric_lookup_with_no_match_tells_the_model_to_say_so_before_sql`
+— pass; `cargo fmt --all -- --check` — clean. Deployed to gmktec at
+`9e3bcd17b`; live AI-47 retest pending.
+
 ### Security track — `fix/qa-tharreq-sec` (`SEC-109`, `SEC-110`)
 
 **Developer handoff (child agent).** Commits `00e7db3dd` (SEC-109),
@@ -682,8 +712,13 @@ Wisman chart only. Evidence in `C:\Users\kleop\lake-test\tharreq_evidence\`.
   shadowed in WHERE/GROUP BY; updated the timestamp-week/timestamp-month and
   `seen_at` SQL shape tests and added an assertion that the grouped alias is
   not the source column. `cargo test -p lakehouse-bi --lib` — 687 pass, 0 fail,
-  4 ignored; `cargo fmt --all -- --check` — clean. Deploy + preview smoke and
-  browser retest pending. Fixture facts from the failed run: `qa_bi84_daily`
+  4 ignored; `cargo fmt --all -- --check` — clean. Deployed to gmktec at
+  `2b0db6cc3`; preview smoke as Carol for both previous/last_year returned
+  HTTP 200 with columns `tanggal,v,__span_v,__partial,__span_short,__span_days`,
+  grain month, no `result.error`: 2026-11-01 `v=40250,__span_v=25840,__partial=0`;
+  2026-12-01 `v=26030,__span_v=26030,__partial=1,__span_days=19`; last_year
+  includes 2025-12-01 `v=38770,__span_v=24130` and 2026-12-01 partial.
+  Browser retest pending. Fixture facts from the failed run: `qa_bi84_daily`
   columns `tanggal Date`, `kunjungan UInt32`; 749 rows 2024-12-01..2026-12-19;
   ClickHouse `toDate(now('Asia/Jakarta'))` = 2026-12-19.
 
