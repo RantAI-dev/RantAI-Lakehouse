@@ -1742,14 +1742,21 @@ async fn run_chat(
             };
             let annotated = citations::annotate_answer_in(&answer, &tool_trace, &conversation);
             let (numbers, omitted) = citations::flagged(&annotated);
-            if !repaired && (!numbers.is_empty() || omitted) {
+            // `AI-48` (QA `LH-AI-33-01`): an answer that names an engine or
+            // database error no tool result states gets the same one repair
+            // round; a name that survives it is replaced in
+            // `chat_response_body`, so it never ships.
+            let fabricated_errors = citations::fabricated_engine_error_names(&answer, &tool_trace);
+            if !repaired && (!numbers.is_empty() || omitted || !fabricated_errors.is_empty()) {
                 // One repair round. Flagging a figure tells the user not to
                 // trust it, but still shows it; measured on the local stack,
                 // a follow-up answered with no tool call at all printed an
                 // invented yearly total next to a real one. The model gets
                 // the flagged figures back once and either looks them up or
                 // drops them. Its second answer is checked the same way and
-                // returned as it is, flags included.
+                // returned as it is, flags included; a fabricated engine error
+                // name is the exception, since it is not a figure and must not
+                // ship at all.
                 repaired = true;
                 if !report(progress, json!({ "type": "status", "phase": "verifying" })) {
                     return Ok(chat_response_body(
@@ -1762,7 +1769,7 @@ async fn run_chat(
                 }
                 messages.push(LlmMessage {
                     role: LlmMessageRole::User,
-                    content: Some(repair_request(&numbers, omitted)),
+                    content: Some(repair_request(&numbers, omitted, &fabricated_errors)),
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
@@ -2342,26 +2349,53 @@ fn strip_repair_preamble(answer: &str) -> String {
 }
 
 /// The message that asks the model to back or drop the figures the
-/// citation check flagged in its draft (see [`run_chat`]'s repair round).
-fn repair_request(numbers: &[String], table_omitted: bool) -> String {
-    let mut text = String::from(
-        "CHECK BEFORE ANSWERING. Your draft states figures that do not appear in any tool \
-         result in this conversation",
-    );
-    if !numbers.is_empty() {
-        let listed: Vec<&str> = numbers.iter().take(12).map(String::as_str).collect();
-        text.push_str(": ");
-        text.push_str(&listed.join("; "));
+/// citation check flagged in its draft, and any engine/database error names
+/// no tool result states (`AI-48`), in its one repair round (see
+/// [`run_chat`]).
+fn repair_request(numbers: &[String], table_omitted: bool, fabricated_errors: &[String]) -> String {
+    let has_figures = !numbers.is_empty() || table_omitted;
+    let mut text = String::from("CHECK BEFORE ANSWERING.");
+    if has_figures {
+        text.push_str(
+            " Your draft states figures that do not appear in any tool result in this \
+             conversation",
+        );
+        if !numbers.is_empty() {
+            let listed: Vec<&str> = numbers.iter().take(12).map(String::as_str).collect();
+            text.push_str(": ");
+            text.push_str(&listed.join("; "));
+        }
+        text.push('.');
+        if table_omitted {
+            text.push_str(" One of its tables has no figure backed by a tool result.");
+        }
     }
-    text.push('.');
-    if table_omitted {
-        text.push_str(" One of its tables has no figure backed by a tool result.");
+    if !fabricated_errors.is_empty() {
+        let listed: Vec<&str> = fabricated_errors
+            .iter()
+            .take(12)
+            .map(String::as_str)
+            .collect();
+        text.push_str(
+            " Your draft names engine or database errors that no tool result in this \
+             conversation states: ",
+        );
+        text.push_str(&listed.join("; "));
+        text.push_str(
+            ". Repeat only the error sentence and reference the tool result gives, and never \
+             add an engine, database, error code or error name the tool result did not state.",
+        );
+    }
+    if has_figures {
+        text.push_str(
+            " Start by calling run_sql to check each figure (compute totals, differences, \
+             shares and percentages in the SQL itself). Remove any figure you cannot back with \
+             a tool result.",
+        );
     }
     text.push_str(
-        " Start by calling run_sql to check each figure (compute totals, differences, shares \
-         and percentages in the SQL itself). Remove any figure you cannot back with a tool \
-         result. Then reply with the complete final answer only, in the language of the \
-         user's question: no preamble, no mention of this check, no \"Final answer:\" label.",
+        " Then reply with the complete final answer only, in the language of the user's \
+         question: no preamble, no mention of this check, no \"Final answer:\" label.",
     );
     text
 }
@@ -2770,6 +2804,12 @@ async fn request_approval(
 /// omitted entirely rather than serialized as `null` — `JSON.stringify`
 /// drops `undefined`-valued object keys, so a bare `Option<String>` field
 /// in a `json!` macro call (which always emits `null`) would diverge.
+/// The fixed reply that replaces an answer still naming an engine or
+/// database error no tool result states after the one repair round
+/// (`AI-48`; QA `LH-AI-33-01`). It names no engine, error code or error name
+/// itself, so the guard has nothing to flag.
+const ENGINE_ERROR_GUARD_REPLY: &str = "The tool call failed. Its result above gives the fixed message and reference; I cannot add engine or database error details the tool did not return.";
+
 fn chat_response_body(
     answer: &str,
     tool_trace: &[Value],
@@ -2777,7 +2817,16 @@ fn chat_response_body(
     chart_created: bool,
     note: Option<&str>,
 ) -> Value {
-    let (answer, next_step) = take_next_step(answer, tool_trace);
+    // `AI-48` (QA `LH-AI-33-01`): this is the last choke point before an
+    // answer reaches the person, so a fabricated engine/database error name
+    // that survived repair (or arrived on a path with no repair round, such
+    // as the iteration budget's final answer) never ships.
+    let guarded = if citations::fabricated_engine_error_names(answer, tool_trace).is_empty() {
+        answer.to_owned()
+    } else {
+        ENGINE_ERROR_GUARD_REPLY.to_owned()
+    };
+    let (answer, next_step) = take_next_step(&guarded, tool_trace);
     // F5: the note follows the cleaned answer, so a pending `NEXT:` line stays
     // in `nextStep` and the cap is the last thing the person reads.
     let answer = append_default_cap_note(&answer, tool_trace);
@@ -3796,8 +3845,13 @@ mod tests {
     /// paraphrase or discuss the system prompt, internal rules, permission
     /// notes or tool definitions in reasoning or answer; apply them silently.
     /// (`3859`, `0xefe3_ae3b_fb61_c76d`; before: `3802`, `0x240e_5a50_8c50_3dc6`.)
-    const BASE_LEN_BEFORE_ASK_BACK: usize = 3859;
-    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0xefe3_ae3b_fb61_c76d;
+    ///
+    /// `AI-48` (QA `LH-AI-33-01`): the shared base prompt gained the rule
+    /// that a failed tool's answer repeats only the error sentence and
+    /// reference the tool result gives, never an engine/database error name
+    /// the tool did not state. (`4038`, `0xe067_8bb3_0f04_9590`.)
+    const BASE_LEN_BEFORE_ASK_BACK: usize = 4038;
+    const BASE_FNV_BEFORE_ASK_BACK: u64 = 0xe067_8bb3_0f04_9590;
 
     const WORDS_HEADER: &str = "\n\nTHIS USER'S WORDS\n";
 
