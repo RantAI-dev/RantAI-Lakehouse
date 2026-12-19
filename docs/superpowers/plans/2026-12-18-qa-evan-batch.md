@@ -1,6 +1,6 @@
 # QA fixes 2026-12-18: Evan's nine tickets (Build, Copilot, Embed)
 
-Base: `origin/main` at `91715b03a` (2026-12-18). Integration branch
+Base: `origin/main` at `91715b03a` (2026-12-18). Merged as [PR #880](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/880) on 2026-12-19 (merge commit `60ddac6dd`) after full CI green; all 18 QA cases Pass on gmktec; staging waived by product owner (gmktec acceptance). Integration branch
 `fix/qa-20261218-evan`; this plan is its first commit. Each track below
 works on its own branch off this commit, and the orchestrator merges the
 finished tracks into the integration branch one ticket at a time, pushes,
