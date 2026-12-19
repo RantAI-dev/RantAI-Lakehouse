@@ -908,10 +908,10 @@ mod t1_3_tests {
             .await;
         let mut events = vec![
             json!({
-                "ts": "1789668190285", "level": "INFO", "stepKey": null, "message": ""
+                "timestamp": "1789668190285", "level": "INFO", "stepKey": null, "message": ""
             }),
             json!({
-                "ts": "1789668190286",
+                "timestamp": "1789668190286",
                 "level": "ERROR",
                 "stepKey": "silver_rebuild_op",
                 "message": "authored pipeline 'pl-x' failed during prepare (ValueError): root cause password=hunter2 postgres://admin:hunter2@db.internal:5432/x",
@@ -919,14 +919,14 @@ mod t1_3_tests {
         ];
         for i in 0..60_u32 {
             events.push(json!({
-                "ts": format!("{}", 1_789_668_191_000_i64 + i64::from(i)),
+                "timestamp": format!("{}", 1_789_668_191_000_i64 + i64::from(i)),
                 "level": "INFO",
                 "stepKey": "silver_rebuild_op",
                 "message": format!("info line {i}"),
             }));
         }
         events.push(json!({
-            "ts": "1789668199999",
+            "timestamp": "1789668199999",
             "level": "INFO",
             "stepKey": "silver_rebuild_op",
             "message": "z".repeat(600),
