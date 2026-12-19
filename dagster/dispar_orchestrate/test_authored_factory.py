@@ -4078,8 +4078,9 @@ class Bld26ErrorLoggingAndRowsTest(unittest.TestCase):
         events: list[object] = []
         ctx.log_event = lambda ev: events.append(ev)
 
-        # Existing table (exists=1), before: 5 rows, staged: 5 rows, after: 5 rows.
-        counts = iter([[{"n": "1"}], [{"n": "5"}], [{"n": "5"}], [{"n": "5"}]])
+        # Existing table (exists=1), BLD-29 drops the unused before count:
+        # exists, staged 5, after 5.
+        counts = iter([[{"n": "1"}], [{"n": "5"}], [{"n": "5"}]])
         with (
             mock.patch.object(authored_factory, "_compiled_sql", return_value=self._live_run()),
             mock.patch("dispar_orchestrate.incremental_write._ch_exec"),

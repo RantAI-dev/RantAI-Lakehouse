@@ -190,8 +190,6 @@ class PreparedWrite:
     rows: int
     #: The cursor column the result reports, or ``None``.
     result_column: str | None
-    #: The live row count before this run touched it.
-    before: int
     #: The live watermark before this run, when it is meaningful.
     watermark_before: Any
     #: The statements ``commit_write`` runs, in order.
@@ -420,14 +418,16 @@ def _prepare_full(
     # into a brand-new zone can stage at all.
     _ch_exec(target, f"CREATE DATABASE IF NOT EXISTS {zone}")
     exists = _table_exists(target, zone, table)
-    before = _count(target, zone, table) if exists else 0
     # The BEFORE watermark must be read while the live table still holds the
     # old rows; a first run, a schema change or an empty target has no
-    # meaningful old cursor (and may not even have the column yet).
+    # meaningful old cursor (and may not even have the column yet). An empty
+    # existing table's `max()` query returns NULL, so it still reports none.
+    # BLD-29: the unused before-row count query is gone; `exists` is enough to
+    # avoid reading a table that is not there.
     watermark_before = (
         _watermark(target, zone, table, column)
         if column is not None
-        and before > 0
+        and exists
         and reason not in ("first_run", "schema_changed", "empty_target")
         else None
     )
@@ -451,7 +451,6 @@ def _prepare_full(
         full_reason=reason,
         rows=_count(target, zone, staging),
         result_column=column if config.kind == "incremental" else None,
-        before=before,
         watermark_before=watermark_before,
         commit_statements=(
             _reading(
@@ -508,7 +507,6 @@ def _prepare_append(
         full_reason=None,
         rows=delta,
         result_column=column,
-        before=_count(target, zone, table),
         watermark_before=watermark,
         commit_statements=statements,
     )
@@ -577,7 +575,6 @@ def _prepare_partition_replace(
         full_reason=None,
         rows=_count(target, zone, staging),
         result_column=column,
-        before=_count(target, zone, table),
         watermark_before=watermark,
         commit_statements=tuple(
             f"ALTER TABLE {zone}.`{table}` REPLACE PARTITION ID "
