@@ -718,9 +718,38 @@ Wisman chart only. Evidence in `C:\Users\kleop\lake-test\tharreq_evidence\`.
   grain month, no `result.error`: 2026-11-01 `v=40250,__span_v=25840,__partial=0`;
   2026-12-01 `v=26030,__span_v=26030,__partial=1,__span_days=19`; last_year
   includes 2025-12-01 `v=38770,__span_v=24130` and 2026-12-01 partial.
-  Browser retest pending. Fixture facts from the failed run: `qa_bi84_daily`
+  Fixture facts from the failed run: `qa_bi84_daily`
   columns `tanggal Date`, `kunjungan UInt32`; 749 rows 2024-12-01..2026-12-19;
   ClickHouse `toDate(now('Asia/Jakarta'))` = 2026-12-19.
+- **BI-84 browser retest 2026-12-19 19:35–19:38 WIB (Carol admin on
+  `2b0db6cc3`, same product SQL code as `9e3bcd17b`) — PASS.** Evidence:
+  `LH-BI-2-03_retest_builder_prev_period.png`,
+  `LH-BI-2-03_retest_saved_tile_prev_period.png`,
+  `LH-BI-2-03_retest_tile_prev_period_closeup.png`,
+  `LH-BI-2-03_retest_builder_yoy.png`,
+  `LH-BI-2-03_retest_saved_tile_yoy.png`,
+  `LH-BI-2-03_retest_reloaded_tiles.png`,
+  `LH-BI-2-03_retest_tile_yoy_closeup.png`,
+  `LH-BI-2-03_retest_network_evidence.txt`.
+  - Previous-period KPI (`POST /api/dashboard/specs/preview` → 200, compare
+    `{"kind":"previous","dateColumn":"tanggal","period":"month"}`):
+    columns `tanggal,v,__span_v,__partial,__span_short,__span_days`,
+    grain month; 2026-11-01 `v=40250,__span_v=25840,__partial=0,__span_days=19`;
+    2026-12-01 `v=26030,__span_v=26030,__partial=1,__span_short=0,__span_days=19`.
+    Builder preview showed `26,030`, `Dec 2026 · partial`,
+    `+190 (+0.7%) vs Nov 2026`; saved via `POST /api/dashboard/specs` → 200,
+    chart `u_df7ba87c` (no DB error); reader tile persisted `26,030`,
+    `Dec 2026 · partial`, `↑ +190 (+0.7%) vs Nov 2026`; no `-35.3%`.
+  - Same-period-last-year second KPI (preview → 200, compare
+    `{"kind":"last_year","dateColumn":"tanggal","period":"month"}`):
+    2025-12-01 `v=38770,__span_v=24130,__partial=0,__span_days=19`; 2026-11-01
+    `40250/25840/0`; 2026-12-01 `26030/26030/partial=1`; builder preview and
+    saved tile `u_aa981298` (reloaded) showed `26,030`,
+    `Dec 2026 · partial`, `↑ +1,900 (+7.9%) vs Dec 2025` and
+    `+190 (+0.7%) vs Nov 2026`; no `-32.9%` or `-35.3%`.
+  - Cleanup: both temporary KPI charts deleted; board left with original
+    Wisman chart only; paused RPT subscription `bae15aad-...` confirmed
+    `paused:true, consecutiveFailures:5`, pausedReason unchanged.
 
 ## Out of scope
 
