@@ -1097,7 +1097,7 @@ fn looks_like_engine_error_name(token: &str) -> bool {
 }
 
 /// Engine error message phrases a model may paste as if the tool had
-/// returned them (`AI-48`; QA `LH-AI-33-01` live retest saw ClickHouse's
+/// returned them (`AI-48`; QA `LH-AI-33-01` live retest saw `ClickHouse`'s
 /// "Unknown expression or function identifier ... in scope SELECT ...").
 /// Matched case-insensitively against the answer and allowed only when a
 /// tool result in this conversation states the same phrase.

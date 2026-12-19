@@ -2534,6 +2534,10 @@ pub async fn run_batch(
 ///
 /// Returns [`ApiError::Internal`] if listing active lag pipelines or recording
 /// the cycle row in `PostgreSQL` fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "BLD-24/28 batch dispatch and capped drain share one loop over the in-flight futures; splitting it would separate the deadline from the drain accounting"
+)]
 pub async fn run_batch_with_config(
     pool: &PgPool,
     dagster: &DgClient,
