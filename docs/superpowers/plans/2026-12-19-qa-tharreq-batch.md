@@ -318,8 +318,48 @@ gmktec dev stack at `944bfe16d`, staging waived by owner) — PASS.** Evidence:
   `An outside address is on a domain an administrator has not allowed for
   reports.`; removing the chip cleared both chip and red alert immediately;
   the unsaved form was discarded and the existing subscription remained.
-- Phase 2 (5 real scheduled failures, pause, owner notice email in Mailpit)
-  pending.
+**gmktec retest Phase 2 (2026-12-19 16:41–16:45 WIB, Carol admin, browser-use;
+gmktec dev stack at `d4168fb50`, staging waived by owner) — PASS after one UI
+fix.** Evidence: `LH-RPT-1-06_phase2_*` (8 files including network evidence).
+- Ops ran 5 real scheduled failures through the API runner ticks on
+  subscription `bae15aad-e608-4988-b03f-6c3554eb9950` (deliveries at
+  09:34:19Z, 09:35:20Z, 09:36:19Z, 09:37:19Z, 09:38:20Z; all `origin=schedule`,
+  status failed, `recipientCount=0`; reason unchanged owner-guard sentence).
+  `consecutiveFailures` rose 1→5, pause only at 5; existing manual delivery did
+  not count.
+- Subscription API after run 5: `paused:true`, `consecutiveFailures:5`,
+  `pausedReason:"Paused after 5 failed sends in a row. Fix the cause, then
+  resume it."`, `lastDelivery` latest schedule failed id
+  `6586d8cc-5d36-4dc0-8be7-09f2893ce948` (`startedAt 2026-12-19T09:38:20.189345Z`,
+  `finishedAt ...09:38:20.191285Z`). History showed 6 failed rows (5 schedule +
+  1 manual `(send now)`), newest first, each with readable WIB local time,
+  `1 recipient`, and the plain reason; deliveries API timestamps all RFC 3339.
+- Console bell: `/api/notifications` `reportFailures` had 1 item matching the
+  latest delivery (subscription id, board `b_f9ce2093`, title, reason,
+  `at 2026-12-19T09:38:20.189345Z`); dropdown showed it with relative time and
+  link to `/dashboards/b_f9ce2093`.
+- Mailpit: 5 emails with subject `A scheduled report could not be sent` to
+  `carol@staging.rantai.invalid` (Bcc) at 09:34–09:38Z, plain reason in each;
+  the 5th includes `Paused after 5 failed sends in a row. Fix the cause, then
+  resume it.` and the 1st does not.
+- **Initial Phase 2 FAIL (single UI gap)**: the subscription card showed only
+  `Paused. <pausedReason>` and did not render the latest failed reason. Review
+  fix `f71e767f1` updates `describeStatus` to append
+  `Last failed send: <lastDelivery.reason>` when paused and the latest delivery
+  is failed with a reason (leaving the DEC-18 `notSent` paused line unchanged);
+  added unit and dialog tests. Re-ran
+  `bun test src/features/dashboards/report-words.test.ts src/features/dashboards/subscriptions-dialog.test.tsx`
+  — 39 pass, 0 fail, 138 expect calls; eslint clean; `git diff --check` clean.
+  Deployed to gmktec at `f71e767f1` (console rebuilt; paused subscription and
+  fixtures left intact; API/Dagster commit mismatch warning reappeared because
+  test-only Rust changes rebuilt the API against Dagster `d4168fb50`).
+- **Card recheck (2026-12-19 17:32 WIB, Carol admin) — PASS**: exact card text
+  `Paused. Paused after 5 failed sends in a row. Fix the cause, then resume it.
+  Last failed send: The person who set this report up can no longer view or
+  download dashboards.`; DOM `innerText` contains both required sentences; API
+  unchanged (`paused:true`, `consecutiveFailures:5`, same last delivery);
+  subscription left paused/intact. Evidence:
+  `LH-RPT-1-06_phase2_card_fixed.png`.
 
 ### AI track — `fix/qa-tharreq-ai` (`AI-44`, `AI-45`, `AI-47`)
 
