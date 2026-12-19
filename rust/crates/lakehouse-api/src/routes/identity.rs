@@ -676,14 +676,25 @@ fn user_tenant_add_audit_event(
 /// of the tenant. Anyone else gets the same 404 as for a tenant that does
 /// not exist, so the answer says nothing about which tenants exist.
 ///
+/// # The last tenant (ADM-30, QA `LH-EXTRA-06`)
+///
+/// A user's only remaining tenant cannot be removed: a console account
+/// with no tenant has no workspace to work in. The membership delete,
+/// the count that guards it and the refusal share ONE transaction, and
+/// the store locks the user row before deleting so two concurrent
+/// removals of two remaining memberships cannot both pass the check. A
+/// refused removal leaves the membership row exactly as it was and is
+/// recorded as a `refused` `identity.user.tenant.remove` audit row.
+///
 /// # Errors
 ///
 /// 400 on a `{id}` or `{tenant_id}` that is not a UUID; 404 for a tenant
 /// that does not exist or that the caller may not change (one body for
-/// both) and for a user that does not exist; 503 if no pool is
-/// configured; 500 (classified) on a storage failure. One
-/// `identity.user.tenant.remove` audit event is written when a membership
-/// was removed, none when the user was not in the tenant.
+/// both) and for a user that does not exist; 409 when the membership is
+/// the user's last tenant (`A user's last tenant cannot be removed.`);
+/// 503 if no pool is configured; 500 (classified) on a storage failure.
+/// One `identity.user.tenant.remove` audit event is written when a
+/// membership was removed, none when the user was not in the tenant.
 pub async fn remove_user_from_tenant(
     State(state): State<AppState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -720,6 +731,26 @@ pub async fn remove_user_from_tenant(
 
     let mut tx = pool.begin().await.map_err(StoreError::from)?;
     let removed = identity::remove_user_from_tenant_in_tx(&mut tx, user_id, tenant_id).await?;
+    // ADM-30 / QA LH-EXTRA-06: the last tenant is the workspace the
+    // account works in, so its membership cannot be taken away. The
+    // store locks the user row before the delete, and the count runs in
+    // the same transaction as the delete, so two concurrent removals
+    // cannot each see the other tenant and both succeed.
+    if removed && identity::user_tenant_count_in_tx(&mut tx, user_id).await? == 0 {
+        tx.rollback().await.map_err(StoreError::from)?;
+        record_identity_refusal(
+            &state,
+            &principal,
+            "identity.user.tenant.remove",
+            Some(&id),
+            serde_json::json!({ "tenantId": tenant_id.to_string() }),
+            "the user's last tenant cannot be removed",
+        )
+        .await;
+        return Err(
+            ApiError::Conflict("A user's last tenant cannot be removed.".to_owned()).into(),
+        );
+    }
     tx.commit().await.map_err(StoreError::from)?;
 
     if removed {

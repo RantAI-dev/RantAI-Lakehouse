@@ -196,6 +196,9 @@ function setupFetch(opts: {
   tenantsStatus?: number
   setRolesStatus?: number
   addTenantStatus?: number
+  /** ADM-30: the DELETE refusal (last tenant) the confirmation shows. */
+  removeTenantStatus?: number
+  removeTenantError?: string
   deactivateStatus?: number
   /** QA LH-ADM-11-04 (ADM-20): the identity edit's answer (409 duplicates). */
   updateStatus?: number
@@ -247,10 +250,22 @@ function setupFetch(opts: {
         return jsonResponse({ ...row, roles: body.roles ?? row.roles }, status)
       }
 
-      // ADM-4 D2: the tenant removal. The answer no longer lists the
-      // tenant.
+      // ADM-4 D2 / ADM-30: the tenant removal. The answer no longer lists
+      // the tenant.
       if (method === "DELETE" && url.includes("/tenants/")) {
-        return jsonResponse({ ...row, tenants: [] }, 200)
+        const status = opts.removeTenantStatus ?? 200
+        if (status >= 400) {
+          return jsonResponse(
+            { error: opts.removeTenantError ?? "remove failed" },
+            status
+          )
+        }
+        const tenantId = url.split("/tenants/")[1]
+        const removedName = TENANTS.find((tenant) => tenant.id === tenantId)?.name
+        return jsonResponse(
+          { ...row, tenants: row.tenants.filter((name) => name !== removedName) },
+          status
+        )
       }
 
       // ADM-23 / QA LH-EXTRA-06: giving a user a tenant. The answer lists
@@ -534,15 +549,29 @@ describe("UsersPage edit roles (ADM-4 D1/D7)", () => {
   })
 })
 
-describe("UsersPage remove from tenant (ADM-4 D2/D7)", () => {
-  it("the tenant remover names the user's tenants and removes the one pressed", async () => {
-    setupFetch({})
+describe("UsersPage remove from tenant (ADM-4 D2/D7, ADM-30)", () => {
+  const ROW_IN_TWO_TENANTS: User = {
+    ...ROW,
+    tenants: ["Meridian Retail", "Meridian Group"],
+  }
+
+  it("asks for confirmation naming the user and tenant before removing the one pressed", async () => {
+    setupFetch({ row: ROW_IN_TWO_TENANTS })
     renderPage()
     await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
     await openRowAction(/remove from tenant/i)
 
-    const remove = await screen.findByRole("button", { name: "Remove" })
-    fireEvent.click(remove)
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Remove from Meridian Retail" })
+    )
+    // ADM-30 / QA LH-EXTRA-06: nothing is deleted until the confirmation
+    // names the user and the tenant and is accepted.
+    expect(
+      await screen.findByText("Rina Wijaya will be removed from Meridian Retail.")
+    ).toBeDefined()
+    expect(fetchCalls.some((c) => c.method === "DELETE")).toBe(false)
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove from tenant" }))
 
     await waitFor(() => {
       const del = fetchCalls.find(
@@ -554,6 +583,41 @@ describe("UsersPage remove from tenant (ADM-4 D2/D7)", () => {
       )
       expect(del).toBeDefined()
     })
+  })
+
+  it("does not offer Remove from tenant for a user's last tenant (ADM-30)", async () => {
+    setupFetch({}) // ROW is in exactly one tenant.
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: /user actions/i }))
+    expect(
+      await screen.findByRole("menuitem", { name: /add to tenant/i })
+    ).toBeDefined()
+    expect(
+      screen.queryByRole("menuitem", { name: /remove from tenant/i })
+    ).toBeNull()
+  })
+
+  it("shows the API's refusal in the confirmation dialog and keeps it open", async () => {
+    setupFetch({
+      row: ROW_IN_TWO_TENANTS,
+      removeTenantStatus: 409,
+      removeTenantError: "A user's last tenant cannot be removed.",
+    })
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Rina Wijaya")).toBeDefined())
+    await openRowAction(/remove from tenant/i)
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Remove from Meridian Retail" })
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Remove from tenant" }))
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toBe("A user's last tenant cannot be removed.")
+    expect(
+      screen.getByRole("button", { name: "Remove from tenant" })
+    ).toBeDefined()
   })
 })
 
