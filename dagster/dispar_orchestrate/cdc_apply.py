@@ -151,6 +151,7 @@ from dispar_orchestrate.ingest_factory import (
     _headers,
     job_tags,
 )
+from dispar_orchestrate.iso_timestamp import parse_iso_z_timestamp
 from dispar_orchestrate.op_metadata import DEFAULT_RETRY_POLICY, source_metadata
 
 logger = logging.getLogger(__name__)
@@ -525,8 +526,7 @@ def _coerce(value: Any, field: pa.Field) -> Any:
     """A timestamp column arrives from Debezium as an ISO string (`ZonedTimestamp`);
     `dlt` typed the column as a timestamp at creation, so the string becomes one."""
     if isinstance(value, str) and pa.types.is_timestamp(field.type):
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        return parse_iso_z_timestamp(value)
     return value
 
 

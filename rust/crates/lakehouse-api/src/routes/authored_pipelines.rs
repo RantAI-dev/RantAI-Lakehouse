@@ -3841,9 +3841,11 @@ pub async fn restore_version(
 /// (the same rule `schedule_label` follows); an authored pipeline's is
 /// `authored__<id>_schedule`. R3 plan 2a also merges in the
 /// `authored__<id>_after` sensor's ticks when the pipeline has
-/// `depends_on`; each tick is tagged `kind:"schedule"` or `kind:"sensor"`
-/// so the UI can render the dependency sensor's `SkipReason` separately
-/// from the schedule's launch / skip / fail outcomes. No schedule reads
+/// `depends_on`; each tick is tagged `kind:"schedule"` or `kind:"sensor"`,
+/// and consolidated sensor ticks also carry the additive `sensorKind`
+/// (`"dependency"` or `"chain"`, `BLD-28`) so the UI can render each
+/// sensor's `SkipReason` separately from the schedule's launch / skip / fail
+/// outcomes. No schedule reads
 /// as an empty list with `schedule: null`; an unreachable orchestrator as
 /// `unavailable`.
 pub async fn schedule_ticks(
@@ -3928,6 +3930,9 @@ pub async fn schedule_ticks(
     }
     // Emit each persisted trigger check in the exact `ScheduleTick` + `kind: "sensor"`
     // wire shape expected by the console tick list and G7 (`_dependency_sensor_has_ticked`).
+    // BLD-28 (PR #819 Opus review): include the additive `sensorKind`
+    // (`"dependency"` or `"chain"`) so callers can tell the consolidated
+    // sensors apart without breaking the existing schedule/sensor shape.
     ticks.extend(trigger_checks.into_iter().map(|check| {
         #[allow(
             clippy::cast_precision_loss,
@@ -3944,6 +3949,7 @@ pub async fn schedule_ticks(
             "skipReason": check.skip_reason,
             "failed": check.status == "FAILURE",
             "kind": "sensor",
+            "sensorKind": check.sensor_kind,
         })
     }));
     (

@@ -1286,6 +1286,108 @@ def test_resumed_or_old_draft_pipeline_beyond_grace_anchors_floor_to_now() -> No
     assert cursor["floors"]["pl-silver"] == boot_floor
 
 
+def test_new_pipeline_created_at_slightly_ahead_of_sensor_clock_keeps_grace_floor() -> None:
+    """BLD-28 (PR #819 Opus review): up to 5 s of clock skew where the API's
+    `createdAt` is ahead of the sensor's `now` still counts as a new pipeline
+    and anchors the floor to `createdAt`, not the old `floor = now` fallback."""
+    now = 1_800_000_600.0
+    boot_floor = now - 500.0
+    created_ts = now + 2.0  # 2 s ahead of the sensor clock, inside the 5 s tolerance
+
+    silver = first_pipeline(
+        "pl-silver",
+        "orders",
+        target="silver.orders_clean",
+        created_at=_iso_utc(boot_floor - 10.0),
+    )
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        created_at=_iso_utc(created_ts),
+    )
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    sensor = build_authored_chain_sensor(_silver_and_gold_jobs(), cfg)
+    ctx = _StubContext(
+        json.dumps(
+            {
+                "floor": boot_floor,
+                "floors": {"pl-silver": boot_floor},
+                "settled": {},
+            }
+        ),
+        _StubInstance([]),
+    )
+
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=now),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[silver, gold]),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        list(sensor._raw_fn(ctx))
+
+    cursor = json.loads(ctx.cursor or "{}")
+    assert cursor["floors"]["pl-gold"] == created_ts
+    assert cursor["floors"]["pl-silver"] == boot_floor
+
+
+def test_chain_cursor_prunes_settled_ids_outside_active_six_hour_open_roots() -> None:
+    """BLD-28 (PR #819 Opus review): `settled` keeps only root ids still in
+    the active six-hour `open_roots` window for active chain pipelines."""
+    now = 1_800_000_600.0
+    boot_floor = now - 6 * 3600 - 60
+    old_end = boot_floor - 60
+    current_end = now - 10.0
+
+    silver = first_pipeline(
+        "pl-silver",
+        "orders",
+        target="silver.orders_clean",
+        created_at=_iso_utc(boot_floor - 10.0),
+    )
+    gold = pipeline(
+        "pl-gold",
+        target="serving.orders_daily",
+        inputs=[("silver", "orders_clean")],
+        created_at=_iso_utc(boot_floor - 10.0),
+    )
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    sensor = build_authored_chain_sensor(_silver_and_gold_jobs(), cfg)
+    instance = _StubInstance(
+        [
+            _root_record("R-current", "orders", current_end),
+            _root_record("R-old", "orders", old_end),
+        ]
+    )
+    ctx = _StubContext(
+        json.dumps(
+            {
+                "floor": boot_floor,
+                "floors": {"pl-silver": boot_floor},
+                "settled": {
+                    "pl-silver": ["R-old", "R-current"],
+                    "pl-gold": ["R-old", "R-current"],
+                    "pl-gone": ["R-x"],
+                },
+            }
+        ),
+        instance,
+    )
+
+    with (
+        patch("dispar_orchestrate.reupload_chain.time.time", return_value=now),
+        patch("dispar_orchestrate.reupload_chain._fetch_runnable_triggers", return_value=[silver, gold]),
+        patch("dispar_orchestrate.reupload_chain._post_trigger_checks", return_value=True),
+    ):
+        list(sensor._raw_fn(ctx))
+
+    cursor = json.loads(ctx.cursor or "{}")
+    assert cursor["settled"] == {
+        "pl-silver": ["R-current"],
+        "pl-gold": ["R-current"],
+    }
+
+
 def test_idle_boot_persists_empty_floors_so_later_pipelines_ignore_pre_creation_uploads() -> None:
     """PR #819 G9 / BLD-14 P10: idle boot ticks (empty `entries_by_pipeline`)
     must persist `"floors": {}` on EVERY tick so pipelines created later are

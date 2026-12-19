@@ -911,11 +911,13 @@ fn assert_ready_trigger_entry(entry: &serde_json::Value) {
     assert!(entry["published"].is_array());
 }
 
-/// BLD-24 D4b (`LH-EXTRA-16`): `GET /api/pipelines/runnable/triggers` returns
-/// active `ready` pipelines with slim trigger fields while excluding `paused`
-/// and `draft` pipelines; `POST /api/pipelines/runnable/trigger-checks`
-/// persists ticks; and `GET /api/pipelines/{id}/schedule-ticks` merges those
-/// persisted checks with the exact `ScheduleTick` + `kind: "sensor"` JSON shape.
+/// BLD-24 D4b (`LH-EXTRA-16`) / BLD-28: `GET /api/pipelines/runnable/triggers`
+/// returns active `ready` pipelines with slim trigger fields while excluding
+/// `paused` and `draft` pipelines; `POST
+/// /api/pipelines/runnable/trigger-checks` persists ticks; and
+/// `GET /api/pipelines/{id}/schedule-ticks` merges those persisted checks with
+/// the exact `ScheduleTick` + `kind: "sensor"` JSON shape plus the additive
+/// `sensorKind` field.
 #[tokio::test]
 async fn runnable_triggers_and_trigger_checks_round_trip_through_schedule_ticks() {
     let dagster = start_mock_dagster_no_schedule().await;
@@ -1010,6 +1012,7 @@ async fn runnable_triggers_and_trigger_checks_round_trip_through_schedule_ticks(
     let ticks = ticks_body["ticks"].as_array().expect("ticks array");
     assert_eq!(ticks.len(), 2, "expected 2 sensor ticks: {ticks_body}");
     assert_eq!(ticks[0]["kind"], "sensor");
+    assert_eq!(ticks[0]["sensorKind"], "chain");
     assert_eq!(ticks[0]["status"], "SUCCESS");
     assert_eq!(ticks[0]["runIds"], serde_json::json!(["run-chain-1"]));
     assert_eq!(ticks[0]["failed"], false);
@@ -1017,6 +1020,7 @@ async fn runnable_triggers_and_trigger_checks_round_trip_through_schedule_ticks(
     assert_eq!(ticks[0]["timestamp"].as_f64(), Some(1_800_000_060.0));
 
     assert_eq!(ticks[1]["kind"], "sensor");
+    assert_eq!(ticks[1]["sensorKind"], "dependency");
     assert_eq!(ticks[1]["status"], "SKIPPED");
     assert_eq!(ticks[1]["skipReason"], "waiting on upstream");
     assert_eq!(ticks[1]["runIds"], serde_json::json!([]));
