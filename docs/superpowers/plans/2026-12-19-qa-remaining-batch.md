@@ -204,3 +204,105 @@ than editing it again.
 - New feature screens or a staging deployment (staging waived by owner).
 - The SSO JIT `app_user_role`/`app_user_tenant` follow-up (separate backlog
   item), unless the owner pulls it into a later batch.
+
+## Handoffs and review
+
+### Track `fix/qa-rem-admin` (ADM-30, UX-13) — merged `b0993fb32`
+
+- `75a69ab89` ADM-30: Tenants row menu **Add member** filters active users
+  not already in the tenant and adds through the existing identity endpoint;
+  Users **Remove from tenant** asks for confirmation naming user and tenant;
+  a last tenant is hidden in the UI, refused `409 A user's last tenant cannot
+  be removed.` by the API with a user-row lock and a `refused` audit row.
+- `9472ec52d` UX-13: `copyTextWithToast` fallback puts the textarea inside the
+  focused modal/menu surface so row-menu copy works over plain HTTP, shows
+  success toasts, keeps honest failure toasts.
+- Developer checks: `cargo fmt --all -- --check` exit 0; scoped `bun test`
+  46 pass / 0 fail (5 files); scoped eslint 0 errors (1 pre-existing warning);
+  scoped tsc exit 0. Not verified by developer: Rust compile/clippy/tests.
+
+### Track `fix/qa-rem-dash` (BI-78, BI-82, BI-83) — merged `82f9accd3`
+
+- `7c7557c57` BI-78: every board link uses `/dashboards/<id>`;
+  `/dashboards?board=<id>` redirects to `/dashboards/<id>`; `/dashboards`
+  renders the Dashboards list (and `/dashboards/browse` stays an alias); the
+  sidebar Dashboards row always opens `/dashboards` with its own title.
+- `487df71db` BI-82: new accessible `SourcePicker` combobox types/filters the
+  mart/SQL list and keeps the chosen source visible; date columns name their
+  date roles (X axis date dimension, split date group, filter) and apply them.
+- `7ee29248c` BI-83: New → Report navigates explicitly to
+  `/dashboards/reports/new`.
+- Developer checks: 384 pass / 0 fail across 13 focused test files; eslint
+  clean; `cargo fmt --check` exit 0. Not verified: full tsc (pre-existing
+  `@tiptap/*` gaps), Rust unchanged, gmktec browser retest.
+
+### Track `fix/qa-rem-data-gov` (GOV-29, SRC-79) — merged `6faae90fd`
+
+- `a48d13bb4` GOV-29: `RowFilterGuard` withholds physical mart counts
+  (`rows: null`, `countsWithheld: "row_filter"`) in `/api/dashboard/fields`,
+  assistant DATA MAP and mart/overview tools; policies-unreadable/fail-closed
+  paths omit counts; console shows "row count hidden" honestly.
+- `186bc1652` SRC-79: connector Review includes the Records path so a
+  records-path edit shows changes; empty/invalid header gives an inline reason
+  and disables Next visibly on edit and create.
+- Developer checks: `cargo fmt --all -- --check`; `bun run typecheck`; eslint
+  on 13 files; scoped `bun test` 108 pass / 0 fail (6 files). Not verified:
+  Rust compile/clippy/tests.
+- Merge conflict with BI-82 in `chart-builder.tsx`: resolved by keeping the
+  `SourcePicker` and moving GOV-29's withheld count into it via
+  `martRowsText` (no conflict markers remain).
+
+### Track `fix/qa-rem-ai` (AI-48, AI-51) — merged `d68e72c99`
+
+- `526ba2e7c` AI-48: prompt rule plus `fabricated_engine_error_names` guard
+  compares engine/database error names, `DB::Exception` and `Code: N` against
+  tool results; one repair round through the citation request and a final
+  `chat_response_body` refusal so fabricated names never ship.
+- `294178b3a` AI-51: `get_pipeline_run_logs` read tool under `pipeline:read`
+  calls the real `run_logs` handler for scope/not-found/classified failures,
+  keeps error lines + newest lines within 40 lines / 400 chars / 5000 chars,
+  redacts credentials, updates tool registry/schema snapshot/pins, prompt
+  routing and console tool-step rendering.
+- Developer checks: `cargo fmt --all -- --check`; 63 pass / 0 fail (2 scoped
+  files); eslint on 4 files; prompt hash/size pins recomputed. Not verified by
+  developer: Rust compile/clippy/tests, gmktec LLM retest.
+
+### Track `fix/qa-rem-auth` (SEC-108, SEC-112, ADM-27, ADM-28, ADM-29) — merged `18fbdd3ac`
+
+- `3589fe315` SEC-108: every Kafka bootstrap server parses consistently
+  (`host:port`, comma lists, bracketed IPv6, bare IPv6 with default 9092) and
+  runs through `resolve_checked` on create/save, on a credential dial change
+  and before an ingest load (API and Dagster `check_bootstrap_servers`);
+  malformed entries fail closed before DNS; decimal/internal forms refused.
+- `20ce4d558` SEC-112: `poweredByHeader: false`; console page responses add
+  `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: strict-origin-when-cross-origin`; PDF print view keeps
+  `no-referrer` and gets nosniff.
+- `88af286ca` ADM-27: wrong current password on `POST /api/auth/change-password`
+  answers `400 The current password is not right.` and leaves the session
+  valid; console test covers inline refusal.
+- `4a9db555a` ADM-28: refused SSO callbacks/sign-ins (missing/used callback,
+  missing code/state, state mismatch, unknown subject with JIT off, deactivated
+  account, locked account target, denied invite username/role) write
+  `auth.oidc.login`/`auth.login_locked` audit rows without tokens/emails; the
+  misleading second token-verification log is removed; sign-in notice states
+  the possible causes honestly.
+- `9ae7df335` ADM-29: password and SSO sign-ins store the normalized trusted
+  proxy client IP (`X-Forwarded-For`, `X-Real-IP` fallback; IPv4-mapped IPv6
+  normalized to IPv4) in `session.created_ip`; genuinely unknown stays null and
+  the Sessions tab shows it.
+- Handoff note: the child thread completion notice did not include the
+  developer's check list; the committed diff was reviewed by the orchestrator
+  and compile/test verification is recorded below.
+
+### Orchestrator checks on the merged integration branch
+
+- Merged all five tracks into `fix/qa-remaining-20261219`; only conflict was
+  BI-82 vs GOV-29 in `chart-builder.tsx` (resolved as noted above).
+- TS focused suites after merge: `bun test` on chart-builder,
+  chart-builder-layout, source-picker, mart-marks, dashboard-list-page,
+  tenants-page, users-page, sso-notice, proxy and tool-step tests -> **200
+  pass, 0 fail, 1468 expects across 10 files**.
+- ESLint on all changed TS/TSX files -> 0 errors, 1 pre-existing warning
+  (`react-hooks/exhaustive-deps` in `users-page.tsx`).
+- Rust full build/tests and Dagster/console gmktec retests: pending.
