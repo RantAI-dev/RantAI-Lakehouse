@@ -1290,8 +1290,10 @@ pub struct LineageQuery {
 /// `GET /api/governance/lineage?focus=<dataset slug or table>`: the
 /// recorded lineage around `focus` (see `routes::lineage`). This route
 /// used to answer `supported: false` unconditionally; every edge it draws
-/// now names the platform record behind it, and an empty or unknown focus
-/// returns an empty graph with a note rather than a guess.
+/// now names the platform record behind it, and an empty or unknown non-table
+/// focus returns an empty graph with a note rather than a guess. `SEC-110`
+/// makes a denied or unknown table-shaped focus the same fixed `404 Asset not
+/// found` as the catalog, before any lineage row is read.
 ///
 /// # Errors
 ///

@@ -785,6 +785,98 @@ async fn a_hidden_mart_or_a_join_to_one_is_the_unknown_mart_for_a_value_list() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// `SEC-110` (`LH-BI-58-05`): a mart the caller's roles hide answers the fixed
+/// unknown-mart 404 for the preview before any column-name validation, so a
+/// wrong column cannot become a 400 oracle; the unknown mart is the same 404
+/// body and neither reads `system.columns`.
+#[tokio::test]
+async fn a_forbidden_mart_preview_is_the_same_404_for_real_and_wrong_columns_and_unknown_marts() {
+    let (router, pool, ch) = app().await;
+    let reader = create_principal_with_permissions(&pool, "dashboard:read").await;
+    narrow_to(&pool, reader, &[("serving", "mart_visible")]).await;
+    let cookie = session_cookie_for_user(&pool, reader).await;
+    let preview = |mart: &str, measure: &str| {
+        json!({
+            "title": "T", "kind": "bar", "mart": mart,
+            "dimension": "province", "measures": [measure],
+        })
+    };
+
+    let before = ch.received_requests().await.unwrap().len();
+    let forbidden_wrong = send(
+        &router,
+        &cookie,
+        "POST",
+        "/api/dashboard/specs/preview",
+        Some(preview("serving.mart_secret", "no_such_column")),
+    )
+    .await;
+    let forbidden_real = send(
+        &router,
+        &cookie,
+        "POST",
+        "/api/dashboard/specs/preview",
+        Some(preview("serving.mart_secret", "real_column")),
+    )
+    .await;
+    assert_eq!(
+        forbidden_wrong.0,
+        StatusCode::NOT_FOUND,
+        "{forbidden_wrong:?}"
+    );
+    assert_eq!(forbidden_wrong, forbidden_real);
+    assert_eq!(
+        forbidden_wrong.1,
+        json!({ "error": "Gold mart 'mart_secret' not found in serving." }),
+        "{forbidden_wrong:?}"
+    );
+    assert_eq!(
+        ch.received_requests().await.unwrap().len(),
+        before,
+        "a forbidden preview must not read ClickHouse metadata or rows"
+    );
+
+    // An allowed caller asking for a nonexistent mart gets the same 404
+    // shape, without a `system.columns` column-name oracle.
+    let admin = create_principal_with_permissions(&pool, "dashboard:read").await;
+    common::in_the_catalog_tenant(&pool, admin).await;
+    let admin_cookie = session_cookie_for_user(&pool, admin).await;
+    let before_unknown = ch.received_requests().await.unwrap().len();
+    let unknown = send(
+        &router,
+        &admin_cookie,
+        "POST",
+        "/api/dashboard/specs/preview",
+        Some(preview("serving.mart_nope", "no_such_column")),
+    )
+    .await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{unknown:?}");
+    assert_eq!(
+        unknown.1,
+        json!({ "error": "Gold mart 'mart_nope' not found in serving." }),
+        "{unknown:?}"
+    );
+    let after_unknown = ch.received_requests().await.unwrap();
+    let unknown_sql: Vec<String> = after_unknown[before_unknown..]
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        unknown_sql
+            .iter()
+            .all(|sql| !sql.contains("system.columns")),
+        "unknown mart must stop at existence, before column reads: {unknown_sql:?}"
+    );
+    // Same fixed 404 as forbidden: the only difference is the requested name.
+    assert_eq!(
+        forbidden_wrong
+            .1
+            .to_string()
+            .replace("mart_secret", "<mart>"),
+        unknown.1.to_string().replace("mart_nope", "<mart>")
+    );
+}
+
 /// R2: a drill of a chart the caller cannot see is the unknown-chart answer,
 /// and any other preview still needs `dashboard:read`.
 #[tokio::test]

@@ -1419,7 +1419,8 @@ async fn the_lineage_tool_leaves_out_the_column_mappings_of_another_tenants_uplo
     );
     assert!(!graph.to_string().contains(RETAIL_TABLE), "{graph}");
 
-    // Focus on the other tenant's table itself: nothing is drawn for it.
+    // Focus on the other tenant's table itself: the tenant reach gate refuses
+    // it before any lineage row is read (`SEC-110`), naming nothing about it.
     let graph = call_tool(
         &router,
         &owner,
@@ -1427,10 +1428,14 @@ async fn the_lineage_tool_leaves_out_the_column_mappings_of_another_tenants_uplo
         json!({ "focus": format!("bronze.{RETAIL_TABLE}") }),
     )
     .await;
-    assert_eq!(graph["result"]["columnMappings"], json!([]), "{graph}");
-    assert!(
-        !node_ids(&graph["result"]).contains(&format!("bronze:{RETAIL_TABLE}")),
+    assert_eq!(
+        graph["result"]["error"],
+        json!("lineage could not be built for this user"),
         "{graph}"
+    );
+    assert!(
+        !graph.to_string().contains(RETAIL_TABLE),
+        "the other tenant's upload is named nowhere: {graph}"
     );
 }
 
@@ -1997,12 +2002,19 @@ async fn the_lineage_page_draws_no_dashboard_chart_for_a_tenant_that_does_not_ow
     claim_the_uploads(&pool).await;
     let other = cookie_in_tenant(&pool, LINEAGE_ROUTE_READER, OTHER_TENANT).await;
 
-    // By the table the chart reads, by the chart's id, and by its title.
-    for focus in [
-        format!("serving.{CHART_MART}"),
-        format!("chart:{CHART_ID}"),
-        CHART_TITLE.to_owned(),
-    ] {
+    // `SEC-110`: the table-shaped focus is tenant-gated before lineage rows
+    // and answers the fixed unknown-table 404; chart id/title focuses still
+    // yield the empty graph with no chart named.
+    let (status, body) = get(
+        &router,
+        &format!("/api/governance/lineage?focus=serving.{CHART_MART}"),
+        &other,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "Asset not found" }), "{body}");
+    for focus in [format!("chart:{CHART_ID}"), CHART_TITLE.to_owned()] {
         let (status, body) = get(
             &router,
             &format!(
@@ -4864,19 +4876,20 @@ async fn the_lineage_page_does_not_mention_another_tenants_upload_dataset() {
         "{own}"
     );
 
-    // The other tenant's dataset is not drawn, by its slug or by the table
-    // its registry row names: no dataset node, no Gold node named after the
-    // upload's table, and neither its title nor that table.
-    for focus in [RETAIL_SLUG, &format!("serving.{RETAIL_TABLE}")] {
-        let uri = format!("/api/governance/lineage?focus={focus}");
-        let (status, body) = get(&router, &uri, &owner, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(node_ids(&body), Vec::<String>::new(), "{body}");
-        assert_eq!(body["edges"], json!([]), "{body}");
-        // The note echoes the focus the caller sent; the registry's own title
-        // is what must not come back.
-        assert!(!body.to_string().contains("Retail orders sheet"), "{body}");
-    }
+    // The other tenant's dataset is not drawn by its slug; its table-shaped
+    // focus answers the fixed unknown-table 404 (`SEC-110`) with neither the
+    // dataset title nor its table.
+    let uri = format!("/api/governance/lineage?focus={RETAIL_SLUG}");
+    let (status, body) = get(&router, &uri, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(node_ids(&body), Vec::<String>::new(), "{body}");
+    assert_eq!(body["edges"], json!([]), "{body}");
+    assert!(!body.to_string().contains("Retail orders sheet"), "{body}");
+    let uri = format!("/api/governance/lineage?focus=serving.{RETAIL_TABLE}");
+    let (status, body) = get(&router, &uri, &owner, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "Asset not found" }), "{body}");
+    assert!(!body.to_string().contains("Retail orders sheet"), "{body}");
 
     // An operator reaches everything, so the row is theirs to see: the rule
     // narrows a caller, it does not delete the record.
