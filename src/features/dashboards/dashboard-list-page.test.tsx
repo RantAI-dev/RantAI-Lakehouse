@@ -116,6 +116,27 @@ describe("the Dashboards page header (BI-59 T1)", () => {
     expect(within(menu).getByText("Import a dashboard file…")).toBeTruthy()
   })
 
+  it("New -> Report navigates to the new-report editor (BI-83, LH-BI-62-01)", async () => {
+    serve(["dashboard:read", "dashboard:write"])
+    renderPage()
+    const head = await header()
+    fireEvent.click(await within(head).findByRole("button", { name: "New" }))
+    const menu = await screen.findByRole("menu")
+    const report = within(menu).getByRole("menuitem", { name: /Report/ }) as HTMLAnchorElement
+    expect(report.getAttribute("href")).toBe("/dashboards/reports/new")
+    fireEvent.click(report)
+    await waitFor(() => expect(pushed).toContain("/dashboards/reports/new"))
+  })
+
+  it("keeps the Reports tab's New report link working", async () => {
+    serve(["dashboard:read", "dashboard:write"])
+    renderPage()
+    await screen.findByText("QA BI")
+    fireEvent.click(screen.getByRole("button", { name: "Reports" }))
+    expect(await screen.findByText("No reports yet")).toBeTruthy()
+    expect(screen.getByText("New report").closest("a")?.getAttribute("href")).toBe("/dashboards/reports/new")
+  })
+
   it("the page's ⋯ holds Metrics, Manage folders and Trash for a writer", async () => {
     serve(["dashboard:read", "dashboard:write"])
     renderPage()

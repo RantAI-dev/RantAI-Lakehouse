@@ -518,6 +518,7 @@ export function DashboardListPage() {
               <ItemPicture item={templateItem(t)} charts={null} size="sm" className="h-10 w-16 shrink-0" />
             )}
             onDashboard={() => setCreateOpen(true)}
+            onReport={() => router.push("/dashboards/reports/new")}
             onTemplate={setUsing}
             onImport={() => setImportOpen(true)}
           />
