@@ -2637,6 +2637,10 @@ fn rebuild_chart<H: std::hash::BuildHasher>(
 }
 
 /// [`rebuild_chart`] once any bin is already in the relation.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one straight-line SQL assembly; BI-79's chronological rule adds the column-kind check and order/sort choice beside the existing builder call"
+)]
 fn rebuild_chart_over<H: std::hash::BuildHasher>(
     spec: &StoredChartSpec,
     from: &Relation,

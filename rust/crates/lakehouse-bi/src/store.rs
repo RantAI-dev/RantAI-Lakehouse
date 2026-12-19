@@ -4162,7 +4162,7 @@ fn spec_from_chart_input(
             Some(ColumnKind::Date | ColumnKind::DateTime)
         );
     if chronological {
-        order = "none".to_owned();
+        "none".clone_into(&mut order);
     }
     validate_chart_shape(kind, &dimension, &measures, &breakdown, &cols)?;
     validate_point_columns(&geo, &dimension, &measures, &cols)?;
