@@ -38,10 +38,18 @@ use axum::http::HeaderMap;
 use lakehouse_auth::Principal;
 use lakehouse_core::ApiError;
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
 
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::state::AppState;
+
+/// `RPT-4` (QA `LH-RPT-1-06`): the caller's own subscriptions whose newest
+/// delivery failed, each a console notification. The fixed sentence is the
+/// delivery's stored reason; no upstream text is ever read here. A board the
+/// caller can no longer see is left out (fail closed).
+const REPORT_FAILURE_LIMIT: i64 = 20;
+const REPORT_FAILURE_TITLE: &str = "A scheduled report could not be sent";
 
 /// `GET /api/notifications`.
 ///
@@ -105,6 +113,36 @@ pub async fn list(
         Vec::new()
     };
 
+    let report_failures = {
+        let rows = lakehouse_store::report_subscriptions::latest_failed_for_owner(
+            pool,
+            principal.id.uuid(),
+            REPORT_FAILURE_LIMIT,
+        )
+        .await?;
+        let mut items = Vec::new();
+        for row in rows {
+            if !crate::routes::reports::board_still_visible(&state, &principal, &row.board)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(at) = row.started_at.format(&Rfc3339).ok() else {
+                continue;
+            };
+            items.push(json!({
+                "id": row.id,
+                "subscriptionId": row.subscription_id,
+                "board": row.board,
+                "title": REPORT_FAILURE_TITLE,
+                "reason": row.reason,
+                "at": at,
+            }));
+        }
+        items
+    };
+
     // BI-19 part E (D15): unread mentions in dashboard comments, per person.
     // These have a real read cursor (`dashboard_comment_mention.read_at`), so
     // unlike the two lists above they can be called unread. A reader who cannot
@@ -122,6 +160,7 @@ pub async fn list(
         "pendingApprovals": pending_approvals,
         "unreadMentions": mentions,
         "unreadMentionsUnavailable": mentions_note,
+        "reportFailures": report_failures,
     })))
 }
 

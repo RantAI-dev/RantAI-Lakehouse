@@ -1176,6 +1176,96 @@ async fn the_list_says_a_subscription_is_not_sent_while_email_is_not_set_up_and_
     assert_eq!(item["paused"], json!(false), "DEC-18: nothing is paused");
 }
 
+/// `RPT-4` (QA `LH-RPT-1-06`): five consecutive scheduled failures of a real
+/// failure class (`MailServerUnreachable`, not the `DEC-18` "email is not set
+/// up" exception) increment `consecutiveFailures`, pause with the documented
+/// reason, and show the failure in the owner's notifications.
+#[tokio::test]
+async fn five_real_scheduled_failures_pause_the_subscription_and_notify_the_owner() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let f = fixture(&[("SMTP_HOST", "127.0.0.1"), ("SMTP_PORT", &port.to_string())]).await;
+    let colleague = create_principal_with_permissions(&f.app.pool, "dashboard:read").await;
+    let mut create_body = body(json!([{ "userId": colleague.to_string() }]));
+    create_body["skipWhenEmpty"] = json!(false);
+    let (status, made) = call(&f, "POST", SUBS, &f.owner_cookie, Some(create_body)).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let id = Uuid::parse_str(made["id"].as_str().unwrap()).unwrap();
+    let reason = "The email was not sent: the mail server could not be reached.";
+    for n in 1..=5 {
+        sqlx::query(
+            "UPDATE report_subscription SET next_run_at = now() - interval '1 minute' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+        let mailer = lakehouse_notify::EmailSender::new(
+            lakehouse_api::runtime_settings::email(&f.state)
+                .await
+                .smtp(),
+        );
+        assert_eq!(
+            lakehouse_api::routes::report_runner::tick(&f.state, &mailer).await,
+            1,
+            "run {n}"
+        );
+        let (_, list) = call(
+            &f,
+            "GET",
+            &format!("{SUBS}?board={BOARD}"),
+            &f.owner_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(
+            list["items"][0]["consecutiveFailures"],
+            json!(n),
+            "run {n}: {list}"
+        );
+    }
+    let (_, list) = call(
+        &f,
+        "GET",
+        &format!("{SUBS}?board={BOARD}"),
+        &f.owner_cookie,
+        None,
+    )
+    .await;
+    let item = &list["items"][0];
+    assert_eq!(item["paused"], json!(true), "{list}");
+    assert_eq!(
+        item["pausedReason"],
+        "Paused after 5 failed sends in a row. Fix the cause, then resume it."
+    );
+    assert_eq!(item["lastDelivery"]["status"], "failed");
+    assert_eq!(item["lastDelivery"]["reason"], reason);
+
+    let (status, bell) = call(&f, "GET", "/api/notifications", &f.owner_cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{bell}");
+    let failures = bell["reportFailures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "{bell}");
+    assert_eq!(failures[0]["subscriptionId"], made["id"]);
+    assert_eq!(failures[0]["board"], BOARD);
+    assert_eq!(failures[0]["title"], "A scheduled report could not be sent");
+    assert_eq!(failures[0]["reason"], reason);
+    let at = failures[0]["at"].as_str().expect("an RFC 3339 time");
+    time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339 as written");
+
+    // Another person does not see the owner's failed subscription.
+    let other = create_principal_with_permissions(&f.app.pool, "dashboard:read").await;
+    let other_cookie = session_cookie_for_user(&f.app.pool, other).await;
+    let (_, theirs) = call(&f, "GET", "/api/notifications", &other_cookie, None).await;
+    assert_eq!(
+        theirs["reportFailures"].as_array().unwrap().len(),
+        0,
+        "{theirs}"
+    );
+}
+
 /// The other side of the same rule (`RPT-2`): with e-mail set up the list says
 /// nothing of the kind. The mail server is named on a closed local port, so the
 /// send itself still fails — the point is that the LIST does not claim e-mail is

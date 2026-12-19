@@ -1,5 +1,5 @@
 import { formatDateTime } from "@/lib/format"
-import type { ReportSchedule, ReportSubscription } from "@/services/contracts/reports"
+import type { ReportDelivery, ReportSchedule, ReportSubscription } from "@/services/contracts/reports"
 
 /** ISO weekdays, Monday first, as the API numbers them (1 to 7). */
 export const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const
@@ -76,6 +76,28 @@ export function describeStatus(s: ReportSubscription): string {
   if (!d) return "Not sent yet"
   const word = d.status === "sent" ? "Sent" : d.status === "skipped" ? "Skipped" : "Failed"
   return d.reason ? `${word}. ${d.reason}` : word
+}
+
+/**
+ * The number of recipients still active on a subscription (`RPT-4`, QA
+ * `LH-RPT-1-06`): console users whose account is inactive are not counted,
+ * and outside addresses have no account status. A failed delivery recorded
+ * before the audience was resolved carries `recipientCount: 0`, so History
+ * shows this count instead of "0 recipients" while one is active.
+ */
+export function activeRecipientCount(s: Pick<ReportSubscription, "recipients">): number {
+  return s.recipients.filter((r) => r.active !== false).length
+}
+
+/**
+ * How many recipients a History row names: the recorded count when the send
+ * reached an audience, otherwise the subscription's active recipients.
+ */
+export function deliveryRecipientCount(
+  d: Pick<ReportDelivery, "recipientCount">,
+  s: Pick<ReportSubscription, "recipients">,
+): number {
+  return d.recipientCount > 0 ? d.recipientCount : activeRecipientCount(s)
 }
 
 /**

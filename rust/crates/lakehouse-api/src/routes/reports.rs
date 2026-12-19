@@ -435,10 +435,13 @@ fn recipient_json(r: &RecipientRow) -> Value {
 }
 
 fn delivery_json(d: &Delivery) -> Value {
+    // RPT-4 (QA LH-RPT-1-06): RFC 3339 so the console renders a readable local
+    // time, never raw Rust `OffsetDateTime` text with a space and offset.
+    let time = |at: time::OffsetDateTime| at.format(&Rfc3339).map_or(Value::Null, Value::String);
     json!({
         "id": d.id,
-        "startedAt": d.started_at.to_string(),
-        "finishedAt": d.finished_at.to_string(),
+        "startedAt": time(d.started_at),
+        "finishedAt": time(d.finished_at),
         "status": d.status,
         "origin": d.origin,
         "recipientCount": d.recipient_count,
@@ -1219,5 +1222,18 @@ mod tests {
             "owner": "someone-else",
         });
         assert!(serde_json::from_value::<SubscriptionInput>(body).is_err());
+    }
+
+    /// `RPT-4` (QA `LH-RPT-1-06`): history timestamps are RFC 3339, not a raw
+    /// Rust `OffsetDateTime` string with a space and `+00:00:00`.
+    #[test]
+    fn delivery_json_writes_its_times_as_rfc3339() {
+        let d = delivery("failed", Some(EMAIL_NOT_SET_UP));
+        let said = delivery_json(&d);
+        for (key, at) in [("startedAt", d.started_at), ("finishedAt", d.finished_at)] {
+            let text = said[key].as_str().expect("a timestamp string");
+            assert!(!text.contains(' '), "{text}");
+            assert_eq!(OffsetDateTime::parse(text, &Rfc3339).expect("RFC 3339"), at);
+        }
     }
 }

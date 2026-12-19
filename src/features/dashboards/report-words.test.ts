@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test"
 import type { ReportSubscription } from "@/services/contracts/reports"
 import { formatDateTime } from "@/lib/format"
 import {
+  activeRecipientCount,
   clock,
+  deliveryRecipientCount,
   describeAttachments,
   describeDigestSchedule,
   describeNotSent,
@@ -65,6 +67,20 @@ describe("describeNotSent", () => {
     expect(describeNotSent(base)).toBeNull()
     expect(describeNotSent({ ...base, notSent: null })).toBeNull()
     expect(describeNotSent({ ...base, notSent: { cause: "something_new", lastAttemptAt } })).toBeNull()
+  })
+})
+
+describe("activeRecipientCount and deliveryRecipientCount (RPT-4, LH-RPT-1-06)", () => {
+  it("counts active console users and outside addresses, and falls back when a failed delivery recorded zero", () => {
+    const recipients = [
+      { userId: "u1", name: "Active", email: "a@company.example", active: true },
+      { userId: "u2", name: "Gone", email: "g@company.example", active: false },
+      { email: "press@partner.example" },
+    ]
+    expect(activeRecipientCount({ recipients })).toBe(2)
+    expect(deliveryRecipientCount({ recipientCount: 0 }, { recipients })).toBe(2)
+    expect(deliveryRecipientCount({ recipientCount: 1 }, { recipients })).toBe(1)
+    expect(deliveryRecipientCount({ recipientCount: 0 }, { recipients: [] })).toBe(0)
   })
 })
 
