@@ -5154,14 +5154,14 @@ mod tests {
         let got = sql_with_filters_report(&spec, &[], &[f], &table_cols());
         assert!(
             got.sql.contains(
-                "(SELECT date_trunc('month', d) AS d, round(sum(v), 6) AS v FROM (SELECT * FROM serving.mart_x WHERE d >= toDate32('2026-01-01')) AS flt WHERE date_trunc('month', d) IS NOT NULL GROUP BY date_trunc('month', d)) AS __b"
+                "FROM (SELECT __bi_kpi_bucket AS d, v FROM (SELECT date_trunc('month', d) AS __bi_kpi_bucket, round(sum(v), 6) AS v FROM (SELECT * FROM serving.mart_x WHERE d >= toDate32('2026-01-01')) AS flt WHERE date_trunc('month', d) IS NOT NULL GROUP BY date_trunc('month', d)) AS __f) AS __b"
             ),
             "{}",
             got.sql
         );
         assert!(
             got.sql.contains(
-                "LEFT JOIN (SELECT date_trunc('month', d) AS d, round(sum(v), 6) AS __span_v FROM (SELECT * FROM serving.mart_x WHERE d >= toDate32('2026-01-01')) AS flt"
+                "LEFT JOIN (SELECT __bi_kpi_bucket AS d, __span_v FROM (SELECT date_trunc('month', d) AS __bi_kpi_bucket, round(sum(v), 6) AS __span_v FROM (SELECT * FROM serving.mart_x WHERE d >= toDate32('2026-01-01')) AS flt"
             ),
             "{}",
             got.sql

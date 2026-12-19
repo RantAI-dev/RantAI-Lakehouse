@@ -8139,10 +8139,17 @@ mod tests {
         )
         .unwrap();
         assert!(
+            trend.spec.sql.contains(
+                "SELECT date_trunc('month', toTimeZone(seen_at, 'Asia/Jakarta')) AS __bi_kpi_bucket, round(sum(visitors), 6) AS v"
+            ),
+            "{}",
+            trend.spec.sql
+        );
+        assert!(
             trend
                 .spec
                 .sql
-                .contains("date_trunc('month', toTimeZone(seen_at, 'Asia/Jakarta')) AS seen_at"),
+                .contains("SELECT __bi_kpi_bucket AS seen_at, v FROM"),
             "{}",
             trend.spec.sql
         );

@@ -955,14 +955,22 @@ pub fn kpi_trend_sql(
     let day = time.day_expr(column, *kind);
     let from_sql = base.render();
     let settings = base.settings();
+    // Keep the grouped expression's alias distinct from the source date
+    // column (`BI-84`, QA `LH-BI-2-03` real `ClickHouse` retest): ClickHouse
+    // 26.8 resolves a same-named SELECT alias inside WHERE/GROUP BY and
+    // rejects `AS tanggal ... GROUP BY date_trunc(..., tanggal)` with code 215
+    // `NOT_AN_AGGREGATE`. Project the distinct alias to the requested column
+    // name one layer above the aggregation instead.
     let full = format!(
-        "SELECT {expr} AS {column}, {value} AS v FROM {from_sql} \
-         WHERE {expr} IS NOT NULL GROUP BY {expr}"
+        "SELECT __bi_kpi_bucket AS {column}, v FROM (\
+         SELECT {expr} AS __bi_kpi_bucket, {value} AS v FROM {from_sql} \
+         WHERE {expr} IS NOT NULL GROUP BY {expr}) AS __f"
     );
     let span = format!(
-        "SELECT {expr} AS {column}, {value} AS __span_v FROM {from_sql} \
+        "SELECT __bi_kpi_bucket AS {column}, __span_v FROM (\
+         SELECT {expr} AS __bi_kpi_bucket, {value} AS __span_v FROM {from_sql} \
          WHERE {expr} IS NOT NULL \
-         AND dateDiff('day', {expr}, {day}) < {span_days} GROUP BY {expr}"
+         AND dateDiff('day', {expr}, {day}) < {span_days} GROUP BY {expr}) AS __s_proj"
     );
     Some(format!(
         "SELECT * FROM (SELECT {column}, v, __span_v, \
@@ -1322,6 +1330,16 @@ mod tests {
         assert!(sql.contains("AS __span_short"), "{sql}");
         assert!(sql.contains("AS __span_days"), "{sql}");
         assert!(sql.contains("LEFT JOIN"), "{sql}");
+        // `BI-84` real `ClickHouse` retest: the grouped expression must not
+        // reuse the source column name as its alias in the same SELECT.
+        assert!(
+            sql.contains("AS __bi_kpi_bucket, round(sum(v), 6) AS v FROM"),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("AS t, round(sum(v), 6) AS v FROM"),
+            "the grouped alias must not shadow the source column: {sql}"
+        );
         assert!(
             sql.contains(
                 "dateDiff('day', date_trunc('month', toDate(now('Asia/Jakarta'))), toDate(now('Asia/Jakarta'))) + 1"
@@ -1360,7 +1378,7 @@ mod tests {
         );
         assert!(
             sql.contains(
-                "FROM (SELECT date_trunc('week', toTimeZone(t, 'Asia/Jakarta')) AS t, round(sum(v), 6) AS v FROM (SELECT * FROM serving.mart_demo WHERE x = 'a') AS flt WHERE date_trunc('week', toTimeZone(t, 'Asia/Jakarta')) IS NOT NULL GROUP BY date_trunc('week', toTimeZone(t, 'Asia/Jakarta'))) AS __b"
+                "FROM (SELECT __bi_kpi_bucket AS t, v FROM (SELECT date_trunc('week', toTimeZone(t, 'Asia/Jakarta')) AS __bi_kpi_bucket, round(sum(v), 6) AS v FROM (SELECT * FROM serving.mart_demo WHERE x = 'a') AS flt WHERE date_trunc('week', toTimeZone(t, 'Asia/Jakarta')) IS NOT NULL GROUP BY date_trunc('week', toTimeZone(t, 'Asia/Jakarta'))) AS __f) AS __b"
             ),
             "{sql}"
         );
