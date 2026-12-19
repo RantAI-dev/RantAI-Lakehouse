@@ -1263,6 +1263,10 @@ impl OidcAuthenticator {
     /// to an active account the provider did not confirm, [`AuthError::Conflict`]
     /// on an email race (two concurrent first-time logins), or
     /// [`AuthError::Database`] on any other storage failure.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "ADM-28 adds the deactivated-account audit branches to the existing guarded provisioning sequence; splitting it would separate the refusal from its transaction rollback"
+    )]
     async fn provision_user(&self, claims: &OidcClaims) -> Result<Uuid, AuthError> {
         let email = claims.email.as_deref().and_then(|e| {
             let trimmed = e.trim();

@@ -3972,23 +3972,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kafka_bootstrap_set_ignores_comma_order_and_ipv6_spelling() {
-        let base = kafka();
-        assert!(same(
-            "kafka",
-            &base,
-            "bootstrapServers",
-            json!(["K2.internal:9092,k1.internal:9092"])
-        ));
-        assert!(same(
-            "kafka",
-            &base,
-            "bootstrapServers",
-            json!(["k2.internal:9092", "k1.internal:9092", "k1.internal:9092"])
-        ));
-    }
-
-    #[test]
     fn secret_map_auth_type_reads_the_kafka_auth_tag_through_the_dial_enum() {
         let dial = Dial::Kafka(KafkaDial {
             bootstrap_servers: vec!["broker.internal:9092".to_owned()],
@@ -4812,6 +4795,23 @@ mod target_identity_tests {
             &base,
             "auth",
             json!({ "type": "sasl_plain", "username": "u" })
+        ));
+    }
+
+    #[test]
+    fn a_kafka_bootstrap_set_ignores_comma_order_and_ipv6_spelling() {
+        let base = kafka();
+        assert!(same(
+            "kafka",
+            &base,
+            "bootstrapServers",
+            json!(["K2.internal:9092,k1.internal:9092"])
+        ));
+        assert!(same(
+            "kafka",
+            &base,
+            "bootstrapServers",
+            json!(["k2.internal:9092", "k1.internal:9092", "k1.internal:9092"])
         ));
     }
 
