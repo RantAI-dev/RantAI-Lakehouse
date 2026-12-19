@@ -164,6 +164,20 @@ pub fn with_point_limit(statement: &str, points: u32, source_rows: u32) -> Strin
     format!("{}{LIMIT_KEYWORD}{limit}{rest}", &statement[..at])
 }
 
+/// `statement` with the builder's trailing `LIMIT n` replaced by `limit`, and
+/// `n` returned; `None` when the statement does not end in one. `BI-79` uses
+/// this to ask for one row more than a chart's display limit (so a cut is
+/// told from an exact fit) and to fetch a scatter chart's full result for
+/// clustering while the tile shows only its limit.
+#[must_use]
+pub fn with_trailing_limit(statement: &str, limit: u32) -> Option<(String, u32)> {
+    let (at, len, rest) = trailing_limit_parts(statement)?;
+    let start = at + LIMIT_KEYWORD.len();
+    let current = statement[start..start + len].parse().ok()?;
+    let rewritten = format!("{}{LIMIT_KEYWORD}{limit}{rest}", &statement[..at]);
+    Some((rewritten, current))
+}
+
 const LIMIT_KEYWORD: &str = " LIMIT ";
 
 /// Where the builder's own last `LIMIT n` sits in `statement`: the byte where
@@ -1599,7 +1613,7 @@ fn grained<H: std::hash::BuildHasher>(
     };
     let r = grain::resolve(def.grain.as_deref(), spec.spec.kind, column, read.grain);
     let g = r.effective.zip(column).map(|(grain, column)| {
-        let order = def.effective_order();
+        let order = def.effective_bucket_order();
         let order = order.as_str();
         let limit = grain::effective_limit(
             grain,
@@ -1709,7 +1723,22 @@ where
     // periods depend on the deployment's time settings. BI-8: so is a chart
     // that names a calculated field, whose formula may have changed.
     let kind = spec.spec.kind;
+    // `BI-79` (QA `LH-BI-17-02`): an older time-axis chart stored with a
+    // value order is rebuilt in chronological order instead of serving its
+    // stored statement.
+    let chronological = def.is_chronological_time_axis()
+        && matches!(
+            cols.get(&def.dimension),
+            Some(ColumnKind::Date | ColumnKind::DateTime)
+        )
+        && (def.effective_order() != "none"
+            || def
+                .shape
+                .sort
+                .as_ref()
+                .is_some_and(|s| s.by != def.dimension));
     let rebuilds = def.grain.is_some()
+        || chronological
         || kind == crate::specs::ChartKind::Pivot
         // BI-16 part B: a histogram reads the bins' widths, so it is always
         // rebuilt (the tile carries them), like a binned chart.
@@ -2608,6 +2637,10 @@ fn rebuild_chart<H: std::hash::BuildHasher>(
 }
 
 /// [`rebuild_chart`] once any bin is already in the relation.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one straight-line SQL assembly; BI-79's chronological rule adds the column-kind check and order/sort choice beside the existing builder call"
+)]
 fn rebuild_chart_over<H: std::hash::BuildHasher>(
     spec: &StoredChartSpec,
     from: &Relation,
@@ -2701,14 +2734,29 @@ fn rebuild_chart_over<H: std::hash::BuildHasher>(
         .breakdown
         .as_ref()
         .and_then(|b| Ident::new(b.clone()).ok());
+    // `BI-79` (QA `LH-BI-17-02`, `LH-BI-16-03`): a time-axis chart with no
+    // group-by is chronological regardless of an older stored value order; its
+    // row cap then keeps the earliest rows chronologically and the API marks
+    // the cut.
+    let chronological = spec.spec.kind.is_time_axis()
+        && def.is_chronological_time_axis()
+        && def.breakdown.as_deref().is_none_or(str::is_empty)
+        && matches!(
+            cols.get(&def.dimension),
+            Some(ColumnKind::Date | ColumnKind::DateTime)
+        );
     let steps = plan_steps_of(def, &measures, &[(dimension.to_string(), None)], cols).ok()?;
-    let sort = sort_of(
-        def,
-        &measures,
-        std::slice::from_ref(&dimension),
-        steps.as_ref(),
-    )
-    .ok()?;
+    let sort = if chronological {
+        None
+    } else {
+        sort_of(
+            def,
+            &measures,
+            std::slice::from_ref(&dimension),
+            steps.as_ref(),
+        )
+        .ok()?
+    };
     // BI-6: a chart that names a table calculation keeps the order and the
     // groups its calculation is defined over; a sort, "Other" or groupings
     // saved beside one (the field changed level since) is not built.
@@ -2719,10 +2767,15 @@ fn rebuild_chart_over<H: std::hash::BuildHasher>(
         return None;
     }
 
+    let order = if chronological {
+        "none".to_owned()
+    } else {
+        def.order.clone().unwrap_or_else(|| "none".to_owned())
+    };
     let mut builder = QueryBuilder::over(from.clone())
         .dimension(dimension)
         .aggregate(agg)
-        .order(def.order.clone().unwrap_or_else(|| "none".to_owned()))
+        .order(order)
         .limit(def.limit_value().unwrap_or(20))
         .breakdown(breakdown)
         .sort(sort)
@@ -2965,8 +3018,13 @@ impl GrainedChart {
     ) -> Option<Self> {
         let measures = shape::resolve_measures(&def.measures, from)?;
         let dimension = Ident::new(def.dimension.clone()).ok()?;
-        let sort = sort_of(def, &measures, std::slice::from_ref(&dimension), None).ok()?;
-        let order = def.effective_order();
+        let chronological = def.is_chronological_time_axis();
+        let sort = if chronological {
+            None
+        } else {
+            sort_of(def, &measures, std::slice::from_ref(&dimension), None).ok()?
+        };
+        let order = def.effective_bucket_order();
         // `BI-46` (plan D12): with a breakdown the limit is the breakdown's,
         // so a date part must not swap it for its whole range either.
         let cap_breakdown = def.caps_breakdown();
@@ -4730,6 +4788,26 @@ mod tests {
         assert_eq!(got.latest_limit, None);
     }
 
+    /// `BI-79` (QA `LH-BI-17-02`): a line chart over dates keeps chronological
+    /// order even when an older definition stored a value order; a grained
+    /// line chart keeps its latest buckets and marks the cut.
+    #[test]
+    fn a_line_chart_over_dates_is_chronological_whatever_order_was_saved() {
+        let mut spec = stored_spec(ChartKind::Line, "mart_x", "d", &["v"]);
+        spec.def.order = Some("desc".to_owned());
+        let got = sql_with_filters_report(&spec, &[], &[], &dated(ColumnKind::Date));
+        assert_eq!(
+            got.sql,
+            "SELECT d, round(sum(v), 6) AS v FROM serving.mart_x GROUP BY d ORDER BY d LIMIT 20"
+        );
+        assert_eq!(got.latest_limit, None);
+        let grained = grained_spec(ChartKind::Line, "month", "desc");
+        let got = sql_with_filters_report(&grained, &[], &[], &dated(ColumnKind::Date));
+        assert!(got.sql.contains("ORDER BY d DESC LIMIT 21"), "{}", got.sql);
+        assert!(!got.sql.contains("ORDER BY v DESC"), "{}", got.sql);
+        assert_eq!(got.latest_limit, Some(20));
+    }
+
     #[test]
     fn day_of_week_is_ordered_from_the_configured_first_day() {
         let spec = grained_spec(ChartKind::Bar, "day_of_week", "none");
@@ -5076,7 +5154,14 @@ mod tests {
         let got = sql_with_filters_report(&spec, &[], &[f], &table_cols());
         assert!(
             got.sql.contains(
-                "(SELECT date_trunc('month', d) AS d, v FROM (SELECT * FROM serving.mart_x WHERE d >= toDate32('2026-01-01')) AS flt) AS bkt"
+                "(SELECT date_trunc('month', d) AS d, round(sum(v), 6) AS v FROM (SELECT * FROM serving.mart_x WHERE d >= toDate32('2026-01-01')) AS flt WHERE date_trunc('month', d) IS NOT NULL GROUP BY date_trunc('month', d)) AS __b"
+            ),
+            "{}",
+            got.sql
+        );
+        assert!(
+            got.sql.contains(
+                "LEFT JOIN (SELECT date_trunc('month', d) AS d, round(sum(v), 6) AS __span_v FROM (SELECT * FROM serving.mart_x WHERE d >= toDate32('2026-01-01')) AS flt"
             ),
             "{}",
             got.sql

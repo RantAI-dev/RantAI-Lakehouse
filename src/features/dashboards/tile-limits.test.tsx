@@ -44,4 +44,9 @@ describe("a tile and the query limits", () => {
     show({ columns: ["p", "v"], rows: [{ p: "a", v: 1 }] })
     expect(screen.queryByText(/limit/)).toBeNull()
   })
+
+  it("says rows were left out when the chart's display limit cut the result (BI-79)", () => {
+    show({ columns: ["country", "v"], rows: Array.from({ length: 20 }, (_, i) => ({ country: `C${i}`, v: i })), truncated: true, truncatedLimit: 20 })
+    expect(screen.getByText("Some rows were left out: this chart shows at most 20 rows.")).toBeTruthy()
+  })
 })

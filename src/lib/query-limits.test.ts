@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { LIMIT_DEFAULTS, LIMIT_RANGES, limitProblem, limitSentence } from "./query-limits"
+import { LIMIT_DEFAULTS, LIMIT_RANGES, limitProblem, limitSentence, truncationSentence } from "./query-limits"
 import { newRunId } from "./run-id"
 
 // BI-5 (feature page: decisions 1, 2 and 5; plan D5).
@@ -35,6 +35,13 @@ describe("limitSentence", () => {
 
   it("names the rows and the administrator", () => {
     expect(limitSentence({ kind: "rows", value: 2000, source: { kind: "install" } })).toBe("Showing the first 2,000 rows, the limit set by your administrator.")
+  })
+})
+
+describe("truncationSentence", () => {
+  it("says rows were left out and the chart's own limit, with no query text", () => {
+    expect(truncationSentence(20)).toBe("Some rows were left out: this chart shows at most 20 rows.")
+    expect(truncationSentence(1000)).toBe("Some rows were left out: this chart shows at most 1,000 rows.")
   })
 })
 

@@ -457,7 +457,29 @@ impl ChartInput {
     /// periods.
     #[must_use]
     pub fn keeps_latest_buckets(&self, grain: crate::grain::Grain) -> bool {
-        !self.caps_breakdown() && crate::grain::cuts_to_latest(grain, &self.effective_order())
+        !self.caps_breakdown()
+            && crate::grain::cuts_to_latest(grain, &self.effective_bucket_order())
+    }
+
+    /// Whether this chart is a time-axis chart with no group-by (split into
+    /// series): line, area or calendar over a date column without a breakdown
+    /// (`BI-79`, QA `LH-BI-17-02`). It keeps chronological order whichever
+    /// value order an older definition stored.
+    #[must_use]
+    pub fn is_chronological_time_axis(&self) -> bool {
+        self.kind.is_time_axis() && self.breakdown.as_deref().is_none_or(str::is_empty)
+    }
+
+    /// `order` for a chart with a time grain (`BI-79`): a time-axis chart with
+    /// no group-by is always ordered by bucket, never by value. Other charts
+    /// keep [`Self::effective_order`].
+    #[must_use]
+    pub fn effective_bucket_order(&self) -> String {
+        if self.is_chronological_time_axis() {
+            "none".to_owned()
+        } else {
+            self.effective_order()
+        }
     }
 
     /// The fixed limit, or `None` when the chart has none or takes it from a
@@ -501,6 +523,7 @@ impl ChartInput {
     pub fn needs_columns(&self) -> bool {
         self.grain.is_some()
             || self.uses_shaping()
+            || self.is_chronological_time_axis()
             || self.kind == ChartKind::Pivot
             || self.tables.is_rows_mode(self.kind)
             || self.tables.compares_to_previous(self.kind)
@@ -4127,8 +4150,20 @@ fn spec_from_chart_input(
     } = ctx;
 
     let dimension = input.dimension.clone();
-    let (limit, order) = limit_and_order(kind, input, &from, grain.is_some());
+    let (limit, mut order) = limit_and_order(kind, input, &from, grain.is_some());
     let breakdown = input.breakdown.clone().unwrap_or_default();
+    // `BI-79` (QA `LH-BI-17-02`): a time-axis chart with no group-by keeps
+    // chronological order; the builder's default sort choice used to store
+    // "desc" here and rank dates by value.
+    let chronological = kind.is_time_axis()
+        && breakdown.is_empty()
+        && matches!(
+            kinds.get(&dimension),
+            Some(ColumnKind::Date | ColumnKind::DateTime)
+        );
+    if chronological {
+        "none".clone_into(&mut order);
+    }
     validate_chart_shape(kind, &dimension, &measures, &breakdown, &cols)?;
     validate_point_columns(&geo, &dimension, &measures, &cols)?;
     tables::check_settings(&input.tables, &cols).map_err(BiError::Validation)?;
@@ -4148,6 +4183,12 @@ fn spec_from_chart_input(
     } else {
         Some(breakdown)
     };
+    let mut shape = stored_shape(input);
+    if chronological {
+        // The query builder ignores a measure sort on a time axis, so the
+        // saved definition carries none rather than a sort that does nothing.
+        shape.sort = None;
+    }
     let def = ChartInput {
         title: title.clone(),
         subtitle: subtitle.clone(),
@@ -4175,7 +4216,7 @@ fn spec_from_chart_input(
             column_settings: input.tables.column_settings.clone(),
             ..TableFields::default()
         },
-        shape: stored_shape(input),
+        shape,
         style: input.style.clone(),
         types: input.types.clone(),
     };
@@ -7783,6 +7824,24 @@ mod tests {
         .unwrap();
         assert_eq!(plain.def.limit_value(), Some(100));
         assert_eq!(plain.def.grain, None);
+        assert_eq!(plain.def.order.as_deref(), Some("none"));
+        assert!(
+            plain.spec.sql.contains("ORDER BY day LIMIT 100"),
+            "{}",
+            plain.spec.sql
+        );
+        // `BI-79` (QA `LH-BI-17-02`): a value order saved on a line chart over
+        // dates is replaced by chronological order.
+        let desc_line = grain_build(&serde_json::json!({
+            "kind": "line", "dimension": "day", "order": "desc",
+        }))
+        .unwrap();
+        assert_eq!(desc_line.def.order.as_deref(), Some("none"));
+        assert!(
+            desc_line.spec.sql.contains("ORDER BY day LIMIT 20"),
+            "{}",
+            desc_line.spec.sql
+        );
         // A bar defaults to the value order, a grained bar to bucket order.
         let bar = grain_build(&serde_json::json!({"kind": "bar", "dimension": "place"})).unwrap();
         assert_eq!(bar.def.order.as_deref(), Some("desc"));

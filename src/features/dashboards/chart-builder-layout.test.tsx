@@ -256,6 +256,41 @@ describe("the data panel (BI-58 T2, spec T4)", () => {
   })
 })
 
+describe("a preview cut by the chart's row limit (BI-79, QA LH-BI-16-03)", () => {
+  it("says it shows the first N groups instead of '20 groups' as if complete", async () => {
+    previewAnswer = (body) => ({
+      status: 200,
+      body: {
+        spec: { id: "preview", title: "Preview", kind: body.kind, mart: "mart_visits", sql: "", x: "provinsi", y: "visitors", source: "ui" },
+        result: {
+          columns: ["provinsi", "visitors"],
+          rows: Array.from({ length: 20 }, (_, i) => ({ provinsi: `P${i}`, visitors: 100 + i })),
+          truncated: true,
+          truncatedLimit: 20,
+        },
+      },
+    })
+    renderBuilder(SAVED.bar)
+    await waitFor(() => expect(screen.getByTestId("chart")).toBeTruthy())
+    const note = document.querySelector('[data-slot="result-note"]') as HTMLElement
+    expect(note.textContent).toBe("Showing the first 20 groups")
+    expect(note.textContent).not.toBe("20 groups")
+  })
+
+  it("keeps the plain count when the result fits its limit", async () => {
+    previewAnswer = (body) => ({
+      status: 200,
+      body: {
+        spec: { id: "preview", title: "Preview", kind: body.kind, mart: "mart_visits", sql: "", x: "provinsi", y: "visitors", source: "ui" },
+        result: { columns: ["provinsi", "visitors"], rows: [{ provinsi: "P0", visitors: 100 }] },
+      },
+    })
+    renderBuilder(SAVED.bar)
+    await waitFor(() => expect(screen.getByTestId("chart")).toBeTruthy())
+    expect((document.querySelector('[data-slot="result-note"]') as HTMLElement).textContent).toBe("1 group")
+  })
+})
+
 describe("the chart-type gallery (BI-58 T3, spec T3)", () => {
   /** A preview of `n` provinces, as the preview route answers a bar chart. */
   function provinces(n: number) {

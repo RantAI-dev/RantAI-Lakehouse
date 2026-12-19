@@ -125,6 +125,15 @@ impl ChartKind {
     pub fn breakdown_is_series(self) -> bool {
         matches!(self, Self::Bar | Self::Hbar | Self::Line | Self::Area)
     }
+
+    /// Whether this kind is drawn on a time axis by default (`BI-79`, QA
+    /// `LH-BI-17-02`): a line, area or calendar chart over a date or timestamp
+    /// column. With no breakdown, these keep chronological order and the row
+    /// cap takes the latest buckets rather than ranking dates by value.
+    #[must_use]
+    pub fn is_time_axis(self) -> bool {
+        matches!(self, Self::Line | Self::Area | Self::Calendar)
+    }
 }
 
 /// Numeric display format for a chart or KPI value.

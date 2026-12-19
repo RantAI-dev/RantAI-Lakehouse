@@ -156,7 +156,12 @@ export function EChart({
     fitRef.current = fitSignature(sized);
     const base = keepView && hasOption.current ? withView(sized, readView(chart.getOption())) : sized;
     const timed = live ? { ...base, animationDurationUpdate: 500, animationEasingUpdate: "cubicOut" as const } : base;
-    const next = renderMode ? { ...timed, animation: false } : timed;
+    // A replaced option (a palette change in the builder preview, a data
+    // refresh) is a clean redraw, not an entrance: replaying the entrance
+    // redraws the reference line from the left and moves its label
+    // (`BI-80`, QA `LH-BI-17-01`). Only a `live` chart's updates morph.
+    const replacing = hasOption.current && !live;
+    const next = renderMode || replacing ? { ...timed, animation: false } : timed;
     // notMerge=true so theme/option changes are clean (no stacking of old series);
     // a `live` chart merges after its first draw so its data morphs in place.
     chart.setOption(next, !(live && hasOption.current));

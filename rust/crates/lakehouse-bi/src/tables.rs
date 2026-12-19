@@ -884,6 +884,10 @@ pub fn plan_compare<H: std::hash::BuildHasher, S: std::hash::BuildHasher>(
 /// with no date is left out. The periods are cut in the report zone
 /// ([`Grain::bucket_expr`]), and `predicates` filter the raw rows under the
 /// bucketing, so a filter on the date column itself reads the raw column.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one statement shape: the full and first-K-days aggregates plus the partial markers (BI-84); splitting would pass the same ten query parts through another function"
+)]
 #[must_use]
 pub fn kpi_trend_sql(
     from: &Relation,
@@ -918,24 +922,9 @@ pub fn kpi_trend_sql(
         }
     };
     // BI-2: a metric (or any aggregate field) is the number itself; the
-    // bucketing query must carry the columns it reads.
+    // queries below read the raw filtered relation, so they see the columns it
+    // reads without a bucketed relation that would replace the date column.
     let aggregate = from.aggregate_field(measure.as_str());
-    let carried = match aggregate {
-        Some(a) => a
-            .reads
-            .iter()
-            .filter(|c| c.as_str() != column.as_str())
-            .cloned()
-            .collect(),
-        None if measure.as_str() == column.as_str() => Vec::new(),
-        None => vec![measure.to_string()],
-    };
-    let bucketed = Relation::Bucketed {
-        base: Box::new(base),
-        dimension: column.to_string(),
-        expr,
-        carried,
-    };
     let value = if let Some(a) = aggregate {
         a.sql.clone()
     } else if agg == Aggregate::Count {
@@ -944,11 +933,44 @@ pub fn kpi_trend_sql(
         // QA LH-BI-6-04 (BI-55, D4).
         agg.rounded(measure.as_str())
     };
+    // `BI-84` (QA `LH-BI-2-03`): when the latest period is incomplete (it
+    // contains today in the report zone), comparing its first K days with a
+    // full comparison period is misleading. The query returns, beside the
+    // full value `v`, `__span_v` over the first K days of every period,
+    // `__partial` on the period that contains today, `__span_short` when a
+    // period has fewer than K days (its comparison range cannot be formed),
+    // and `__span_days` = K. The console compares like-for-like day spans
+    // and labels the period partial.
+    let today = time.today_expr();
+    let current_start = period.bucket_expr_over(&today, ColumnKind::Date, time)?;
+    let span_days = format!("(dateDiff('day', {current_start}, {today}) + 1)");
+    let next_start = match period {
+        Grain::Day => format!("addDays({column}, 1)"),
+        Grain::Week => format!("addDays({column}, 7)"),
+        Grain::Month => format!("addMonths({column}, 1)"),
+        Grain::Quarter => format!("addQuarters({column}, 1)"),
+        Grain::Year => format!("addYears({column}, 1)"),
+        _ => return None,
+    };
+    let day = time.day_expr(column, *kind);
+    let from_sql = base.render();
+    let settings = base.settings();
+    let full = format!(
+        "SELECT {expr} AS {column}, {value} AS v FROM {from_sql} \
+         WHERE {expr} IS NOT NULL GROUP BY {expr}"
+    );
+    let span = format!(
+        "SELECT {expr} AS {column}, {value} AS __span_v FROM {from_sql} \
+         WHERE {expr} IS NOT NULL \
+         AND dateDiff('day', {expr}, {day}) < {span_days} GROUP BY {expr}"
+    );
     Some(format!(
-        "SELECT * FROM (SELECT {column}, {value} AS v FROM {} WHERE {column} IS NOT NULL \
-         GROUP BY {column} ORDER BY {column} DESC LIMIT {limit}) ORDER BY {column}{}",
-        bucketed.render(),
-        bucketed.settings(),
+        "SELECT * FROM (SELECT {column}, v, __span_v, \
+         if({column} <= {today} AND {today} < {next_start}, 1, 0) AS __partial, \
+         if(dateDiff('day', {column}, {next_start}) < {span_days}, 1, 0) AS __span_short, \
+         {span_days} AS __span_days \
+         FROM ({full}) AS __b LEFT JOIN ({span}) AS __s USING ({column}) \
+         ORDER BY {column} DESC LIMIT {limit}) ORDER BY {column}{settings}"
     ))
 }
 
@@ -1276,6 +1298,45 @@ mod tests {
         );
     }
 
+    /// `BI-84` (QA `LH-BI-2-03`): a period that contains today is partial; the
+    /// query also returns the first-K-days span value, the partial flag, the
+    /// short-span flag and K, so the console can compare like-for-like day
+    /// spans and label the period partial.
+    #[test]
+    fn a_partial_period_statement_returns_like_for_like_span_values_and_marks() {
+        let plan = compare(r#"{"compare":{"kind":"previous","dateColumn":"t","period":"month"}}"#)
+            .unwrap()
+            .unwrap();
+        let measure = Ident::new("v").unwrap();
+        let sql = kpi_trend_sql(
+            &mart(),
+            &measure,
+            Aggregate::Sum,
+            Vec::new(),
+            &plan,
+            &TimeContext::default(),
+        )
+        .unwrap();
+        assert!(sql.contains("AS __span_v"), "{sql}");
+        assert!(sql.contains("AS __partial"), "{sql}");
+        assert!(sql.contains("AS __span_short"), "{sql}");
+        assert!(sql.contains("AS __span_days"), "{sql}");
+        assert!(sql.contains("LEFT JOIN"), "{sql}");
+        assert!(
+            sql.contains(
+                "dateDiff('day', date_trunc('month', toDate(now('Asia/Jakarta'))), toDate(now('Asia/Jakarta'))) + 1"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "AND dateDiff('day', date_trunc('month', toTimeZone(t, 'Asia/Jakarta')), toDate32(toTimeZone(t, 'Asia/Jakarta'))) <"
+            ),
+            "{sql}"
+        );
+        assert!(sql.contains("ORDER BY t DESC LIMIT 12"), "{sql}");
+    }
+
     #[test]
     fn a_previous_period_statement_keeps_the_latest_twelve_periods_with_data_in_the_report_zone() {
         let plan = compare(r#"{"compare":{"kind":"previous","dateColumn":"t","period":"week"}}"#)
@@ -1291,7 +1352,22 @@ mod tests {
             &TimeContext::default(),
         )
         .unwrap();
-        assert!(sql.starts_with("SELECT * FROM (SELECT t, round(sum(v), 6) AS v FROM (SELECT date_trunc('week', toTimeZone(t, 'Asia/Jakarta')) AS t, v FROM (SELECT * FROM serving.mart_demo WHERE x = 'a') AS flt) AS bkt WHERE t IS NOT NULL GROUP BY t ORDER BY t DESC LIMIT 12) ORDER BY t"), "{sql}");
+        assert!(
+            sql.starts_with(
+                "SELECT * FROM (SELECT t, v, __span_v, if(t <= toDate(now('Asia/Jakarta')) AND toDate(now('Asia/Jakarta')) < addDays(t, 7), 1, 0) AS __partial"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "FROM (SELECT date_trunc('week', toTimeZone(t, 'Asia/Jakarta')) AS t, round(sum(v), 6) AS v FROM (SELECT * FROM serving.mart_demo WHERE x = 'a') AS flt WHERE date_trunc('week', toTimeZone(t, 'Asia/Jakarta')) IS NOT NULL GROUP BY date_trunc('week', toTimeZone(t, 'Asia/Jakarta'))) AS __b"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("ORDER BY t DESC LIMIT 12) ORDER BY t"),
+            "{sql}"
+        );
         let goal = compare(r#"{"compare":{"kind":"goal","value":3}}"#)
             .unwrap()
             .unwrap();

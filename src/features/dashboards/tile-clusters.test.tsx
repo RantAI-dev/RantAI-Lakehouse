@@ -61,4 +61,24 @@ describe("a scatter tile with clusters", () => {
     expect(option.legend).toBeUndefined()
     expect(screen.queryByText(/Clusters/)).toBeNull()
   })
+
+  it("clusters the full result while plotting only the display limit, with a readable legend (BI-79)", () => {
+    const full = Array.from({ length: 10 }, (_, b) =>
+      Array.from({ length: 3 }, (_, i) => ({ store: `S${b}${i}`, sales: b * 10 + (i % 3) * 0.1, visits: b % 2 ? 10 + i * 0.1 : i * 0.1, size: 10 + b })))
+      .flat()
+      .map((r, i) => ({ ...r, store: `P${i}` }))
+    const cut: Rows = { columns: cell.columns, rows: full.slice(0, 15), clusterRows: full, truncated: true, truncatedLimit: 15 } as unknown as Rows
+    render(<TileBody spec={spec("scatter", ["sales", "visits"], { k: "auto" })} cell={cut} dark={false} loading={false} />)
+    const option = drawn[drawn.length - 1].option as { series?: { name?: string; data?: unknown[] }[]; legend?: { textStyle?: Record<string, unknown>; formatter?: (n: string) => string } }
+    // Legend statistics cover all 30 points; only the 15 displayed are plotted.
+    const plotted = option.series?.reduce((a, s) => a + (s.data?.length ?? 0), 0)
+    expect(plotted).toBe(15)
+    const sizes = option.series?.map((s) => Number(/n = (\d+)/.exec(s.name ?? "")?.[1]))
+    expect(sizes?.reduce((a, n) => a + n, 0)).toBe(30)
+    // Readable legend: no shared 140 px truncation, the two parts wrap onto lines.
+    expect(option.legend?.textStyle?.overflow).toBeUndefined()
+    expect(option.legend?.textStyle?.width).toBeUndefined()
+    expect(option.legend?.formatter?.("Cluster 1 (n = 5; x̄ = 0, ȳ = 0)")).toContain(";\n")
+    expect(screen.getByText(/Clusters of all 30 points; the first 15 shown/)).toBeTruthy()
+  })
 })

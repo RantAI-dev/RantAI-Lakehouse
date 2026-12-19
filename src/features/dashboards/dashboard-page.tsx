@@ -1352,10 +1352,10 @@ export function DashboardPage({ boardId }: { boardId: string }) {
           {hasRows(cell) && cell.filtersSkipped?.length ? <SkippedFiltersMarker skipped={cell.filtersSkipped} /> : null}
           {/* A pivot says its own cut-off in its footer (the cell cap, not the latest buckets). */}
           {/* BI-50 (QA LH-BI-9-05): the grain mark is drawn only while the control is in use and applied a grain. */}
-          {hasRows(cell) && (cell.grainSkipped || (cell.truncated && spec.kind !== "pivot") || notApplied)
+          {hasRows(cell) && (cell.grainSkipped || (cell.truncated && cell.truncatedLimit === undefined && spec.kind !== "pivot") || notApplied)
             ? <GrainMarkers
                 skipped={cell.grainSkipped}
-                truncated={cell.truncated && spec.kind !== "pivot"}
+                truncated={cell.truncated && cell.truncatedLimit === undefined && spec.kind !== "pivot"}
                 limit={typeof spec.def?.limit === "number" ? spec.def.limit : undefined}
                 notApplied={notApplied ?? undefined}
               /> : null}
