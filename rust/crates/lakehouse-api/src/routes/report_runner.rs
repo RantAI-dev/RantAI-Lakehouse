@@ -44,11 +44,10 @@
 //! sends as it held rows (`PR #204` review (SHOULD-FIX) 2). Running them one at
 //! a time keeps the runner to a single PDF slot of the two a process has;
 //! "Send now" and the downloads keep the other. A failed scheduled run adds one
-//! to the failure count, tells the owner by email, and the fifth in a row pauses
-//! the subscription. No per-user notification list exists in the console (the
-//! bell lists open alerts and pending approvals for everyone), so the owner is
-//! told by email, and the subscription's list shows the status and the reason.
-//! "Send now" never counts toward the five.
+//! to the failure count, tells the owner by email and in the console bell
+//! (`GET /api/notifications` lists the owner's latest failed delivery, `RPT-4`),
+//! and the fifth in a row pauses the subscription. The subscription's list
+//! shows the status and the reason. "Send now" never counts toward the five.
 
 use std::time::Duration;
 
@@ -1320,10 +1319,11 @@ fn report_html(mail: &MailParts<'_>) -> String {
     )
 }
 
-/// Tell the owner a scheduled send failed (feature decision 7). The console has
-/// no per-person notification list, so this is an email to the owner's own
-/// address; a failure to send it is logged and nothing more (the delivery
-/// record and the subscription's list already say what happened).
+/// Tell the owner a scheduled send failed (feature decision 7). This is the
+/// email to the owner's own address; the console bell also lists the owner's
+/// latest failed delivery through `GET /api/notifications` (`RPT-4`). A failure
+/// to send this email is logged and nothing more (the delivery record and the
+/// subscription's list already say what happened).
 async fn tell_owner(
     state: &AppState,
     mailer: &dyn ReportMailer,
