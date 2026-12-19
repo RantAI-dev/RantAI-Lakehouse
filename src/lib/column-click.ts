@@ -14,13 +14,25 @@ export type ColumnGroup = "date" | "text" | "number"
 
 export type ColumnUse = "x" | "value" | "split" | "filter"
 
-/** The order and the words of the menu. */
+/**
+ * The order and the words of the menu. BI-82 (QA `LH-BI-58-01`): a date
+ * column's menu names its date roles plainly (a date dimension on the X axis,
+ * a date group as the split), not only a filter.
+ */
 export const COLUMN_USES: readonly { use: ColumnUse; label: string }[] = [
   { use: "x", label: "Use as X axis" },
   { use: "value", label: "Use as value" },
   { use: "split", label: "Use as split" },
   { use: "filter", label: "Use as filter" },
 ]
+
+/** How a date column's uses read: the two date roles plus the shared ones. */
+const DATE_USE_LABELS: Record<ColumnUse, string> = {
+  x: "Use as X axis (date dimension)",
+  value: "Use as value",
+  split: "Use as split (date group)",
+  filter: "Use as filter",
+}
 
 export type ColumnClick = {
   group: ColumnGroup
@@ -51,5 +63,9 @@ export function autoUse(c: ColumnClick): ColumnUse | null {
 
 /** The menu's items: the uses offered now, in the menu's order. */
 export function menuUses(c: ColumnClick): { use: ColumnUse; label: string }[] {
-  return COLUMN_USES.filter((u) => c.offers[u.use])
+  const labels = c.group === "date" ? DATE_USE_LABELS : undefined
+  return COLUMN_USES.filter((u) => c.offers[u.use]).map((u) => ({
+    use: u.use,
+    label: labels?.[u.use] ?? u.label,
+  }))
 }

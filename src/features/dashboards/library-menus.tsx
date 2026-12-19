@@ -39,6 +39,7 @@ export function NewMenu({
   templates,
   renderPicture,
   onDashboard,
+  onReport,
   onTemplate,
   onImport,
 }: {
@@ -46,6 +47,8 @@ export function NewMenu({
   /** The small picture of a template (T3); absent, a neutral glyph. */
   readonly renderPicture?: (template: DashboardTemplate) => React.ReactNode
   readonly onDashboard: () => void
+  /** BI-83 (QA `LH-BI-62-01`): opens the same new-report flow as the Reports tab's New report. */
+  readonly onReport: () => void
   readonly onTemplate: (template: DashboardTemplate) => void
   readonly onImport: () => void
 }) {
@@ -64,7 +67,17 @@ export function NewMenu({
             <span className="text-xs text-muted-foreground">A canvas of charts, KPIs and tables</span>
           </span>
         </DropdownMenuItem>
-        <DropdownMenuItem className="items-start py-2" render={<Link href="/dashboards/reports/new" />}>
+        {/* BI-83 (QA `LH-BI-62-01`): a menu item's link can unmount with the
+            closing popup before Next's navigation runs. Navigate explicitly
+            through the router, keeping the anchor for its href semantics. */}
+        <DropdownMenuItem
+          className="items-start py-2"
+          render={<Link href="/dashboards/reports/new" />}
+          onClick={(e) => {
+            e.preventDefault()
+            onReport()
+          }}
+        >
           <FileText className="mt-0.5" />
           <span className="grid gap-0.5">
             <span className="font-medium">Report</span>

@@ -56,11 +56,10 @@ const TAB_LABEL: Record<TabValue, string> = { all: "All", dashboards: "Dashboard
 const TAB_KIND: Record<TabValue, KindFilter> = { all: "all", dashboards: "dashboard", reports: "report", templates: "template" }
 
 /**
- * The Dashboards page (`/dashboards/browse`, `BI-59`): find, make and organise
- * the dashboards, reports and templates of the workspace.
- *
- * Reached on purpose, not as the way in: `/dashboards` forwards to the last
- * board opened. This page is for managing the list.
+ * The Dashboards page (`/dashboards`, also its earlier `/dashboards/browse`,
+ * `BI-59`): find, make and organise the dashboards, reports and templates of
+ * the workspace. BI-78: this is the sidebar's Dashboards destination; a
+ * board's own canvas stays at `/dashboards/<id>`.
  *
  * The header holds the one primary action (New), the page's ⋯ menu and a
  * large search; nothing else (spec `BI-59` T1). The page is a frame that ends
@@ -519,6 +518,7 @@ export function DashboardListPage() {
               <ItemPicture item={templateItem(t)} charts={null} size="sm" className="h-10 w-16 shrink-0" />
             )}
             onDashboard={() => setCreateOpen(true)}
+            onReport={() => router.push("/dashboards/reports/new")}
             onTemplate={setUsing}
             onImport={() => setImportOpen(true)}
           />

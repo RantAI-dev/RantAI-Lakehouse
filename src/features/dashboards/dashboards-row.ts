@@ -4,9 +4,10 @@ import * as React from "react"
  * The memory of the sidebar's "Dashboards" row: the dashboard or report
  * opened last, so the row is named after it and goes straight to it.
  *
- * Kept apart from `last-board.ts`, which feeds the `/dashboards` resolver and
- * Home: opening Browse empties this row, but must not make Home lose its last
- * board.
+ * Kept apart from `last-board.ts`, which Home reads for its focal board:
+ * opening the list does not clear the last board, so Home keeps it.
+ * BI-78 (QA `LH-BI-59-01`): the sidebar's Dashboards row is the list at
+ * `/dashboards` now and no longer reads this memory.
  *
  * In `localStorage`, per browser. A change in this tab is announced with an
  * event, one in another tab through `storage`.
