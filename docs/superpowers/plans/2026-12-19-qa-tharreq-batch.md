@@ -1,0 +1,198 @@
+# QA fixes 2026-12-18: Tharreq's twelve tickets (Dashboards, Alerts/Lineage, Copilot, Reports)
+
+Base: `origin/main` at `31fcfbdfa` (2026-12-19). Integration branch
+`fix/qa-tharreq-20261219`; this plan is its first commit. Each track below
+works on its own branch off this commit; the orchestrator merges finished
+tracks one at a time into the integration branch, deploys gmktec, sends
+browser-use prompts, records Lark, runs full verification and opens the PR to
+`main` once the batch is green.
+
+Planner/reviewer: the orchestrating agent. Developer agents: separate
+sessions, `opencode-go/deepseek-v4.1-flash` variant `high` (OpenCode via T3).
+These are existing-screen bug fixes, not screen revamps, so the console-design
+exception in `AGENTS.md` does not apply.
+
+The twelve tickets are the "Fitur Tharreq (12)" table in
+`/home/shiro/rantai/review/tickets-evan-20261218.md`; each row is in
+`docs/core/BACKLOG.md` on this base. Read the feature page(s) named in each row
+before editing.
+
+| Ticket | Prio | Feature | Branch | Layer |
+|---|---|---|---|---|
+| `SEC-109` | P2 | `BI-19` (+`GOV-7`) | `fix/qa-tharreq-sec` | API + console |
+| `SEC-110` | P2 | `BI-14` (+`BI-58`) | `fix/qa-tharreq-sec` | API |
+| `BI-79` | P2 | `BI-16`, `BI-17` | `fix/qa-tharreq-charts` | BI + console |
+| `BI-80` | P3 | `BI-17` | `fix/qa-tharreq-charts` | console |
+| `BI-84` | P3 | `BI-2` | `fix/qa-tharreq-charts` | API + console |
+| `BI-81` | P3 | `BI-26` | `fix/qa-tharreq-dashboard-ui` | console |
+| `BI-85` | P3 | `BI-6` | `fix/qa-tharreq-dashboard-ui` | console |
+| `DATA-84` | P3 | `BI-14` (+`BLD-15`) | `fix/qa-tharreq-dashboard-ui` | console |
+| `AI-44` | P2 | `RPT-1` | `fix/qa-tharreq-ai` | API + console |
+| `AI-45` | P3 | `BI-9` | `fix/qa-tharreq-ai` | API + console |
+| `AI-47` | P3 | `BI-2` | `fix/qa-tharreq-ai` | API + console |
+| `RPT-4` | P3 | `RPT-1` | `fix/qa-tharreq-rpt` | API + console |
+
+Note: `SEC-108` (P1, Kafka internal broker address) is not part of this batch;
+it stays in the remaining 15 tickets unless the owner pulls it forward.
+
+## Decisions (planner)
+
+### `SEC-109`: alert rules of other people
+
+- `GET /api/alerts` (and the assistant `list_alert_rules`, which shares
+  `listed_rules`) must return only rules the caller owns, rules the caller
+  shares through a visible dashboard/chart where applicable, or all rules for
+  a platform administrator (`*:*`). A narrowed user holding `alert:read` must
+  not receive another person's mart, connector, pipeline or quality rules just
+  because the underlying table is in reach. Keep the server authoritative:
+  list, get/update/delete and the assistant tools use the same visibility
+  helper.
+- The `Rules & Digests` page and dashboard tile menu show only actions the
+  caller can actually take: Edit configuration / Delete rule only for rules
+  the caller may edit/delete; a `Dashboard Viewer` without `alert:read`/`alert:write`
+  does not see an active "Alert me…" save flow (or sees a clear permission
+  refusal without an active Save button). The backend still returns the same
+  403/404 refusal without side effects.
+- Keep target hiding (`targetHidden`) unchanged; never expose owner targets.
+  Cover narrowed non-owner, owner, and `*:*` callers in Rust and console tests.
+
+### `SEC-110`: forbidden table leak through lineage and preview
+
+- `GET /api/governance/lineage?focus=<forbidden mart>` must behave like an
+  unknown table: fixed `404` (`Asset not found` / the same body as a
+  nonexistent focus), no dataset nodes, source agency, chart or dashboard
+  names. Table access (`GOV-7` + tenant reach) is checked before reading
+  lineage rows.
+- `POST /api/dashboard/specs/preview` for a mart the caller may not read must
+  return the same `404` regardless of whether the supplied column names exist;
+  a wrong column name must not produce a 400 validation oracle before the
+  table-access gate. Check the source/table gate before metric/column
+  validation and preserve the existing 404 for unknown tables. Add a Rust test
+  comparing forbidden/wrong-column, forbidden/real-column and unknown-mart
+  answers.
+
+### `BI-79`: the default 20-row limit must not silently lie
+
+- A time-axis chart with no group-by keeps chronological order while applying
+  the row cap; it must never order 20 dates by value and drop the actual
+  earliest/next points silently.
+- When a chart/group/map result is cut by the display limit, the API/UI marks
+  truncation and the chart shows a plain sentence that rows were left out
+  (fixed, localized copy; no raw query text). A World map with 21 countries
+  must not say "20 groups" as if complete.
+- Scatter cluster assignment and legend statistics are computed from the full
+  result, not only the 20 displayed points; the cluster legend is readable
+  (not clipped) and the plotted points remain bounded by the display limit.
+- Add Rust/TS tests for chronological limit, truncation flag/copy, and
+  full-result clustering with >20 points.
+
+### `BI-80`: compact Rupiah and reference-line preview
+
+- Compact IDR formatting uses Indonesian decimal punctuation (`Rp 3,01 M`,
+  `Rp 1,20 M`) while keeping the configured decimal count; other locales keep
+  their own separators. Add format tests.
+- After changing the palette in Chart Builder, the reference line renders
+  fully at the same value and label position as on the dashboard reader.
+  Rebuild the preview option with the same reference-line layer/stacking as
+  the reader; add a regression test or deterministic option assertion.
+
+### `BI-84`: KPI comparing an incomplete month
+
+- When the KPI's current period is incomplete (e.g. Nov 1–19), compare
+  like-for-like day spans against the comparison periods (e.g. Oct 1–19 and
+  Nov 1–19 last year) rather than comparing 19 days with full months, and mark
+  the period as partial in the chart/preview label. If a comparison range
+  cannot be formed, mark the period as partial instead of presenting a
+  misleading percentage. Add query/label tests with the 1–19 November fixture
+  shape from `LH-BI-2-03`.
+
+### `BI-81`: embed sample token, narrow layout, auth/me noise
+
+- In Share → Sample token, choosing "One chart" and a chart makes the sample
+  token's `resource` be that chart (not the dashboard), matching the code
+  sample; changing the chart/selection refreshes the sample. An expired sample
+  token is marked expired and can be regenerated; Copy/Preview never presents
+  a stale token as valid. The server still enforces chart scope.
+- A signed embed at 390 px uses the mobile single-column tile grid like the
+  console, instead of squeezing the desktop two-column grid; height
+  postMessage still reflects the rendered content.
+- The public/signed embed page must not call `GET /api/auth/me` (three 401s in
+  the host console). Load embed data with the embed token alone through the
+  public embed path; no authenticated /me probe.
+
+### `BI-85`: unsaved dashboard filter lost when adding a chart
+
+- Adding a chart in edit mode preserves the dashboard filter that was set but
+  not yet saved: the chip and URL `?f=` state stay in sync and the new chart
+  opens with the unsaved filter still applied. Add a console test for the
+  edit-mode add-chart flow.
+
+### `DATA-84`: Graph strip in flow order
+
+- `/lineage?focus=` Graph strip orders nodes by data flow (upload → bronze →
+  silver → gold → focus/chart), using the edge graph/topological order rather
+  than sorting by kind name; it must agree with the Connections table. Keep
+  cycles/focus-only nodes deterministic. Add a flow-order test with an upload
+  feeding bronze → silver → gold.
+
+### `AI-44`: Copilot report schedule validation and approvals link
+
+- A report schedule request without an hour (`every Monday as a PDF`) must
+  yield a valid schedule: ask for the hour, or apply the product's documented
+  default hour and state it in the confirmation card; never produce
+  `{kind:"weekly", weekday:1}` and then fail "That schedule is not valid."
+- The assistant's answer and tool outputs name the real approvals page
+  `/governance/approvals`, never `/agents/approvals` (404). Grep prompt, tool
+  descriptions and console copy for the stale address.
+
+### `AI-45`: subtitle follows grain change
+
+- When `update_chart` (or the assistant's grain action) changes a chart's time
+  grain from day to month, a default/auto subtitle such as "Total revenue per
+  day" updates to the new grain (or is removed/derived from the saved grain).
+  A custom user-written subtitle is not silently overwritten. Add an API/tool
+  test and console assertion; verify on gmktec with the LLM.
+
+### `AI-47`: state no metric before writing SQL
+
+- For a numeric question where no saved metric matches, the assistant must say
+  no saved metric exists before calling a SQL query/tool. Verify whether main
+  already behaves this way after the earlier retest; if so, add the regression
+  test/prompt pin and close the ticket with evidence rather than changing
+  unrelated behavior. If it regresses, fix the prompt/tool decision order.
+
+### `RPT-4`: report history and failed delivery state
+
+- Subscription History shows the active recipient count (e.g. "1 recipient"),
+  not `0 recipients`, and renders timestamps in the workspace's readable local
+  time format, never raw UTC `2026-11-19 8:22:19.679267 +00:00:00`.
+- Five consecutive real delivery failures increment `consecutiveFailures` and
+  pause the subscription with the documented reason; a failure class excluded
+  by `DEC-18` does not count. The subscription owner gets a console
+  notification (and email when SMTP is configured) when a send fails; the
+  failure is visible in alerts/notifications. Removing an unallowed outside
+  recipient clears that error message.
+- Test with real delivery failure paths and on gmktec Mailpit; do not treat an
+  `emailSetUp=false` environment as proof of the failure counter.
+
+## Verification and integration
+
+- Each developer runs only checks for touched languages, in the foreground,
+  with the shared cargo target cache and `CARGO_BUILD_JOBS=2`. Report exact
+  commands and counts in the handoff; write *not verified* for anything not
+  run (full workspace, integration binary, staging).
+- Orchestrator merges tracks into `fix/qa-tharreq-20261219`, resolves
+  conflicts hunk by hunk, reruns scoped checks, pushes, and deploys gmktec via
+  the dev stack switch. All acceptance/retests are on gmktec; staging is
+  waived by the product owner for this workflow.
+- After each ticket/track is live, provide browser-use/API prompts with URL
+  and credentials, then update Lark Tasks and QA Cases (including evidence
+  paths). Finally run the full verification block, open a PR to `main`, merge
+  only when CI is green, update `docs/core/BACKLOG.md` and Lark to Done.
+
+## Out of scope
+
+- `SEC-108` and the other 14 "Dulu tanpa owner, sekarang Evan" tickets; they
+  start in the next batch unless the owner pulls `SEC-108` forward.
+- New feature screens, redesigns, or a staging deployment.
+- `BI-86`/other main-branch work already merged before this batch.
