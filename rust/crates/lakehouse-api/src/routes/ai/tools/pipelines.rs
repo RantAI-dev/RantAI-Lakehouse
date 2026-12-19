@@ -427,8 +427,7 @@ pub(super) async fn get_pipeline_run_logs(
     let raw = body
         .get("lines")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+        .map_or(&[][..], Vec::as_slice);
     let page_full = raw.len() >= crate::routes::pipelines::MAX_LOG_LINES_PER_PAGE as usize;
     let (lines, truncated) = bounded_run_log_lines(raw, page_full);
     let mut out = json!({
@@ -920,7 +919,7 @@ mod t1_3_tests {
         ];
         for i in 0..60_u32 {
             events.push(json!({
-                "ts": format!("{}", 1789668191000_i64 + i64::from(i)),
+                "ts": format!("{}", 1_789_668_191_000_i64 + i64::from(i)),
                 "level": "INFO",
                 "stepKey": "silver_rebuild_op",
                 "message": format!("info line {i}"),
@@ -954,7 +953,10 @@ mod t1_3_tests {
         assert_eq!(body["runId"], json!("run-1"));
         assert_eq!(body["truncated"], json!(true));
         let lines = body["lines"].as_array().expect("lines array");
-        assert!(!lines.is_empty());
+        assert!(
+            !lines.is_empty(),
+            "the run log page must return lines: {body}"
+        );
         assert!(
             lines.len() <= MAX_RUN_LOG_LINES,
             "bounded lines: {}",

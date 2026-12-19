@@ -1700,9 +1700,11 @@ mod engine_error_guard_tests {
                 "UNKNOWN_TABLE".to_owned()
             ]
         );
+        let clean =
+            fabricated_engine_error_names("The query names a column that does not exist.", &trace);
         assert!(
-            fabricated_engine_error_names("The query names a column that does not exist.", &trace)
-                .is_empty()
+            clean.is_empty(),
+            "ordinary prose names no fabricated error: {clean:?}"
         );
     }
 
@@ -1713,6 +1715,10 @@ mod engine_error_guard_tests {
             "ok": true,
             "result": { "lines": [{ "message": "step failed: UNKNOWN_TABLE in serving.mart_x" }] }
         })];
-        assert!(fabricated_engine_error_names("The log says UNKNOWN_TABLE.", &trace).is_empty());
+        let names = fabricated_engine_error_names("The log says UNKNOWN_TABLE.", &trace);
+        assert!(
+            names.is_empty(),
+            "the tool result states the name: {names:?}"
+        );
     }
 }
