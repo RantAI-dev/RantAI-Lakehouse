@@ -215,13 +215,13 @@ export const clickhouseDashboardService: DashboardService = {
    * picker only needs what to call each one.
    */
   async listMarts(signal) {
-    const json = await request<{ marts?: { name?: string; rows?: number }[] }>(
+    const json = await request<{ marts?: { name?: string; rows?: number | null }[] }>(
       "/api/dashboard/fields",
       { cache: "no-store", signal },
       "The marts could not be loaded"
     )
     return (json.marts ?? [])
-      .filter((mart): mart is { name: string; rows?: number } =>
+      .filter((mart): mart is { name: string; rows?: number | null } =>
         typeof mart.name === "string" && mart.name.length > 0
       )
       .map((mart) => ({ name: mart.name }))

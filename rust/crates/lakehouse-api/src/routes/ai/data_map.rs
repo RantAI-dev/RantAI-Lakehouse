@@ -530,7 +530,11 @@ pub(crate) fn row_filtered_tables(conditions: &[String]) -> HashSet<String> {
             .and_then(Value::as_str)
             .is_some_and(|f| !f.trim().is_empty());
         if filtered {
-            out.insert(table.to_ascii_lowercase());
+            // `PR #859 review B2`: a three-part policy names the same table
+            // as its two-part key; keep the last two segments.
+            out.insert(crate::sql_rewrite::short_key_of(
+                &table.to_ascii_lowercase(),
+            ));
         }
     }
     out
@@ -1178,8 +1182,18 @@ fn grain_line(table: &Table, notes: &Notes, style: Grain) -> Option<String> {
 /// `prompt.rs` fails if the chat's count rules stop quoting this marker.
 pub(super) const NON_ADDITIVE_MARKER: &str = " [never SUM across rows]";
 
-/// `720 rows`, or `row count unknown`.
-fn rows_text(table: &Table) -> String {
+/// `720 rows`, or `row count unknown`. `GOV-29`: a table a row-filter policy
+/// covers (or every table while the policies could not be read) shows no
+/// count at all — `system.tables.total_rows` is the physical count before
+/// the caller's filter and would tell them how many rows are hidden.
+fn rows_text(table: &Table, withheld: Option<&Withheld>) -> String {
+    let Some(withheld) = withheld else {
+        return "row count hidden".to_owned();
+    };
+    let asset = format!("{}.{}", table.db, table.name).to_ascii_lowercase();
+    if withheld.row_filtered.contains(&asset) {
+        return "row count hidden (a row filter applies)".to_owned();
+    }
     table
         .rows
         .map_or_else(|| "row count unknown".to_owned(), |n| format!("{n} rows"))
@@ -1210,7 +1224,17 @@ fn render_table(
     notes: &Notes,
     grain: Grain,
 ) {
-    render_table_with_db(out, table, dataset, descriptions, stats, notes, grain, None);
+    render_table_with_db(
+        out,
+        table,
+        dataset,
+        descriptions,
+        stats,
+        notes,
+        grain,
+        None,
+        Some(&Withheld::default()),
+    );
 }
 
 #[allow(
@@ -1226,8 +1250,9 @@ fn render_table_with_db(
     notes: &Notes,
     grain: Grain,
     iceberg_db: Option<&Ident>,
+    withheld: Option<&Withheld>,
 ) {
-    let rows = rows_text(table);
+    let rows = rows_text(table, withheld);
     let display = display_table_name(table, iceberg_db);
     let _ = write!(out, "- {display} ({rows})");
     if let Some(d) = dataset {
@@ -1456,6 +1481,7 @@ impl Live {
             self.dataset(table),
             &self.descriptions,
             &stats.facts,
+            withheld,
         ))
     }
 }
@@ -1467,6 +1493,7 @@ fn draft_facts(
     dataset: Option<&Dataset>,
     descriptions: &HashMap<(String, String), String>,
     stats: &HashMap<String, String>,
+    withheld: Option<&Withheld>,
 ) -> String {
     let mut out = String::new();
     render_table_with_db(
@@ -1478,6 +1505,7 @@ fn draft_facts(
         &Notes::default(),
         Grain::Only,
         None,
+        withheld,
     );
     out
 }
@@ -1648,9 +1676,10 @@ fn table_line(
     dataset: Option<&Dataset>,
     notes: &Notes,
     iceberg_db: Option<&Ident>,
+    withheld: Option<&Withheld>,
 ) -> String {
     let display = display_table_name(table, iceberg_db);
-    let mut line = format!("- {display} ({})", rows_text(table));
+    let mut line = format!("- {display} ({})", rows_text(table, withheld));
     let asset = format!("{}.{}", table.db, table.name);
     let dataset_description = dataset
         .map(|d| one_line(&d.description, LINE_TEXT_CHARS))
@@ -1683,12 +1712,19 @@ fn pieces_from(live: &Live, stats: &[Stats], notes: &Notes, withheld: Option<&Wi
             notes,
             Grain::Advice,
             live.iceberg_query_db.as_ref(),
+            withheld,
         );
         tables.push(TablePiece {
             qualified: format!("{}.{}", table.db, table.name),
             heading: heading_of(table),
             full,
-            line: table_line(table, dataset, notes, live.iceberg_query_db.as_ref()),
+            line: table_line(
+                table,
+                dataset,
+                notes,
+                live.iceberg_query_db.as_ref(),
+                withheld,
+            ),
             words: table_words(table, dataset, &live.descriptions, stats, notes, withheld),
         });
     }
@@ -2342,6 +2378,7 @@ mod tests {
             Some(&served_dataset()),
             &served_descriptions(),
             &served_stats(),
+            Some(&Withheld::default()),
         );
         assert!(
             facts.contains("    grain: one row per tahun x negara\n"),
@@ -2360,7 +2397,13 @@ mod tests {
             columns: vec![col("indikator", "String"), col("negara", "String")],
             ..served_table()
         };
-        let facts = draft_facts(&only_labels, None, &HashMap::new(), &HashMap::new());
+        let facts = draft_facts(
+            &only_labels,
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(&Withheld::default()),
+        );
         assert!(!facts.contains("grain:"), "{facts}");
     }
 
@@ -3334,14 +3377,30 @@ mod tests {
         ]);
         let stats = four_tables_stats_with_unprinted_carrier_samples();
         let pieces = four_tables_pieces_with(&filtered, &stats);
+        let filtered_map = assemble(&pieces, &query(&["swiftpost"]), true, MAX_CHARS);
         assert!(
-            !assemble(&pieces, &query(&["swiftpost"]), true, MAX_CHARS)
-                .contains("shown on one line")
+            !filtered_map.contains("shown on one line"),
+            "{filtered_map}"
         );
-        let unknown = pieces_from(&four_tables(), &stats, &four_tables_notes(), None);
+        // `GOV-29`: the raw `system.tables` count (7) is the physical count
+        // before the filter and is not printed for a filtered table.
         assert!(
-            !assemble(&unknown, &query(&["swiftpost"]), true, MAX_CHARS)
-                .contains("shown on one line")
+            filtered_map.contains("- serving.shipments (row count hidden (a row filter applies))"),
+            "{filtered_map}"
+        );
+        assert!(!filtered_map.contains("(7 rows)"), "{filtered_map}");
+        let unknown = pieces_from(&four_tables(), &stats, &four_tables_notes(), None);
+        let unknown_map = assemble(&unknown, &query(&["swiftpost"]), true, MAX_CHARS);
+        assert!(!unknown_map.contains("shown on one line"), "{unknown_map}");
+        for raw in ["(10 rows)", "(5 rows)", "(7 rows)"] {
+            assert!(
+                !unknown_map.contains(raw),
+                "policies unreadable: raw count {raw} must be hidden: {unknown_map}"
+            );
+        }
+        assert!(
+            unknown_map.contains("- serving.shipments (row count hidden)"),
+            "{unknown_map}"
         );
     }
 

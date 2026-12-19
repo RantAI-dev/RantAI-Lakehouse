@@ -630,6 +630,17 @@ describe("ChartBuilder chosen mart mark (QA LH-DATA-12-17)", () => {
     expect((await screen.findAllByText(/mart_visits/)).length).toBeGreaterThan(0)
     expect(screen.queryByTestId("chosen-mart-mark")).toBeNull()
   })
+
+  it("hides a withheld mart row count in the picker and the chosen-mart line (GOV-29)", async () => {
+    stubMarts([{ name: "mart_visits", rows: null, countsWithheld: "row_filter" }])
+    renderBuilder(barDef)
+    await screen.findByLabelText("Aggregation of visitors")
+    expect(await screen.findByText(/row count hidden in mart_visits/)).toBeTruthy()
+    fireEvent.click(screen.getByRole("combobox", { name: /Data source/i }))
+    const option = await screen.findByRole("option", { name: /mart_visits · row count hidden/ })
+    expect(option).toBeTruthy()
+    expect(screen.queryByText(/· 10|720 rows/)).toBeNull()
+  })
 })
 
 // `BI-47` (QA `LH-BI-6-01`): a dashboard parameter slot (`{ukuran}`) is a

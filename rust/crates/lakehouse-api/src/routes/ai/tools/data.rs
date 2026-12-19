@@ -16,7 +16,9 @@ use super::{api_result_to_value, arg_str};
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::routes::ai::data_map::Notes;
-use crate::routes::catalog::{NOT_IN_PRIMARY, apply_serving_certification};
+use crate::routes::catalog::{
+    NOT_IN_PRIMARY, RowFilterGuard, apply_serving_certification, withhold_row_count,
+};
 use crate::routes::support::{is_numeric_type, strip_non_ident};
 use crate::state::AppState;
 
@@ -758,6 +760,33 @@ async fn table_rows(
         .collect())
 }
 
+/// `GOV-29`: a dataset's Silver and Gold layers show `table_rows`' physical
+/// count from `system.tables`, before the caller's row filter. Replace each
+/// filtered layer's `rows` with `null` and `countsWithheld: "row_filter"`.
+fn withhold_row_filtered_layers(guard: Option<&RowFilterGuard>, layers: &mut Value) {
+    let Some(guard) = guard else {
+        return;
+    };
+    let Some(o) = layers.as_object_mut() else {
+        return;
+    };
+    for key in ["silver", "gold"] {
+        let Some(layer) = o.get_mut(key) else {
+            continue;
+        };
+        let table = layer
+            .get("table")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if table
+            .as_deref()
+            .is_some_and(|table| guard.withholds(Some(table)))
+        {
+            withhold_row_count(layer, "rows");
+        }
+    }
+}
+
 /// Which layers a dataset served from Gold table `table` is present in.
 /// Bronze is where every registered or `Lakekeeper` dataset starts. Gold is
 /// `serving.<table>`. Silver has no recorded link to a dataset, so it is
@@ -1397,12 +1426,22 @@ pub(super) async fn describe_dataset(
         Ok(reach) => reach,
         Err(refusal) => return refusal,
     };
-    describe_dataset_inner(Some(state), &state.clickhouse, &access, Some(reach), args).await
+    let row_filters = RowFilterGuard::for_principal(state, principal).await;
+    describe_dataset_inner(
+        Some(state),
+        &state.clickhouse,
+        &access,
+        Some(&row_filters),
+        Some(reach),
+        args,
+    )
+    .await
 }
 
-/// [`describe_dataset`] over an already resolved access rule and tenant
-/// reach — the body the unit tests drive without an [`AppState`] or
-/// `Principal`. `reach` is `None` for a caller that narrows nothing.
+/// [`describe_dataset`] over an already resolved access rule, row-filter
+/// guard and tenant reach — the body the unit tests drive without an
+/// [`AppState`] or `Principal`. `reach` is `None` for a caller that narrows
+/// nothing.
 #[cfg(test)]
 pub(super) async fn describe_dataset_with(
     ch: &ChClient,
@@ -1410,13 +1449,14 @@ pub(super) async fn describe_dataset_with(
     reach: Option<RegistryReach<'_>>,
     args: &Map<String, Value>,
 ) -> Value {
-    describe_dataset_inner(None, ch, access, reach, args).await
+    describe_dataset_inner(None, ch, access, None, reach, args).await
 }
 
 async fn describe_dataset_inner(
     state: Option<&AppState>,
     ch: &ChClient,
     access: &crate::table_access::TableAccess,
+    row_filters: Option<&RowFilterGuard>,
     reach: Option<RegistryReach<'_>>,
     args: &Map<String, Value>,
 ) -> Value {
@@ -1437,8 +1477,17 @@ async fn describe_dataset_inner(
     if let Ok(meta_rows) = &meta_result
         && let Some(meta) = meta_rows.first()
     {
-        return describe_registered_dataset(state, ch, access, reach, iceberg_db, &slug_raw, meta)
-            .await;
+        return describe_registered_dataset(
+            state,
+            ch,
+            access,
+            row_filters,
+            reach,
+            iceberg_db,
+            &slug_raw,
+            meta,
+        )
+        .await;
     }
 
     // `AI-38`: fallback to `Lakekeeper`'s `bronze` namespace so uploaded or
@@ -1449,7 +1498,16 @@ async fn describe_dataset_inner(
         && let Some(lk) =
             crate::bronze_inventory::load_lakekeeper_table_for_id(state, &slug_raw).await
     {
-        return describe_lakekeeper_dataset(ch, access, reach, iceberg_db, &slug_raw, &lk).await;
+        return describe_lakekeeper_dataset(
+            ch,
+            access,
+            row_filters,
+            reach,
+            iceberg_db,
+            &slug_raw,
+            &lk,
+        )
+        .await;
     }
 
     if meta_result.is_err() {
@@ -1466,6 +1524,7 @@ async fn describe_registered_dataset(
     state: Option<&AppState>,
     ch: &ChClient,
     access: &crate::table_access::TableAccess,
+    row_filters: Option<&RowFilterGuard>,
     reach: Option<RegistryReach<'_>>,
     iceberg_db: Option<&lakehouse_core::ident::Ident>,
     slug_raw: &str,
@@ -1561,6 +1620,7 @@ async fn describe_registered_dataset(
             }
         }
     }
+    withhold_row_filtered_layers(row_filters, &mut layers);
     let sql_table = bronze_allowed
         .then(|| crate::bronze_inventory::query_sql_ident(iceberg_db, &table))
         .flatten();
@@ -1585,6 +1645,7 @@ async fn describe_registered_dataset(
 async fn describe_lakekeeper_dataset(
     ch: &ChClient,
     access: &crate::table_access::TableAccess,
+    row_filters: Option<&RowFilterGuard>,
     reach: Option<RegistryReach<'_>>,
     iceberg_db: Option<&lakehouse_core::ident::Ident>,
     slug_raw: &str,
@@ -1616,6 +1677,7 @@ async fn describe_lakekeeper_dataset(
             }
         }
     }
+    withhold_row_filtered_layers(row_filters, &mut layers);
     let sql_table = crate::bronze_inventory::query_sql_ident(iceberg_db, &lk.table_name);
     let columns = iceberg_column_values(&lk.detail);
     json!({
@@ -1661,6 +1723,7 @@ pub(super) async fn lakehouse_overview(state: &AppState, principal: Option<&Prin
         Ok(reach) => reach,
         Err(refusal) => return refusal,
     };
+    let row_filters = RowFilterGuard::for_principal(state, principal).await;
     let catalog_sql = format!(
         "SELECT slug, title, tier, table_name FROM {CATALOG_UNION} ORDER BY slug LIMIT 500"
     );
@@ -1707,7 +1770,13 @@ pub(super) async fn lakehouse_overview(state: &AppState, principal: Option<&Prin
         tables
             .iter()
             .filter(|(k, _)| k.starts_with(&format!("{db}.")) && access.allows_key(k))
-            .map(|(k, rows)| json!({ "table": k, "rows": rows }))
+            .map(|(k, rows)| {
+                let mut entry = json!({ "table": k, "rows": rows });
+                if row_filters.withholds(Some(k.as_str())) {
+                    withhold_row_count(&mut entry, "rows");
+                }
+                entry
+            })
             .collect()
     };
     let silver = layer("silver");
@@ -2107,16 +2176,20 @@ pub(super) async fn describe_mart(
         Ok(access) => access,
         Err(sentence) => return json!({ "error": sentence }),
     };
-    describe_mart_with(state, &access, allowed, args).await
+    // `GOV-29`: a mart's `total_rows` is the physical count before the
+    // caller's row filter; withhold it where a filter applies.
+    let row_filters = RowFilterGuard::for_principal(state, principal).await;
+    describe_mart_with(state, &access, allowed, &row_filters, args).await
 }
 
-/// [`describe_mart`] over an already resolved access rule — the body the
-/// unit tests drive without Postgres role rows (`describe_dataset_with` is
-/// the sibling shape).
+/// [`describe_mart`] over an already resolved access rule and row-filter
+/// guard — the body the unit tests drive without Postgres role rows
+/// (`describe_dataset_with` is the sibling shape).
 async fn describe_mart_with(
     state: &AppState,
     access: &crate::table_access::TableAccess,
     allowed: bool,
+    row_filters: &RowFilterGuard,
     args: &Map<String, Value>,
 ) -> Value {
     let ch = &state.clickhouse;
@@ -2145,11 +2218,17 @@ async fn describe_mart_with(
             .map(|r| {
                 // A view has no stored row count: report it as unknown,
                 // never as an empty table.
+                let name = r.get("name").and_then(Value::as_str).unwrap_or("");
                 let rows_n: Option<i64> = r
                     .get("total_rows")
                     .and_then(Value::as_str)
                     .and_then(|s| s.parse().ok());
-                json!({ "mart": r.get("name"), "rows": rows_n })
+                let mut entry = json!({ "mart": r.get("name"), "rows": rows_n });
+                let key = format!("serving.{name}");
+                if row_filters.withholds(Some(&key)) {
+                    withhold_row_count(&mut entry, "rows");
+                }
+                entry
             })
             .collect();
         if allowed {
@@ -3009,6 +3088,7 @@ mod describe_mart_marks {
     use super::run_sql_delegation::database_url_for;
     use super::*;
     use crate::config::Config;
+    use lakehouse_store::governance::{self, CreatePolicyInput};
 
     async fn mount_mart_responses(server: &MockServer, marts: Value) {
         Mock::given(method("POST"))
@@ -3146,6 +3226,63 @@ mod describe_mart_marks {
         assert_eq!(result["replacementAssetId"], json!("serving.mart_new"));
         Ok(())
     }
+
+    /// `GOV-29`: a mart behind a row filter for the caller's role shows no
+    /// physical `total_rows`; an unfiltered mart keeps its count.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn describe_mart_withholds_a_row_filtered_marts_count(pool: PgPool) -> sqlx::Result<()> {
+        let server = MockServer::start().await;
+        mount_mart_responses(
+            &server,
+            json!([
+                {"name": "mart_wisman", "total_rows": "720"},
+                {"name": "mart_plain", "total_rows": "7"},
+            ]),
+        )
+        .await;
+        let state = state_for(&pool, &server);
+        governance::create_policy(
+            &pool,
+            &CreatePolicyInput {
+                name: "gov29-describe-mart".to_owned(),
+                kind: "Row filter".to_owned(),
+                subjects: "Analyst".to_owned(),
+                resources: "serving.mart_wisman".to_owned(),
+                effect: "Permit with obligation".to_owned(),
+                conditions: Some(
+                    json!({
+                        "roles": ["Analyst"],
+                        "table": "serving.mart_wisman",
+                        "rowFilter": "wilayah = 'x'",
+                    })
+                    .to_string(),
+                ),
+                activate: true,
+                owner: None,
+            },
+        )
+        .await
+        .expect("seeding the row filter policy must succeed");
+        let person = lakehouse_auth::Principal {
+            role_names: vec!["Analyst".to_owned()],
+            ..an_unrestricted_person()
+        };
+        let result = describe_mart(&state, Some(&person), &Map::new()).await;
+        let marts = result["marts"].as_array().expect("marts array");
+        let wisman = marts
+            .iter()
+            .find(|m| m["mart"] == json!("mart_wisman"))
+            .expect("mart_wisman is listed");
+        assert_eq!(wisman["rows"], Value::Null, "{wisman}");
+        assert_eq!(wisman["countsWithheld"], json!("row_filter"), "{wisman}");
+        let plain = marts
+            .iter()
+            .find(|m| m["mart"] == json!("mart_plain"))
+            .expect("mart_plain is listed");
+        assert_eq!(plain["rows"], json!(7), "{plain}");
+        assert!(plain.get("countsWithheld").is_none(), "{plain}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3211,7 +3348,14 @@ mod mart_access {
         let state = state_for(&server);
         let mut args = Map::new();
         args.insert("mart".to_owned(), json!("mart_wisman"));
-        let result = describe_mart_with(&state, &only_mart_wisman(), false, &args).await;
+        let result = describe_mart_with(
+            &state,
+            &only_mart_wisman(),
+            false,
+            &crate::routes::catalog::RowFilterGuard::none(),
+            &args,
+        )
+        .await;
         assert_eq!(result["mart"], json!("mart_wisman"));
         assert_eq!(result["dimensions"], json!(["wilayah"]));
         assert_eq!(result["measures"], json!(["jumlah_usaha"]));
@@ -3232,10 +3376,24 @@ mod mart_access {
         let access = only_mart_wisman();
         let mut hidden_args = Map::new();
         hidden_args.insert("mart".to_owned(), json!("mart_kuliner"));
-        let hidden = describe_mart_with(&state, &access, false, &hidden_args).await;
+        let hidden = describe_mart_with(
+            &state,
+            &access,
+            false,
+            &crate::routes::catalog::RowFilterGuard::none(),
+            &hidden_args,
+        )
+        .await;
         let mut unknown_args = Map::new();
         unknown_args.insert("mart".to_owned(), json!("mart_tidak_ada"));
-        let unknown = describe_mart_with(&state, &access, false, &unknown_args).await;
+        let unknown = describe_mart_with(
+            &state,
+            &access,
+            false,
+            &crate::routes::catalog::RowFilterGuard::none(),
+            &unknown_args,
+        )
+        .await;
         // Same sentence shape for both, the requested name echoed: nothing
         // tells a hidden mart from one that does not exist.
         assert_eq!(
@@ -3275,7 +3433,14 @@ mod mart_access {
             .mount(&server)
             .await;
         let state = state_for(&server);
-        let result = describe_mart_with(&state, &only_mart_wisman(), false, &Map::new()).await;
+        let result = describe_mart_with(
+            &state,
+            &only_mart_wisman(),
+            false,
+            &crate::routes::catalog::RowFilterGuard::none(),
+            &Map::new(),
+        )
+        .await;
         assert_eq!(
             result,
             json!({ "marts": [{ "mart": "mart_wisman", "rows": 7 }] })

@@ -199,7 +199,15 @@ pub(in crate::routes) async fn run_tool(
             Ok(viewer) => dashboards::list_boards(ch, &viewer).await,
             Err(error) => error,
         },
-        "suggest_dashboard" => dashboards::suggest_dashboard(ch).await,
+        "suggest_dashboard" => {
+            let row_filters = match principal {
+                Some(person) => {
+                    Some(crate::routes::catalog::RowFilterGuard::for_principal(state, person).await)
+                }
+                None => None,
+            };
+            dashboards::suggest_dashboard(ch, row_filters.as_ref()).await
+        }
         "list_charts" => match viewer_for(state, principal).await {
             Ok(viewer) => dashboards::list_charts(ch, &viewer).await,
             Err(error) => error,
