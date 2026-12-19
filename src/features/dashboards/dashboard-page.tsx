@@ -1273,7 +1273,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
       canWrite, own, hasDef: Boolean(spec.def),
       // `WEB-7` D6: editing a chart is its own page, carrying the parameter
       // values the dashboard shows so its preview matches this one.
-      onEdit: () => router.push(chartEditHref(board, spec.id, data?.appliedParams)),
+      onEdit: () => router.push(chartEditHref(board, spec.id, data?.appliedParams, fParam)),
       onDuplicate: () => void duplicateChart(spec),
       onDelete: () => setRemoving({ id: spec.id, title: spec.title }),
     });
@@ -1515,7 +1515,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
             {edit ? (
               // BI-61 T5: edit mode's own two controls; Done is the one way back (one action, one button).
               <>
-                <NewChartButton canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams))} />
+                <NewChartButton canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams, fParam))} />
                 <Button variant="outline" className="min-w-20" onClick={() => setEdit(false)}>
                   <Check data-icon="inline-start" aria-hidden /> Done
                 </Button>
@@ -1650,7 +1650,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
               </EmptyDescription>
             </EmptyHeader>
             <EmptyContent className="flex-row justify-center gap-2">
-              <NewChartButton size="sm" canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams))} />
+              <NewChartButton size="sm" canWrite={canWrite} onClick={() => router.push(chartNewHref(board, data?.appliedParams, fParam))} />
               <Button
                 size="sm"
                 variant="outline"
