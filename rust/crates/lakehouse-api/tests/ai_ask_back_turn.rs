@@ -692,9 +692,13 @@ async fn an_ask_after_a_lookup_followed_by_a_query_is_still_refused() {
     assert_eq!(trace[2]["tool"], "ask_user");
     assert_eq!(trace[2]["ok"], false);
     assert_eq!(trace[2]["result"]["error"], LATE_ASK_REFUSAL);
+    // `AI-47` (QA `LH-BI-2-07`): the empty `list_metrics` lookup above still
+    // names the no-match fact in the final reply when the model omitted it;
+    // the refused ask itself leaves the turn open.
     assert_eq!(
-        body["answer"], "Ada 5 baris.",
-        "the refused ask left the turn open: {body}"
+        body["answer"],
+        "No saved metric matches this question, so I will compute the figure directly from the data. Ada 5 baris.",
+        "the refused ask left the turn open with the AI-47 no-match fact: {body}"
     );
 }
 
