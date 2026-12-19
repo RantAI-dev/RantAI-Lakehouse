@@ -293,6 +293,25 @@ describe("Home's states (WEB-17 T5)", () => {
     expect(await screen.findByText("Couldn't reach the orchestrator to list pipelines.")).toBeTruthy()
     expect(screen.queryByText(/No pipelines yet/)).toBeNull()
   })
+
+  it("sends no dashboard fields request without dashboard:read and drops the mart count (WEB-26)", async () => {
+    resetHomeBackgroundMemory()
+    const requested: string[] = []
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      requested.push(path)
+      if (path.includes("/api/auth/me")) return Promise.resolve(me(["assistant:ask"]))
+      if (path.includes("/api/home/layout")) return Promise.resolve(layout())
+      if (path.includes("/api/ai/sessions")) return Promise.resolve(json({ sessions: [] }))
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    renderHome()
+
+    expect(await screen.findByText(/Alice Viewer/)).toBeTruthy()
+    expect(requested.some((p) => p.includes("/api/dashboard/fields"))).toBe(false)
+    expect(screen.getByText(/Reads the tables you can see/)).toBeTruthy()
+    expect(document.body.textContent).not.toContain("Reads the 0 tables")
+  })
 })
 
 describe("Ask why on a failed pipeline (WEB-17 T6)", () => {

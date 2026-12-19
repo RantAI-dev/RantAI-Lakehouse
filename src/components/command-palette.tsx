@@ -60,8 +60,19 @@ function failureLine(err: unknown): string {
 type Recent = { href: string; title: string };
 const RECENT_KEY = "rantai-recent-pages";
 
-function readRecents(): Recent[] {
-  try { return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]"); } catch { return []; }
+/** WEB-26/ADM-2: Recent pages belong to one signed-in account, not the browser. */
+function recentKey(userId: string): string {
+  return `${RECENT_KEY}:${userId}`;
+}
+
+function readRecents(userId: string | null): Recent[] {
+  if (!userId) return [];
+  try {
+    // Drop the old unscoped list so a previous person's pages cannot survive.
+    localStorage.removeItem(RECENT_KEY);
+    const parsed = JSON.parse(localStorage.getItem(recentKey(userId)) || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
 }
 
 /**
@@ -103,7 +114,8 @@ export function CommandPalette() {
   const pathname = usePathname();
   const { resolvedTheme, setTheme } = useTheme();
   // ADM-13 review round 1, S5: useAuth() with no fail-open path
-  const { hasPermission } = useAuth();
+  const { hasPermission, user } = useAuth();
+  const userId = user?.id ?? null;
   // ADM-2 decision 13, as the navbar does: a page no menu item names is
   // recorded under the workspace's name, not the product's.
   const branding = useBranding();
@@ -239,23 +251,24 @@ export function CommandPalette() {
   }, []);
 
   React.useEffect(() => {
-    if (open) setRecents(readRecents());
+    if (open) setRecents(readRecents(userId));
     else setSearch("");
-  }, [open]);
+  }, [open, userId]);
 
   // Record visited pages (for the Recent list).
   React.useEffect(() => {
     // The name is empty until the branding answers; a title recorded now
-    // would be the empty fallback and stay in the list.
-    if (branding.loading) return;
+    // would be the empty fallback and stay in the list. No account yet means
+    // no place to record it.
+    if (branding.loading || !userId) return;
     const title = pageTitleFor(pathname, branding.name);
     const href = pathname;
     try {
-      const prev = readRecents().filter((r) => r.href !== href);
+      const prev = readRecents(userId).filter((r) => r.href !== href);
       const next = [{ href, title }, ...prev].slice(0, 6);
-      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+      localStorage.setItem(recentKey(userId), JSON.stringify(next));
     } catch { /* ignore */ }
-  }, [pathname, branding.loading, branding.name]);
+  }, [pathname, branding.loading, branding.name, userId]);
 
   // QA LH-DATA-11-06: one score for every asset row keeps the server's order.
   const paletteFilter = React.useMemo(
