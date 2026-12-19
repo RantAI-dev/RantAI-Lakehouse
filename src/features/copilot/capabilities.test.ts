@@ -3,6 +3,14 @@ import { readFileSync } from "node:fs"
 
 import { CAPABILITIES, toolsFromCaps } from "./capabilities"
 
+describe("the pipeline run log tool (AI-51)", () => {
+  it("is offered in ask and build with the pipeline capability", () => {
+    for (const mode of ["ask", "build"] as const) {
+      expect(toolsFromCaps(new Set(["pipeline"]), mode)).toContain("get_pipeline_run_logs")
+    }
+  })
+})
+
 describe("toolsFromCaps", () => {
   it("offers ask_user with the Query Data capability in both modes", () => {
     expect(toolsFromCaps(new Set(["data"]), "ask")).toContain("ask_user")

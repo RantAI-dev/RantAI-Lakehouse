@@ -1005,6 +1005,186 @@ pub fn flagged(annotated: &str) -> (Vec<String>, bool) {
     )
 }
 
+/// Engine and database error identifiers a tool result may legitimately
+/// carry, and a model answer may only repeat when a tool result states them.
+/// `AI-48` (QA `LH-AI-33-01`): a failed `run_sql` shows a person the fixed
+/// sentence and reference, while the model's draft named `UNKNOWN_TABLE` as
+/// if the tool had returned that engine error. This is the closed list of
+/// names the guard recognises, plus the generic screaming-snake shapes
+/// below for names from the same error families.
+const KNOWN_ENGINE_ERROR_NAMES: &[&str] = &[
+    "UNKNOWN_TABLE",
+    "UNKNOWN_DATABASE",
+    "UNKNOWN_IDENTIFIER",
+    "NO_SUCH_COLUMN_IN_TABLE",
+    "SYNTAX_ERROR",
+    "ILLEGAL_TYPE_OF_ARGUMENT",
+    "TYPE_MISMATCH",
+    "NO_COMMON_TYPE",
+    "MEMORY_LIMIT_EXCEEDED",
+    "TIMEOUT_EXCEEDED",
+    "NO_FREE_CONNECTION",
+    "SOCKET_TIMEOUT",
+    "NETWORK_ERROR",
+    "ALL_CONNECTION_TRIES_FAILED",
+    "QUERY_WAS_CANCELLED",
+    "TABLE_NOT_FOUND",
+    "COLUMN_NOT_FOUND",
+    "CATALOG_NOT_FOUND",
+    "SCHEMA_NOT_FOUND",
+    "TABLE_ALREADY_EXISTS",
+    "NOT_IMPLEMENTED",
+    "PERMISSION_DENIED",
+    "ACCESS_DENIED",
+    "AUTHENTICATION_FAILED",
+    "CONNECTION_REFUSED",
+    "UNKNOWN_FUNCTION",
+    "UNKNOWN_FORMAT",
+    "BAD_ARGUMENTS",
+    "SYNTAXERROR",
+    "FUNCTION_NOT_FOUND",
+    "INVALID_FUNCTION_ARGUMENT",
+    "DIVISION_BY_ZERO",
+    "AMBIGUOUS_NAME",
+    "SQLSTATE",
+];
+
+/// Prefixes and suffixes that mark a screaming-snake identifier as an
+/// engine/database error name even when it is not on the closed list.
+const ERROR_NAME_PREFIXES: &[&str] = &["UNKNOWN_", "ERR_", "ERROR_", "SQL_", "DB_"];
+const ERROR_NAME_SUFFIXES: &[&str] = &[
+    "_ERROR",
+    "_EXCEPTION",
+    "_FAILED",
+    "_FAILURE",
+    "_DENIED",
+    "_NOT_FOUND",
+    "_EXCEEDED",
+    "_MISMATCH",
+    "_TIMEOUT",
+    "_EXISTS",
+    "_CANCELLED",
+    "_IMPLEMENTED",
+    "_UNSUPPORTED",
+    "_REFUSED",
+    "_UNAVAILABLE",
+    "_INVALID",
+    "_ABORTED",
+    "_CONFLICT",
+];
+
+/// Whether `token` names an engine or database error.
+fn looks_like_engine_error_name(token: &str) -> bool {
+    let upper = token.to_ascii_uppercase();
+    if KNOWN_ENGINE_ERROR_NAMES.contains(&upper.as_str()) {
+        return true;
+    }
+    if !upper.contains('_')
+        || !upper
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        || upper.starts_with('_')
+        || upper.ends_with('_')
+    {
+        return false;
+    }
+    ERROR_NAME_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || ERROR_NAME_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+}
+
+/// Every string leaf of `value`, lower-cased and newline-separated, so the
+/// guard can check whether a name really appears in a tool result.
+fn collect_result_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => {
+            out.push_str(&text.to_ascii_lowercase());
+            out.push('\n');
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_result_text(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_result_text(item, out);
+            }
+        }
+        Value::Number(_) | Value::Bool(_) | Value::Null => {}
+    }
+}
+
+fn push_unique(found: &mut Vec<String>, name: String) {
+    if !found.iter().any(|existing| existing == &name) {
+        found.push(name);
+    }
+}
+
+/// Engine and database error names in `answer` that no tool result in
+/// `trace` states (`AI-48`; QA `LH-AI-33-01`). The chat loop asks the model
+/// once to repair such a draft and the response body never ships one that
+/// survives: the person sees the fixed sentence and reference instead.
+#[must_use]
+pub fn fabricated_engine_error_names(answer: &str, trace: &[Value]) -> Vec<String> {
+    let mut evidence = String::new();
+    for entry in trace {
+        if let Some(result) = entry.get("result") {
+            collect_result_text(result, &mut evidence);
+        }
+    }
+    let lower = answer.to_ascii_lowercase();
+    let mut found = Vec::new();
+    for (needle, canonical) in [
+        ("db::exception", "DB::Exception"),
+        ("db::error", "DB::Error"),
+    ] {
+        if lower.contains(needle) && !evidence.contains(needle) {
+            push_unique(&mut found, canonical.to_owned());
+        }
+    }
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("code:") {
+        let after = &rest[at + "code:".len()..];
+        let trimmed = after.trim_start();
+        let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty()
+            && !evidence.contains(&format!("code: {digits}"))
+            && !evidence.contains(&format!("code:{digits}"))
+        {
+            push_unique(&mut found, format!("Code: {digits}"));
+        }
+        rest = after;
+    }
+    let mut token_start: Option<usize> = None;
+    for (idx, ch) in answer.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if token_start.is_none() {
+                token_start = Some(idx);
+            }
+        } else if let Some(start) = token_start.take() {
+            record_error_token(&answer[start..idx], &evidence, &mut found);
+        }
+    }
+    if let Some(start) = token_start {
+        record_error_token(&answer[start..], &evidence, &mut found);
+    }
+    found
+}
+
+fn record_error_token(token: &str, evidence: &str, found: &mut Vec<String>) {
+    if !looks_like_engine_error_name(token) {
+        return;
+    }
+    let upper = token.to_ascii_uppercase();
+    if !evidence.contains(&upper.to_ascii_lowercase()) {
+        push_unique(found, upper);
+    }
+}
+
 /// [`annotate_answer_in`] with no earlier conversation.
 #[cfg(test)]
 #[must_use]
@@ -1491,5 +1671,48 @@ mod evidence {
         assert_eq!(numbers, vec!["12".to_owned(), "3.4%".to_owned()]);
         assert!(omitted);
         assert_eq!(flagged("all good"), (Vec::new(), false));
+    }
+}
+
+#[cfg(test)]
+mod engine_error_guard_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn flags_engine_error_names_a_tool_result_did_not_state() {
+        let trace = vec![json!({
+            "tool": "run_sql",
+            "ok": false,
+            "result": {
+                "error": "This query reads a table that does not exist or that you cannot read. Reference: 3fc37a0664"
+            }
+        })];
+        let names = fabricated_engine_error_names(
+            "ClickHouse returned UNKNOWN_TABLE (DB::Exception, Code: 60).",
+            &trace,
+        );
+        assert_eq!(
+            names,
+            vec![
+                "DB::Exception".to_owned(),
+                "Code: 60".to_owned(),
+                "UNKNOWN_TABLE".to_owned()
+            ]
+        );
+        assert!(
+            fabricated_engine_error_names("The query names a column that does not exist.", &trace)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn allows_names_the_tool_result_itself_states() {
+        let trace = vec![json!({
+            "tool": "get_pipeline_run_logs",
+            "ok": true,
+            "result": { "lines": [{ "message": "step failed: UNKNOWN_TABLE in serving.mart_x" }] }
+        })];
+        assert!(fabricated_engine_error_names("The log says UNKNOWN_TABLE.", &trace).is_empty());
     }
 }

@@ -1922,11 +1922,17 @@ mod tests {
             assert_eq!(refused["reason"], json!("permission"), "{tool}");
             assert_eq!(refused["required"], json!("pipeline:write"), "{tool}");
         }
-        assert_eq!(
-            decide(false, Some(&reader), spec("list_pipelines"), &no_args()),
-            None,
-            "reading pipelines still works"
-        );
+        for read in [
+            "list_pipelines",
+            "list_pipeline_runs",
+            "get_pipeline_run_logs",
+        ] {
+            assert_eq!(
+                decide(false, Some(&reader), spec(read), &no_args()),
+                None,
+                "reading pipelines still works: {read}"
+            );
+        }
     }
 
     /// Named regression test for the privilege-escalation this task

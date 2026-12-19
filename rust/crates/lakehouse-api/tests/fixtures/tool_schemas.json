@@ -4715,6 +4715,25 @@
   {
     "type": "function",
     "function": {
+      "name": "get_pipeline_run_logs",
+      "description": "Read a bounded, redacted slice of one pipeline run's log (by runId from list_pipeline_runs): its error lines and newest lines. Use it to explain why a run failed.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string",
+            "description": "run id from list_pipeline_runs"
+          }
+        },
+        "required": [
+          "runId"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "trigger_pipeline",
       "description": "Run one pipeline now (by id). Different from trigger_lakehouse_build, which always runs the main Bronze -> Silver -> Gold rebuild. Optional runConfig (object) overrides the job's defaults — validated against the job's config schema before launch; an invalid config fails with a structured 400.",
       "parameters": {

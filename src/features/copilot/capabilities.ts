@@ -138,6 +138,7 @@ export const CAPABILITIES: Capability[] = [
       "trigger_lakehouse_build",
       "list_pipelines",
       "list_pipeline_runs",
+      "get_pipeline_run_logs",
       "trigger_pipeline",
       "retry_pipeline_run",
       "pause_pipeline",
@@ -148,7 +149,7 @@ export const CAPABILITIES: Capability[] = [
     ],
     // Ask mode sends these: the reads of this capability (see the type's `readTools`).
     readTools: [
-      "get_build_status", "list_pipelines", "list_pipeline_runs", "get_pipeline",
+      "get_build_status", "list_pipelines", "list_pipeline_runs", "get_pipeline", "get_pipeline_run_logs",
     ],
   },
   {
