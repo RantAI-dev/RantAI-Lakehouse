@@ -251,6 +251,47 @@ staging waived by product owner).** Evidence:
   lists all 3 edges correctly (row order observation above); no downstream
   chart exists. Evidence `LH-BLD-15-08_*.png`.
 
+### Reports track — `fix/qa-tharreq-rpt` (`RPT-4`)
+
+**Developer handoff (child agent).** Commit `eb5bb19e3` (RPT-4).
+Changes: history falls back to the active recipient count for a delivery
+recorded with 0 and formats timestamps with `formatDateTime`; delivery API
+timestamps are RFC 3339 and `parseTimestamp` also reads legacy Rust
+`OffsetDateTime` strings; changing/removing recipient chips resets the stale
+unallowed-domain refusal; store query `latest_failed_for_owner` feeds
+`reportFailures` in `GET /api/notifications` and the owner's console bell
+(visible boards only, fail-closed); added a real `MailServerUnreachable`
+scheduled-failure route test (5 failures increment `consecutiveFailures`,
+pause with `PAUSED_AFTER_FAILURES`, notify owner only; DEC-18
+`EMAIL_NOT_SET_UP` path stays uncounted/non-pausing).
+
+Checks run:
+- `cargo fmt --check` — clean.
+- `cargo test -p lakehouse-store --test it report_subscriptions` — 16 passed.
+- `cargo test -p lakehouse-api --lib routes::reports::tests` — 8 passed.
+- `cargo test -p lakehouse-api --test it report_routes::` — 18 passed.
+- `it ... route_auth::alerts::notifications` — 1 passed; `it ...
+  dashboard_comments_routes::` — 16 passed.
+- `bun test` on touched TS files — 66 passed, 0 failed; `notifications.test.ts`
+  — 5 passed.
+- `bun --bun eslint` on touched TS/TSX files — clean.
+- Not verified by developer: `cargo clippy` (shared target contention),
+  full `typecheck` (pre-existing `@tiptap/*` errors), browser/SMTP on gmktec;
+  orchestrator re-runs Rust checks/full block and gmktec retest.
+
+**Review (orchestrator).** Merged into `fix/qa-tharreq-20261219` at
+`5f6c3ba59`; review fix `5fb306881` updates the stale `report_runner.rs`
+comments that claimed the console has no per-user failure notice (the bell now
+lists `reportFailures`; email still goes to the owner for scheduled failures).
+Re-ran touched TS tests — 71 pass, 0 fail, 235 expect calls across 6 files;
+`bunx eslint` on all touched TS files — clean; `cargo fmt --all -- --check` —
+clean; `git diff --check` — clean. Rust scoped tests/clippy for this track are
+part of the final verification block before the PR.
+- [Observation, accepted] `latest_failed_for_owner` includes manual "Send now"
+  failures in the bell; QA F2 reported no console warning after manual and
+  scheduled failures, and manual failures remain uncounted/not emailed as
+  before (`RPT-1` R9).
+
 ## Out of scope
 
 - `SEC-108` and the other 14 "Dulu tanpa owner, sekarang Evan" tickets; they
