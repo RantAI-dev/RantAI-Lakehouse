@@ -26,12 +26,21 @@ export type KpiReading = {
   referenceBucket?: unknown
   /** `last_year` only: the change against the period before the latest one, so both comparisons show (BI-2-AC3). */
   previous?: { reference: number; delta: number; percent: number | null; tone: KpiReading["tone"]; bucket?: unknown } | null
+  /** `BI-84` (QA `LH-BI-2-03`): the current period contains today, so it is incomplete and comparisons use the same day span. */
+  partial: boolean
 }
 
 function num(v: unknown): number | null {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : Number.NaN
   return Number.isFinite(n) ? n : null
 }
+
+/** A server 0/1 flag (`__partial`, `__span_short`) as a boolean. */
+function flag(v: unknown): boolean {
+  return v === true || v === 1 || v === "1" || v === "true"
+}
+
+const SPAN_META = new Set(["v", "__span_v", "__partial", "__span_short", "__span_days"])
 
 function toneOf(delta: number, good: "up" | "down"): KpiReading["tone"] {
   if (delta === 0) return "flat"
@@ -50,35 +59,47 @@ export function readKpi(
   period?: string,
 ): KpiReading {
   if (!compare) {
-    return { value: num(rows[0]?.v), reference: null, mode: "none", delta: null, percent: null, tone: "flat", series: [] }
+    return { value: num(rows[0]?.v), reference: null, mode: "none", delta: null, percent: null, tone: "flat", series: [], partial: false }
   }
   if (compare.kind === "goal") {
     const value = num(rows[0]?.v)
     const goal = compare.value
-    if (value === null) return { value, reference: goal, mode: "goal", delta: null, percent: null, tone: "flat", series: [] }
+    if (value === null) return { value, reference: goal, mode: "goal", delta: null, percent: null, tone: "flat", series: [], partial: false }
     const delta = value - goal
     // Reaching the goal is "good" in the good direction: at or above it for up, at or below it for down.
     const tone: KpiReading["tone"] = delta === 0 ? "good" : toneOf(delta, good)
-    return { value, reference: goal, mode: "goal", delta, percent: goal === 0 ? null : (value / goal) * 100, tone, series: [] }
+    return { value, reference: goal, mode: "goal", delta, percent: goal === 0 ? null : (value / goal) * 100, tone, series: [], partial: false }
   }
-  const series = rows.map((r) => num(r.v)).filter((v): v is number => v !== null)
   const last = rows.length - 1
-  // A metric's comparison may leave the date column out: the bucket is the column that is not `v`.
-  const bucketKey = compare.dateColumn ?? Object.keys(rows[0] ?? {}).find((k) => k !== "v") ?? ""
-  if (compare.kind === "last_year") return readLastYear(rows, bucketKey, good, series, period ?? compare.period)
-  const value = num(rows[last]?.v)
-  const reference = rows.length > 1 ? num(rows[last - 1]?.v) : null
+  // `BI-84` (QA `LH-BI-2-03`): when the current period contains today, the
+  // server carries the like-for-like first-K-days value in `__span_v` and says
+  // which period is partial; compare those spans instead of full months.
+  const partial = flag(rows[last]?.__partial)
+  const valueOf = (row: Record<string, unknown> | undefined): number | null => {
+    if (!row) return null
+    return partial && "__span_v" in row ? num(row.__span_v) : num(row.v)
+  }
+  const shortSpan = (row: Record<string, unknown> | undefined) => partial && row !== undefined && flag(row.__span_short)
+  const series = rows.map((r) => valueOf(r)).filter((v): v is number => v !== null)
+  // A metric's comparison may leave the date column out: the bucket is the column that is not `v` or span metadata.
+  const bucketKey = compare.dateColumn ?? Object.keys(rows[0] ?? {}).find((k) => !SPAN_META.has(k)) ?? ""
+  if (compare.kind === "last_year") return readLastYear(rows, bucketKey, good, series, period ?? compare.period, partial, valueOf, shortSpan)
+  const value = valueOf(rows[last])
+  const referenceRow = rows.length > 1 ? rows[last - 1] : undefined
+  // A period with fewer days than the current span cannot form a like-for-like
+  // comparison; leave the percentage out and keep the partial label.
+  const reference = referenceRow && !shortSpan(referenceRow) ? valueOf(referenceRow) : null
   const valueBucket = rows[last]?.[bucketKey]
-  const referenceBucket = rows.length > 1 ? rows[last - 1]?.[bucketKey] : undefined
+  const referenceBucket = referenceRow?.[bucketKey]
   if (value === null || reference === null) {
-    return { value, reference, mode: "previous", delta: null, percent: null, tone: "flat", series, valueBucket, referenceBucket }
+    return { value, reference, mode: "previous", delta: null, percent: null, tone: "flat", series, valueBucket, referenceBucket, partial }
   }
   const delta = value - reference
   return {
     value, reference, mode: "previous", delta,
     // A previous value of zero has no percent change; the amount stands alone.
     percent: reference === 0 ? null : (delta / Math.abs(reference)) * 100,
-    tone: toneOf(delta, good), series, valueBucket, referenceBucket,
+    tone: toneOf(delta, good), series, valueBucket, referenceBucket, partial,
   }
 }
 
@@ -99,27 +120,37 @@ export function yearAgoKey(bucket: unknown, period: string | undefined): string 
  * found by its bucket (the server returns every period back to then, gaps leave the year-ago value
  * empty), plus the change against the period before the latest one.
  */
-function readLastYear(rows: readonly Record<string, unknown>[], bucketKey: string, good: "up" | "down", series: number[], period: string | undefined): KpiReading {
+function readLastYear(
+  rows: readonly Record<string, unknown>[],
+  bucketKey: string,
+  good: "up" | "down",
+  series: number[],
+  period: string | undefined,
+  partial: boolean,
+  valueOf: (row: Record<string, unknown> | undefined) => number | null,
+  shortSpan: (row: Record<string, unknown> | undefined) => boolean,
+): KpiReading {
   const last = rows.length - 1
-  const value = num(rows[last]?.v)
+  const value = valueOf(rows[last])
   const valueBucket = rows[last]?.[bucketKey]
   const key = yearAgoKey(valueBucket, period)
   const match = key ? rows.find((r, i) => i < last && String(r[bucketKey] ?? "").slice(0, 10) === key) : undefined
-  const reference = num(match?.v)
+  const reference = match && !shortSpan(match) ? valueOf(match) : null
   const referenceBucket = match?.[bucketKey]
-  const before = rows.length > 1 ? num(rows[last - 1]?.v) : null
+  const beforeRow = rows.length > 1 ? rows[last - 1] : undefined
+  const before = beforeRow && !shortSpan(beforeRow) ? valueOf(beforeRow) : null
   const previous =
     value !== null && before !== null
-      ? { reference: before, delta: value - before, percent: before === 0 ? null : ((value - before) / Math.abs(before)) * 100, tone: toneOf(value - before, good), bucket: rows[last - 1]?.[bucketKey] }
+      ? { reference: before, delta: value - before, percent: before === 0 ? null : ((value - before) / Math.abs(before)) * 100, tone: toneOf(value - before, good), bucket: beforeRow?.[bucketKey] }
       : null
   if (value === null || reference === null) {
-    return { value, reference, mode: "last_year", delta: null, percent: null, tone: "flat", series, valueBucket, referenceBucket, previous }
+    return { value, reference, mode: "last_year", delta: null, percent: null, tone: "flat", series, valueBucket, referenceBucket, previous, partial }
   }
   const delta = value - reference
   return {
     value, reference, mode: "last_year", delta,
     percent: reference === 0 ? null : (delta / Math.abs(reference)) * 100,
-    tone: toneOf(delta, good), series, valueBucket, referenceBucket, previous,
+    tone: toneOf(delta, good), series, valueBucket, referenceBucket, previous, partial,
   }
 }
 
