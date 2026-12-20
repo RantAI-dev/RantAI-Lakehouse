@@ -3347,6 +3347,37 @@ mod tests {
 
     use super::*;
 
+    /// `ADM-5` D9: every tool in [`TOOLS`] has exactly one row in
+    /// `crate::modules::TOOL_MODULES` (a module key or an explicit `None`
+    /// for a core module), and no row names a retired tool. Adding a tool
+    /// without deciding which module owns it fails here.
+    #[test]
+    fn every_registered_tool_has_exactly_one_module_assignment() {
+        let mut assigned: std::collections::HashMap<&str, Option<crate::modules::Module>> =
+            std::collections::HashMap::new();
+        for (name, module) in crate::modules::TOOL_MODULES {
+            assert!(
+                assigned.insert(name, *module).is_none(),
+                "duplicate module assignment for tool {name}"
+            );
+        }
+        for tool in TOOLS {
+            assert!(
+                assigned.contains_key(tool.name),
+                "tool {:?} has no module assignment in modules::TOOL_MODULES",
+                tool.name
+            );
+        }
+        for name in assigned.keys() {
+            assert!(
+                TOOLS.iter().any(|tool| tool.name == *name),
+                "modules::TOOL_MODULES names {:?}, which is not a registered tool",
+                name
+            );
+        }
+        assert_eq!(assigned.len(), TOOLS.len());
+    }
+
     #[test]
     fn tool_schemas_lists_every_registered_tool() {
         // 15 pre-T1 tools + 19 Tier 1 operations tools (5 alerts + 4

@@ -46,6 +46,7 @@ pub mod json;
 pub mod kafka_connect;
 pub mod lakehouse_catalog;
 pub mod lakekeeper_token;
+pub mod modules;
 pub mod next_run;
 pub mod orchestrator_reconciler;
 pub mod orchestrator_reloader;
