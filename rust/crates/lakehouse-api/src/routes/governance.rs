@@ -780,6 +780,25 @@ fn detail_of(action: &str, args: &Value) -> Option<String> {
     // ADM-28 / QA LH-ADM-16-06: a denied invite shows the attempted username
     // and role names in the audit row's Detail sentence, so the target can be
     // traced even though no account exists.
+    // ADM-28 / QA LH-ADM-12-05: a refused single sign-on row names the
+    // provider and subject it was for (the stored args), never a token or an
+    // email-shaped subject.
+    if action == "auth.oidc.login" {
+        let provider = args.get("provider").and_then(Value::as_str)?;
+        if provider.is_empty() {
+            return None;
+        }
+        let subject = args
+            .get("subject")
+            .and_then(Value::as_str)
+            .filter(|subject| !subject.is_empty() && !subject.contains('@'));
+        return Some(match subject {
+            Some(subject) => {
+                format!("Single sign-on attempt via provider {provider} for subject {subject}")
+            }
+            None => format!("Single sign-on attempt via provider {provider}"),
+        });
+    }
     if action == "identity.user.invite" {
         let username = args.get("username").and_then(Value::as_str)?;
         let roles = args
@@ -3856,6 +3875,32 @@ mod tests {
                 &json!({ "username": "u", "roles": [] })
             ),
             None
+        );
+    }
+
+    /// ADM-28 / QA `LH-ADM-12-05`: a refused OIDC sign-in's Detail names the
+    /// provider and subject so the target is traceable, never an email-shaped
+    /// subject or unrelated args.
+    #[test]
+    fn detail_of_a_refused_oidc_login_names_the_provider_and_subject() {
+        let args = json!({
+            "provider": "oidc:keycloak",
+            "subject": "qa-rem-jit-subject-1",
+            "unrelated": "never echoed",
+        });
+        let detail = detail_of("auth.oidc.login", &args).expect("a refused sign-in has a detail");
+        assert_eq!(
+            detail,
+            "Single sign-on attempt via provider oidc:keycloak for subject qa-rem-jit-subject-1"
+        );
+        assert!(!detail.contains("never echoed"));
+        assert_eq!(
+            detail_of(
+                "auth.oidc.login",
+                &json!({ "provider": "oidc:keycloak", "subject": "someone@example.test" })
+            )
+            .as_deref(),
+            Some("Single sign-on attempt via provider oidc:keycloak")
         );
     }
 
