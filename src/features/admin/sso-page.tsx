@@ -582,6 +582,14 @@ export function SsoPageForm({ canWrite }: { canWrite: boolean }) {
                 Test sign-in
               </Button>
             </div>
+            {/* QA `LH-ADM-12-02` (ADM-12): a refused test start (`POST
+                /api/settings/sso/test` answers a 400 before any provider page
+                opens) was swallowed. Show the server's sentence here. */}
+            {testAction.status === "error" ? (
+              <p role="alert" className="text-sm text-destructive">
+                {testAction.error.message}
+              </p>
+            ) : null}
           </section>
         </div>
       ) : null}
