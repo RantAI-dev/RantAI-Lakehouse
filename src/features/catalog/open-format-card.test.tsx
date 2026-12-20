@@ -109,7 +109,7 @@ const readBackBody = {
   published: true,
   formatVersion: 2,
   rowsInIceberg: 42,
-  snapshotId: { value: 12345, measured: true },
+  snapshotId: "12345",
   exportedAt: "2026-10-02T04:00:00Z",
 }
 
@@ -351,7 +351,7 @@ describe("OpenFormatCard", () => {
           published: false,
           formatVersion: null,
           rowsInIceberg: null,
-          snapshotId: { value: 999, measured: true },
+          snapshotId: "999",
           exportedAt: "2026-10-02T04:00:00Z",
         })
       }
@@ -535,6 +535,44 @@ describe("OpenFormatCard", () => {
     // PR #456 CI: the history is read only after the publication loads (plan D7), so wait for it.
     expect(await screen.findByText("Last published")).toBeDefined()
     expect(screen.getByText("Publishing is off; this copy is no longer updated.")).toBeDefined()
+  })
+
+  // QA LH-DATA-4-01 (DATA-4) / LH-DATA-66-01/-03 (DATA-66): the card's
+  // read-back snapshot and the Last 5 publish runs table both carry 64-bit
+  // Iceberg ids as strings; they must render exactly, never rounded by JS.
+  it("renders 64-bit snapshot ids verbatim on the card and in the last 5 publish runs", async () => {
+    const run: GoldExportRun = {
+      id: "run-1",
+      status: "success",
+      rowsExported: 42,
+      formatVersion: 2,
+      snapshotId: "3845107843128187258",
+      error: null,
+      triggeredBy: "user:test",
+      startedAt: "2026-10-02T04:00:00Z",
+      finishedAt: "2026-10-02T04:00:02Z",
+    }
+    mockApi((url) => {
+      if (url.includes("/publication")) {
+        return jsonResponse(publicationBody)
+      }
+      if (url.includes("/api/gold/export/mart_a") && !url.includes("/publication") && !url.includes("/exports")) {
+        return jsonResponse({ ...readBackBody, snapshotId: "8219238021878905502" })
+      }
+      if (url.includes("/api/gold/exports")) {
+        return jsonResponse({ mart: "mart_a", runs: [run] })
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    })
+
+    render(<OpenFormatCard assetId="serving.mart_a" />)
+    await waitFor(() =>
+      expect(screen.getByTestId("publication-status").textContent).toBe("Up to date"),
+    )
+    expect(await screen.findByText("8219238021878905502")).toBeDefined()
+    expect(await screen.findByText("3845107843128187258")).toBeDefined()
+    expect(screen.queryByText("8219238021878906000")).toBeNull()
+    expect(screen.queryByText("3845107843128187400")).toBeNull()
   })
 
   it("shows error text for failed runs in the last-5 table", async () => {
@@ -1152,7 +1190,7 @@ describe("OpenFormatCard — Silver assets (DATA-65)", () => {
           table: "orders_clean",
           formatVersion: 2,
           rowsExported: 42,
-          snapshotId: { value: 1, measured: true },
+          snapshotId: "1",
           exportedAt: "2026-10-02T04:00:00Z",
           copyExportedAt: null,
           latestCopy: null,

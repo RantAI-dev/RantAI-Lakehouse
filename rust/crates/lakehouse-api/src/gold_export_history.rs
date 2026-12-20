@@ -446,8 +446,12 @@ pub struct GoldExportRunRow {
     pub rows_exported: Option<u64>,
     /// Mirrors [`NewGoldExportRun::format_version`].
     pub format_version: Option<u8>,
-    /// Mirrors [`NewGoldExportRun::snapshot_id`].
-    pub snapshot_id: Option<i64>,
+    /// Mirrors [`NewGoldExportRun::snapshot_id`] as a decimal string; a
+    /// 64-bit Iceberg id is emitted as a JSON string so a browser's
+    /// `JSON.parse` cannot round it above JavaScript's
+    /// `Number.MAX_SAFE_INTEGER` (`2^53 - 1`). QA `LH-DATA-4-01`
+    /// (`DATA-4`) / `LH-DATA-66-01`/`-03` (`DATA-66`).
+    pub snapshot_id: Option<String>,
     /// Mirrors [`NewGoldExportRun::error`].
     pub error: Option<String>,
     /// Mirrors [`NewGoldExportRun::triggered_by`].
@@ -486,7 +490,7 @@ fn row_to_export_run(row: &serde_json::Map<String, Value>) -> GoldExportRunRow {
         // (and never quotes a `UInt8`); reading only strings turned every
         // real value into `None`.
         format_version: nullable_u64_col(row, "format_version").and_then(|v| u8::try_from(v).ok()),
-        snapshot_id: nullable_i64_col(row, "snapshot_id"),
+        snapshot_id: nullable_i64_col(row, "snapshot_id").map(|id| id.to_string()),
         error: row
             .get("error")
             .filter(|v| !v.is_null())
@@ -1044,7 +1048,7 @@ mod tests {
         let row = row_to_export_run(as_numbers.as_object().expect("object"));
         assert_eq!(row.rows_exported, Some(7));
         assert_eq!(row.format_version, Some(2));
-        assert_eq!(row.snapshot_id, Some(123));
+        assert_eq!(row.snapshot_id.as_deref(), Some("123"));
         assert_eq!(row.content_fingerprint, "7:999:111");
 
         let as_strings = serde_json::json!({
@@ -1055,7 +1059,7 @@ mod tests {
         let row = row_to_export_run(as_strings.as_object().expect("object"));
         assert_eq!(row.rows_exported, Some(7));
         assert_eq!(row.format_version, Some(2));
-        assert_eq!(row.snapshot_id, Some(-5));
+        assert_eq!(row.snapshot_id.as_deref(), Some("-5"));
 
         let as_nulls = serde_json::json!({
             "id": "r3", "status": "failed", "rows_exported": null,
@@ -1066,6 +1070,50 @@ mod tests {
         assert_eq!(row.rows_exported, None);
         assert_eq!(row.format_version, None);
         assert_eq!(row.snapshot_id, None);
+    }
+
+    /// QA `LH-DATA-4-01` (`DATA-4`) / `LH-DATA-66-01`/`-03` (`DATA-66`):
+    /// Iceberg snapshot ids are signed 64-bit and routinely exceed JavaScript's
+    /// `Number.MAX_SAFE_INTEGER` (`2^53 - 1`); the history row must serialize an
+    /// id as an exact decimal JSON string, never a number `JSON.parse` would round.
+    #[test]
+    fn export_run_row_serializes_a_64_bit_snapshot_id_as_an_exact_string() {
+        let as_number = serde_json::json!({
+            "id": "r1", "status": "success", "rows_exported": 7,
+            "format_version": 2, "snapshot_id": 8_219_238_021_878_905_502_i64,
+            "error": null, "triggered_by": "t", "content_fingerprint": "7:999:111",
+            "started_at": "s", "finished_at": "f"
+        });
+        let row = row_to_export_run(as_number.as_object().expect("object"));
+        assert_eq!(row.snapshot_id.as_deref(), Some("8219238021878905502"));
+        let serialized = serde_json::to_value(&row).expect("the history row serializes");
+        assert_eq!(
+            serialized["snapshotId"],
+            serde_json::json!("8219238021878905502")
+        );
+        assert!(serialized["snapshotId"].is_string(), "{serialized}");
+
+        // `ClickHouse` can also quote the Int64 column; it must read back and
+        // serialize as the same exact string.
+        let as_string = serde_json::json!({
+            "id": "r2", "status": "success", "rows_exported": 7,
+            "format_version": 2, "snapshot_id": "8454501483161507703",
+            "error": null, "triggered_by": "t", "content_fingerprint": "7:999:111",
+            "started_at": "s", "finished_at": "f"
+        });
+        let quoted = row_to_export_run(as_string.as_object().expect("object"));
+        let serialized = serde_json::to_value(&quoted).expect("the history row serializes");
+        assert_eq!(
+            serialized["snapshotId"],
+            serde_json::json!("8454501483161507703")
+        );
+        assert!(serialized["snapshotId"].is_string(), "{serialized}");
+
+        let mut no_snapshot = as_number.as_object().expect("object").clone();
+        no_snapshot.insert("snapshot_id".to_owned(), Value::Null);
+        let serialized = serde_json::to_value(row_to_export_run(&no_snapshot))
+            .expect("the history row serializes");
+        assert!(serialized["snapshotId"].is_null(), "{serialized}");
     }
     // ── content_fingerprint (DATA-10 T1 / SHOULD-FIX 1) ─────────────────
 

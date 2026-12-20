@@ -184,7 +184,7 @@ describe("GoldExportsPage", () => {
           published: false,
           formatVersion: null,
           rowsInIceberg: null,
-          snapshotId: { value: 999, measured: true },
+          snapshotId: "999",
           exportedAt: "2026-10-02T04:00:00Z",
         })
       }
@@ -271,7 +271,7 @@ describe("GoldExportsPage", () => {
           published: true,
           formatVersion: 2,
           rowsInIceberg: 42,
-          snapshotId: { value: 1, measured: true },
+          snapshotId: "1",
           exportedAt: "2026-11-27T04:00:00Z",
         })
       }
@@ -397,7 +397,7 @@ describe("GoldExportsPage", () => {
           published: true,
           formatVersion: 2,
           rowsInIceberg: 42,
-          snapshotId: { value: 12345, measured: true },
+          snapshotId: "12345",
           exportedAt: "2026-10-02T04:00:00Z",
         })
       }
@@ -415,5 +415,53 @@ describe("GoldExportsPage", () => {
     await waitFor(() => expect(posts).toBe(1))
     await waitFor(() => expect(cells()[2]?.textContent).toBe("On · Last publish failed"))
     expect(cells()[6]?.textContent).toBe("1")
+  })
+
+  // QA LH-DATA-4-01 (DATA-4) / LH-DATA-66-01/-03 (DATA-66): snapshot ids are
+  // 64-bit Iceberg ids carried as strings; rendering must never round them
+  // through a JS number or add locale separators.
+  it("renders a 64-bit snapshot id verbatim in the Snapshot cell", async () => {
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/api/dashboard/fields")) {
+        return jsonResponse({ marts: [{ name: "sales", rows: 42 }] })
+      }
+      if (url.includes("/publication")) {
+        return jsonResponse({
+          mart: "sales",
+          enabled: true,
+          updatedAt: "2026-11-27T00:00:00Z",
+          lastChangedAt: "2026-11-27T03:30:00Z",
+          lastExportedAt: "2026-11-27T04:00:00Z",
+          changedSinceExport: false,
+          lastFailure: null,
+          canEdit: false,
+          syncMode: "on_update",
+          schedule: null,
+          timeZone: null,
+          nextSyncAt: null,
+        })
+      }
+      if (url.includes("/consumers")) return jsonResponse(consumersRefusalBody)
+      if (url.includes("/api/gold/exports")) return jsonResponse({ mart: "sales", runs: [] })
+      if (url.includes("/api/gold/export/sales")) {
+        return jsonResponse({
+          namespace: "gold",
+          table: "sales",
+          published: true,
+          formatVersion: 2,
+          rowsInIceberg: 42,
+          snapshotId: "8219238021878905502",
+          exportedAt: "2026-11-27T04:00:00Z",
+        })
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    }) as unknown as typeof fetch
+
+    render(<GoldExportsPage />)
+    const row = (await screen.findByText("sales")).closest("tr") as HTMLTableRowElement
+    const cells = row.querySelectorAll("td")
+    await waitFor(() => expect(cells[5]?.textContent).toBe("8219238021878905502"))
+    expect(row.textContent).not.toContain("8219238021878906000")
   })
 })

@@ -5,7 +5,7 @@
  * Iceberg, a manual "Export now" trigger, export run history, and the
  * count of outside tools that read the published table (DATA-5).
  */
-import type { CountsWithheld, Measured } from "@/lib/measured"
+import type { CountsWithheld, Measured, MeasuredString } from "@/lib/measured"
 
 /**
  * DATA-65: the publication zone. Silver reads `silver.<mart>` and writes
@@ -32,7 +32,12 @@ export type GoldExportResult = {
   table: string
   formatVersion: number
   rowsExported: number
-  snapshotId: Measured
+  /**
+   * 64-bit Iceberg snapshot id as a decimal string (`null` only when the
+   * export committed no snapshot), so the browser never rounds it through a
+   * JS `number` (QA `LH-DATA-4-01` / `LH-DATA-66-01`/`-03`).
+   */
+  snapshotId: MeasuredString
   exportedAt: string | null
   /**
    * The ONE `_exported_at` stamp this publish wrote on every row
@@ -67,7 +72,8 @@ export type GoldReadBack = {
   published: boolean
   formatVersion: number | null
   rowsInIceberg: number | null
-  snapshotId: Measured
+  /** 64-bit Iceberg snapshot id as a decimal string, or `null` when unmeasured. */
+  snapshotId: MeasuredString
   exportedAt: string | null
 }
 
@@ -76,16 +82,18 @@ export type GoldReadBack = {
  * `gold_export_history::GoldExportRunRow`. `status` is a plain `String` on
  * the Rust side (not a serde enum), so it is widened per this repo's
  * `"a" | "b" | string` convention rather than treated as a closed union.
- * `rowsExported`/`formatVersion`/`snapshotId` use `Measured` because a
+ * `rowsExported`/`formatVersion` use `Measured` because a
  * failed run before any row was read genuinely never produced a count —
- * distinct from a run that produced `0`.
+ * distinct from a run that produced `0`. `snapshotId` is a 64-bit Iceberg id
+ * and uses `MeasuredString`: a decimal string, or `null` when unmeasured,
+ * never a JS `number` that would round it above `Number.MAX_SAFE_INTEGER`.
  */
 export type GoldExportRun = {
   id: string
   status: "success" | "failed" | string
   rowsExported: Measured
   formatVersion: Measured
-  snapshotId: Measured
+  snapshotId: MeasuredString
   error: string | null
   triggeredBy: string
   startedAt: string

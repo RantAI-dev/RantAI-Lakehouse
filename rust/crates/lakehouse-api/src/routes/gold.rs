@@ -711,7 +711,7 @@ pub async fn export(
         "table": result.table,
         "formatVersion": result.format_version,
         "rowsExported": result.rows_exported,
-        "snapshotId": result.snapshot_id,
+        "snapshotId": snapshot_id_json(result.snapshot_id),
         "exportedAt": result.exported_at_ms.and_then(millis_to_rfc3339),
         // DATA-6 M2: the ONE stamp this publish wrote on every row, so
         // "the rows of this publish" are addressable; microseconds are
@@ -1253,6 +1253,17 @@ pub async fn read_back(
     )))
 }
 
+/// A 64-bit Iceberg snapshot id as JSON.
+///
+/// Iceberg snapshot ids are signed 64-bit integers (routinely above
+/// JavaScript's `Number.MAX_SAFE_INTEGER`, `2^53 - 1`). A JSON number would be
+/// rounded silently by the browser's `JSON.parse`, so every Gold/Silver export
+/// response carries the decimal string; an unmeasured id stays JSON `null`.
+/// QA `LH-DATA-4-01` (`DATA-4`) and `LH-DATA-66-01`/`-03` (`DATA-66`).
+fn snapshot_id_json(snapshot_id: Option<i64>) -> Value {
+    snapshot_id.map_or(Value::Null, |id| Value::String(id.to_string()))
+}
+
 /// The body of `GET /api/gold/export/{mart}` and the assistant's
 /// `get_gold_export` tool, in one place so the two cannot drift (`DATA-49`,
 /// QA `LH-DATA-1-01`).
@@ -1295,7 +1306,7 @@ pub(crate) fn read_back_body_for_zone(
             "published": true,
             "formatVersion": readback.format_version,
             "rowsInIceberg": readback.rows,
-            "snapshotId": readback.snapshot_id,
+            "snapshotId": snapshot_id_json(readback.snapshot_id),
             "exportedAt": readback.exported_at_ms.and_then(millis_to_rfc3339),
         }),
     }
@@ -2578,8 +2589,32 @@ mod tests {
         assert_eq!(body["published"], Value::Bool(true));
         assert_eq!(body["formatVersion"], 2);
         assert_eq!(body["rowsInIceberg"], 5);
-        assert_eq!(body["snapshotId"], 42);
+        assert_eq!(body["snapshotId"], "42");
         assert_eq!(body["exportedAt"], "2023-11-14T22:13:20Z");
+    }
+
+    /// QA `LH-DATA-4-01` (`DATA-4`) / `LH-DATA-66-01`/`-03` (`DATA-66`):
+    /// Iceberg snapshot ids are signed 64-bit and routinely exceed JavaScript's
+    /// `Number.MAX_SAFE_INTEGER`; every export and read-back response must emit
+    /// them as exact decimal strings, never JSON numbers the browser would round.
+    #[test]
+    fn snapshot_ids_above_javascript_safe_integer_serialize_as_exact_strings() {
+        let snapshot_id = 8_219_238_021_878_905_502_i64;
+        assert_eq!(
+            snapshot_id_json(Some(snapshot_id)),
+            json!("8219238021878905502")
+        );
+        assert_eq!(snapshot_id_json(None), Value::Null);
+
+        let readback = gold_export::GoldReadBack {
+            format_version: 2,
+            rows: 5,
+            snapshot_id: Some(snapshot_id),
+            exported_at_ms: Some(1_700_000_000_000),
+        };
+        let body = read_back_body("orders_rollup", Some(&readback));
+        assert_eq!(body["snapshotId"], json!("8219238021878905502"));
+        assert!(body["snapshotId"].is_string(), "{body}");
     }
 
     // ── The stored and answered sentence (DATA-49, QA LH-DATA-1-01) ──────

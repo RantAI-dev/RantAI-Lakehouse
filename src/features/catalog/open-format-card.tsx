@@ -28,7 +28,7 @@ import { useService, useServiceAction, type ServiceState } from "@/hooks/use-ser
 import { formatDateTime } from "@/lib/format"
 import { freshnessLine, canPublishNow, SYNC_MODE_LABELS } from "@/lib/gold-freshness"
 import { READERS_SHOWN, consumerLine, consumerState } from "@/lib/gold-consumers"
-import { fmtMeasured } from "@/lib/measured"
+import { fmtMeasured, fmtMeasuredString } from "@/lib/measured"
 import { goldService } from "@/services"
 import type {
   GoldConsumers,
@@ -87,7 +87,7 @@ function LastFiveRuns({
             </TableCell>
             <TableCell>{fmtMeasured(r.rowsExported)}</TableCell>
             <TableCell>
-              {fmtMeasured(r.snapshotId, (v) => String(v))}
+              {fmtMeasuredString(r.snapshotId)}
             </TableCell>
           </TableRow>
         ))}
@@ -582,7 +582,7 @@ export function OpenFormatCard({ assetId }: { assetId: string }) {
               <dd className="col-span-2">{lastExport.data.exportedAt ? formatDateTime(lastExport.data.exportedAt) : "—"}</dd>
               <dt className="text-muted-foreground">Snapshot</dt>
               <dd className="col-span-2 font-mono text-xs">
-                {fmtMeasured(lastExport.data.snapshotId, (v) => String(v))}
+                {fmtMeasuredString(lastExport.data.snapshotId)}
               </dd>
             </>
           )}

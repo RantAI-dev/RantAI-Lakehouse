@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { fmtMeasured } from "./measured"
+import { fmtMeasured, fmtMeasuredString } from "./measured"
 
 describe("fmtMeasured", () => {
   it("renders an em dash for a value the backend did not measure", () => {
@@ -21,5 +21,15 @@ describe("fmtMeasured", () => {
       return String(n)
     })
     expect(calls).toBe(0)
+  })
+})
+
+describe("fmtMeasuredString", () => {
+  it("renders an em dash for a value the backend did not measure", () => {
+    expect(fmtMeasuredString(null)).toBe("—")
+  })
+
+  it("renders a 64-bit snapshot id verbatim, never through Number", () => {
+    expect(fmtMeasuredString("8219238021878905502")).toBe("8219238021878905502")
   })
 })

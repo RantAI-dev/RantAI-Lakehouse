@@ -10,9 +10,22 @@
  */
 export type Measured = number | null
 
+/**
+ * A string value the backend may or may not have measured — e.g. a 64-bit
+ * Iceberg snapshot id carried as a decimal string so `JSON.parse` never rounds
+ * it. `null` means "not measured", the same honesty distinction as
+ * {@link Measured}.
+ */
+export type MeasuredString = string | null
+
 /** Renders a {@link Measured} for display, as `—` when it was not measured. */
 export function fmtMeasured(v: Measured, f: (n: number) => string = String): string {
   return v === null ? "—" : f(v)
+}
+
+/** Renders a {@link MeasuredString} verbatim, as `—` when it was not measured. */
+export function fmtMeasuredString(v: MeasuredString): string {
+  return v === null ? "—" : v
 }
 
 /**
