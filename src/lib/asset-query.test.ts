@@ -6,7 +6,9 @@ import {
   assetSnapshotQueryHref,
   assetStarterSql,
   assetStudioTarget,
+  assetStudioTargetPending,
   NO_READABLE_TABLE,
+  rewriteStarterSqlForEngine,
   trinoBronzeName,
 } from "./asset-query"
 import type { LakehouseTableDetail } from "@/services/contracts/lakehouse"
@@ -290,5 +292,69 @@ describe("assetHasReadableTable", () => {
 describe("NO_READABLE_TABLE", () => {
   it("is the sentence the console shows for an asset with no readable table", () => {
     expect(NO_READABLE_TABLE).toBe("No readable table for this asset yet.")
+  })
+})
+
+describe("rewriteStarterSqlForEngine (QS-16 / LH-UX-9-01)", () => {
+  it("rewrites a ClickHouse Bronze catalog name for Trino", () => {
+    expect(
+      rewriteStarterSqlForEngine(
+        "SELECT * FROM icecat_api.`bronze.qa_gov6_allow` LIMIT 100",
+        "trino"
+      )
+    ).toBe("SELECT * FROM iceberg.bronze.qa_gov6_allow LIMIT 100")
+  })
+
+  it("rewrites a Trino Bronze catalog name for ClickHouse", () => {
+    expect(
+      rewriteStarterSqlForEngine(
+        "SELECT * FROM iceberg.bronze.qa_gov6_allow LIMIT 100",
+        "clickhouse"
+      )
+    ).toBe("SELECT * FROM icecat_api.`bronze.qa_gov6_allow` LIMIT 100")
+  })
+
+  it("rewrites any namespace and quoted table name, preserving aliases", () => {
+    expect(
+      rewriteStarterSqlForEngine(
+        'SELECT o.id FROM icecat_api.`silver.orders` AS o JOIN icecat_api.`bronze.order lines` b ON o.id = b.id',
+        "trino"
+      )
+    ).toBe(
+      'SELECT o.id FROM iceberg.silver.orders AS o JOIN iceberg.bronze."order lines" b ON o.id = b.id'
+    )
+    expect(
+      rewriteStarterSqlForEngine(
+        'SELECT * FROM iceberg."bronze"."order lines"',
+        "clickhouse"
+      )
+    ).toBe("SELECT * FROM icecat_api.`bronze.order lines`")
+  })
+
+  it("leaves SQL written for the target engine, comments and strings alone", () => {
+    const forTrino =
+      "SELECT * FROM iceberg.bronze.orders -- icecat_api.`bronze.orders`\nWHERE note = 'icecat_api.`bronze.orders`'"
+    expect(rewriteStarterSqlForEngine(forTrino, "trino")).toBe(forTrino)
+    const forClickHouse =
+      "SELECT * FROM icecat_api.`bronze.orders` -- iceberg.bronze.orders\nWHERE note = 'iceberg.bronze.orders'"
+    expect(rewriteStarterSqlForEngine(forClickHouse, "clickhouse")).toBe(forClickHouse)
+    // An unrelated catalog is not the Iceberg one either engine rewrites.
+    expect(rewriteStarterSqlForEngine("SELECT * FROM other.bronze.orders", "trino")).toBe(
+      "SELECT * FROM other.bronze.orders"
+    )
+  })
+})
+
+describe("assetStudioTargetPending (QS-16 / LH-UX-9-01)", () => {
+  it("waits only for an Iceberg candidate whose table detail is still loading", () => {
+    expect(assetStudioTargetPending(readable, null, true)).toBe(true)
+    expect(assetStudioTargetPending(readable, table, true)).toBe(false)
+    expect(assetStudioTargetPending(readable, null, false)).toBe(false)
+    expect(assetStudioTargetPending(iceberg, null, true)).toBe(true)
+  })
+
+  it("does not wait for a Silver stand-in or a non-Iceberg asset", () => {
+    expect(assetStudioTargetPending(standIn, null, true)).toBe(false)
+    expect(assetStudioTargetPending(plain, null, true)).toBe(false)
   })
 })

@@ -12,6 +12,7 @@ import {
   assetQueryStudioHref,
   assetStarterSql,
   assetStudioTarget,
+  assetStudioTargetPending,
   NO_READABLE_TABLE,
 } from "@/lib/asset-query"
 import { copyTextWithToast } from "@/lib/copy-text"
@@ -140,6 +141,10 @@ export function AssetOverview({
   // Iceberg read is still running the asset is given the benefit of the
   // doubt: the sentence waits for the answer.
   const readable = assetHasReadableTable(a, table, iceberg.status === "loading")
+  // QS-16 (LH-UX-9-01): hold the starter query and link as checking until the
+  // Iceberg read settles, so the card never offers the ClickHouse fallback
+  // name for a Bronze table that Trino can read.
+  const checkingTarget = assetStudioTargetPending(a, table, iceberg.status === "loading")
   const canRun = hasPermission("query:read")
   // QA `LH-DATA-15-07` F2 (`DATA-54`): the count is the registry's, and a
   // table that is gone has no rows to count. Any other failure of the read
@@ -183,7 +188,7 @@ export function AssetOverview({
         <Section
           title="Start a query"
           action={
-            readable ? (
+            readable && !checkingTarget ? (
               <div className="flex gap-1.5">
                 <Button size="sm" variant="ghost" onClick={() => void copyTextWithToast(sql, "Copied SQL")}>
                   <Copy />
@@ -201,7 +206,11 @@ export function AssetOverview({
             ) : undefined
           }
         >
-          {readable ? (
+          {checkingTarget ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              Checking whether this table is available on Trino…
+            </p>
+          ) : readable ? (
             <>
               <CodeBlock>{sql}</CodeBlock>
               <p className="text-xs text-muted-foreground">{`A starter query for ${engine}. Masking still applies when it runs.`}</p>

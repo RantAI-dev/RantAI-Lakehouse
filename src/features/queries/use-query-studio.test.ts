@@ -96,6 +96,81 @@ describe("useQueryStudio starter text", () => {
   })
 })
 
+// QS-16 (LH-UX-9-01): changing the engine must not leave a Bronze table's
+// starter query on the other engine's catalog name.
+describe("useQueryStudio engine switch SQL rewrite", () => {
+  const CH_STARTER = "SELECT * FROM icecat_api.`bronze.qa_gov6_allow` LIMIT 100"
+  const TRINO_STARTER = "SELECT * FROM iceberg.bronze.qa_gov6_allow LIMIT 100"
+
+  function stubLists() {
+    spyOn(queryService, "estimate").mockRejectedValue(new ServiceError("unavailable", "no estimate"))
+    spyOn(assetService, "listAssets").mockResolvedValue([])
+  }
+
+  it("auto-rewrites the untouched starter query when the engine changes, both ways", async () => {
+    window.localStorage.clear()
+    stubLists()
+    visit(`/query-studio?sql=${encodeURIComponent(CH_STARTER)}&engine=clickhouse`)
+    const hook = renderHook(() => useQueryStudio(queryDraftKey("u1", null)))
+
+    await waitFor(() => expect(hook.result.current.sql).toBe(CH_STARTER))
+    expect(hook.result.current.engine).toBe("clickhouse")
+    expect(hook.result.current.engineRewrite).toBeNull()
+
+    act(() => hook.result.current.setEngine("trino"))
+    expect(hook.result.current.engine).toBe("trino")
+    expect(hook.result.current.sql).toBe(TRINO_STARTER)
+    expect(hook.result.current.engineRewrite).toBeNull()
+
+    act(() => hook.result.current.setEngine("clickhouse"))
+    expect(hook.result.current.engine).toBe("clickhouse")
+    expect(hook.result.current.sql).toBe(CH_STARTER)
+    expect(hook.result.current.engineRewrite).toBeNull()
+  })
+
+  it("offers the rewrite for an edited query that still names the old catalog, and applies it on request", async () => {
+    window.localStorage.clear()
+    stubLists()
+    visit(`/query-studio?sql=${encodeURIComponent(CH_STARTER)}&engine=clickhouse`)
+    const hook = renderHook(() => useQueryStudio(queryDraftKey("u1", null)))
+    await waitFor(() => expect(hook.result.current.sql).toBe(CH_STARTER))
+
+    const edited = `${CH_STARTER} WHERE id > 0`
+    act(() => hook.result.current.setSql(edited))
+    act(() => hook.result.current.setEngine("trino"))
+
+    expect(hook.result.current.sql).toBe(edited)
+    expect(hook.result.current.engineRewrite).toMatchObject({
+      catalog: "icecat_api",
+      sql: `${TRINO_STARTER} WHERE id > 0`,
+    })
+
+    act(() => hook.result.current.engineRewrite?.apply())
+    expect(hook.result.current.sql).toBe(`${TRINO_STARTER} WHERE id > 0`)
+    expect(hook.result.current.engineRewrite).toBeNull()
+  })
+
+  it("offers the ClickHouse rewrite for a Trino catalog name on an edited ClickHouse tab", async () => {
+    window.localStorage.clear()
+    stubLists()
+    visit("/query-studio?sql=SELECT%201&engine=trino")
+    const hook = renderHook(() => useQueryStudio(queryDraftKey("u1", null)))
+    await waitFor(() => expect(hook.result.current.engine).toBe("trino"))
+
+    act(() => hook.result.current.setSql(TRINO_STARTER))
+    act(() => hook.result.current.setEngine("clickhouse"))
+
+    expect(hook.result.current.sql).toBe(TRINO_STARTER)
+    expect(hook.result.current.engineRewrite).toMatchObject({
+      catalog: "iceberg",
+      sql: CH_STARTER,
+    })
+    act(() => hook.result.current.engineRewrite?.apply())
+    expect(hook.result.current.sql).toBe(CH_STARTER)
+    expect(hook.result.current.engineRewrite).toBeNull()
+  })
+})
+
 // QS-12 (LH-QS-4-07), D15: a `/query-studio?run=<id>` handoff asks for that
 // one run and opens its SQL on the engine it ran on; an id outside the
 // caller's last 14 days opens no tab and says why.

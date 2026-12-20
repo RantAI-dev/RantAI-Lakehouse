@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   Copy,
   FileUp,
+  LoaderCircle,
   MoreHorizontal,
   Pencil,
   ShieldCheck,
@@ -42,7 +43,11 @@ import {
   DropdownMenuTrigger,
 } from "@rantai/design-system/ui/dropdown-menu"
 import { useAuth } from "@/features/auth/auth-provider"
-import { assetHasReadableTable, assetQueryStudioHref } from "@/lib/asset-query"
+import {
+  assetHasReadableTable,
+  assetQueryStudioHref,
+  assetStudioTargetPending,
+} from "@/lib/asset-query"
 import { copyTextWithToast } from "@/lib/copy-text"
 import { formatNumber, formatRelativeTime } from "@/lib/format"
 import { DATA_LAYER_LABEL } from "@/lib/status"
@@ -100,6 +105,10 @@ export function AssetHeader({
   // the Overview says why (owner, 2026-11-09).
   const canQuery =
     hasPermission("query:read") && assetHasReadableTable(a, table, iceberg.status === "loading")
+  // QS-16 (LH-UX-9-01): while a Bronze table's Iceberg read is in flight the
+  // link's engine is not known yet; hold it with "Checking…" rather than
+  // opening the ClickHouse fallback silently.
+  const checkingTarget = assetStudioTargetPending(a, table, iceberg.status === "loading")
   const drop = useDropTable(a, {
     enabled: canDropTable(a, iceberg, hasPermission),
     onDropped: iceberg.reload,
@@ -197,13 +206,29 @@ export function AssetHeader({
           </Button>
         ) : null}
         {canQuery ? (
-          <Button
-            className="max-sm:w-8 max-sm:px-0"
-            render={<Link href={assetQueryStudioHref(a, table)} />}
-          >
-            <SquareTerminal data-icon="inline-start" aria-hidden />
-            <span className="max-sm:sr-only">Query</span>
-          </Button>
+          checkingTarget ? (
+            <Button
+              variant="outline"
+              disabled
+              title="Checking whether this table is available on Trino…"
+              className="max-sm:w-8 max-sm:px-0"
+            >
+              <LoaderCircle
+                data-icon="inline-start"
+                className="animate-spin motion-reduce:animate-none"
+                aria-hidden
+              />
+              <span className="max-sm:sr-only">Checking…</span>
+            </Button>
+          ) : (
+            <Button
+              className="max-sm:w-8 max-sm:px-0"
+              render={<Link href={assetQueryStudioHref(a, table)} />}
+            >
+              <SquareTerminal data-icon="inline-start" aria-hidden />
+              <span className="max-sm:sr-only">Query</span>
+            </Button>
+          )
         ) : null}
       </div>
 

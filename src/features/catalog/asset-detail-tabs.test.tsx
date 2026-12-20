@@ -588,7 +588,8 @@ describe("Lineage tab", () => {
     url.search = "tab=lineage"
     renderTabs()
 
-    const href = screen.getByText("Query this asset").closest("a")?.getAttribute("href") ?? ""
+    const link = await screen.findByText("Query this asset")
+    const href = link.closest("a")?.getAttribute("href") ?? ""
     expect(new URL(href, "http://x").searchParams.get("engine")).toBe("clickhouse")
   })
 })
@@ -1673,13 +1674,13 @@ describe("Sample tab", () => {
     await waitFor(() => expect(fetchSpy.mock.calls.filter((c) => String(c[0]).includes("/sample?limit=")).length).toBe(2))
   })
 
-  it("puts Query Studio in the card's body, not the header slot that cannot shrink", () => {
+  it("puts Query Studio in the card's body, not the header slot that cannot shrink", async () => {
     stubApi()
     url.search = "tab=sample"
     renderTabs()
 
     const card = screen.getByText("Sample rows").closest("[data-slot=card]") as HTMLElement
-    const studio = within(card).getByText("Open in Query Studio")
+    const studio = await within(card).findByText("Open in Query Studio")
     expect(card.querySelector("[data-slot=card-header]")?.contains(studio)).toBe(false)
   })
 })
@@ -2676,13 +2677,18 @@ describe("Overview: the starter query", () => {
     expect(params.get("sql")).toContain("FROM icecat_api.`bronze.demo_orders`")
   })
 
-  it("says ClickHouse while the Iceberg table is still loading", async () => {
+  it("says it is still checking, with no Query Studio link, while the Iceberg table is loading (QS-16)", async () => {
     stubApi({ tablePending: true })
     renderTabs()
 
     const card = await useData()
-    expect(within(card).getByText(/^A starter query for ClickHouse\./)).toBeTruthy()
-    expect(engineOf(card).get("engine")).toBe("clickhouse")
+    expect(within(card).getByRole("status").textContent).toContain(
+      "Checking whether this table is available on Trino…"
+    )
+    // The engine follows the Iceberg read: no link opens the ClickHouse
+    // fallback while that answer is still on its way.
+    expect(within(card).queryByText("Open in Query Studio")).toBeNull()
+    expect(within(card).queryByText(/^A starter query for ClickHouse\./)).toBeNull()
   })
 
   it("says ClickHouse for the Silver model that stands in for a Bronze table", async () => {
@@ -2711,14 +2717,15 @@ describe("Overview: the starter query", () => {
     expect(within(card).queryByText(/FROM /)).toBeNull()
   })
 
-  it("keeps the starter query while the Iceberg table is still loading", async () => {
+  it("says it is still checking while the Iceberg table is loading, not that there is no table", async () => {
     stubApi({ tablePending: true })
     renderTabs({ ...BRONZE, queryTarget: undefined })
 
     const card = await useData()
-    // The sentence waits for the read: until it has answered, the card
-    // keeps the starter query it has always shown.
-    expect(within(card).getByText(/^A starter query for ClickHouse\./)).toBeTruthy()
+    // The sentence waits for the read: until it has answered, the card says
+    // the check is still running and shows neither the wrong engine nor the
+    // no-readable-table verdict.
+    expect(within(card).getByText(/Checking whether this table is available on Trino/)).toBeTruthy()
     expect(within(card).queryByText(NO_READABLE_TABLE)).toBeNull()
   })
 })
@@ -2734,11 +2741,10 @@ describe("Sample and Lineage tabs: the Query Studio link", () => {
     renderTabs({ ...BRONZE, queryTarget: undefined })
 
     expect(await screen.findByText("Sample rows")).toBeTruthy()
-    // The link is there while the Iceberg read runs, and gone once it has
-    // answered with no table: the wait is what proves the read has settled.
-    // The comparison answers with a boolean, so a failure prints one value
-    // and not the whole page.
+    // The read answered "no table": the link is gone and no checking state
+    // is left behind.
     await waitFor(() => expect(screen.queryByText("Open in Query Studio") === null).toBe(true))
+    expect(screen.queryByRole("button", { name: "Checking…" })).toBeNull()
   })
 
   it("offers no Query Studio link on the Lineage tab for an asset with no readable table", async () => {
@@ -2748,6 +2754,26 @@ describe("Sample and Lineage tabs: the Query Studio link", () => {
 
     expect(await screen.findByText("Open lineage graph")).toBeTruthy()
     await waitFor(() => expect(screen.queryByText("Query this asset") === null).toBe(true))
+    expect(screen.queryByRole("button", { name: "Checking…" })).toBeNull()
+  })
+
+  it("holds the Sample and Lineage links as checking while the Iceberg read is pending (QS-16)", async () => {
+    stubApi({ tablePending: true })
+    url.search = "tab=sample"
+    renderTabs()
+
+    const sampleCheck = await screen.findByRole("button", { name: "Checking…" })
+    expect((sampleCheck as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByText("Open in Query Studio")).toBeNull()
+    cleanup()
+
+    stubApi({ tablePending: true })
+    url.search = "tab=lineage"
+    renderTabs()
+    expect(await screen.findByText("Open lineage graph")).toBeTruthy()
+    const lineageCheck = await screen.findByRole("button", { name: "Checking…" })
+    expect((lineageCheck as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByText("Query this asset")).toBeNull()
   })
 
   it("keeps the link on the Sample tab for an asset whose Iceberg table is there", async () => {
@@ -3513,6 +3539,16 @@ describe("UX-8: the header, the lineage at a glance and the Overview", () => {
     renderPage()
     const query = await screen.findByRole("button", { name: "Query" })
     await waitFor(() => expect(query.getAttribute("href")).toContain("engine=trino"))
+  })
+
+  it("disables the header's Query as checking while a Bronze table's Iceberg read is pending (QS-16)", async () => {
+    stubApi({ tablePending: true })
+    renderPage()
+
+    const checking = await screen.findByRole("button", { name: "Checking…" })
+    expect((checking as HTMLButtonElement).disabled).toBe(true)
+    expect(checking.closest("a")).toBeNull()
+    expect(screen.queryByRole("button", { name: "Query" })).toBeNull()
   })
 
   it("offers Open in Query Studio on the Overview only with query:read, like the header's Query (review)", async () => {

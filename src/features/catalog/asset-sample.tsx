@@ -7,7 +7,11 @@ import { SectionCard } from "@/components/patterns/section-card"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useService } from "@/hooks/use-service"
-import { assetHasReadableTable, assetQueryStudioHref } from "@/lib/asset-query"
+import {
+  assetHasReadableTable,
+  assetQueryStudioHref,
+  assetStudioTargetPending,
+} from "@/lib/asset-query"
 import { typeFamily } from "@/lib/column-type"
 import { nextSort, sortedOrder, type SortState } from "@/lib/sample-grid"
 import { formatNumber } from "@/lib/format"
@@ -121,11 +125,25 @@ export function AssetSample({ asset: a, iceberg }: { asset: AssetDetail; iceberg
   // 2026-11-09).
   const table = icebergTableOf(iceberg)
   const readable = assetHasReadableTable(a, table, iceberg.status === "loading")
+  // QS-16 (LH-UX-9-01): the link's engine waits for the Iceberg read; show
+  // it as checking instead of opening the ClickHouse fallback.
+  const checkingTarget = assetStudioTargetPending(a, table, iceberg.status === "loading")
   const controls = readable ? (
     <div className="mb-2 flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
-      <Button size="sm" variant="outline" render={<Link href={assetQueryStudioHref(a, table)} />}>
-        Open in Query Studio
-      </Button>
+      {checkingTarget ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled
+          title="Checking whether this table is available on Trino…"
+        >
+          Checking…
+        </Button>
+      ) : (
+        <Button size="sm" variant="outline" render={<Link href={assetQueryStudioHref(a, table)} />}>
+          Open in Query Studio
+        </Button>
+      )}
     </div>
   ) : null
   // The larger sample failed but rows are on the page: keep them, say so above them.

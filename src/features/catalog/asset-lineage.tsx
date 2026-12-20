@@ -10,7 +10,11 @@ import { useAuth } from "@/features/auth/auth-provider"
 import { KIND_LABEL, focusIds, type LineageNode } from "@/features/governance/lineage-graph"
 import { UsedBy } from "@/features/governance/used-by"
 import { useService, type ServiceState } from "@/hooks/use-service"
-import { assetHasReadableTable, assetQueryStudioHref } from "@/lib/asset-query"
+import {
+  assetHasReadableTable,
+  assetQueryStudioHref,
+  assetStudioTargetPending,
+} from "@/lib/asset-query"
 import { boardHref } from "@/lib/dashboard-links"
 import { isIcebergCandidate } from "@/lib/lakehouse-view"
 import { governanceService } from "@/services"
@@ -314,6 +318,9 @@ export function AssetLineage({
   // 2026-11-09).
   const table = icebergTableOf(iceberg)
   const readable = assetHasReadableTable(a, table, iceberg.status === "loading")
+  // QS-16 (LH-UX-9-01): hold the link as checking until the Iceberg read
+  // settles, so a Bronze table proven on Trino never opens on ClickHouse.
+  const checkingTarget = assetStudioTargetPending(a, table, iceberg.status === "loading")
 
   return (
     <div className="flex flex-col gap-2">
@@ -329,9 +336,20 @@ export function AssetLineage({
           Open lineage graph
         </Button>
         {readable ? (
-          <Button size="sm" variant="ghost" render={<Link href={assetQueryStudioHref(a, table)} />}>
-            Query this asset
-          </Button>
+          checkingTarget ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled
+              title="Checking whether this table is available on Trino…"
+            >
+              Checking…
+            </Button>
+          ) : (
+            <Button size="sm" variant="ghost" render={<Link href={assetQueryStudioHref(a, table)} />}>
+              Query this asset
+            </Button>
+          )
         ) : null}
       </div>
 

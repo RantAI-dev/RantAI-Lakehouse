@@ -786,6 +786,53 @@ describe("QueryStudioPage UX-9 layout", () => {
     expect(screen.getByText("No pre-run estimate for Trino")).toBeTruthy()
   })
 
+  it("auto-rewrites an untouched asset starter query when the engine changes (QS-16 / LH-UX-9-01)", async () => {
+    stubNetwork()
+    const starter = "SELECT * FROM icecat_api.`bronze.qa_gov6_allow` LIMIT 100"
+    visit(`/query-studio?sql=${encodeURIComponent(starter)}&engine=clickhouse`)
+    const { container } = renderPage()
+    const editorText = () =>
+      Array.from(container.querySelectorAll(".cm-line"))
+        .map((line) => line.textContent ?? "")
+        .join("\n")
+
+    await waitFor(() => expect(editorText()).toBe(starter))
+    fireEvent.click(await screen.findByRole("button", { name: "Engine: ClickHouse" }))
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^Trino/ }))
+
+    await waitFor(() =>
+      expect(editorText()).toBe("SELECT * FROM iceberg.bronze.qa_gov6_allow LIMIT 100")
+    )
+    expect(screen.queryByRole("note")).toBeNull()
+  })
+
+  it("offers the rewrite for an edited query still naming icecat_api and applies it (QS-16 / LH-UX-9-01)", async () => {
+    stubNetwork()
+    seedDraft("SELECT * FROM icecat_api.`bronze.qa_gov6_allow` LIMIT 100 WHERE id > 0")
+    const { container } = renderPage()
+    const editorText = () =>
+      Array.from(container.querySelectorAll(".cm-line"))
+        .map((line) => line.textContent ?? "")
+        .join("\n")
+
+    await screen.findByRole("button", { name: "Engine: ClickHouse" })
+    fireEvent.click(screen.getByRole("button", { name: "Engine: ClickHouse" }))
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^Trino/ }))
+
+    const note = await screen.findByRole("note")
+    expect(note.textContent).toContain("icecat_api")
+    expect(note.textContent).toContain("Trino does not have")
+    expect(note.textContent).toContain("iceberg.bronze.<table>")
+
+    fireEvent.click(within(note).getByRole("button", { name: "Rewrite for Trino" }))
+    await waitFor(() =>
+      expect(editorText()).toBe(
+        "SELECT * FROM iceberg.bronze.qa_gov6_allow LIMIT 100 WHERE id > 0"
+      )
+    )
+    expect(screen.queryByRole("note")).toBeNull()
+  })
+
   it("opens the command menu with Ctrl+Shift+P and runs the item picked", async () => {
     stubNetwork()
     seedDraft("SELECT 1")
