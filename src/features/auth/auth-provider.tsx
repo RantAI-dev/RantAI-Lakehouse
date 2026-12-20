@@ -4,7 +4,9 @@ import * as React from "react";
 import { usePathname, useRouter } from "next/navigation";
 import * as authClient from "@/services/clients/auth";
 import type { AuthUser } from "@/services/clients/auth";
+import type { ModuleKey } from "@/services/contracts/auth";
 import { clearActiveTenantId, readActiveTenantId, writeActiveTenantId } from "@/services/http";
+import { isModuleDisabledIn } from "@/lib/modules";
 // The sidebar's remembered Dashboards row holds a title, so it is scoped to
 // the signed-in person here, next to the tenant key (PR #541 review
 // SHOULD-FIX 1). A browser-storage concern of the session, not a dashboard
@@ -154,7 +156,20 @@ type AuthContextValue = {
    * request), which is why we force a server refetch instead.
    */
   setActiveTenant: (id: string) => void;
+  /**
+   * `ADM-5` D14: the modules the installation's operator switched off in
+   * `.env`, read from `GET /api/auth/me` on every page load. `[]` when
+   * nothing is off, while loading, and for an older API that omits the lists.
+   */
+  disabledModules: ModuleKey[];
+  /** `ADM-5` D12/D14: the connector type names switched off for the installation (`[]` when none). */
+  disabledConnectorTypes: string[];
+  /** Whether `module` is switched off for this installation, including the dashboards→reports/embed rule (D6). */
+  isModuleDisabled: (module: ModuleKey) => boolean;
 };
+
+const EMPTY_DISABLED_MODULES: ModuleKey[] = [];
+const EMPTY_DISABLED_CONNECTOR_TYPES: string[] = [];
 
 const AuthContext = React.createContext<AuthContextValue | null>(null);
 
@@ -309,6 +324,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [user]
   );
 
+  // `ADM-5` D14: older API answers and fixtures omit the disabled lists;
+  // treating an absent list as empty keeps every existing session and test
+  // working with nothing switched off.
+  const disabledModules = user?.disabledModules ?? EMPTY_DISABLED_MODULES;
+  const disabledConnectorTypes = user?.disabledConnectorTypes ?? EMPTY_DISABLED_CONNECTOR_TYPES;
+
   const value = React.useMemo<AuthContextValue>(
     () => ({
       user,
@@ -323,8 +344,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // confirmed (`ADM-15`, #483 review).
       activeTenantId: user ? resolveActiveTenant(storedActiveTenantId, user.tenants) : null,
       setActiveTenant,
+      disabledModules,
+      disabledConnectorTypes,
+      isModuleDisabled: (module) => isModuleDisabledIn(disabledModules, module),
     }),
-    [user, status, load, logout, storedActiveTenantId, setActiveTenant]
+    [user, status, load, logout, storedActiveTenantId, setActiveTenant, disabledModules, disabledConnectorTypes]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -335,4 +359,14 @@ export function useAuth(): AuthContextValue {
   const ctx = React.useContext(AuthContext);
   if (!ctx) throw new Error("useAuth must be used within AuthProvider");
   return ctx;
+}
+
+/**
+ * The auth context when present, `null` otherwise. Used by the Copilot Tools
+ * menu and similar leaf widgets that existing unit tests render without the
+ * provider: outside the shell there is no installation switch to apply, so
+ * the caller sees every capability as on.
+ */
+export function useOptionalAuth(): AuthContextValue | null {
+  return React.useContext(AuthContext);
 }

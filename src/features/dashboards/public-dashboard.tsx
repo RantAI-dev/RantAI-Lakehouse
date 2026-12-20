@@ -20,6 +20,7 @@ import { LinkGone, PasswordGate, TICKET_HEADER, openPublic, readTicket } from ".
 import { BrandPicture } from "@/components/brand-picture";
 import { useBranding } from "@/hooks/use-branding";
 import { PRODUCT_BYLINE, PRODUCT_LOGO_DARK, PRODUCT_LOGO_LIGHT } from "@/lib/product-branding";
+import { MODULE_DISABLED_MESSAGE } from "@/lib/modules";
 
 type Cell = { columns: string[]; rows: Record<string, unknown>[] } | TileFailure;
 type Payload = {
@@ -56,7 +57,7 @@ export function PublicDashboard({ token }: { token: string }) {
   const dark = look.dark;
   const fixedTheme = look.className !== "";
   const [tabId, setTabId] = React.useState<string | null>(null);
-  const [state, setState] = React.useState<"loading" | "ok" | "notfound" | "password" | "error">("loading");
+  const [state, setState] = React.useState<"loading" | "ok" | "notfound" | "password" | "error" | "switched_off">("loading");
   // Bumped when the password page succeeds, so the dashboard is asked for again.
   const [attempt, setAttempt] = React.useState(0);
   // PR #246 review BLOCKER 1: an uploaded map's boundary is read through the
@@ -88,6 +89,7 @@ export function PublicDashboard({ token }: { token: string }) {
         // redirect would be wrong for a viewer who has no account.
         const result = await openPublic<Payload>(token);
         if (!alive) return;
+        if (result.kind === "switched_off") { setState("switched_off"); return; }
         if (result.kind === "gone") { setState("notfound"); return; }
         if (result.kind === "password") { setState("password"); return; }
         if (result.kind === "error") { setState("error"); return; }
@@ -100,6 +102,13 @@ export function PublicDashboard({ token }: { token: string }) {
     return () => { alive = false; };
   }, [token, attempt]);
 
+  if (state === "switched_off") {
+    return (
+      <Centered>
+        <p className="text-lg font-semibold">{MODULE_DISABLED_MESSAGE}</p>
+      </Centered>
+    );
+  }
   if (state === "notfound") return <LinkGone />;
   if (state === "password") {
     return <PasswordGate token={token} onOpen={() => { setState("loading"); setAttempt((n) => n + 1); }} />;

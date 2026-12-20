@@ -24,6 +24,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { toast } from "sonner"
 import { ConnectorDetailPage } from "./connector-detail-page"
+import { SWITCHED_OFF_RUN_REASON } from "@/lib/connectors/switched-off"
 
 const originalFetch = global.fetch
 
@@ -329,6 +330,42 @@ describe("ConnectorDetailPage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Delete" }))
     const dialog = await screen.findByRole("dialog")
     expect(within(dialog).getByText(/the token stays valid there until it expires/)).toBeDefined()
+  })
+
+  // ADM-5 D12/D14 / ADM-5-AC8: an existing connector of a switched-off type
+  // stays readable, is marked "Switched off", and Run now is disabled with
+  // the reason as its tooltip.
+  it("marks a switched-off connector in the header and disables Run now with the reason", async () => {
+    url.search = "?tab=ingest"
+    stubFetch(
+      {
+        "GET /api/connectors/conn-a/ingest-spec": () =>
+          json({ ...SPEC, sourceObjects: [{ name: "public.orders", target: "orders", loadMode: "replace" }] }),
+      },
+      { ...DETAIL, switchedOff: true },
+    )
+    render(<ConnectorDetailPage connectorId="conn-a" />)
+    const title = await screen.findByRole("heading", { level: 1, name: "db demo" })
+    expect(within(title.parentElement as HTMLElement).getByText("Switched off")).toBeDefined()
+    const runNow = (await screen.findByRole("button", { name: "Run now" })) as HTMLButtonElement
+    expect(runNow.disabled).toBe(true)
+    expect(runNow.getAttribute("title")).toBe(SWITCHED_OFF_RUN_REASON)
+    expect(await screen.findByText(SWITCHED_OFF_RUN_REASON)).toBeDefined()
+  })
+
+  it("also recognises a switched-off type from the session's disabledConnectorTypes list", async () => {
+    url.search = "?tab=ingest"
+    stubFetch(
+      {
+        "GET /api/connectors/conn-a/ingest-spec": () =>
+          json({ ...SPEC, sourceObjects: [{ name: "public.orders", target: "orders", loadMode: "replace" }] }),
+      },
+      { ...DETAIL, switchedOff: false },
+    )
+    render(<ConnectorDetailPage connectorId="conn-a" disabledConnectorTypes={["PostgreSQL"]} />)
+    const title = await screen.findByRole("heading", { level: 1, name: "db demo" })
+    expect(within(title.parentElement as HTMLElement).getByText("Switched off")).toBeDefined()
+    expect((await screen.findByRole("button", { name: "Run now" }) as HTMLButtonElement).disabled).toBe(true)
   })
 
   it("marks a paused connector in the header and holds Run now back with the reason", async () => {

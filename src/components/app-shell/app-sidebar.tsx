@@ -33,8 +33,7 @@ import { cn } from "@/lib/utils"
 import {
   NAV_GROUPS,
   activeNavHref,
-  canOpen,
-  filterNavSectionsForInstallMode,
+  visibleNavGroups,
   type NavGroup,
   type NavItem,
 } from "./nav-config"
@@ -128,7 +127,7 @@ export function AppSidebar() {
   const activeHref = activeNavHref(pathname)
   const { state, isMobile, setOpenMobile } = useSidebar()
   const iconMode = state === "collapsed"
-  const { user, hasPermission, logout } = useAuth()
+  const { user, hasPermission, logout, disabledModules, isModuleDisabled } = useAuth()
 
   // `BI-44`: the deployment route is `settings:write`-gated, so only a
   // holder of that permission asks for it. Everyone else — and a request
@@ -136,14 +135,16 @@ export function AppSidebar() {
   // for a non-admin role is not an acceptable way to learn the mode
   // (`WEB-11` / `ADM-13`). The pure filter does the hiding once answered.
   const deployment = useDeploymentSettings(hasPermission("settings:write"))
+  // `ADM-5` D14: switched-off modules are hidden here, beside the BI-44
+  // install-mode and ADM-13 permission filters, through the one pure helper
+  // the command palette also reads.
   const groups = React.useMemo(() => {
-    return filterNavSectionsForInstallMode(NAV_GROUPS, deployment?.installMode)
-      .map((g) => ({
-        ...g,
-        items: g.items.filter((it) => canOpen(it.href, hasPermission)),
-      }))
-      .filter((g) => g.items.length > 0)
-  }, [hasPermission, deployment?.installMode])
+    return visibleNavGroups(NAV_GROUPS, {
+      installMode: deployment?.installMode,
+      disabledModules,
+      hasPermission,
+    })
+  }, [hasPermission, deployment?.installMode, disabledModules])
   const activeGroup = groups.find((g) => g.items.some((it) => it.href === activeHref))
   const defaultOpenLabels = React.useMemo(
     () => groups.filter((g) => g.defaultOpen).map((g) => g.label),
@@ -156,7 +157,9 @@ export function AppSidebar() {
   // WEB-18: on a conversation the sidebar lists the chats instead of the menu. "Back to menu"
   // brings the menu back for this visit only: any navigation (another page, the browser's Back)
   // resets it, so the next conversation opens on its chats again.
-  const hasAssistant = hasPermission("assistant:use") || hasPermission("assistant:ask")
+  // `ADM-5` decision 5: with the assistant module switched off the chat
+  // list and the Home row's "AI chats" action are not offered either.
+  const hasAssistant = (hasPermission("assistant:use") || hasPermission("assistant:ask")) && !isModuleDisabled("assistant")
   const onConversation = pathname === CONVERSATION_PATH && hasAssistant
   // Owner QA 2026-11-14: Home's split row opens the list on any page, so the view is the route's
   // default (the list on a conversation, the menu elsewhere) unless the person chose one for this
@@ -295,7 +298,8 @@ export function AppSidebar() {
             // A split row (shadcn's button group): the label part and, at the right end, a square
             // part that is the whole touch target for a second destination, one thin separator
             // between them. Each part lights up on its own; the active route lights only its own part.
-            const action = first.action
+            // `ADM-5` decision 5: no chat-list action while the assistant module is off.
+            const action = hasAssistant ? first.action : undefined
             const href = action?.href
             const actionActive = !!action && (href ? pathname === href || pathname.startsWith(`${href}/`) : onConversation)
             const labelActive = active && !actionActive

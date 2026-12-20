@@ -244,7 +244,7 @@ const SESSION = {
  */
 function stubApi(
   branding: unknown,
-  options: { hold?: boolean; permissions?: string[]; deployment?: unknown } = {},
+  options: { hold?: boolean; permissions?: string[]; deployment?: unknown; disabledModules?: string[] } = {},
 ): { requested: string[]; release: () => void } {
   const requested: string[] = []
   let release: () => void = () => {}
@@ -255,7 +255,11 @@ function stubApi(
     const url = String(input)
     requested.push(url)
     if (url.includes("/api/auth/me")) {
-      return json({ ...SESSION, permissions: options.permissions ?? SESSION.permissions })
+      return json({
+        ...SESSION,
+        permissions: options.permissions ?? SESSION.permissions,
+        disabledModules: options.disabledModules ?? [],
+      })
     }
     if (url.includes("/api/settings/deployment")) {
       return json(options.deployment ?? { features: [] })
@@ -450,5 +454,28 @@ describe("BI-44: the sidebar asks for the install mode only where it may", () =>
     )
     renderBranded()
     expect(await screen.findByRole("link", { name: /^pipelines/i })).toBeTruthy()
+  })
+})
+
+// ADM-5 D14 / ADM-5-AC2: switched-off modules disappear from the sidebar.
+describe("ADM-5: the sidebar hides switched-off modules", () => {
+  it("hides their entries and keeps the core entries, including Home for the assistant-off fallback", async () => {
+    stubApi(
+      { workspaceName: null, logo: null, logoDark: null, icon: null },
+      {
+        permissions: ["*:*"],
+        disabledModules: ["assistant", "pipelines", "dashboards", "query_studio", "alerts"],
+      },
+    )
+    renderBranded()
+    expect(await screen.findByRole("link", { name: "Catalog" })).toBeTruthy()
+    expect(screen.getByRole("link", { name: "Home" })).toBeTruthy()
+    expect(screen.queryByRole("link", { name: "Pipelines" })).toBeNull()
+    expect(screen.queryByRole("link", { name: "Dashboards" })).toBeNull()
+    expect(screen.queryByRole("link", { name: "Query Studio" })).toBeNull()
+    expect(screen.queryByRole("link", { name: "Alerts" })).toBeNull()
+    // Decision 5: with the assistant off Home has no "AI chats" action.
+    expect(screen.queryByRole("link", { name: "AI chats" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "AI chats" })).toBeNull()
   })
 })

@@ -1,8 +1,12 @@
+const pushed: string[] = []
+
 mock.module("next/navigation", () => ({
   usePathname: () => "/",
   useSearchParams: () => new URLSearchParams(),
   useRouter: () => ({
-    push: () => {},
+    push: (to: string) => {
+      pushed.push(to)
+    },
     replace: () => {},
     refresh: () => {},
     back: () => {},
@@ -23,6 +27,7 @@ import { resetHomeBackgroundMemory } from "./use-home-background"
 afterEach(() => {
   cleanup()
   mock.restore()
+  pushed.length = 0
   window.localStorage.clear()
 })
 
@@ -37,7 +42,7 @@ const STATUS_SENTENCES = [
   "every dataset has data",
 ]
 
-const me = (permissions: string[]) =>
+const me = (permissions: string[], extra: Record<string, unknown> = {}) =>
   json({
     id: "u_viewer",
     name: "Alice Viewer",
@@ -45,6 +50,7 @@ const me = (permissions: string[]) =>
     roles: ["Viewer"],
     permissions,
     tenants: [],
+    ...extra,
   })
 
 const layout = () =>
@@ -352,6 +358,54 @@ describe("Ask why on a failed pipeline (WEB-17 T6)", () => {
     expect(document.activeElement).toBe(box)
     expect(screen.getByRole("button", { name: "Ask", pressed: true })).toBeTruthy()
     expect(requested.some((p) => p.includes("/api/ai/chat"))).toBe(false)
+  })
+})
+
+// ADM-5 decision 5 / ADM-5-AC12: with the assistant module switched off,
+// Home shows the Data Explorer search instead of the chat composer.
+describe("Home with the assistant module switched off (ADM-5-AC12)", () => {
+  it("shows the Data Explorer search instead of the composer, sends no AI request, and searches the catalog", async () => {
+    resetHomeBackgroundMemory()
+    const requested: string[] = []
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      requested.push(path)
+      if (path.includes("/api/auth/me")) {
+        return Promise.resolve(me(["assistant:ask", "catalog:read"], { disabledModules: ["assistant"] }))
+      }
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+
+    render(
+      <AuthProvider>
+        <HomePage />
+      </AuthProvider>,
+    )
+
+    const search = await screen.findByLabelText("Search the Data Explorer")
+    expect(screen.queryByLabelText("Message AI Copilot", { selector: "textarea" })).toBeNull()
+    expect(screen.queryByLabelText("Message AI Copilot")).toBeNull()
+    expect(document.body.textContent).toContain("AI Copilot is switched off on this installation")
+    expect(requested.some((p) => p.includes("/api/ai"))).toBe(false)
+
+    fireEvent.change(search, { target: { value: "orders etl" } })
+    fireEvent.click(screen.getByRole("button", { name: "Search" }))
+    expect(pushed).toEqual(["/catalog?search=orders%20etl"])
+  })
+
+  it("keeps the chat composer when the assistant module is on", async () => {
+    resetHomeBackgroundMemory()
+    spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.includes("/api/auth/me")) return Promise.resolve(me(["assistant:ask"]))
+      if (path.includes("/api/home/layout")) return Promise.resolve(layout())
+      if (path.includes("/api/ai/sessions")) return Promise.resolve(json({ sessions: [] }))
+      return Promise.resolve(json({}))
+    }) as unknown as typeof fetch)
+    renderHome()
+    expect(await screen.findByText(/Alice Viewer/)).toBeTruthy()
+    expect(screen.getByLabelText("Message AI Copilot", { selector: "textarea" })).toBeTruthy()
+    expect(screen.queryByLabelText("Search the Data Explorer")).toBeNull()
   })
 })
 

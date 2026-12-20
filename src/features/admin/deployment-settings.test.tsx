@@ -84,6 +84,38 @@ describe("DeploymentSettings (ADM-6)", () => {
   })
 })
 
+// ADM-5 D14 / ADM-5-AC10: the read-only list of what the operator switched
+// off in .env.
+describe("DeploymentSettings switched-off features (ADM-5)", () => {
+  it("lists the switched-off modules and connector types read-only, noting they are set in .env", async () => {
+    mockApi()
+    render(
+      <DeploymentSettings
+        disabledModules={["pipelines", "reports"]}
+        disabledConnectorTypes={["Kafka", "MongoDB"]}
+      />
+    )
+    const section = await screen.findByRole("region", { name: "Switched-off features" })
+    for (const name of ["pipelines", "reports", "Kafka", "MongoDB"]) {
+      expect(within(section).getByText(name)).toBeTruthy()
+    }
+    expect(within(section).getByText(/LAKEHOUSE_DISABLED_MODULES/)).toBeTruthy()
+    expect(within(section).getByText(/LAKEHOUSE_DISABLED_CONNECTOR_TYPES/)).toBeTruthy()
+    expect(within(section).getByText(/\.env/)).toBeTruthy()
+    // Read-only: no control that could change the switch.
+    expect(within(section).queryByRole("button")).toBeNull()
+    expect(within(section).queryByRole("checkbox")).toBeNull()
+    expect(within(section).queryByRole("switch")).toBeNull()
+  })
+
+  it("says None for both lists when nothing is switched off", async () => {
+    mockApi()
+    render(<DeploymentSettings />)
+    const section = await screen.findByRole("region", { name: "Switched-off features" })
+    expect(within(section).getAllByText("None")).toHaveLength(2)
+  })
+})
+
 describe("DeploymentSettings installation summary (BI-44 AC5)", () => {
   it("shows the full lakehouse and the ClickHouse engine when the deployment reports them", async () => {
     mockApi({ ...DEPLOYMENT, installMode: "full", queryEngine: "clickhouse" })

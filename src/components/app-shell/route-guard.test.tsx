@@ -31,7 +31,7 @@ afterEach(() => {
   currentPathname = "/"
 })
 
-function signInWith(permissions: string[]) {
+function signInWith(permissions: string[], disabledModules: string[] = []) {
   global.fetch = mock(async () =>
     new Response(
       JSON.stringify({
@@ -41,6 +41,7 @@ function signInWith(permissions: string[]) {
         roles: ["Viewer"],
         permissions,
         tenants: [{ id: "t1", name: "Default Tenant", role: "Viewer" }],
+        disabledModules,
       }),
       { status: 200, headers: { "Content-Type": "application/json" } },
     ),
@@ -119,6 +120,28 @@ describe("the route guard tells a missing page from a page that is not for the p
   it("shows a page that exists to a person who holds its permission", async () => {
     currentPathname = "/admin/settings"
     signInWith(["settings:write"])
+    renderGuard()
+    await waitFor(() => expect(screen.getByText("The page itself")).toBeTruthy())
+  })
+
+  it("shows the switched-off page for a switched-off module URL, even without that page's permission (ADM-5-AC3)", async () => {
+    currentPathname = "/pipelines"
+    signInWith(["dashboard:read"], ["pipelines"])
+    renderGuard()
+    expect(await screen.findByText("This feature is switched off on this installation.")).toBeTruthy()
+    expect(screen.queryByText("The page itself")).toBeNull()
+    expect(screen.queryByText("You don't have access")).toBeNull()
+  })
+
+  it("shows the switched-off page at /copilot while keeping Home for the assistant-off fallback (ADM-5-AC12)", async () => {
+    currentPathname = "/copilot"
+    signInWith(["assistant:ask"], ["assistant"])
+    renderGuard()
+    expect(await screen.findByText("This feature is switched off on this installation.")).toBeTruthy()
+    expect(screen.queryByText("The page itself")).toBeNull()
+
+    cleanup()
+    currentPathname = "/"
     renderGuard()
     await waitFor(() => expect(screen.getByText("The page itself")).toBeTruthy())
   })

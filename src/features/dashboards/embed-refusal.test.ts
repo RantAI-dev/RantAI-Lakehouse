@@ -15,6 +15,12 @@ describe("embedRefusalMessage", () => {
     expect(embedRefusalMessage(503, { error: "embedding is not configured" })).toBe(EMBED_NOT_CONFIGURED)
   })
 
+  it("says the module is switched off when the API answers 404 module_disabled (ADM-5 D3)", () => {
+    expect(embedRefusalMessage(404, { error: "module_disabled" })).toBe(
+      "This feature is switched off on this installation."
+    )
+  })
+
   it("every other answer is the plain unavailable line, whatever its text", () => {
     expect(embedRefusalMessage(403, { error: "embedding_disabled" })).toBe(EMBED_UNAVAILABLE)
     expect(embedRefusalMessage(404, { error: "not_found" })).toBe(EMBED_UNAVAILABLE)

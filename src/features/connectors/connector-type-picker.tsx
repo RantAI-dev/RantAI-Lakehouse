@@ -104,18 +104,29 @@ export function ConnectorTypePicker({
   types,
   value,
   onChange,
+  disabledTypes = [],
 }: {
   types: ConnectorType[]
   value: string | null
   onChange: (name: string) => void
+  /**
+   * `ADM-5` D14 (`ADM-5-AC6`): connector type names the installation switched
+   * off. The API already drops them from `listTypes`; filtering here too
+   * keeps the picker honest against an older server or a cached list.
+   */
+  disabledTypes?: readonly string[]
 }) {
   const [query, setQuery] = React.useState("")
   const needle = query.trim().toLowerCase()
-  const selected = types.find((t) => t.name === value) ?? null
+  // `ADM-5` D14: a switched-off type is gone from the picker and cannot be selected.
+  const available = disabledTypes.length === 0
+    ? types
+    : types.filter((t) => !disabledTypes.includes(t.name))
+  const selected = available.find((t) => t.name === value) ?? null
 
   const groups = CATEGORIES.map((category) => ({
     ...category,
-    items: types.filter((t) => {
+    items: available.filter((t) => {
       const meta = metaFor(t)
       if (meta.category !== category.id) return false
       if (!needle) return true
