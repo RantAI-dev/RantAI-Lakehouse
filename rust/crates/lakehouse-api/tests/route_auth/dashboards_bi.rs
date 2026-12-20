@@ -1057,11 +1057,14 @@ async fn the_embed_values_and_settings_routes_are_gated_in_both_directions() {
     );
 }
 
-/// BI-19 B1 review R2/R9: `POST /api/dashboard/specs/preview` is "signed in"
-/// at the router. A drill goes through the resolved viewer (a rule is enough);
-/// any other preview reads any table and needs `dashboard:read` in the handler.
+/// BI-19 B1 review R2/R9 + `SEC-104` (`LH-BI-58-04`):
+/// `POST /api/dashboard/specs/preview` is "signed in" at the router. A drill
+/// goes through the resolved viewer (a Dashboard Viewer or a rule is enough);
+/// any other preview reads any table and needs the right to author a chart in
+/// the handler: `dashboard:write` or an `edit` rule, never `dashboard:read`
+/// alone.
 #[tokio::test]
-async fn the_spec_preview_lets_a_rule_drill_but_only_dashboard_read_preview_anything() {
+async fn the_spec_preview_lets_a_viewer_drill_and_an_author_preview_anything() {
     let TestApp { router, pool } = spin_up().await;
     assert_eq!(
         POLICY_TABLE
@@ -1071,21 +1074,31 @@ async fn the_spec_preview_lets_a_rule_drill_but_only_dashboard_read_preview_anyt
         Some(Policy::RequiresAuth)
     );
     let nothing = common::create_principal_with_permissions(&pool, "query:read").await;
+    let viewer = common::create_principal_with_permissions(&pool, "dashboard:read").await;
     let ruled = common::create_principal_with_permissions(&pool, "query:read").await;
+    let editor = common::create_principal_with_permissions(&pool, "query:read").await;
+    let writer = common::create_principal_with_permissions(&pool, "dashboard:write").await;
     lakehouse_store::dashboard_access::replace_item(
         &pool,
         "board",
         "b1",
-        &[lakehouse_store::dashboard_access::NewRule {
-            user_id: Some(ruled),
-            role_id: None,
-            level: "view".to_owned(),
-        }],
+        &[
+            lakehouse_store::dashboard_access::NewRule {
+                user_id: Some(ruled),
+                role_id: None,
+                level: "view".to_owned(),
+            },
+            lakehouse_store::dashboard_access::NewRule {
+                user_id: Some(editor),
+                role_id: None,
+                level: "edit".to_owned(),
+            },
+        ],
         false,
         None,
     )
     .await
-    .expect("give the principal view on one dashboard");
+    .expect("give the principals rules on one dashboard");
     let post = |cookie: String, body: &'static str| {
         let router = router.clone();
         async move {
@@ -1107,15 +1120,34 @@ async fn the_spec_preview_lets_a_rule_drill_but_only_dashboard_read_preview_anyt
     let drill = r#"{"drillOf":"c1","level":1}"#;
     let plain = r#"{"title":"t","kind":"bar","mart":"m"}"#;
     let nobody = common::session_cookie_for_user(&pool, nothing).await;
+    let viewer = common::session_cookie_for_user(&pool, viewer).await;
     let guest = common::session_cookie_for_user(&pool, ruled).await;
+    let editor = common::session_cookie_for_user(&pool, editor).await;
+    let writer = common::session_cookie_for_user(&pool, writer).await;
     // No permission and no rule: refused before anything is read.
     assert_eq!(post(nobody.clone(), drill).await, StatusCode::FORBIDDEN);
     assert_eq!(post(nobody, plain).await, StatusCode::FORBIDDEN);
-    // A rule alone: the plain preview is refused, a drill gets past the guard.
+    // `SEC-104`: a Dashboard Viewer drills a saved chart but cannot run an
+    // ad-hoc preview.
+    assert_eq!(post(viewer.clone(), plain).await, StatusCode::FORBIDDEN);
+    let status = post(viewer, drill).await;
+    assert!(
+        status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+        "a viewer's drill must get past the guard, got {status}"
+    );
+    // A rule alone: a `view` rule can drill but not preview ad hoc; an `edit`
+    // rule can do both, as can `dashboard:write`.
     assert_eq!(post(guest.clone(), plain).await, StatusCode::FORBIDDEN);
     let status = post(guest, drill).await;
     assert!(
         status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
         "a drill must get past the guard, got {status}"
     );
+    for cookie in [editor, writer] {
+        let status = post(cookie, plain).await;
+        assert!(
+            status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+            "an author must get past the guard, got {status}"
+        );
+    }
 }

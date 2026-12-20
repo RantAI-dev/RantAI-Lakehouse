@@ -65,7 +65,7 @@ export function useSqlSourceDraft({ chartTitle, editChartId, onColumns }: {
     cancel(); setMode("new");
   }
   function startEdit(source: SqlSource) {
-    cancel(); setOriginal(source); setSql(source.sql); setUsage({ kind: "loading" }); setMode("edit");
+    cancel(); setOriginal(source); setSql(source.sql ?? ""); setUsage({ kind: "loading" }); setMode("edit");
   }
 
   async function run() {

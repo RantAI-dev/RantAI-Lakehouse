@@ -792,7 +792,9 @@ async fn a_hidden_mart_or_a_join_to_one_is_the_unknown_mart_for_a_value_list() {
 #[tokio::test]
 async fn a_forbidden_mart_preview_is_the_same_404_for_real_and_wrong_columns_and_unknown_marts() {
     let (router, pool, ch) = app().await;
-    let reader = create_principal_with_permissions(&pool, "dashboard:read").await;
+    // `SEC-104` (`LH-BI-58-04`): an ad-hoc preview needs the authoring right,
+    // so this test about the mart gate gives its caller `dashboard:write`.
+    let reader = create_principal_with_permissions(&pool, "dashboard:read, dashboard:write").await;
     narrow_to(&pool, reader, &[("serving", "mart_visible")]).await;
     let cookie = session_cookie_for_user(&pool, reader).await;
     let preview = |mart: &str, measure: &str| {
@@ -838,7 +840,7 @@ async fn a_forbidden_mart_preview_is_the_same_404_for_real_and_wrong_columns_and
 
     // An allowed caller asking for a nonexistent mart gets the same 404
     // shape, without a `system.columns` column-name oracle.
-    let admin = create_principal_with_permissions(&pool, "dashboard:read").await;
+    let admin = create_principal_with_permissions(&pool, "dashboard:read, dashboard:write").await;
     common::in_the_catalog_tenant(&pool, admin).await;
     let admin_cookie = session_cookie_for_user(&pool, admin).await;
     let before_unknown = ch.received_requests().await.unwrap().len();

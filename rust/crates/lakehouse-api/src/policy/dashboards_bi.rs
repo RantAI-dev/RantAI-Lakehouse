@@ -36,7 +36,8 @@ pub(crate) const DASHBOARDS_BI_ENTRIES: [(&str, &str, Policy); 96] = [
     ("GET",    "/api/dashboard",              Policy::RequiresAuth),
     ("GET",    "/api/dashboard/specs",        Policy::RequiresAuth),
     // BI-19 B1 review R2/R9: a drill goes through the resolved viewer; any other
-    // preview needs `dashboard:read`, checked in the handler.
+    // preview needs the right to author a chart (`SEC-104` / `LH-BI-58-04`),
+    // checked in the handler.
     ("POST",   "/api/dashboard/specs/preview", Policy::RequiresAuth),
     ("POST",   "/api/dashboard/specs",        Policy::RequiresAuth),
     ("PUT",    "/api/dashboard/specs",        Policy::RequiresAuth),

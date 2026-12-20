@@ -1126,9 +1126,12 @@ pub async fn specs_create(
 /// through the resolved viewer. A chart of a restricted dashboard the caller
 /// cannot see is the same 404 as an unknown chart (no existence oracle), and
 /// somebody who holds only a rule can still drill the charts it shows them.
-/// Any other preview reads any table, so it still needs the permission the
-/// router used to demand: the route is "signed in" only so that a drill works
-/// for a rule-only person.
+/// Any other preview reads any table, so `SEC-104` (`LH-BI-58-04`) requires
+/// the right to author a chart — `dashboard:write`, or an `edit` rule on some
+/// dashboard (`BI-19` B2) — rather than only `dashboard:read`: a Dashboard
+/// Viewer has "no ad-hoc query access" (seed `0002_seed_identity.sql`). The
+/// route stays "signed in" only so that a drill works for a viewer or a
+/// rule-only person.
 async fn preview_input(
     state: &AppState,
     principal: &Principal,
@@ -1138,9 +1141,11 @@ async fn preview_input(
         let viewer = crate::routes::dashboard_access::viewer_for(state, principal).await?;
         return crate::routes::drill::drill_input(&state.clickhouse, raw, &viewer).await;
     }
-    if !principal.has("dashboard:read") {
-        return Err(ApiError::PermissionDenied("dashboard:read".to_owned()));
-    }
+    // `SEC-104` (`LH-BI-58-04`): an ad-hoc preview is authoring a chart, not
+    // reading one. `require_can_ever` is the `BI-19` B2 guard the write
+    // handlers use: it refuses a Dashboard Viewer (403) before the body is
+    // parsed, and admits `dashboard:write` or an `edit` rule on a dashboard.
+    crate::routes::dashboard_access::require_can_ever(state, principal, Level::Edit).await?;
     serde_json::from_value(raw)
         .map_err(|_err| ApiError::BadRequest("body JSON is invalid".to_owned()))
 }
@@ -1212,6 +1217,12 @@ async fn preview_marts_visible(
 /// hidden source is the unknown-source answer here too. A drill rebuilds a
 /// saved chart's own definition (the dashboard governs it, and `drill_input`
 /// read it through the viewer).
+///
+/// `SEC-104` (`LH-BI-58-04`): only an authoring preview reaches here, and
+/// `dashboard:write` alone is one of its starting points, so the viewer comes
+/// from [`viewer_for_write`](crate::routes::dashboard_access::viewer_for_write)
+/// (as on the source write routes) rather than `viewer_for`, which would
+/// refuse a `dashboard:write` holder with no `dashboard:read`.
 async fn preview_sources_visible(
     state: &AppState,
     principal: &Principal,
@@ -1221,7 +1232,7 @@ async fn preview_sources_visible(
     if is_drill {
         return Ok(());
     }
-    let viewer = crate::routes::dashboard_access::viewer_for(state, principal).await?;
+    let viewer = crate::routes::dashboard_access::viewer_for_write(state, principal).await?;
     store::ensure_sources_visible(&state.clickhouse, input, &viewer, &[])
         .await
         .map_err(|err| crate::routes::dashboard_folders::classify_bi_error(&err))
@@ -1231,9 +1242,10 @@ async fn preview_sources_visible(
 /// without persisting it. The builder uses this to show the user the actual
 /// result before the chart is added to a dashboard.
 ///
-/// Same posture as [`get`]: `Policy::RequiresAuth` (with `dashboard:read`
-/// checked here for everything but a drill, `BI-19` B1 review R2) guarantees a
-/// real `Extension<Principal>`, whose
+/// Same posture as [`get`]: `Policy::RequiresAuth` (with the authoring right
+/// — `dashboard:write` or an `edit` rule — checked here for everything but a
+/// drill, `SEC-104` / `LH-BI-58-04`; `BI-19` B1 review R2) guarantees a real
+/// `Extension<Principal>`, whose
 /// `role_names`/id/tenant ids are threaded into [`run_spec_sql`] so a
 /// preview is masked/row-filtered exactly like the persisted tile would be.
 #[allow(

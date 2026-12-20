@@ -192,6 +192,7 @@ mod report_runner;
 mod reporting_settings_route;
 mod route_auth;
 mod saved_query_access;
+mod sec104_viewer_preview_and_sources;
 mod sec11_guard;
 mod sec41_verify_ca;
 mod security_regressions;
