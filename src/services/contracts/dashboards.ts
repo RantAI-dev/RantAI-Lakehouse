@@ -579,11 +579,16 @@ export type SqlSourceColumn = {
   type: string
 }
 
-/** `SqlSource` (`#[serde(rename_all = "camelCase")]`). */
+/** `SqlSource` (`#[serde(rename_all = "camelCase")]`, `lakehouse-bi/src/sources.rs`). */
 export type SqlSource = {
   id: string
   title: string
-  sql: string
+  /**
+   * The saved `SELECT`. Absent from `GET /api/dashboard/sources` for a caller
+   * without `dashboard:sql` (`SEC-104` / `LH-BI-58-04`); a source just saved
+   * or updated carries it.
+   */
+  sql?: string
   columns: SqlSourceColumn[]
   /** Empty string = root. */
   folderId: string

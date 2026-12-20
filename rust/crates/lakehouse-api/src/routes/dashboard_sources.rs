@@ -23,8 +23,10 @@
 //!
 //! Authoring needs `dashboard:sql` (`POLICY_TABLE`), a permission no seeded
 //! role holds except `*:*` — the same starting point as `dashboard:write`.
-//! Reading the list needs only `dashboard:read`. `ClickHouse` error text
-//! never reaches a response (AGENTS.md principle 4).
+//! Reading the list needs only `dashboard:read`; `SEC-104` (`LH-BI-58-04`)
+//! omits each source's SQL text from that list unless the caller holds
+//! `dashboard:sql`. `ClickHouse` error text never reaches a response
+//! (AGENTS.md principle 4).
 
 use axum::Extension;
 use axum::body::Bytes;
@@ -37,7 +39,7 @@ use lakehouse_bi::specs::ChartSource;
 use lakehouse_bi::store::{self, BiError, ChartInput, InlineSql};
 use lakehouse_clickhouse::{ChClient, ChError};
 use lakehouse_core::ApiError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{InstallMode, QueryEngine};
@@ -243,7 +245,45 @@ pub(crate) async fn visible_source(
         .ok_or_else(|| source_not_found(id))
 }
 
+/// One source as `GET /api/dashboard/sources` answers it.
+///
+/// `SEC-104` (`LH-BI-58-04`): a caller without `dashboard:sql` gets the
+/// source's id, title, columns and metadata, never its SQL text. The field is
+/// omitted rather than blanked so a withheld statement cannot be mistaken for
+/// an empty one (`src/services/contracts/dashboards.ts` marks `sql` optional).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceView<'a> {
+    id: &'a str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sql: Option<&'a str>,
+    columns: &'a [SourceColumn],
+    folder_id: &'a str,
+    created_by: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<&'a str>,
+}
+
+impl<'a> SourceView<'a> {
+    /// `may_sql` is whether the caller holds `dashboard:sql`.
+    fn of(source: &'a SqlSource, may_sql: bool) -> Self {
+        Self {
+            id: &source.id,
+            title: &source.title,
+            sql: may_sql.then_some(source.sql.as_str()),
+            columns: &source.columns,
+            folder_id: &source.folder_id,
+            created_by: &source.created_by,
+            updated_at: source.updated_at.as_deref(),
+        }
+    }
+}
+
 /// `GET /api/dashboard/sources` — every live source the caller may see.
+/// `SEC-104` (`LH-BI-58-04`): `sql` is present only for a caller holding
+/// `dashboard:sql`; everybody else gets the source's name, columns and
+/// metadata.
 ///
 /// # Errors
 ///
@@ -260,11 +300,16 @@ pub async fn list(
     // `viewer_for` refuses somebody with neither `dashboard:read` nor a rule.
     // BI-19 B2 review S4: and a source in a restricted folder is not listed.
     let viewer = crate::routes::dashboard_access::viewer_for(&state, &principal).await?;
-    let list: Vec<SqlSource> = sources::list_sources(&state.clickhouse)
+    let may_sql = principal.has("dashboard:sql");
+    let sources: Vec<SqlSource> = sources::list_sources(&state.clickhouse)
         .await
         .map_err(|err| classify_ch_error(&err))?
         .into_iter()
         .filter(|s| source_visible(&viewer, s))
+        .collect();
+    let list: Vec<SourceView<'_>> = sources
+        .iter()
+        .map(|source| SourceView::of(source, may_sql))
         .collect();
     Ok(ApiJson(json!({ "sources": list })))
 }
