@@ -1,11 +1,22 @@
 import { createHash } from "node:crypto";
 
 /**
- * The one third-party origin the site talks to: rantai.dev's cookieless
- * analytics collector. It serves `/a.js` (script-src) and receives the
- * visit beacon (connect-src). Nothing else is loaded from it.
+ * RantAI's cookieless analytics collector: it serves `/a.js` (script-src) and
+ * receives the visit beacon (connect-src). Nothing else is loaded from it.
  */
 const ANALYTICS_ORIGIN = "https://www.rantai.dev";
+
+/**
+ * Cloudflare Web Analytics: injected by Cloudflare's edge on the hosted site
+ * (`https://lakehouse.rantai.dev`), not referenced by this repository.
+ * `beacon.min.js` loads from the static host and posts `/cdn-cgi/rum` to the
+ * collector origin. WEB-24 / LH-WEB-5-04 (product owner decision, 2026-12-20):
+ * allow the beacon in the policy rather than turn it off at the zone, so a
+ * hosted page loads with no CSP violation or console error. Neither origin
+ * belongs in any other directive.
+ */
+const CLOUDFLARE_ANALYTICS_SCRIPT_ORIGIN = "https://static.cloudflareinsights.com";
+const CLOUDFLARE_ANALYTICS_COLLECTOR_ORIGIN = "https://cloudflareinsights.com";
 
 /**
  * The site's Content Security Policy (WEB-5 D18), from rantai-page's
@@ -16,9 +27,13 @@ const ANALYTICS_ORIGIN = "https://www.rantai.dev";
  * websocket, as on rantai-page.
  *
  * - Everything comes from this origin: scripts, styles, fonts, the tiles,
- *   the icons and the scene's chunk. The only other host is
+ *   the icons and the scene's chunk. Two third-party hosts are allowed:
  *   `https://www.rantai.dev`, for the analytics collector's script and its
- *   visit beacon (`script-src` and `connect-src`, nothing more).
+ *   visit beacon (`script-src` and `connect-src`, nothing more), and
+ *   Cloudflare Web Analytics, injected at the edge on the hosted site
+ *   (`https://static.cloudflareinsights.com` in `script-src` and
+ *   `https://cloudflareinsights.com` in `connect-src`, nothing more;
+ *   WEB-24 / LH-WEB-5-04).
  * - Scripts: `'self'` plus the SHA-256 of each inline script on that page,
  *   computed at build time from the exported HTML (`scripts/csp-meta.ts`),
  *   never written by hand. Next's export writes its bootstrap and the page
@@ -45,11 +60,16 @@ const ANALYTICS_ORIGIN = "https://www.rantai.dev";
 export function contentSecurityPolicy(scriptHashes: readonly string[]): string {
   return [
     "default-src 'self'",
-    ["script-src 'self'", ANALYTICS_ORIGIN, ...scriptHashes.map((h) => `'${h}'`)].join(" "),
+    [
+      "script-src 'self'",
+      ANALYTICS_ORIGIN,
+      CLOUDFLARE_ANALYTICS_SCRIPT_ORIGIN,
+      ...scriptHashes.map((h) => `'${h}'`),
+    ].join(" "),
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self'",
-    `connect-src 'self' ${ANALYTICS_ORIGIN}`,
+    `connect-src 'self' ${ANALYTICS_ORIGIN} ${CLOUDFLARE_ANALYTICS_COLLECTOR_ORIGIN}`,
     "media-src 'self'",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
