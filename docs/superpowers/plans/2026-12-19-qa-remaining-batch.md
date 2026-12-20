@@ -1,8 +1,11 @@
 # QA fixes 2026-12-18: remaining fifteen tickets (P1/P2/P3)
 
-Base: `fix/qa-tharreq-20261219` at `3b83f56b3` (the Tharreq batch is completing
-its PR to `main`; this branch stacks on it until then, and its PR will be
-opened against the updated `main`). Integration branch
+Base: `fix/qa-tharreq-20261219` at `3b83f56b3`; merged as
+[PR #884](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/884) on
+2026-12-20 (merge commit `961a330b0`) after full CI green (50 passed,
+1 skipped, 0 failed; all required checks passed) with 21/22 batch QA cases
+passing on gmktec (the one blocked case is upstream AI HTTP 402; staging
+waived by product owner, gmktec acceptance). Integration branch
 `fix/qa-remaining-20261219`. Each track works on its own branch off the plan
 commit; the orchestrator reviews, merges tracks one at a time, deploys gmktec
 (and builds/tests on bluefin where useful), runs browser/API retests, records
@@ -352,6 +355,15 @@ than editing it again.
   audit row's Detail as `Denied invite for <username> with role(s): <roles>`
   from its stored args; unit test added.
 - `77ae059f1` (style): rustfmt of the governance test.
+- `26338358a` (ADM-28 / QA `LH-ADM-12-05`): refused `auth.oidc.login` audit row
+  Detail now names the provider and a non-email-shaped subject
+  (`Single sign-on attempt via provider <provider> for subject <subject>`);
+  unit test added.
+- `8153e440c` (docs): plan record update.
+- `ce3bd487a` (PR #884 CI): fixed the Kafka internal-bootstrap save test
+  assertion: `connector.dial` is `NOT NULL DEFAULT '{}'::jsonb`
+  (`0033_connector_ingest_spec.sql`), so a refused first save leaves `{}`, not
+  NULL; asserts the refused bootstrap servers were not persisted.
 
 ### Verification run on the final branch
 
@@ -373,12 +385,17 @@ than editing it again.
     (AI-47 expected answer and AI-44/AI-47 tool-list size); both fixed in
     `bd7d65993` and verified by PR #882 CI (51 checks green).
 - Python guards pass; `py_compile` on touched Dagster/ops files pass.
-- gmktec dev stack was redeployed at various points; final product code in the
-  stack is `0ec390716` (API/Dagster commit match; console built at the same
-  tree; health 200 on 8080/3010/3002; headers no X-Powered-By, nosniff,
-  strict-origin-when-cross-origin, CSP frame-ancestors none).
-- PR CI full verification runs after opening the PR; merge only when all checks
-  are green.
+- gmktec dev stack final product code is `26338358a` (API/Dagster commit
+  match; console built at the same tree; health 200 on 8080/3010/3002;
+  headers no X-Powered-By, nosniff, strict-origin-when-cross-origin, CSP
+  frame-ancestors none; `OIDC_JIT_PROVISIONING` restored to `true` after the
+  `LH-ADM-12-05` retest).
+- PR #884 CI on the final commit `ce3bd487a`: **50 checks passed, 1 skipped
+  (`Site · lint, typecheck, test, build, size`), 0 failed; all required checks
+  passed**. The first CI run failed one
+  test in partition 6 (`saving_a_kafka_internal_bootstrap_address_is_refused_and_not_persisted`)
+  on the wrong `dial IS NULL` assumption, fixed in `ce3bd487a`. PR #884 merged
+  to `main` at `961a330b0` (2026-12-20).
 
 ### QA retests on gmktec (bluefin DeepSeek high Playwright testers + planner)
 
@@ -438,14 +455,14 @@ than editing it again.
 
 ### Notes / follow-ups
 
-- Temp QA fixtures were created on gmktec during blocked-case testing
-  (`qa-rem-inviter`, `qa-rem-rowfilter`, `qa-bld-mask`, role
-  `QA BLD Pipeline`, policy `qa_rem_row_filter_mart_wisman`, Keycloak user
-  `qa-rem-jit`, plus some temp tables from BLD runs); cleanup commands are
-  recorded in the agent reports and should be run after retests finish.
-- `LH-BLD-1-15` documentation mismatch: `pipeline-joins-and-sql.md` still says
-  missing side is `0` or empty while BLD-34/UI and ClickHouse 26.8 return NULL;
-  update the feature doc/QA case wording to NULL (or decide engine change, not
-  recommended).
+- Temp QA fixtures created on gmktec during blocked-case testing were cleaned
+  up after the retests: `.env` restored to `OIDC_JIT_PROVISIONING=true` and API
+  recreated; temp Postgres users/policy/roles/pipelines/incidents, Keycloak
+  user `qa-rem-jit` and 16 ClickHouse `qab1*` temp tables deleted; existing
+  fixtures preserved.
+- `LH-BLD-1-15` documentation mismatch fixed in this docs update:
+  `docs/core/features/pipeline-joins-and-sql.md` decision 21, Limits and AC2 /
+  AC15 now say `NULL` on the missing side (matching BLD-34/UI, ClickHouse 26.8
+  and Query Studio).
 - `LH-BLD-1-20` and `LH-GOV-7-04` need a retry when the upstream AI service
   stops returning HTTP 402; neither has a product failure.

@@ -124,7 +124,7 @@ The AI team reviews that part.
 | 18 | Kind and incremental column | Removed from the page. Nothing reads them today; every run rebuilds the output (`BLD-12`). **Superseded by `BLD-12` (#715):** Kind, strategy, cursor column, partition granularity and lookback are back on the page and are read by every run | Product owner, 2026-11-12 |
 | 19 | Form step kinds (part 2) | `join`, `aggregate` and `filter`, beside the five-operation step and SQL; a filter is its own kind | Planner default (`BLD-16` J1); built on the owner's order of 2026-11-20 |
 | 20 | Join | Inner, left, right or full outer; 1 to 10 pairs of equal columns; 1 to 300 output columns; a step may join itself | Planner default (J2, J3); owner's order of 2026-11-20 |
-| 21 | Outer join's missing side | The type's default (`0`, empty text), as in a SQL step | Planner default (J3, F3); owner's order of 2026-11-20 |
+| 21 | Outer join's missing side | `NULL` on the missing side, the same as a SQL step. The earlier `0`/empty-text wording was stale (`BLD-34`, QA `LH-BLD-1-15`) | Planner default (J3, F3); owner's order of 2026-11-20; corrected 2026-12-20 |
 | 22 | Aggregate | 0 to 20 group-by columns and 0 to 50 measures, at least one; `count`, `count distinct`, `sum`, `avg`, `min`, `max`; no group-by gives one row | Planner default (J2, J4); owner's order of 2026-11-20 |
 | 23 | Filter on an aggregate (having) | 0 to 20 conditions on a group column or a measure, all or any; a value compared with a count, sum or average must be a number | Planner default (J4); owner's order of 2026-11-20 |
 | 24 | Filter | 1 to 20 conditions, all or any (not nested); `= != < > <= >=`; a value of at most 1,000 characters | Planner default (J2, J5); owner's order of 2026-11-20 |
@@ -165,9 +165,8 @@ The AI team reviews that part.
   letters, digits and underscores (`BLD-16`). A column with another name — a
   space, a dot, a non-ASCII letter — is left out of the pickers and needs a
   SQL step.
-- An outer join's missing side is `0` or empty text, not blank — the same as
-  a SQL step's join, because the compiler cannot add `join_use_nulls`
-  (`BLD-16`, F3).
+- An outer join's missing side is `NULL`, the same as a SQL step's join
+  (`BLD-34`, QA `LH-BLD-1-15`; the earlier `0`/empty-text wording was stale).
 - A column a form step names that does not exist is found by the preview or
   the run, not by the save (`BLD-16`, F4): the save checks tables, not
   columns.
@@ -217,7 +216,7 @@ by the product owner. A step not performed is never a pass.
 | ID | Do this | Expect | Result |
 | --- | --- | --- | --- |
 | `BLD-1-AC1` | Add two Bronze inputs, write a SQL step that joins them and sums by a column, write a Silver table, run it | Row count and totals equal the same query in Query Studio | Not run |
-| `BLD-1-AC2` | In a SQL step, use a left join where some rows have no match | Unmatched rows are kept, with empty columns | Not run |
+| `BLD-1-AC2` | In a SQL step, use a left join where some rows have no match | Unmatched rows are kept, with `NULL` on the missing side | Not run |
 | `BLD-1-AC3` | Preview an input, then a step | First 100 rows, or fewer, with column names and types | Not run |
 | `BLD-1-AC4` | Save a SQL step containing `DROP TABLE` or `INSERT` | Refused when saved, on that step, with a clear message | Not run |
 | `BLD-1-AC5` | Save a SQL step that reads a table that is not an input | Refused, on that step, saying to add the table as an input | Not run |
@@ -230,7 +229,7 @@ by the product owner. A step not performed is never a pass.
 | `BLD-1-AC12` | Give a pipeline with two inputs a target lag; change the second input | The pipeline runs again within the lag | Not run |
 | `BLD-1-AC13` | Copy the text form of a pipeline that has a join, an aggregate, a SQL step, a published step, an incremental output and a target lag; make a new pipeline from it under another name and another output table | The new pipeline has the same inputs, steps, published steps (with their new names), output settings, column choice, materialization, schedule and target lag | Not run |
 | `BLD-1-AC14` | Pause the pipeline | It stops running; the output table stays | Not run |
-| `BLD-1-AC15` | A left join form of two inputs where some rows have no match; run | Row count equals the same query in Query Studio; unmatched rows have `0` or empty text on the right side | Not run |
+| `BLD-1-AC15` | A left join form of two inputs where some rows have no match; run | Row count equals the same query in Query Studio; unmatched rows have `NULL` on the right side | Not run |
 | `BLD-1-AC16` | An aggregate form with all six functions and a having; run | Output equals the step's "Show as SQL" text run in Query Studio | Not run |
 | `BLD-1-AC17` | A filter form with two conditions, once all, once any | Row counts equal the same `WHERE … AND` and `WHERE … OR` in Query Studio | Not run |
 | `BLD-1-AC18` | Switch a form step to SQL and run | Output equals the run before the switch; the step cannot be turned back | Not run |
