@@ -441,9 +441,11 @@ export function CatalogPage() {
             {!isLoading && bronzeListing === "partial" ? (
               <div
                 role="status"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm text-amber-700 dark:text-amber-400"
+                className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm text-amber-700 dark:text-amber-400"
               >
-                <span>
+                {/* `UX-10` (`LH-BI-18-05`): on a phone this notice wraps in full
+                    instead of being clipped behind a wide menu or the viewport. */}
+                <span className="min-w-0 whitespace-normal break-words">
                   Lakekeeper could not be reached, so Bronze tables shown here come from the
                   metadata registry only and may be incomplete.
                 </span>

@@ -42,8 +42,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { downloadCsv } from "@/lib/csv";
 import { csvFileName, tableCsv } from "@/lib/table-csv";
+import { cn } from "@/lib/utils";
 
 interface DataTableSettingsMenuProps<TData> {
   table: Table<TData>;
@@ -77,6 +79,74 @@ interface DataTableSettingsMenuProps<TData> {
   extraItems?: React.ReactNode;
 }
 
+/**
+ * `UX-10` (`LH-BI-18-05`): below the mobile breakpoint, the settings menu's
+ * submenus open as inline disclosures in the parent dropdown instead.
+ *
+ * Radix `DropdownMenuSubContent` opens as a side flyout, and its popper
+ * (`@radix-ui/react-popper`) passes `crossAxis: false` to Floating UI's
+ * `shift`, so when neither side fits a narrow viewport it only flips once and
+ * stops shifting horizontally. On a 390 px phone a 176–208 px parent menu plus
+ * a 192–256 px flyout is wider than the screen, leaving the flyout at a
+ * negative `x` (the reported "ame", "amespace", "ertification" labels). Rendering
+ * the sections inline keeps every option inside the parent menu, which Radix
+ * can keep on screen.
+ */
+function MobileMenuSection({
+  icon,
+  label,
+  badge,
+  children,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  badge?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const contentId = React.useId();
+  return (
+    <>
+      <DropdownMenuItem
+        aria-expanded={open}
+        aria-controls={open ? contentId : undefined}
+        onSelect={(event) => {
+          // Keep the dropdown open so the section can expand in place instead
+          // of acting as a selectable action that closes the menu.
+          event.preventDefault();
+          setOpen((next) => !next);
+        }}
+      >
+        {icon}
+        {label}
+        {badge ? (
+          <span className="text-muted-foreground ml-auto truncate text-xs">
+            {badge}
+          </span>
+        ) : null}
+        <ChevronDown
+          aria-hidden
+          className={cn(
+            "size-4 shrink-0 text-muted-foreground transition-transform",
+            badge ? "" : "ml-auto",
+            open ? "rotate-180" : ""
+          )}
+        />
+      </DropdownMenuItem>
+      {open ? (
+        <div
+          id={contentId}
+          role="group"
+          aria-label={label}
+          className="flex flex-col"
+        >
+          {children}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function DataTableSettingsMenu<TData>({
   table,
   onRefresh,
@@ -89,6 +159,9 @@ export function DataTableSettingsMenu<TData>({
   extraItems,
 }: DataTableSettingsMenuProps<TData>) {
   const page = variant === "page";
+  // `UX-10` (`LH-BI-18-05`): below 768 px side flyouts cannot fit beside the
+  // open menu, so the same options render as inline disclosures.
+  const isMobile = useIsMobile();
   const resetLayout = table.options.meta?.resetLayout;
   const groupBy = table.options.meta?.groupBy ?? null;
   const setGroupBy = table.options.meta?.setGroupBy;
@@ -173,6 +246,146 @@ export function DataTableSettingsMenu<TData>({
     applyOrder(ids);
   }
 
+  // `UX-10`: inline rows must wrap their labels instead of truncating them at
+  // the narrower phone menu width.
+  const labelClass = isMobile
+    ? "min-w-0 flex-1 break-words"
+    : "truncate";
+  const reorderLabelClass = isMobile
+    ? "min-w-0 flex-1 break-words"
+    : "flex-1 truncate";
+
+  const columnItems = hideableColumns.map((column) => (
+    <DropdownMenuCheckboxItem
+      key={column.id}
+      checked={column.getIsVisible()}
+      // Radix closes the whole menu on select; holding it open lets
+      // several columns be toggled in one visit.
+      onSelect={(event) => event.preventDefault()}
+      onCheckedChange={(checked) => column.toggleVisibility(checked)}
+    >
+      <span className={labelClass}>
+        {column.columnDef.meta?.label ?? column.id}
+      </span>
+    </DropdownMenuCheckboxItem>
+  ));
+
+  const reorderItems = (
+    <Sortable
+      value={movableColumns}
+      onValueChange={(next) => applyOrder(next.map((column) => column.id))}
+      getItemValue={(column) => column.id}
+    >
+      <SortableContent asChild>
+        <div role="list" className="flex flex-col">
+          {movableColumns.map((column, index) => {
+            const label = column.columnDef.meta?.label ?? column.id;
+
+            return (
+              // A plain row, not a DropdownMenuItem: an item would close the
+              // menu on click and swallow the buttons' own activation.
+              <SortableItem key={column.id} value={column.id} asChild>
+                <div
+                  role="listitem"
+                  className="flex items-center gap-1 rounded-sm py-1 pr-1 pl-1 text-sm data-[dragging=true]:opacity-80"
+                >
+                  {/* Upstream set `delayDuration={400}` per
+                      tooltip. base-ui has no per-root delay —
+                      it is configured once on the provider in
+                      `app/layout.tsx` — so these now use the
+                      app-wide delay like every other tooltip. */}
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <SortableItemHandle asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`Drag ${label} to reorder`}
+                            className="shrink-0 text-muted-foreground cursor-grab data-[dragging=true]:cursor-grabbing"
+                          >
+                            <GripVertical />
+                          </Button>
+                        </SortableItemHandle>
+                      }
+                    />
+                    <TooltipContent>Drag to reorder</TooltipContent>
+                  </Tooltip>
+                  <span className={reorderLabelClass}>{label}</span>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          // Specific for screen readers, where a column of
+                          // repeated "Move up" would say nothing.
+                          aria-label={`Move ${label} up`}
+                          disabled={index === 0}
+                          className="shrink-0 text-muted-foreground"
+                          onClick={() => moveColumn(index, -1)}
+                        >
+                          <ChevronUp />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>Move up</TooltipContent>
+                  </Tooltip>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`Move ${label} down`}
+                          disabled={index === movableColumns.length - 1}
+                          className="shrink-0 text-muted-foreground"
+                          onClick={() => moveColumn(index, 1)}
+                        >
+                          <ChevronDown />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>Move down</TooltipContent>
+                  </Tooltip>
+                </div>
+              </SortableItem>
+            );
+          })}
+        </div>
+      </SortableContent>
+    </Sortable>
+  );
+
+  const groupItems = (
+    <>
+      {groupableColumns.map((column) => (
+        <DropdownMenuItem
+          key={column.id}
+          onSelect={() =>
+            setGroupBy?.(column.id === groupBy ? null : column.id)
+          }
+        >
+          <span className={labelClass}>{column.label}</span>
+          {column.id === groupBy ? (
+            <span className="text-muted-foreground ml-auto shrink-0 text-xs">
+              Active
+            </span>
+          ) : null}
+        </DropdownMenuItem>
+      ))}
+      {groupBy ? (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => setGroupBy?.(null)}>
+            <X className="text-muted-foreground" />
+            Clear grouping
+          </DropdownMenuItem>
+        </>
+      ) : null}
+    </>
+  );
+
   return (
     <DropdownMenu>
       {/* `TooltipTrigger` takes `render` (base-ui) while `DropdownMenuTrigger`
@@ -209,185 +422,98 @@ export function DataTableSettingsMenu<TData>({
         <TooltipContent>{page ? "More" : "Settings"}</TooltipContent>
       </Tooltip>
 
-      <DropdownMenuContent align="end" className={page ? "w-52" : "w-44"}>
-        {columnControls && (
-          <>
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger>
-                <Columns3 className="text-muted-foreground" />
-                {page ? "Columns" : "View"}
-              </DropdownMenuSubTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuSubContent className="max-h-72 w-48 overflow-y-auto">
-                  {hideableColumns.map((column) => (
-                    <DropdownMenuCheckboxItem
-                      key={column.id}
-                      checked={column.getIsVisible()}
-                      // Radix closes the whole menu on select; holding it open lets
-                      // several columns be toggled in one visit.
-                      onSelect={(event) => event.preventDefault()}
-                      onCheckedChange={(checked) =>
-                        column.toggleVisibility(checked)
-                      }
-                    >
-                      <span className="truncate">
-                        {column.columnDef.meta?.label ?? column.id}
-                      </span>
-                    </DropdownMenuCheckboxItem>
-                  ))}
-                </DropdownMenuSubContent>
-              </DropdownMenuPortal>
-            </DropdownMenuSub>
-
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger>
-                <ArrowUpDown className="text-muted-foreground" />
-                Reorder
-              </DropdownMenuSubTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuSubContent className="max-h-72 w-64 overflow-y-auto">
-                  <Sortable
-                    value={movableColumns}
-                    onValueChange={(next) =>
-                      applyOrder(next.map((column) => column.id))
-                    }
-                    getItemValue={(column) => column.id}
-                  >
-                    <SortableContent asChild>
-                      <div role="list" className="flex flex-col">
-                        {movableColumns.map((column, index) => {
-                          const label =
-                            column.columnDef.meta?.label ?? column.id;
-
-                          return (
-                            // A plain row, not a DropdownMenuItem: an item would close the
-                            // menu on click and swallow the buttons' own activation.
-                            <SortableItem
-                              key={column.id}
-                              value={column.id}
-                              asChild
-                            >
-                              <div
-                                role="listitem"
-                                className="flex items-center gap-1 rounded-sm py-1 pr-1 pl-1 text-sm data-[dragging=true]:opacity-80"
-                              >
-                                {/* Upstream set `delayDuration={400}` per
-                                    tooltip. base-ui has no per-root delay —
-                                    it is configured once on the provider in
-                                    `app/layout.tsx` — so these now use the
-                                    app-wide delay like every other tooltip. */}
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={
-                                      <SortableItemHandle asChild>
-                                        <Button
-                                          variant="ghost"
-                                          size="icon-xs"
-                                          aria-label={`Drag ${label} to reorder`}
-                                          className="text-muted-foreground cursor-grab data-[dragging=true]:cursor-grabbing"
-                                        >
-                                          <GripVertical />
-                                        </Button>
-                                      </SortableItemHandle>
-                                    }
-                                  />
-                                  <TooltipContent>
-                                    Drag to reorder
-                                  </TooltipContent>
-                                </Tooltip>
-                                <span className="flex-1 truncate">{label}</span>
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={
-                                      <Button
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        // Specific for screen readers, where a column of
-                                        // repeated "Move up" would say nothing.
-                                        aria-label={`Move ${label} up`}
-                                        disabled={index === 0}
-                                        className="text-muted-foreground"
-                                        onClick={() => moveColumn(index, -1)}
-                                      >
-                                        <ChevronUp />
-                                      </Button>
-                                    }
-                                  />
-                                  <TooltipContent>Move up</TooltipContent>
-                                </Tooltip>
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={
-                                      <Button
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        aria-label={`Move ${label} down`}
-                                        disabled={
-                                          index === movableColumns.length - 1
-                                        }
-                                        className="text-muted-foreground"
-                                        onClick={() => moveColumn(index, 1)}
-                                      >
-                                        <ChevronDown />
-                                      </Button>
-                                    }
-                                  />
-                                  <TooltipContent>Move down</TooltipContent>
-                                </Tooltip>
-                              </div>
-                            </SortableItem>
-                          );
-                        })}
-                      </div>
-                    </SortableContent>
-                  </Sortable>
-                </DropdownMenuSubContent>
-              </DropdownMenuPortal>
-            </DropdownMenuSub>
-          </>
+      <DropdownMenuContent
+        align="end"
+        collisionPadding={8}
+        className={cn(
+          page ? "w-52" : "w-44",
+          // Inline disclosures carry the reorder controls too, so the settings
+          // variant gets a little more room on a phone.
+          isMobile && !page && "w-56",
+          "max-w-[calc(100vw-1rem)]"
         )}
-
-        {setGroupBy && groupableColumns.length > 0 && (
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <Layers2 className="text-muted-foreground" />
-              Group
-              {groupBy ? (
-                <span className="text-muted-foreground ml-auto truncate text-xs">
-                  {activeGroupLabel}
-                </span>
-              ) : null}
-            </DropdownMenuSubTrigger>
-            <DropdownMenuPortal>
-              <DropdownMenuSubContent className="max-h-72 w-48 overflow-y-auto">
-                {groupableColumns.map((column) => (
-                  <DropdownMenuItem
-                    key={column.id}
-                    onSelect={() =>
-                      setGroupBy(column.id === groupBy ? null : column.id)
-                    }
+      >
+        {columnControls &&
+          (isMobile ? (
+            <>
+              <MobileMenuSection
+                icon={<Columns3 className="text-muted-foreground" />}
+                label={page ? "Columns" : "View"}
+              >
+                {columnItems}
+              </MobileMenuSection>
+              <MobileMenuSection
+                icon={<ArrowUpDown className="text-muted-foreground" />}
+                label="Reorder"
+              >
+                {reorderItems}
+              </MobileMenuSection>
+            </>
+          ) : (
+            <>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <Columns3 className="text-muted-foreground" />
+                  {page ? "Columns" : "View"}
+                </DropdownMenuSubTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuSubContent
+                    collisionPadding={8}
+                    className="max-h-72 w-48 max-w-[calc(100vw-1rem)] overflow-y-auto"
                   >
-                    <span className="truncate">{column.label}</span>
-                    {column.id === groupBy ? (
-                      <span className="text-muted-foreground ml-auto text-xs">
-                        Active
-                      </span>
-                    ) : null}
-                  </DropdownMenuItem>
-                ))}
+                    {columnItems}
+                  </DropdownMenuSubContent>
+                </DropdownMenuPortal>
+              </DropdownMenuSub>
+
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <ArrowUpDown className="text-muted-foreground" />
+                  Reorder
+                </DropdownMenuSubTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuSubContent
+                    collisionPadding={8}
+                    className="max-h-72 w-64 max-w-[calc(100vw-1rem)] overflow-y-auto"
+                  >
+                    {reorderItems}
+                  </DropdownMenuSubContent>
+                </DropdownMenuPortal>
+              </DropdownMenuSub>
+            </>
+          ))}
+
+        {setGroupBy &&
+          groupableColumns.length > 0 &&
+          (isMobile ? (
+            <MobileMenuSection
+              icon={<Layers2 className="text-muted-foreground" />}
+              label="Group"
+              badge={groupBy ? activeGroupLabel : undefined}
+            >
+              {groupItems}
+            </MobileMenuSection>
+          ) : (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <Layers2 className="text-muted-foreground" />
+                Group
                 {groupBy ? (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem onSelect={() => setGroupBy(null)}>
-                      <X className="text-muted-foreground" />
-                      Clear grouping
-                    </DropdownMenuItem>
-                  </>
+                  <span className="text-muted-foreground ml-auto truncate text-xs">
+                    {activeGroupLabel}
+                  </span>
                 ) : null}
-              </DropdownMenuSubContent>
-            </DropdownMenuPortal>
-          </DropdownMenuSub>
-        )}
+              </DropdownMenuSubTrigger>
+              <DropdownMenuPortal>
+                <DropdownMenuSubContent
+                  collisionPadding={8}
+                  className="max-h-72 w-48 max-w-[calc(100vw-1rem)] overflow-y-auto"
+                >
+                  {groupItems}
+                </DropdownMenuSubContent>
+              </DropdownMenuPortal>
+            </DropdownMenuSub>
+          ))}
 
         {exportName && columnControls && (
           <DropdownMenuItem
