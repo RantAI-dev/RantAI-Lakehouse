@@ -308,6 +308,24 @@ async fn a_caller_without_alert_write_cannot_delete_a_rule() {
             .count()
     };
     record_delivery(&f, "the webhook server answered with an error").await;
+    // `BI-74` (`LH-BI-19-03`): a firing rule has an open incident; deleting
+    // the rule must resolve it with the deleted note, while a refused delete
+    // leaves both the rule and its incident alone.
+    let incident = insert_from_fired_rule(
+        &f.app.pool,
+        &FiredRule {
+            rule_id: RULE,
+            title: "Orders",
+            severity: Some("high"),
+            source: "Alert rules",
+            affected: "mart_orders",
+            detail: "orders went above 10",
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .expect("an open incident")
+    .expect("a fresh incident");
 
     let (status, body) = send(&f, f.read_only, "DELETE", "/api/alerts?id=al_1").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -320,6 +338,14 @@ async fn a_caller_without_alert_write_cannot_delete_a_rule() {
         delivery_row(&f).await.is_some(),
         "a refused delete keeps the rule's last delivery"
     );
+    let (status, note): (String, Option<String>) =
+        sqlx::query_as("SELECT status, resolution_note FROM alert_instance WHERE id = $1")
+            .bind(&incident.id)
+            .fetch_one(&f.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "open", "a refused delete leaves the incident open");
+    assert_eq!(note, None);
 
     let (status, body) = send(&f, f.owner, "DELETE", "/api/alerts?id=al_1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -328,6 +354,21 @@ async fn a_caller_without_alert_write_cannot_delete_a_rule() {
         delivery_row(&f).await.is_none(),
         "a deleted rule keeps no last delivery"
     );
+    let (status, note, resolved_at): (String, Option<String>, Option<OffsetDateTime>) =
+        sqlx::query_as(
+            "SELECT status, resolution_note, resolved_at FROM alert_instance WHERE id = $1",
+        )
+        .bind(&incident.id)
+        .fetch_one(&f.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "resolved", "the deleted rule's incident is closed");
+    assert_eq!(
+        note.as_deref(),
+        Some("Closed because the alert rule was deleted."),
+        "the note says the rule was deleted, not that the value recovered"
+    );
+    assert!(resolved_at.is_some(), "resolution time is recorded");
 }
 
 /// The one delivery row of [`RULE`], or `None` after it was removed.

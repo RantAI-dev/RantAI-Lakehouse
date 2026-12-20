@@ -193,12 +193,12 @@ pub async fn delete(pool: &PgPool, rule_id: &str) -> Result<(), StoreError> {
 }
 
 /// Resolve the open and acknowledged `alert_instance` rows of `rule_id` with
-/// `note`: the rule is back under its line (`BI-19` part C, D12). Rows already
-/// resolved are left as they are. Returns how many it closed.
+/// `note`, recording `resolved_at`: the rule is back under its line (`BI-19`
+/// part C, D12) or its rule was changed or deleted (`BI-74`, `LH-BI-19-03`).
+/// Rows already resolved are left as they are. Returns how many it closed.
 ///
-/// The same `UPDATE` that `overview::resolve_alert` does for one row by id,
-/// for the rows a rule opened, so the overview shows one state for one
-/// condition.
+/// The same resolution `overview::resolve_alert` does for one row by id, for
+/// the rows a rule opened, so the overview shows one state for one condition.
 ///
 /// # Errors
 ///
@@ -209,7 +209,7 @@ pub async fn resolve_open_instances(
     note: &str,
 ) -> Result<u64, StoreError> {
     let done = sqlx::query(
-        "UPDATE alert_instance SET status = 'resolved', resolution_note = $2 \
+        "UPDATE alert_instance SET status = 'resolved', resolved_at = now(), resolution_note = $2 \
          WHERE rule_id = $1 AND status <> 'resolved'",
     )
     .bind(rule_id)

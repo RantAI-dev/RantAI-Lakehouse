@@ -1,0 +1,11 @@
+-- BI-74 (`LH-BI-19-03`, QA 2026-12-09): record when an alert incident was
+-- resolved.
+--
+-- `alert_instance` has carried `resolution_note` since `0011`, but nothing
+-- recorded the instant the status changed to `resolved`. Both resolution
+-- paths (`lakehouse_store::overview::resolve_alert` for one row,
+-- `lakehouse_store::alert_state::resolve_open_instances` for a rule's open
+-- rows, including rule change/delete closure and recovery) now set it beside
+-- the note. Nullable with no default: rows resolved before this migration keep
+-- an honest NULL instead of an invented time.
+ALTER TABLE alert_instance ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
