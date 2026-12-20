@@ -496,6 +496,39 @@ describe("the Catalog's Lakekeeper Bronze inventory (DATA-67)", () => {
     expect(await screen.findByText(/Lakekeeper could not be reached/)).toBeTruthy()
     expect(screen.getByText("Orders Silver")).toBeTruthy()
   })
+
+  it("wraps the partial-inventory notice in full at 390px (UX-10, LH-BI-18-05)", async () => {
+    bronzeListing = "partial"
+    setWindowWidth(390)
+    renderPage()
+
+    const message = await screen.findByText(/Lakekeeper could not be reached/)
+    expect(message.textContent).toContain("and may be incomplete.")
+    expect(message.className).toContain("min-w-0")
+    expect(message.className).toContain("whitespace-normal")
+    expect(message.className).toContain("break-words")
+    const banner = message.closest('[role="status"]')
+    expect(banner?.className).toContain("flex-wrap")
+    expect(banner?.className).toContain("min-w-0")
+  })
+})
+
+describe("the Catalog's ⋯ menu on a phone (UX-10, LH-BI-18-05)", () => {
+  it("opens Columns inline inside the menu instead of a clipped side submenu", async () => {
+    setWindowWidth(390)
+    renderPage()
+    await screen.findByText("Orders Silver")
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More catalog actions" }))
+    const columns = await screen.findByRole("menuitem", { name: /Columns/ })
+    fireEvent.click(columns)
+
+    const group = await screen.findByRole("group", { name: "Columns" })
+    for (const label of ["Name", "Namespace", "Tier", "Certification", "Asset ID"]) {
+      expect(within(group).getByRole("menuitemcheckbox", { name: label }).textContent).toBe(label)
+    }
+    expect(document.querySelector('[data-slot="dropdown-menu-sub-content"]')).toBeNull()
+  })
 })
 
 describe("the Catalog while a new sort or filter loads (UX-11, LH-UX-8-02)", () => {
