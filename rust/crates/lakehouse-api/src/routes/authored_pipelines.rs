@@ -2390,6 +2390,8 @@ pub async fn runnable(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !matches!(principal.id, PrincipalId::Service(_))
         && !crate::routes::catalog::is_unrestricted(&principal)
     {
@@ -2430,6 +2432,8 @@ pub async fn runnable_triggers(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !matches!(principal.id, PrincipalId::Service(_))
         && !crate::routes::catalog::is_unrestricted(&principal)
     {
@@ -2534,6 +2538,8 @@ pub async fn record_trigger_checks(
     Extension(principal): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !matches!(principal.id, PrincipalId::Service(_))
         && !crate::routes::catalog::is_unrestricted(&principal)
     {
@@ -2625,6 +2631,8 @@ pub async fn lag_check(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !matches!(principal.id, PrincipalId::Service(_))
         && !crate::routes::catalog::is_unrestricted(&principal)
     {
@@ -2775,6 +2783,8 @@ pub async fn lag_checks(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !matches!(principal.id, PrincipalId::Service(_))
         && !crate::routes::catalog::is_unrestricted(&principal)
     {
@@ -2923,6 +2933,8 @@ pub async fn set_target_lag(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     authored_only(&id)?;
     in_scope(state.pg.as_deref(), &principal, &headers, &id).await?;
     let body: SetTargetLagBody = crate::routes::pipelines::parse_body(&body)?;
@@ -3092,6 +3104,8 @@ pub async fn compile_pipeline(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let (pipeline, author) = runnable_pipeline_as_author(&state, &principal, &id).await?;
     let pool = crate::routes::pipelines::pool(&state)?;
     let definition = pipelines::get_definition(pool, &id)
@@ -3343,6 +3357,8 @@ pub async fn update(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     authored_only(&id)?;
     // F2.1 (PR #59 review): tenant scope check after the `pl-` prefix
     // check. The route mutates the row AND reloads the orchestrator
@@ -3516,6 +3532,10 @@ pub async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     if let Err(rejection) = authored_only(&id) {
         return rejection.into_response();
     }
@@ -3660,12 +3680,11 @@ pub async fn restore_version(
     headers: HeaderMap,
     Path((id, version)): Path<(String, i32)>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
     authored_only(&id)?;
-    // F2.1 (PR #59 review): tenant scope check before the version
-    // snapshot read. A restore is replaying the row's editable state,
-    // so the row itself must be visible to the caller.
-    crate::routes::authored_pipelines::in_scope(state.pg.as_deref(), &principal, &headers, &id)
-        .await?;
+    // F2.1 (PR #59 review): tenant scope check before the version snapshot
+    // read; a restore replays the row's editable state, so it must be visible.
+    in_scope(state.pg.as_deref(), &principal, &headers, &id).await?;
     let pool = crate::routes::pipelines::pool(&state)?;
     let mut snapshot = pipelines::get_definition_version(pool, &id, version)
         .await?
@@ -3854,6 +3873,10 @@ pub async fn schedule_ticks(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // F2.1 (PR #59 review): tenant scope check on `pl-` ids. The
     // schedule's existence (and the sensor's ticks, when the pipeline
     // has `depends_on`) are derivable from the row, so the same

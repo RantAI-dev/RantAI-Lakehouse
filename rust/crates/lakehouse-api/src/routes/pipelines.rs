@@ -88,6 +88,10 @@ pub async fn list(
     principal: Option<Extension<Principal>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     let Some(Extension(principal)) = principal else {
         return ApiRejection(ApiError::unauthorized()).into_response();
     };
@@ -454,6 +458,10 @@ pub async fn runs(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // The auth middleware populates `Extension<Principal>` on every
     // `/api/*` request; this is `Some(_)` for a normal HTTP caller. Tool
     // calls bypass the middleware and pass `None`; the helper fails
@@ -490,6 +498,8 @@ pub async fn reupload_chain(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     authored_pipelines::in_scope(state.pg.as_deref(), &principal, &headers, &id).await?;
     let pool = pool(&state)?;
     let last = lakehouse_store::pipeline_chain::latest_chain_step(pool, &id).await?;
@@ -548,6 +558,8 @@ pub async fn get_sla(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     // F2.1 (PR #59 review): tenant scope check on `pl-` ids. A SLA row
     // is per-pipeline, and revealing "this pipeline has no SLA
     // configured" vs "this SLA exists" is itself a row-existence leak.
@@ -585,6 +597,8 @@ pub async fn put_sla(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let req: PutSlaBody = parse_body(&body)?;
     if let Some(max) = req.max_duration_seconds
         && max <= 0
@@ -679,6 +693,10 @@ pub async fn volume(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // F2.1 (PR #59 review): scope check before asking the orchestrator for
     // a `pl-` id's runs. See `runs` for the rationale — Dagster-native ids
     // are un-tenanted and proceed.
@@ -772,6 +790,10 @@ pub async fn detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // The auth middleware populates `Extension<Principal>` on every
     // `/api/*` request, so this is `Some(_)` for a normal HTTP caller.
     // Tool calls bypass the middleware and pass `None`; the helper then
@@ -811,6 +833,8 @@ pub async fn list_versions(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Vec<pipelines::PipelineVersionMeta>>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !id.starts_with("pl-") {
         return Err(ApiError::NotFound(format!("Pipeline {id} not found")).into());
     }
@@ -849,6 +873,8 @@ pub async fn get_version(
     headers: HeaderMap,
     Path((id, version)): Path<(String, i32)>,
 ) -> ApiResult<ApiJson<pipelines::PipelineDefinitionSnapshot>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !id.starts_with("pl-") {
         return Err(ApiError::NotFound(format!("Pipeline {id} not found")).into());
     }
@@ -1371,6 +1397,10 @@ pub async fn source(
     Path(id): Path<String>,
     Query(params): Query<SourceQuery>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // F2.1 (PR #59 review): scope check on `pl-` ids before dialing
     // `Dagster`. A Dagster-native id is un-tenanted by design and
     // passes through unchanged. The `404` body matches the standard
@@ -1464,6 +1494,10 @@ pub async fn run_steps(
     headers: HeaderMap,
     Path((_id, run_id)): Path<(String, String)>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // F2.1 (PR #59 review): the path's `id` is unused (the
     // orchestrator's `runSteps` keys on `runId` alone), so the scope
     // check has to come from the run's `pipelineName`. An
@@ -1539,6 +1573,10 @@ pub async fn runs_step_matrix(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // F2.1 (PR #59 review): scope check before the orchestrator lookup.
     // See `runs` for the rationale.
     if let Err(rejection) =
@@ -1655,6 +1693,10 @@ pub async fn run_logs(
     Path((_id, run_id)): Path<(String, String)>,
     Query(params): Query<LogsQuery>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // F2.1 (PR #59 review): scope check from the run's `pipelineName`;
     // see `run_steps` for the rationale.
     if let Err(rejection) =
@@ -2136,6 +2178,10 @@ pub async fn trigger(
     Path(id): Path<String>,
     body: Option<Json<TriggerBody>>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     let Some(Extension(principal)) = principal else {
         return ApiRejection(ApiError::unauthorized()).into_response();
     };
@@ -2681,6 +2727,10 @@ pub async fn config_schema(
     principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     let Some(Extension(_principal)) = principal else {
         return ApiRejection(ApiError::unauthorized()).into_response();
     };
@@ -2764,6 +2814,8 @@ pub async fn run_failed_event(
     Extension(principal): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     // The policy table gates this route on `pipeline:write`. A user with
     // that permission is still not the orchestrator — only a service
     // identity is allowed to deliver its events. Mirrors
@@ -2966,6 +3018,8 @@ pub async fn run_finished_event(
     Extension(principal): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !matches!(principal.id, PrincipalId::Service(_))
         && !crate::routes::catalog::is_unrestricted(&principal)
     {
@@ -3425,6 +3479,7 @@ pub async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, ApiJson<pipelines::Pipeline>)> {
+    crate::routes::support::require_full_install(&state)?;
     // The creator's active tenant, resolved exactly as `list` resolves it,
     // so the new pipeline is on the list the create form returns to. It
     // used to be inserted unassigned, which no tenant-scoped read shows.
@@ -3432,10 +3487,8 @@ pub async fn create(
     let mut body: CreatePipelineBody = parse_body(&body)?;
     // BLD-19: a legacy `gold` target is written as `serving` — the Gold
     // database `routes::catalog` lists and `routes::lineage` names. Input
-    // zones are normalised by `definition_form` below; `bronze` is left alone
-    // for the refusal that follows.
-    body.target_zone =
-        crate::routes::authored_pipelines::canonical_clickhouse_zone(&body.target_zone).to_owned();
+    // zones are normalised below; `bronze` stays for the refusal that follows.
+    body.target_zone = authored_pipelines::canonical_clickhouse_zone(&body.target_zone).to_owned();
     // BLD-3 / D4: refuse a `bronze` target before anything is written.
     // Same validator (and same message) as `authored_pipelines::update`
     // and `authored_pipelines::restore_version` run; the assistant's
@@ -3812,6 +3865,8 @@ pub async fn generate(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, ApiJson<pipelines::Pipeline>)> {
+    crate::routes::support::require_full_install(&state)?;
+
     // Same tenant rule as `create`: the draft lands in the caller's tenant.
     let tenant_id = crate::tenant_scope::resolve(&principal, &headers)?;
     let body: GeneratePipelineBody = parse_body(&body)?;
@@ -4181,6 +4236,8 @@ pub async fn set_status_route(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<pipelines::Pipeline>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -4353,6 +4410,10 @@ pub async fn pause(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     let Some(Extension(principal)) = principal else {
         return ApiRejection(ApiError::unauthorized()).into_response();
     };
@@ -4385,6 +4446,10 @@ pub async fn resume(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     let Some(Extension(principal)) = principal else {
         return ApiRejection(ApiError::unauthorized()).into_response();
     };
@@ -4692,6 +4757,10 @@ pub async fn cancel_run(
     headers: HeaderMap,
     Path(run_id): Path<String>,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // The auth middleware populates `Extension<Principal>` on every
     // `/api/*` request, so this is `Some(_)` for a normal HTTP caller.
     // Tool calls bypass the middleware and pass `None`; the helper
@@ -4786,6 +4855,10 @@ pub async fn retry_run(
     Path(run_id): Path<String>,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = crate::routes::support::require_full_install(&state) {
+        return crate::error::ApiRejection(err).into_response();
+    }
+
     // The auth middleware populates `Extension<Principal>` on every
     // `/api/*` request; this is `Some(_)` for a normal HTTP caller. Tool
     // calls bypass the middleware and pass `None`; the helper fails
@@ -5133,6 +5206,8 @@ pub async fn assign_pipeline_tenant(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
+    crate::routes::support::require_full_install(&state)?;
+
     let AssignTenantBody { tenant_id } = parse_body(&body)?;
     let db_pool = pool(&state)?;
     if !lakehouse_store::identity::tenant_exists(db_pool, tenant_id).await? {
@@ -5188,6 +5263,8 @@ pub async fn assign_pipeline_run_as(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
+    crate::routes::support::require_full_install(&state)?;
+
     let AssignRunAsBody { user_id } = parse_body(&body)?;
     let db_pool = pool(&state)?;
     if !lakehouse_store::identity::user_exists(db_pool, user_id).await? {

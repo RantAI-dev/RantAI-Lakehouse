@@ -9,9 +9,36 @@ use lakehouse_bi::filters::ColumnKind;
 use lakehouse_bi::specs::ChartSource;
 use lakehouse_bi::store;
 use lakehouse_clickhouse::{ChClient, ChError, ChResult};
+use lakehouse_core::ApiError;
 use serde_json::{Map, Value, json};
 
+use crate::state::AppState;
 use crate::upstream_error;
+
+/// The fixed refusal for a warehouse-only route on a `bi-only`
+/// installation (`BI-44`; QA `LH-BI-44-03`). The deployment deliberately
+/// started no ingestion, pipeline or Iceberg services, so the answer is
+/// honest rather than a dial to a service that was not installed.
+pub(crate) const BI_ONLY_UNAVAILABLE: &str = "This installation is in bi-only mode; warehouse ingestion, pipelines and Gold export are not available.";
+
+/// Refuse a route that needs the full lakehouse installation when this
+/// deployment runs in `bi-only` mode (`BI-44`; QA `LH-BI-44-03`).
+///
+/// A store, storage or catalog service was not installed in that mode, so
+/// callers check this before dialing anything or writing history. `full`
+/// mode always returns `Ok(())` and keeps its existing behaviour.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Unavailable`] (`503`) with
+/// [`BI_ONLY_UNAVAILABLE`] when
+/// [`Config::is_bi_only`](crate::config::Config::is_bi_only) is true.
+pub(crate) fn require_full_install(state: &AppState) -> Result<(), ApiError> {
+    if state.config.is_bi_only() {
+        return Err(ApiError::Unavailable(BI_ONLY_UNAVAILABLE.to_owned()));
+    }
+    Ok(())
+}
 
 /// Render any JSON value the way `String(x)` renders it in `TypeScript`,
 /// with `null`/missing treated as `""` (matching `String(row[name] ?? "")`

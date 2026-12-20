@@ -557,6 +557,8 @@ pub async fn export(
     Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
     check_export_token(
         state.config.gold_export_run_token.as_deref(),
@@ -759,6 +761,8 @@ pub async fn after_write(
     Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
     check_export_token(
         state.config.gold_export_run_token.as_deref(),
@@ -1213,6 +1217,8 @@ pub async fn read_back(
     Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
     check_gold_read_token(
         state.config.gold_export_run_token.as_deref(),
@@ -1347,6 +1353,8 @@ pub async fn exports(
     Query(query): Query<ExportsQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
     check_gold_read_token(
         state.config.gold_export_run_token.as_deref(),
@@ -1417,6 +1425,8 @@ pub async fn consumers(
     Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let zone = parse_zone(query.zone.as_deref())?;
     let mart_ident =
         Ident::new(&mart).map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
@@ -1865,6 +1875,8 @@ pub async fn publications(
     Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
     check_gold_read_token(
         state.config.gold_export_run_token.as_deref(),
@@ -1927,6 +1939,8 @@ pub async fn sync_due(
     Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let header_token = headers.get("x-run-token").and_then(|v| v.to_str().ok());
     check_export_token(
         state.config.gold_export_run_token.as_deref(),
@@ -1983,6 +1997,8 @@ pub async fn publication(
     Query(query): Query<ExportQuery>,
     principal: Option<Extension<Principal>>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let zone = parse_zone(query.zone.as_deref())?;
     let mart_ident =
         Ident::new(&mart).map_err(|e| ApiError::BadRequest(format!("invalid mart: {e}")))?;
@@ -2116,6 +2132,8 @@ pub async fn set_publication(
     // here follows the same order).
     Json(body): Json<PublicationBody>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let zone = parse_zone(query.zone.as_deref())?;
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());

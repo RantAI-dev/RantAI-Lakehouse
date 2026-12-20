@@ -458,6 +458,8 @@ pub async fn compare(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<CompareResponse>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
