@@ -6,7 +6,7 @@
 
 use lakehouse_store::alert_state::{
     DigestTurn, DigestTurnError, clear_digest_clock, digest_clock, digest_is_due, digest_turn, get,
-    give_back_digest, move_digest_clock, record_check, record_failed_check,
+    give_back_digest, move_digest_clock, record_check, record_failed_check, resolve_open_instances,
 };
 use lakehouse_store::report_schedule::Schedule;
 use lakehouse_test_support as _;
@@ -257,4 +257,195 @@ async fn starting_a_clock_over_keeps_the_rest_of_the_row(pool: PgPool) {
     assert_eq!(after.state, "firing");
     clear_digest_clock(&pool, "al_none").await.unwrap();
     assert!(get(&pool, "al_none").await.unwrap().is_none());
+}
+
+// ── Incident resolution (`BI-74`, `LH-BI-19-03`) ─────────────────────────
+
+/// `BI-74`: resolving a rule's open incidents closes both `open` and
+/// `acknowledged` rows with the given fixed note and records `resolved_at`,
+/// leaves an already resolved row exactly as it was, leaves another rule's
+/// incident alone, and is idempotent on a second call.
+#[sqlx::test(migrations = "../../migrations")]
+async fn resolving_open_instances_sets_status_note_time_and_nothing_else(pool: PgPool) {
+    let rows = [
+        ("r-open", "open", None, None, "rule-a"),
+        ("r-ack", "acknowledged", None, None, "rule-a"),
+        (
+            "r-done",
+            "resolved",
+            Some("older note"),
+            Some(at(0)),
+            "rule-a",
+        ),
+        ("r-other", "open", None, None, "rule-b"),
+    ];
+    for (id, status, note, resolved_at, rule_id) in rows {
+        sqlx::query(
+            "INSERT INTO alert_instance \
+             (id, title, severity, source, affected, status, resolution_note, resolved_at, rule_id) \
+             VALUES ($1, 'Incident', 'high', 'Alert rules', 'mart_x', $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(note)
+        .bind(resolved_at)
+        .bind(rule_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let closed = resolve_open_instances(
+        &pool,
+        "rule-a",
+        "Closed because the alert rule was changed.",
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed, 2, "open and acknowledged rows of rule-a close");
+
+    let row = |id: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>, Option<OffsetDateTime>)>(
+                "SELECT status, resolution_note, resolved_at FROM alert_instance WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for id in ["r-open", "r-ack"] {
+        let (status, note, resolved_at) = row(id).await;
+        assert_eq!(status, "resolved", "{id}");
+        assert_eq!(
+            note.as_deref(),
+            Some("Closed because the alert rule was changed."),
+            "{id}"
+        );
+        assert!(resolved_at.is_some(), "{id} records when it resolved");
+    }
+    let (status, note, resolved_at) = row("r-done").await;
+    assert_eq!(status, "resolved");
+    assert_eq!(note.as_deref(), Some("older note"));
+    assert_eq!(
+        resolved_at,
+        Some(at(0)),
+        "an already resolved row is untouched"
+    );
+    let (status, note, resolved_at) = row("r-other").await;
+    assert_eq!(status, "open");
+    assert_eq!(note, None);
+    assert_eq!(resolved_at, None);
+
+    let again = resolve_open_instances(&pool, "rule-a", "a later note")
+        .await
+        .unwrap();
+    assert_eq!(again, 0, "a second call closes nothing");
+    assert_eq!(
+        row("r-open").await.1.as_deref(),
+        Some("Closed because the alert rule was changed."),
+        "a second call does not rewrite the note"
+    );
+}
+
+/// `BI-74` (`LH-BI-19-03`): the upgrade migration closes the threshold and
+/// freshness incidents the old `forget_state` left behind without touching
+/// incident sources that never have an `alert_rule_state` row (or a rule whose
+/// state row still exists), and is idempotent when re-run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_orphan_migration_closes_only_orphaned_state_tracked_incidents(pool: PgPool) {
+    let rows = [
+        (
+            "m-orphan-threshold",
+            "Alert rules",
+            "open",
+            None,
+            Some("rule-gone"),
+        ),
+        (
+            "m-orphan-freshness",
+            "Freshness monitoring",
+            "acknowledged",
+            None,
+            Some("rule-fresh-gone"),
+        ),
+        (
+            "m-live-threshold",
+            "Alert rules",
+            "open",
+            None,
+            Some("rule-live"),
+        ),
+        (
+            "m-connector",
+            "Connector runs",
+            "open",
+            None,
+            Some("rule-conn"),
+        ),
+        (
+            "m-already-resolved",
+            "Alert rules",
+            "resolved",
+            Some("already resolved"),
+            Some("rule-resolved"),
+        ),
+        ("m-no-rule", "Alert rules", "open", None, None),
+    ];
+    for (id, source, status, note, rule_id) in rows {
+        sqlx::query(
+            "INSERT INTO alert_instance \
+             (id, title, severity, source, affected, status, resolution_note, rule_id) \
+             VALUES ($1, 'Incident', 'high', $2, 'mart_x', $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(source)
+        .bind(status)
+        .bind(note)
+        .bind(rule_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    record_check(&pool, "rule-live", "firing", Some(150.0), None, at(0))
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
+        "../../../migrations/0177_resolve_orphaned_alert_incidents.sql"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fetch = |id: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>, Option<OffsetDateTime>)>(
+                "SELECT status, resolution_note, resolved_at FROM alert_instance WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for id in ["m-orphan-threshold", "m-orphan-freshness"] {
+        let (status, note, resolved_at) = fetch(id).await;
+        assert_eq!(status, "resolved", "{id}");
+        assert_eq!(
+            note.as_deref(),
+            Some("Closed because the alert rule was changed or deleted."),
+            "{id}"
+        );
+        assert!(resolved_at.is_some(), "{id}");
+    }
+    for id in ["m-live-threshold", "m-connector", "m-no-rule"] {
+        assert_eq!(fetch(id).await.0, "open", "{id} is not an orphan");
+    }
+    let (status, note, _) = fetch("m-already-resolved").await;
+    assert_eq!(status, "resolved");
+    assert_eq!(note.as_deref(), Some("already resolved"));
 }

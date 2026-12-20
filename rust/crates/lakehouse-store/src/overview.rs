@@ -219,7 +219,7 @@ pub async fn resolve_alert(
     note: &str,
 ) -> Result<Option<AlertItem>, StoreError> {
     let sql = format!(
-        "UPDATE alert_instance SET status = 'resolved', resolution_note = $2 \
+        "UPDATE alert_instance SET status = 'resolved', resolved_at = now(), resolution_note = $2 \
          WHERE id = $1 RETURNING {ALERT_COLUMNS}"
     );
     // safe: only the constant `ALERT_COLUMNS` is formatted in; values are bound.

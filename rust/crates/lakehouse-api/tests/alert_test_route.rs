@@ -35,6 +35,11 @@ const GROUP_CONNECTOR: &str = "conn-pg-lakehouse";
 
 struct FakeCh {
     value: Arc<Mutex<f64>>,
+    /// [`PLAIN`]'s stored threshold, and what an insert makes it next:
+    /// `save_rule` re-reads the row it just wrote (`get_rule`), so an edit only
+    /// reads as a change of line when this fake applies it.
+    threshold: Arc<Mutex<String>>,
+    after_insert_threshold: Arc<Mutex<Option<String>>>,
     /// The connector [`CONNECTOR`] watches, and what an insert makes it watch
     /// next: `save_rule` re-reads the row it just wrote (`get_rule`), so an
     /// edit only reads as a change of connector when this fake applies it.
@@ -44,10 +49,10 @@ struct FakeCh {
     owner_id: Arc<Mutex<Uuid>>,
 }
 
-fn plain_rule(owner_id: Uuid) -> Value {
+fn plain_rule(owner_id: Uuid, threshold: &str) -> Value {
     json!({
         "id": PLAIN, "name": "Visitors over the line", "type": "alert", "mart": "mart_x",
-        "measure": "visitors", "agg": "sum", "op": ">", "threshold": "100", "board": "",
+        "measure": "visitors", "agg": "sum", "op": ">", "threshold": threshold, "board": "",
         "channel": "email", "target": "bayu@meridian.example", "enabled": "1",
         "created_at": "2026-11-02 00:00:00", "severity": "", "pipeline": "", "metric": "",
         "connector": "", "asset": "", "chart": "", "series": "", "condition": "",
@@ -89,13 +94,17 @@ impl Respond for FakeCh {
             if let Some(next) = held.take() {
                 *self.connector.lock().unwrap() = next;
             }
+            drop(held);
+            if let Some(next) = self.after_insert_threshold.lock().unwrap().take() {
+                *self.threshold.lock().unwrap() = next;
+            }
             return ResponseTemplate::new(200).set_body_string("Ok.\n");
         }
         if sql.contains("FROM console.alert_rule") {
             let owner_id = *self.owner_id.lock().unwrap();
             // `get_rule` names one id; `list_rules` names none.
             let data = if sql.contains(&format!("id='{PLAIN}'")) {
-                vec![plain_rule(owner_id)]
+                vec![plain_rule(owner_id, &self.threshold.lock().unwrap())]
             } else if sql.contains(&format!("id='{LATE}'")) {
                 vec![late_rule(owner_id)]
             } else if sql.contains(&format!("id='{CONNECTOR}'")) {
@@ -104,7 +113,7 @@ impl Respond for FakeCh {
                 Vec::new()
             } else {
                 vec![
-                    plain_rule(owner_id),
+                    plain_rule(owner_id, &self.threshold.lock().unwrap()),
                     late_rule(owner_id),
                     connector_rule(&self.connector.lock().unwrap(), owner_id),
                 ]
@@ -137,24 +146,28 @@ impl Respond for FakeCh {
 /// is added here, where the app is built, so every test in this file has the
 /// same shape (`common::in_the_catalog_tenant`, as the other gated tests do).
 async fn app() -> (TestApp, MockServer) {
-    let (app, ch, _after_insert) = app_with_connector_edits().await;
+    let (app, ch, _edits) = app_with_edits().await;
     (app, ch)
 }
 
-/// [`app`], with the handle that makes the fake apply a saved rule's new
-/// connector on the read `save_rule` does right after its insert.
-///
-/// The mock server is returned with the app: wiremock hands a dropped server
-/// back to a shared pool and resets it, so a server dropped here could be
-/// taken by another test while this app still dials its `CH_URL`. Bind it
-/// to a named variable for the whole test.
-async fn app_with_connector_edits() -> (TestApp, MockServer, Arc<Mutex<Option<String>>>) {
+/// The handles that make the fake apply a saved rule's new watched value on
+/// the read `save_rule` does right after its insert (without it, an edit reads
+/// as if nothing changed because the fake keeps serving the old row).
+struct Edits {
+    connector: Arc<Mutex<Option<String>>>,
+    threshold: Arc<Mutex<Option<String>>>,
+}
+
+async fn app_with_edits() -> (TestApp, MockServer, Edits) {
     let ch = MockServer::start().await;
     let after_insert = Arc::new(Mutex::new(None));
+    let after_insert_threshold = Arc::new(Mutex::new(None));
     let owner_slot = Arc::new(Mutex::new(Uuid::nil()));
     Mock::given(method("POST"))
         .respond_with(FakeCh {
             value: Arc::new(Mutex::new(150.0)),
+            threshold: Arc::new(Mutex::new("100".to_owned())),
+            after_insert_threshold: Arc::clone(&after_insert_threshold),
             connector: Arc::new(Mutex::new(GROUP_CONNECTOR.to_owned())),
             after_insert: Arc::clone(&after_insert),
             owner_id: Arc::clone(&owner_slot),
@@ -180,7 +193,23 @@ async fn app_with_connector_edits() -> (TestApp, MockServer, Arc<Mutex<Option<St
         .expect("a seeded user");
     common::in_the_catalog_tenant(&app.pool, user).await;
     *owner_slot.lock().unwrap() = user;
-    (app, ch, after_insert)
+    let edits = Edits {
+        connector: after_insert,
+        threshold: after_insert_threshold,
+    };
+    (app, ch, edits)
+}
+
+/// [`app`], with the handle that makes the fake apply a saved rule's new
+/// connector on the read `save_rule` does right after its insert.
+///
+/// The mock server is returned with the app: wiremock hands a dropped server
+/// back to a shared pool and resets it, so a server dropped here could be
+/// taken by another test while this app still dials its `CH_URL`. Bind it
+/// to a named variable for the whole test.
+async fn app_with_connector_edits() -> (TestApp, MockServer, Arc<Mutex<Option<String>>>) {
+    let (app, ch, edits) = app_with_edits().await;
+    (app, ch, edits.connector)
 }
 
 async fn test_run(app: &TestApp, cookie: &str, id: &str) -> (StatusCode, Value) {
@@ -453,4 +482,77 @@ async fn an_edit_of_the_name_alone_keeps_the_rules_last_delivery() {
         has_delivery(&app).await,
         "the same connector keeps the rule's last delivery"
     );
+}
+
+/// `BI-74` (`LH-BI-19-03`): editing a firing rule's threshold forgets its
+/// `firing` state; the open incident it opened must be resolved with a fixed
+/// note saying the rule changed, not "The value is back within the line.",
+/// which no check measured. Fails if `forget_state` stops resolving the rule's
+/// open incidents or reuses the recovery note.
+#[tokio::test]
+async fn an_edit_that_changes_the_threshold_resolves_the_open_incident() {
+    let (app, _ch, edits) = app_with_edits().await;
+    let bayu = session_cookie_for_seeded_user(&app.pool, "bayu@meridian.example").await;
+    sqlx::query(
+        "INSERT INTO alert_rule_state (rule_id, state, last_value) VALUES ($1, 'firing', 150)",
+    )
+    .bind(PLAIN)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let incident = lakehouse_store::overview::insert_from_fired_rule(
+        &app.pool,
+        &lakehouse_store::overview::FiredRule {
+            rule_id: PLAIN,
+            title: "Visitors over the line",
+            severity: Some("high"),
+            source: "Alert rules",
+            affected: "mart_x",
+            detail: "seed",
+        },
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // The fake stored the rule at threshold 100; saving 50 has it serve 50 on
+    // the read `save_rule` makes right after the insert, the way ClickHouse
+    // would, so `watches_differ` sees the changed line.
+    *edits.threshold.lock().unwrap() = Some("50".to_owned());
+    let (status, body) = put_rule(
+        &app,
+        &bayu,
+        json!({
+            "id": PLAIN, "name": "Visitors over the line", "type": "alert",
+            "mart": "mart_x", "measure": "visitors", "agg": "sum", "op": ">",
+            "threshold": 50.0, "channel": "email", "target": "bayu@meridian.example",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rule"]["threshold"].as_f64(), Some(50.0), "{body}");
+
+    let (status, note, resolved_at): (String, Option<String>, Option<time::OffsetDateTime>) =
+        sqlx::query_as(
+            "SELECT status, resolution_note, resolved_at FROM alert_instance WHERE id = $1",
+        )
+        .bind(&incident.id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "resolved", "the changed rule's incident is closed");
+    assert_eq!(
+        note.as_deref(),
+        Some("Closed because the alert rule was changed."),
+        "the note says the rule was changed, not that the value recovered"
+    );
+    assert!(resolved_at.is_some(), "resolution time is recorded");
+    let state_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM alert_rule_state WHERE rule_id = $1")
+            .bind(PLAIN)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(state_left, 0, "the firing state is still forgotten");
 }

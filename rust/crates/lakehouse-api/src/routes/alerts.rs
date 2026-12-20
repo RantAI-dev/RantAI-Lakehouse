@@ -982,12 +982,15 @@ pub(crate) async fn save_rule_with_checks(
     // `ok`, so it neither announces a "back to normal" for a line it never
     // crossed nor misses a crossing of the new one. Renaming it or changing its
     // target keeps the state.
+    // `BI-74` (`LH-BI-19-03`): forgetting the state also closes the rule's open
+    // incidents with a note that says the rule changed, not a recovery no
+    // check measured.
     if let Some(id) = id
         && stored
             .as_ref()
             .is_some_and(|old| lakehouse_alerts::watches_differ(old, &rule))
     {
-        forget_state(state, id).await;
+        forget_state(state, id, RULE_CHANGED_NOTE).await;
     }
     // BI-65: a digest whose schedule or zone changed counts from the next tick,
     // so a new schedule does not send at once for a time that has already
@@ -1173,21 +1176,36 @@ pub async fn delete(
                 upstream_error::FailedAs::Internal,
             )
         })?;
-    forget_state(&state, &id).await;
+    forget_state(&state, &id, RULE_DELETED_NOTE).await;
     Ok(ApiJson(json!({ "ok": true })))
 }
 
-/// Drop the stored state of rule `id` (`BI-19` part C, D11): after its delete,
-/// and when an edit changes what it watches. The one place that does it, for the
-/// route and for the assistant's `delete_alert_rule` (`BI-19` C review SF-7).
-/// Best effort: a state that cannot be removed is logged, not an error to the
-/// caller, because the rule itself is already changed.
+/// `BI-74` (`LH-BI-19-03`): the fixed note on incidents closed because the
+/// rule that opened them was edited to watch another line. Deliberately not
+/// "The value is back within the line." — no check measured the value.
+pub(crate) const RULE_CHANGED_NOTE: &str = "Closed because the alert rule was changed.";
+
+/// `BI-74` (`LH-BI-19-03`): the fixed note on incidents closed because the
+/// rule that opened them was deleted.
+pub(crate) const RULE_DELETED_NOTE: &str = "Closed because the alert rule was deleted.";
+
+/// Drop the stored state of rule `id` (`BI-19` part C, D11) and resolve its
+/// open incidents (`BI-74`, `LH-BI-19-03`): after its delete, and when an edit
+/// changes what it watches. The one place that does it, for the route and for
+/// the assistant's `delete_alert_rule` (`BI-19` C review SF-7); `note` says why
+/// the rule's open `alert_instance` rows are closed, never claiming a recovery
+/// nobody measured. Best effort: a state or incident that cannot be updated is
+/// logged, not an error to the caller, because the rule itself is already
+/// changed.
 ///
 /// `SRC-40` D5: the rule's latest delivery row (`alert_rule_delivery`) goes
 /// with it, for the same two moments, so a new rule that reuses neither the id
 /// nor the thing it watches starts with no "Last sent".
-pub(crate) async fn forget_state(state: &AppState, id: &str) {
+pub(crate) async fn forget_state(state: &AppState, id: &str, note: &str) {
     if let Some(pg) = state.pg.as_deref() {
+        if let Err(err) = lakehouse_store::alert_state::resolve_open_instances(pg, id, note).await {
+            tracing::warn!(%err, rule_id = %id, "an alert's open incidents could not be resolved");
+        }
         if let Err(err) = lakehouse_store::alert_state::delete(pg, id).await {
             tracing::warn!(%err, rule_id = %id, "an alert's state could not be removed");
         }
@@ -5057,5 +5075,246 @@ mod hidden_targets {
         let value = rule_json_for(None, &rule(None, None)).unwrap();
         assert!(value.get("target").is_none(), "{value}");
         assert_eq!(value["targetHidden"], json!(true));
+    }
+}
+
+#[cfg(test)]
+mod bi_74_incident_recovery {
+    //! `BI-74` (`LH-BI-19-03`) regression: an ordinary threshold rule that
+    //! crosses its line and comes back sends exactly one alert and one
+    //! recovery (never spamming while still breached) and resolves the open
+    //! `alert_instance` with the recovery note, recording `resolved_at`.
+
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::{Arc, Mutex};
+
+    use lakehouse_auth::PermissionSet;
+    use uuid::Uuid;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
+
+    use super::sql_gate_enforcement::state_for;
+    use super::*;
+
+    const RULE_ID: &str = "al-bi74-recover";
+    /// Seeded Bayu Pratama (`alert:write`, `meridian-group`).
+    const OWNER_ID: &str = "33333333-3333-4333-8333-000000000002";
+
+    fn cron() -> Principal {
+        Principal {
+            id: PrincipalId::Service(Uuid::nil()),
+            tenant_ids: Vec::new(),
+            display_name: "alerts-cron".to_owned(),
+            permissions: PermissionSet::default(),
+            provider: "service".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeCh {
+        target: String,
+        value: Arc<Mutex<f64>>,
+    }
+
+    impl Respond for FakeCh {
+        fn respond(&self, request: &MockRequest) -> ResponseTemplate {
+            let sql = String::from_utf8_lossy(&request.body);
+            if sql.contains("FROM console.alert_rule") {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "meta": [],
+                    "rows": 1,
+                    "data": [{
+                        "id": RULE_ID,
+                        "name": "Visitors over the line",
+                        "type": "alert",
+                        "mart": "mart_x",
+                        "measure": "visitors",
+                        "agg": "sum",
+                        "op": ">",
+                        "threshold": "100",
+                        "board": "",
+                        "channel": "webhook",
+                        "target": self.target,
+                        "enabled": "1",
+                        "created_at": "",
+                        "severity": "high",
+                        "pipeline": "",
+                        "metric": "",
+                        "connector": "",
+                        "asset": "",
+                        "chart": "",
+                        "series": "",
+                        "condition": "",
+                        "owner_id": OWNER_ID,
+                        "filters_json": "[]",
+                    }],
+                }));
+            }
+            if sql.contains("FROM serving.mart_x") {
+                let value = *self.value.lock().unwrap();
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "meta": [],
+                    "rows": 1,
+                    "data": [{ "v": value }],
+                }));
+            }
+            ResponseTemplate::new(200).set_body_string("Ok.\n")
+        }
+    }
+
+    async fn run_once(state: &AppState) -> Value {
+        Box::pin(run(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(RunQuery {
+                id: Some(RULE_ID.to_owned()),
+                token: None,
+            }),
+            Some(Extension(cron())),
+        ))
+        .await
+        .expect("a service-identity principal passes the run-token guard")
+        .0
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn ordinary_recovery_sends_one_message_resolves_the_incident_and_does_not_spam(
+        pool: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let webhook = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&webhook)
+            .await;
+        let value = Arc::new(Mutex::new(150.0));
+        let ch = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(FakeCh {
+                target: format!("{}/hook", webhook.uri()),
+                value: Arc::clone(&value),
+            })
+            .mount(&ch)
+            .await;
+        let mut state = state_for(&pool, &ch.uri());
+        // The webhook mock listens on loopback, which the real address policy
+        // refuses (`SEC-10` has its own tests); the test seam approves it.
+        state.webhook_sender_override = Some(lakehouse_notify::MappedResolver::new().into_sender());
+
+        // 1. Over the line: one alert, one open incident, state firing.
+        let first = run_once(&state).await;
+        assert_eq!(first["results"][0]["fired"], json!(true), "{first}");
+        assert_eq!(
+            first["results"][0]["delivered"]["ok"],
+            json!(true),
+            "{first}"
+        );
+        assert_eq!(
+            webhook.received_requests().await.unwrap().len(),
+            1,
+            "one crossing sends one alert"
+        );
+        let (incident_id, status, note, resolved_at): (
+            String,
+            String,
+            Option<String>,
+            Option<time::OffsetDateTime>,
+        ) = sqlx::query_as(
+            "SELECT id, status, resolution_note, resolved_at FROM alert_instance \
+             WHERE rule_id = $1 ORDER BY at DESC LIMIT 1",
+        )
+        .bind(RULE_ID)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "open");
+        assert_eq!(note, None);
+        assert_eq!(resolved_at, None);
+        let (rule_state,): (String,) =
+            sqlx::query_as("SELECT state FROM alert_rule_state WHERE rule_id = $1")
+                .bind(RULE_ID)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rule_state, "firing");
+
+        // 2. Still over the line (a different value): nothing is sent and the
+        // incident stays open — no spam while breached.
+        *value.lock().unwrap() = 160.0;
+        let still = run_once(&state).await;
+        assert_eq!(still["results"][0]["fired"], json!(false), "{still}");
+        assert_eq!(still["results"][0]["recovered"], Value::Null, "{still}");
+        assert_eq!(
+            webhook.received_requests().await.unwrap().len(),
+            1,
+            "a breach while already firing sends nothing"
+        );
+        let (status, note, resolved_at): (String, Option<String>, Option<time::OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT status, resolution_note, resolved_at FROM alert_instance WHERE id = $1",
+            )
+            .bind(&incident_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "open");
+        assert_eq!(note, None);
+        assert_eq!(resolved_at, None);
+
+        // 3. Back within the line: one recovery message and the incident is
+        // resolved with the recovery note and time.
+        *value.lock().unwrap() = 40.0;
+        let back = run_once(&state).await;
+        assert_eq!(back["results"][0]["fired"], json!(false), "{back}");
+        assert_eq!(back["results"][0]["recovered"], json!(true), "{back}");
+        assert_eq!(back["results"][0]["delivered"]["ok"], json!(true), "{back}");
+        let requests = webhook.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "one crossing and one recovery");
+        let title = |request: &MockRequest| {
+            serde_json::from_slice::<Value>(&request.body)
+                .ok()
+                .and_then(|body| body["title"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        assert!(title(&requests[0]).starts_with("Alert: "), "{requests:?}");
+        assert!(
+            title(&requests[1]).starts_with("Back to normal: "),
+            "{requests:?}"
+        );
+        let (status, note, resolved_at): (String, Option<String>, Option<time::OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT status, resolution_note, resolved_at FROM alert_instance WHERE id = $1",
+            )
+            .bind(&incident_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "resolved");
+        assert_eq!(
+            note.as_deref(),
+            Some("The value is back within the line."),
+            "the recovery note is the measured one, not the rule-changed note"
+        );
+        assert!(resolved_at.is_some(), "resolution time is recorded");
+        let (rule_state,): (String,) =
+            sqlx::query_as("SELECT state FROM alert_rule_state WHERE rule_id = $1")
+                .bind(RULE_ID)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rule_state, "ok");
+
+        // 4. Still back: nothing more is sent.
+        *value.lock().unwrap() = 30.0;
+        let again = run_once(&state).await;
+        assert_eq!(again["results"][0]["recovered"], Value::Null, "{again}");
+        assert_eq!(
+            webhook.received_requests().await.unwrap().len(),
+            2,
+            "a recovery is sent once, not on every check"
+        );
+        Ok(())
     }
 }

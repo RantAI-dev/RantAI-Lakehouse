@@ -230,7 +230,14 @@ pub(super) async fn delete_alert_rule(
     match lakehouse_alerts::delete_rule(&state.clickhouse, &id).await {
         Ok(()) => {
             // BI-19 C review SF-7: the same state clean-up as `DELETE /api/alerts`.
-            crate::routes::alerts::forget_state(state, &id).await;
+            // `BI-74` (`LH-BI-19-03`): it also resolves the rule's open
+            // incidents with the rule-deleted note.
+            crate::routes::alerts::forget_state(
+                state,
+                &id,
+                crate::routes::alerts::RULE_DELETED_NOTE,
+            )
+            .await;
             json!({ "ok": true })
         }
         Err(err) => upstream_error::report_ch(&upstream_error::DATABASE, &err).to_json(),
@@ -829,6 +836,73 @@ mod tests {
             "the caller is the stored owner: {}",
             inserts[0]
         );
+        Ok(())
+    }
+
+    /// `BI-74` (`LH-BI-19-03`): the assistant's `delete_alert_rule` goes
+    /// through `routes::alerts::forget_state`, so the deleted rule's open
+    /// incident is resolved with the rule-deleted note (not the recovery
+    /// note) and records when it closed.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn delete_alert_rule_resolves_the_rules_open_incidents(
+        pool: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use lakehouse_auth::{PermissionSet, PrincipalId};
+        use uuid::Uuid;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        let state = state_in(&pool, &server.uri());
+        let incident = lakehouse_store::overview::insert_from_fired_rule(
+            &pool,
+            &lakehouse_store::overview::FiredRule {
+                rule_id: "al-assistant-delete",
+                title: "Visitors",
+                severity: Some("high"),
+                source: "Alert rules",
+                affected: "mart_x",
+                detail: "seed",
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let admin = Principal {
+            id: PrincipalId::User(Uuid::new_v4()),
+            tenant_ids: Vec::new(),
+            display_name: "Admin".to_owned(),
+            permissions: PermissionSet::parse("*:*"),
+            provider: "session".to_owned(),
+            must_change_password: false,
+            role_names: Vec::new(),
+        };
+        let mut args = Map::new();
+        args.insert("id".to_owned(), json!("al-assistant-delete"));
+
+        let result = delete_alert_rule(&state, Some(&admin), &args).await;
+
+        assert_eq!(result, json!({ "ok": true }), "{result}");
+        let (status, note, resolved_at): (String, Option<String>, Option<time::OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT status, resolution_note, resolved_at FROM alert_instance WHERE id = $1",
+            )
+            .bind(&incident.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "resolved", "the deleted rule's incident is closed");
+        assert_eq!(
+            note.as_deref(),
+            Some("Closed because the alert rule was deleted."),
+            "the assistant's delete records the rule-deleted note, not a recovery"
+        );
+        assert!(resolved_at.is_some(), "resolution time is recorded");
         Ok(())
     }
 }
