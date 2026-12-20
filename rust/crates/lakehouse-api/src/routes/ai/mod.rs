@@ -1106,7 +1106,7 @@ async fn prepare_chat(
         .filter(|m| m.role == "user")
         .map(|m| m.content.as_str())
         .collect();
-    let relevant = prompt::select_tools(&recent_user, is_build);
+    let relevant = prompt::select_tools(&recent_user, is_build, &state.config.disabled_modules);
     let allow: Option<std::collections::HashSet<String>> = parsed
         .tools
         .filter(|t| !t.is_empty())
@@ -1115,51 +1115,52 @@ async fn prepare_chat(
     // dashboard tools their level covers, so their best level anywhere is
     // worked out once for the list.
     let anywhere = tools::dashboard_anywhere(state, principal).await;
-    let mut tools: Vec<Value> = registry::tool_schemas_for(perms, anywhere)
-        .into_iter()
-        .filter(|t| {
-            let name = t["function"]["name"].as_str().unwrap_or("");
-            let is_write =
-                registry::find(name).is_some_and(|spec| spec.risk != registry::Risk::Read);
-            if !is_build && is_write {
-                return false;
-            }
-            // With the switch off the chat does not ask, whatever the
-            // console's allowlist says: the switch is the operator's, the
-            // allowlist is the user's.
-            if name == registry::ASK_USER && !state.config.ai_ask_back {
-                return false;
-            }
-            // Same for the SQL help: the switch decides, whatever the list says.
-            if name == registry::PROPOSE_SQL && !state.config.ai_sql_help {
-                return false;
-            }
-            if let Some(allow) = &allow {
-                // The console's Tools menu is an UPPER BOUND, not a
-                // replacement (`AI-15`): the tools the person allowed are
-                // the ones that may be offered, and the per-turn selection
-                // still decides which of them this turn needs. The
-                // console's list holds nearly every tool, so offering it
-                // whole is larger than a 32k context. A tool outside the
-                // list is never offered, so the person's choice keeps its
-                // meaning.
-                if !allow.contains(name) {
+    let mut tools: Vec<Value> =
+        registry::tool_schemas_for(perms, anywhere, &state.config.disabled_modules)
+            .into_iter()
+            .filter(|t| {
+                let name = t["function"]["name"].as_str().unwrap_or("");
+                let is_write =
+                    registry::find(name).is_some_and(|spec| spec.risk != registry::Risk::Read);
+                if !is_build && is_write {
                     return false;
                 }
-                // `propose_sql` is the SQL-help tool of Query Studio: it is
-                // in no domain and not in `ALWAYS`, so the bound above
-                // would leave it unreachable and the SQL-help flow
-                // (`AI-12`) would break. It stays reachable when the client
-                // names it, as before; the `AI_SQL_HELP` switch above
-                // still decides whether it is offered at all.
-                if name == registry::PROPOSE_SQL {
-                    return true;
+                // With the switch off the chat does not ask, whatever the
+                // console's allowlist says: the switch is the operator's, the
+                // allowlist is the user's.
+                if name == registry::ASK_USER && !state.config.ai_ask_back {
+                    return false;
                 }
-                return relevant.contains(name);
-            }
-            relevant.contains(name)
-        })
-        .collect();
+                // Same for the SQL help: the switch decides, whatever the list says.
+                if name == registry::PROPOSE_SQL && !state.config.ai_sql_help {
+                    return false;
+                }
+                if let Some(allow) = &allow {
+                    // The console's Tools menu is an UPPER BOUND, not a
+                    // replacement (`AI-15`): the tools the person allowed are
+                    // the ones that may be offered, and the per-turn selection
+                    // still decides which of them this turn needs. The
+                    // console's list holds nearly every tool, so offering it
+                    // whole is larger than a 32k context. A tool outside the
+                    // list is never offered, so the person's choice keeps its
+                    // meaning.
+                    if !allow.contains(name) {
+                        return false;
+                    }
+                    // `propose_sql` is the SQL-help tool of Query Studio: it is
+                    // in no domain and not in `ALWAYS`, so the bound above
+                    // would leave it unreachable and the SQL-help flow
+                    // (`AI-12`) would break. It stays reachable when the client
+                    // names it, as before; the `AI_SQL_HELP` switch above
+                    // still decides whether it is offered at all.
+                    if name == registry::PROPOSE_SQL {
+                        return true;
+                    }
+                    return relevant.contains(name);
+                }
+                relevant.contains(name)
+            })
+            .collect();
     // The offered list is ordered (`AI-15`): the tools every turn has,
     // then the chart tools every build turn has, then the rest, each group
     // in the registry's own order. The sort is stable, so the order inside
