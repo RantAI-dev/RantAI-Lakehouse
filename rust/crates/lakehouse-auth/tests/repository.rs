@@ -24,8 +24,12 @@
 use lakehouse_test_support as _;
 
 use lakehouse_auth::AuthError;
-use lakehouse_auth::repository::{load_principal_for_user, user_holds_unrestricted};
-use lakehouse_auth::session::{DEFAULT_SESSION_TTL, create_session, validate_session};
+use lakehouse_auth::repository::{
+    active_oidc_mapped_roles, load_principal_for_user, user_holds_unrestricted,
+};
+use lakehouse_auth::session::{
+    DEFAULT_SESSION_TTL, create_session, revoke_session, validate_session,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -498,6 +502,72 @@ async fn a_local_account_without_the_grant_is_not_protected(pool: PgPool) -> sql
         user_holds_unrestricted(&pool, fajar_id)
             .await
             .expect("read the seeded admin's grants")
+    );
+    Ok(())
+}
+
+// ── QA LH-ADM-6-01: render access sees live SSO-mapped roles ─────────────
+
+/// QA `LH-ADM-6-01`: `render::principal_of` rebuilds an SSO user's
+/// permissions from the live sessions' `oidc_mapped_roles`. Only unrevoked,
+/// unexpired sessions count, so signing out withdraws the mapped roles.
+#[sqlx::test(migrations = "../../migrations")]
+async fn active_oidc_mapped_roles_reads_only_live_sessions(pool: PgPool) -> sqlx::Result<()> {
+    let user_id = insert_sso_user(&pool, "sso-live-mapped-roles").await;
+    assert!(
+        active_oidc_mapped_roles(&pool, user_id)
+            .await
+            .expect("read mapped roles")
+            .is_empty(),
+        "no session means no mapped roles"
+    );
+
+    let _live = create_session(
+        &pool,
+        user_id,
+        DEFAULT_SESSION_TTL,
+        None,
+        None,
+        &["Platform Admin".to_owned()],
+    )
+    .await
+    .expect("mint a live mapped session");
+    let revoked = create_session(
+        &pool,
+        user_id,
+        DEFAULT_SESSION_TTL,
+        None,
+        None,
+        &["Analyst".to_owned()],
+    )
+    .await
+    .expect("mint a second mapped session");
+    revoke_session(&pool, &revoked)
+        .await
+        .expect("revoke the second session");
+    let _expired = create_session(
+        &pool,
+        user_id,
+        time::Duration::seconds(-1),
+        None,
+        None,
+        &["Dashboard Viewer".to_owned()],
+    )
+    .await
+    .expect("mint an expired mapped session");
+
+    assert_eq!(
+        active_oidc_mapped_roles(&pool, user_id)
+            .await
+            .expect("read mapped roles"),
+        vec!["Platform Admin".to_owned()],
+        "only the live session's mapped role counts"
+    );
+    assert_eq!(
+        active_oidc_mapped_roles(&pool, Uuid::new_v4())
+            .await
+            .expect("read mapped roles for an unknown user"),
+        Vec::<String>::new()
     );
     Ok(())
 }

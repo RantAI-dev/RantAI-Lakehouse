@@ -408,7 +408,11 @@ fn validate_report_domains(domains: &[String]) -> Option<Vec<String>> {
 /// assistant's tools all call it (rule 4).
 #[must_use]
 pub(crate) fn may_download(principal: &Principal, denied_roles: &[String]) -> bool {
+    // QA `LH-ADM-6-01`: an SSO-mapped Platform Admin holds `*:*` in
+    // `permissions` but no role in `role_names`, so the role-name check
+    // alone would refuse them when the deny list is non-empty.
     if denied_roles.is_empty()
+        || principal.permissions.grants_unrestricted()
         || principal
             .role_names
             .iter()
@@ -3805,6 +3809,21 @@ mod tests {
     fn a_platform_admin_may_download_whatever_the_list_says() {
         let denied = vec!["Platform Admin".to_owned(), "Viewer".to_owned()];
         assert!(may_download(&person(&["Platform Admin"]), &denied));
+    }
+
+    /// QA `LH-ADM-6-01`: an SSO-mapped Platform Admin holds `*:*` in
+    /// `permissions` and no local role in `role_names`, and still may
+    /// download whatever the deny list says.
+    #[test]
+    fn an_sso_mapped_platform_admin_without_a_local_role_may_download() {
+        let mut admin = person(&[]);
+        admin.permissions = lakehouse_auth::PermissionSet::parse("*:*");
+        let denied = vec![
+            "Platform Admin".to_owned(),
+            "Viewer".to_owned(),
+            "Analyst".to_owned(),
+        ];
+        assert!(may_download(&admin, &denied));
     }
 
     #[test]

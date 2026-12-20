@@ -500,6 +500,41 @@ pub async fn active_unrestricted_user_ids_in_tx(
     Ok(holders)
 }
 
+/// The role names recorded on `user_id`'s live sessions from `OIDC_ROLE_MAP`
+/// group-to-role mappings (`session.oidc_mapped_roles`).
+///
+/// QA `LH-ADM-6-01`: an SSO user's permissions can come only from the role
+/// names recorded on a session row, never from `app_user_role`. Paths that
+/// rebuild a [`Principal`] outside `session::validate_session` (the PDF
+/// renderer's `routes::render::principal_of`) need those names so they can
+/// resolve them through [`permissions_for_role_names`] exactly as
+/// `validate_session` does.
+///
+/// Only an unrevoked, unexpired session counts: revoking or letting the
+/// session expire must withdraw the mapped permissions at once, preserving
+/// the rule that render rights are read live on every call (`BI-1` review fix
+/// (SHOULD-FIX) R9). Distinct so several live sessions carrying the same
+/// mapped role contribute one name.
+///
+/// # Errors
+///
+/// Returns [`AuthError::Database`] on any storage failure.
+pub async fn active_oidc_mapped_roles(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Vec<String>, AuthError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT mapped.name \
+         FROM session s \
+         CROSS JOIN LATERAL unnest(s.oidc_mapped_roles) AS mapped(name) \
+         WHERE s.app_user_id = $1 AND s.revoked_at IS NULL AND s.expires_at > now()",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(name,)| name).collect())
+}
+
 /// Merge the permissions of the roles named in `role_names`, exactly the
 /// `role.name = ANY($1)` lookup [`crate::oidc::OidcAuthenticator`]'s own
 /// mapped-permissions resolution used to run inline — extracted here so
