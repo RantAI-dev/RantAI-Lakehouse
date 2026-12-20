@@ -18,7 +18,7 @@ import { useService, useServiceAction, type ServiceState } from "@/hooks/use-ser
 import { formatCompactNumber, formatDateTime } from "@/lib/format"
 import { consumerState, consumerTooltip } from "@/lib/gold-consumers"
 import { canPublishNow, publicationLabel, syncModeLabel } from "@/lib/gold-freshness"
-import { fmtMeasured } from "@/lib/measured"
+import { fmtMeasuredString } from "@/lib/measured"
 import { goldService } from "@/services"
 import type {
   GoldConsumers,
@@ -171,7 +171,7 @@ function MartRow({ mart }: { mart: GoldMart }) {
       </TableCell>
       <TableCell className="font-mono text-xs">
         {lastExport.status === "success" && lastExport.data.published
-          ? fmtMeasured(lastExport.data.snapshotId)
+          ? fmtMeasuredString(lastExport.data.snapshotId)
           : "—"}
       </TableCell>
       <TableCell>

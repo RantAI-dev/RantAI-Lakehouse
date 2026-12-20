@@ -111,7 +111,7 @@ describe("AssetConnectDialog — Iceberg REST catalog for a published Gold table
       published: true,
       formatVersion: 2,
       rowsInIceberg: 42,
-      snapshotId: { value: 12345, measured: true },
+      snapshotId: "12345",
       exportedAt: "2026-10-02T04:00:00Z",
     })
     openDialog(asset({ id: "serving.mart_a", layer: "gold" }))
@@ -162,7 +162,7 @@ describe("AssetConnectDialog — Iceberg REST catalog for a published Silver tab
           published: true,
           formatVersion: 2,
           rowsInIceberg: 99,
-          snapshotId: { value: 67890, measured: true },
+          snapshotId: "67890",
           exportedAt: "2026-11-29T04:00:00Z",
         })
       }

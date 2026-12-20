@@ -22,11 +22,11 @@ function json(body: unknown, status = 200) {
   })
 }
 
-function stubFetch(answer: () => Response): Call[] {
+function stubFetch(answer: (input: RequestInfo | URL) => Response): Call[] {
   const calls: Call[] = []
   global.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
     calls.push({ url: String(input), init: init ?? {} })
-    return answer()
+    return answer(input)
   }) as unknown as typeof fetch
   return calls
 }
@@ -90,18 +90,21 @@ describe("goldService.getConsumers", () => {
 
 describe("goldService zone-aware URLs (DATA-65)", () => {
   it("a Silver read and trigger append ?zone=silver; Gold keeps the old URL", async () => {
-    const calls = stubFetch(() =>
-      json({
+    const calls = stubFetch((input) => {
+      if (String(input).includes("/api/gold/exports")) {
+        return json({ mart: "orders_clean", runs: [] })
+      }
+      return json({
         zone: "silver",
         namespace: "silver",
         table: "orders_clean",
         published: true,
         formatVersion: 2,
         rowsInIceberg: 42,
-        snapshotId: { value: 1, measured: true },
+        snapshotId: "1",
         exportedAt: "2026-10-02T04:00:00Z",
-      }),
-    )
+      })
+    })
     await goldService.getLastExport("orders_clean", undefined, "silver")
     await goldService.triggerExport("orders_clean", undefined, "silver")
     await goldService.getConsumers("orders_clean", undefined, "silver")
@@ -147,5 +150,96 @@ describe("goldService refusals (WEB-12)", () => {
       status: 403,
       message: "You don't have access. This needs the gold:export permission.",
     })
+  })
+})
+
+describe("goldService snapshotId precision (QA LH-DATA-4-01, LH-DATA-66-01/-03)", () => {
+  it("keeps a 64-bit snapshot id as the exact decimal string the API sent", async () => {
+    stubFetch(() =>
+      json({
+        namespace: "gold",
+        table: "sales",
+        published: true,
+        formatVersion: 2,
+        rowsInIceberg: 42,
+        snapshotId: "8219238021878905502",
+        exportedAt: "2026-10-02T04:00:00Z",
+      }),
+    )
+
+    const result = await goldService.getLastExport("sales")
+
+    expect(result.snapshotId).toBe("8219238021878905502")
+    expect(typeof result.snapshotId).toBe("string")
+  })
+
+  it("keeps exact snapshot ids on the export response and run history", async () => {
+    stubFetch(() =>
+      json({
+        namespace: "gold",
+        table: "sales",
+        formatVersion: 2,
+        rowsExported: 42,
+        snapshotId: "8454501483161507703",
+        exportedAt: "2026-10-02T04:00:00Z",
+        copyExportedAt: null,
+        latestCopy: null,
+      }),
+    )
+    const exported = await goldService.triggerExport("sales")
+    expect(exported.snapshotId).toBe("8454501483161507703")
+
+    stubFetch(() =>
+      json({
+        mart: "sales",
+        runs: [
+          {
+            id: "run-1",
+            status: "success",
+            rowsExported: 42,
+            formatVersion: 2,
+            snapshotId: "3845107843128187258",
+            error: null,
+            triggeredBy: "user:test",
+            startedAt: "2026-10-02T04:00:00Z",
+            finishedAt: "2026-10-02T04:00:02Z",
+          },
+          {
+            id: "run-2",
+            status: "failed",
+            rowsExported: null,
+            formatVersion: null,
+            snapshotId: null,
+            error: "failed",
+            triggeredBy: "user:test",
+            startedAt: "2026-10-02T03:00:00Z",
+            finishedAt: "2026-10-02T03:00:02Z",
+          },
+        ],
+      }),
+    )
+    const runs = await goldService.listExportRuns("sales")
+    expect(runs.map((run) => run.snapshotId)).toEqual([
+      "3845107843128187258",
+      null,
+    ])
+  })
+
+  it("tolerates a legacy numeric snapshot id by stringifying it", async () => {
+    stubFetch(() =>
+      json({
+        namespace: "gold",
+        table: "sales",
+        published: true,
+        formatVersion: 2,
+        rowsInIceberg: 42,
+        snapshotId: 12345,
+        exportedAt: "2026-10-02T04:00:00Z",
+      }),
+    )
+
+    const result = await goldService.getLastExport("sales")
+
+    expect(result.snapshotId).toBe("12345")
   })
 })

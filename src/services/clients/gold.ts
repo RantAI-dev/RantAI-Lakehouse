@@ -71,23 +71,53 @@ async function putJson<T>(url: string, body: unknown, signal?: AbortSignal): Pro
   return json as T
 }
 
+/**
+ * QA `LH-DATA-4-01` (`DATA-4`) / `LH-DATA-66-01`/`-03` (`DATA-66`): an
+ * Iceberg snapshot id is a signed 64-bit integer carried as a decimal JSON
+ * string so a browser never rounds it above `Number.MAX_SAFE_INTEGER`. A
+ * string passes through verbatim; a legacy numeric value is still accepted and
+ * stringified; a missing value stays `null` (unmeasured).
+ */
+function snapshotIdString(value: unknown): string | null {
+  if (typeof value === "string") return value
+  if (typeof value === "number" && Number.isFinite(value)) return String(value)
+  return null
+}
+
+function withExactSnapshotId<T extends { snapshotId: unknown }>(
+  body: T
+): Omit<T, "snapshotId"> & { snapshotId: string | null } {
+  const { snapshotId, ...rest } = body
+  return { ...rest, snapshotId: snapshotIdString(snapshotId) }
+}
+
 export const goldService: GoldService = {
   async listMarts(signal) {
     return (await getJson<{ marts: GoldMart[] }>("/api/dashboard/fields", { signal })).marts
   },
   async getLastExport(mart, signal, zone) {
-    return getJson<GoldReadBack>(withZone(`/api/gold/export/${encodeURIComponent(mart)}`, zone), { signal })
+    const body = await getJson<Omit<GoldReadBack, "snapshotId"> & { snapshotId: unknown }>(
+      withZone(`/api/gold/export/${encodeURIComponent(mart)}`, zone),
+      { signal }
+    )
+    return withExactSnapshotId(body)
   },
   async triggerExport(mart, signal, zone) {
-    return postJson<GoldExportResult>(withZone(`/api/gold/export/${encodeURIComponent(mart)}`, zone), signal)
+    const body = await postJson<Omit<GoldExportResult, "snapshotId"> & { snapshotId: unknown }>(
+      withZone(`/api/gold/export/${encodeURIComponent(mart)}`, zone),
+      signal
+    )
+    return withExactSnapshotId(body)
   },
   async listExportRuns(mart, signal, zone) {
-    return (
-      await getJson<{ mart: string; runs: GoldExportRun[] }>(
-        withZone(`/api/gold/exports?mart=${encodeURIComponent(mart)}`, zone),
-        { signal }
-      )
-    ).runs
+    const body = await getJson<{
+      mart: string
+      runs: (Omit<GoldExportRun, "snapshotId"> & { snapshotId: unknown })[]
+    }>(
+      withZone(`/api/gold/exports?mart=${encodeURIComponent(mart)}`, zone),
+      { signal }
+    )
+    return body.runs.map((run) => withExactSnapshotId(run))
   },
   /**
    * The outside-reader count for a published mart (DATA-5 D7). The route
