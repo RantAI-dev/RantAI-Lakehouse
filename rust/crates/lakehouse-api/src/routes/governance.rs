@@ -777,6 +777,25 @@ pub(super) fn actor_of(
 /// `grantee` and `expiresAt` only, so an unknown `args` blob is never
 /// echoed; every other action has no detail.
 fn detail_of(action: &str, args: &Value) -> Option<String> {
+    // ADM-28 / QA LH-ADM-16-06: a denied invite shows the attempted username
+    // and role names in the audit row's Detail sentence, so the target can be
+    // traced even though no account exists.
+    if action == "identity.user.invite" {
+        let username = args.get("username").and_then(Value::as_str)?;
+        let roles = args
+            .get("roles")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if username.is_empty() || roles.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "Denied invite for {username} with role(s): {roles}"
+        ));
+    }
     if action != "catalog.grant" && action != "catalog.revoke" {
         return None;
     }
@@ -3811,6 +3830,28 @@ mod tests {
         assert_eq!(
             detail_of("catalog.revoke", &args).as_deref(),
             Some("Revoked query:read from A <a@example.test>")
+        );
+    }
+
+    /// ADM-28 / QA `LH-ADM-16-06`: a refused invite's audit Detail names the
+    /// attempted username and roles so the target is traceable, and never
+    /// echoes unrelated args.
+    #[test]
+    fn detail_of_a_refused_invite_names_the_username_and_roles() {
+        let args = json!({
+            "username": "qa_rem_denied_invite",
+            "roles": ["Platform Admin"],
+            "unrelated": "never echoed",
+        });
+        let detail = detail_of("identity.user.invite", &args).expect("a refused invite has a detail");
+        assert_eq!(
+            detail,
+            "Denied invite for qa_rem_denied_invite with role(s): Platform Admin"
+        );
+        assert!(!detail.contains("never echoed"));
+        assert_eq!(
+            detail_of("identity.user.invite", &json!({ "username": "u", "roles": [] })),
+            None
         );
     }
 
