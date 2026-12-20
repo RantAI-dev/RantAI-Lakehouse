@@ -292,6 +292,12 @@ mod identity {
             rows[0].2.as_ref().expect("the row names the roles")["roles"],
             json!(["Platform Admin"])
         );
+        // QA LH-ADM-16-06 (`ADM-28`): a denied invite also names the
+        // username that was being created.
+        assert_eq!(
+            rows[0].2.as_ref().expect("the row names the username")["username"],
+            json!(username)
+        );
     }
 
     /// SEC-93 / QA LH-EXTRA-10 and QA LH-ADM-16-06: every refused
@@ -679,20 +685,22 @@ mod identity {
         );
     }
 
-    /// ADM-4 D2: a user can be taken out of a tenant, and the membership
-    /// really goes away.
+    /// ADM-4 D2 / ADM-30: a user can be taken out of a tenant while they
+    /// still hold another one, and the membership really goes away.
     #[tokio::test]
     async fn removing_a_user_from_a_tenant_takes_the_membership_away() {
         let app = spin_up().await;
         let admin = create_principal_with_permissions(&app.pool, "*:*").await;
         let admin_cookie = session_cookie_for_user(&app.pool, admin).await;
         let target = create_principal_with_permissions(&app.pool, "query:read").await;
-        sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
-            .bind(target)
-            .bind(uuid::Uuid::parse_str(MERIDIAN_GROUP).unwrap())
-            .execute(&app.pool)
-            .await
-            .expect("put the target in a tenant first");
+        for tenant in [MERIDIAN_GROUP, MERIDIAN_RETAIL] {
+            sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
+                .bind(target)
+                .bind(uuid::Uuid::parse_str(tenant).unwrap())
+                .execute(&app.pool)
+                .await
+                .expect("put the target in a tenant first");
+        }
 
         let (status, body) = remove_from_tenant(&app, &admin_cookie, target, MERIDIAN_GROUP).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -701,6 +709,11 @@ mod identity {
                 .as_array()
                 .is_some_and(|tenants| !tenants.iter().any(|t| t == MERIDIAN_GROUP)),
             "the tenant is gone from the user's tenants: {body}"
+        );
+        assert_eq!(
+            body["tenants"],
+            json!(["Meridian Retail"]),
+            "the user keeps their other tenant: {body}"
         );
 
         let memberships: i64 = sqlx::query_scalar(
@@ -712,6 +725,103 @@ mod identity {
         .await
         .expect("count the memberships");
         assert_eq!(memberships, 0, "the membership row is gone");
+
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app_user_tenant WHERE user_id = $1 AND tenant_id = $2",
+        )
+        .bind(target)
+        .bind(uuid::Uuid::parse_str(MERIDIAN_RETAIL).unwrap())
+        .fetch_one(&app.pool)
+        .await
+        .expect("count the remaining membership");
+        assert_eq!(remaining, 1, "the other tenant's membership stays");
+    }
+
+    /// ADM-30 / QA `LH-EXTRA-06`: a user's last tenant cannot be removed.
+    /// The refusal is a 409 with a fixed sentence, the membership row
+    /// stays exactly as it was, and the attempt is on the audit trail as
+    /// refused (not as an executed removal).
+    #[tokio::test]
+    async fn removing_a_users_last_tenant_is_refused_and_changes_nothing() {
+        let app = spin_up().await;
+        let admin = create_principal_with_permissions(&app.pool, "*:*").await;
+        let admin_cookie = session_cookie_for_user(&app.pool, admin).await;
+        let target = create_principal_with_permissions(&app.pool, "query:read").await;
+        sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
+            .bind(target)
+            .bind(uuid::Uuid::parse_str(MERIDIAN_GROUP).unwrap())
+            .execute(&app.pool)
+            .await
+            .expect("put the target in its only tenant");
+
+        let (status, body) = remove_from_tenant(&app, &admin_cookie, target, MERIDIAN_GROUP).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "A user's last tenant cannot be removed.");
+
+        let memberships: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app_user_tenant WHERE user_id = $1 AND tenant_id = $2",
+        )
+        .bind(target)
+        .bind(uuid::Uuid::parse_str(MERIDIAN_GROUP).unwrap())
+        .fetch_one(&app.pool)
+        .await
+        .expect("count the membership");
+        assert_eq!(
+            memberships, 1,
+            "the refused removal leaves the membership row alone"
+        );
+
+        let rows: Vec<(String, Option<String>, String, Option<Value>)> = sqlx::query_as(
+            "SELECT action, resource_id, outcome, args FROM audit_event \
+             WHERE action = 'identity.user.tenant.remove'",
+        )
+        .fetch_all(&app.pool)
+        .await
+        .expect("read the tenant removal audit rows");
+        assert_eq!(
+            rows.len(),
+            1,
+            "one refused row and no executed row: {rows:?}"
+        );
+        assert_eq!(rows[0].1.as_deref(), Some(target.to_string().as_str()));
+        assert_eq!(rows[0].2, "refused");
+        assert_eq!(
+            rows[0]
+                .3
+                .as_ref()
+                .and_then(|args| args["tenantId"].as_str()),
+            Some(MERIDIAN_GROUP)
+        );
+    }
+
+    /// ADM-30 / QA `LH-EXTRA-06`: removing a tenant the user is not in is
+    /// still the same idempotent 200 even when they hold one other tenant
+    /// — nothing was removed, so the last-tenant guard does not fire.
+    #[tokio::test]
+    async fn removing_a_tenant_the_user_is_not_in_succeeds_without_touching_their_only_tenant() {
+        let app = spin_up().await;
+        let admin = create_principal_with_permissions(&app.pool, "*:*").await;
+        let admin_cookie = session_cookie_for_user(&app.pool, admin).await;
+        let target = create_principal_with_permissions(&app.pool, "query:read").await;
+        sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
+            .bind(target)
+            .bind(uuid::Uuid::parse_str(MERIDIAN_GROUP).unwrap())
+            .execute(&app.pool)
+            .await
+            .expect("put the target in its only tenant");
+
+        let (status, body) = remove_from_tenant(&app, &admin_cookie, target, MERIDIAN_RETAIL).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tenants"], json!(["Meridian Group"]));
+        let memberships: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app_user_tenant WHERE user_id = $1 AND tenant_id = $2",
+        )
+        .bind(target)
+        .bind(uuid::Uuid::parse_str(MERIDIAN_GROUP).unwrap())
+        .fetch_one(&app.pool)
+        .await
+        .expect("count the membership");
+        assert_eq!(memberships, 1, "the only tenant stays");
     }
 
     /// ADM-4 D2: the "who may" rule is the add's rule — an unrestricted
@@ -747,12 +857,14 @@ mod identity {
         let admin = create_principal_with_permissions(&app.pool, "*:*").await;
         let admin_cookie = session_cookie_for_user(&app.pool, admin).await;
         let target = create_principal_with_permissions(&app.pool, "query:read").await;
-        sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
-            .bind(target)
-            .bind(uuid::Uuid::parse_str(MERIDIAN_RETAIL).unwrap())
-            .execute(&app.pool)
-            .await
-            .expect("put the target in a tenant first");
+        for tenant in [MERIDIAN_GROUP, MERIDIAN_RETAIL] {
+            sqlx::query("INSERT INTO app_user_tenant (user_id, tenant_id) VALUES ($1, $2)")
+                .bind(target)
+                .bind(uuid::Uuid::parse_str(tenant).unwrap())
+                .execute(&app.pool)
+                .await
+                .expect("put the target in a tenant first");
+        }
 
         let (status, body) = set_roles(&app, &admin_cookie, target, &["Analyst"]).await;
         assert_eq!(status, StatusCode::OK, "{body}");

@@ -68,6 +68,8 @@ const LAUNCH_WINDOW_MS = 20_000
 const JOB_LOAD_POLL_MS = 4000
 /** 30 looks x 4 s = the 2-minute bound on that poll. */
 const JOB_LOAD_MAX_TICKS = 30
+/** BLD-32: slow background refresh while the page is open and no run is live. */
+const IDLE_POLL_MS = 30_000
 
 type TabId = "runs" | "definition" | "settings"
 
@@ -302,6 +304,21 @@ export function PipelineDetailPage() {
     }, LIVE_POLL_MS)
     return () => clearInterval(t)
   }, [shouldPollRuns, reloadRuns])
+
+  // BLD-32 (QA `LH-BLD-2-01`): a run a sensor started while the page is open
+  // must show up without a reload. When no fast poll is active, refresh both
+  // the detail (freshness/lag/last run) and the run list every 30 s while the
+  // tab is visible.
+  React.useEffect(() => {
+    if (shouldPollRuns) return
+    const t = setInterval(() => {
+      if (document.visibilityState === "hidden") return
+      setNow(Date.now())
+      reloadRuns()
+      reloadDetail()
+    }, IDLE_POLL_MS)
+    return () => clearInterval(t)
+  }, [shouldPollRuns, reloadRuns, reloadDetail])
 
   // Clear the post-launch polling window once a live run shows up or the
   // bounded window elapses, so polling stops cleanly if the launch finished

@@ -12,10 +12,10 @@
  * createdAt, expiresAt, createdIp, userAgent }` on the wire. Both times are
  * RFC 3339 in UTC with milliseconds (`ADM-14` D11), which every browser's
  * `Date` parses. `userAgent` is the browser at sign-in (`ADM-14` D9) and
- * `null` for a session older than that change. `createdIp` is always `null`
- * — the API has no trusted source for the client's address, so the page
- * says "Not recorded" rather than showing a wrong one (`ADM-14` D10;
- * `SEC-82` may change this).
+ * `null` for a session older than that change. `createdIp` is the normalized
+ * client address recorded at sign-in when the trusted proxy named one
+ * (`ADM-29`), and `null` only for an older session or a genuinely unknown
+ * source, where the page says "Not recorded" rather than showing a wrong one.
  *
  * `current` is additive (`QA LH-ADM-19-02`, ADM-22): the route marks the one
  * row the caller's own cookie belongs to (`routes::auth::SessionView`), so

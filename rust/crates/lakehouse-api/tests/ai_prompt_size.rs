@@ -231,9 +231,19 @@ fn size(text: &str) -> (usize, usize) {
 /// `list_metrics` note repeats the order, and `run_sql`'s tool description
 /// reminds the model to look for a metric first and state when none matches.
 /// Measured: admin Build 80,758, admin Ask 21,733, viewer Build 34,834.
-const ADMIN_BUILD_CEILING: usize = 80_758;
-const ADMIN_ASK_CEILING: usize = 21_733;
-const VIEWER_BUILD_CEILING: usize = 34_834;
+/// `AI-48` (QA `LH-AI-33-01`): the shared tool-failure rule gained the
+/// engine/database error-name restriction (+179 characters in the shared
+/// base, so all three totals move by the same 179). Measured by exact delta
+/// from the measured totals above: admin Build 80,937, admin Ask 21,912,
+/// viewer Build 35,013.
+/// `AI-51` (QA `LH-WEB-17-03`): the shared base gained the pipeline-failure
+/// line naming the log tool (+223 characters in the shared base; the new tool
+/// is not offered for this chart question, so the tools array is unchanged).
+/// Measured by exact delta: admin Build 81,160, admin Ask 22,135, viewer
+/// Build 35,236.
+const ADMIN_BUILD_CEILING: usize = 81_160;
+const ADMIN_ASK_CEILING: usize = 22_135;
+const VIEWER_BUILD_CEILING: usize = 35_236;
 
 #[tokio::test]
 async fn the_chat_prompt_and_its_tools_stay_under_the_owner_target() {

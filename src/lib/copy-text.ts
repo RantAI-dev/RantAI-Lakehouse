@@ -54,9 +54,15 @@ function copyWithTextarea(text: string): boolean {
   area.style.position = "fixed"
   area.style.top = "-1000px"
   area.style.opacity = "0"
-  // Inside an open dialog the page outside it is inert, so the element is
-  // added to the active element's container when there is one.
-  const host = document.activeElement?.closest("[role=dialog]") ?? document.body
+  // An open modal surface — a dialog, a menu, a listbox — can make the
+  // rest of the document inert, so an element appended to `<body>` cannot
+  // be focused or selected there. The Users row menu's Copy actions run
+  // with focus held in the menu (`UX-13`, QA `LH-EXTRA-02`), so the
+  // temporary textarea goes inside the focused surface when there is one.
+  const host =
+    document.activeElement?.closest(
+      '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+    ) ?? document.body
   host.appendChild(area)
   const previous = document.activeElement as HTMLElement | null
   try {

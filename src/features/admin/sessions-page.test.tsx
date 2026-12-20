@@ -216,8 +216,22 @@ describe("SessionsPanel (expiry and browser)", () => {
     ])
     render(<SessionsPanel />)
     await waitFor(() => expect(screen.getByText("QA-Browser/1.0")).toBeDefined())
-    // The address is never recorded (`ADM-14` D10) and the older session's
-    // browser is not either: two addresses and one browser.
+    // Both addresses are null and the older session's browser is not
+    // recorded either: two addresses and one browser.
     expect(screen.getAllByText("Not recorded")).toHaveLength(3)
+  })
+
+  // QA LH-SEC-5-01 / LH-ADM-19-02 (ADM-29): the IP column shows the
+  // recorded address (IPv4 or IPv6) and keeps "Not recorded" only for null.
+  it("shows the recorded client IP address", async () => {
+    mockSessions([
+      session({ id: "s1", createdIp: "203.0.113.7", userAgent: "QA-Browser/1.0" }),
+      session({ id: "s2", userName: "Bayu Pratama", createdIp: "2001:db8::1", userAgent: "QA-Browser/2.0" }),
+      session({ id: "s3", userName: "Sari", createdIp: null, userAgent: "QA-Browser/3.0" }),
+    ])
+    render(<SessionsPanel />)
+    await waitFor(() => expect(screen.getByText("203.0.113.7")).toBeDefined())
+    expect(screen.getByText("2001:db8::1")).toBeDefined()
+    expect(screen.getAllByText("Not recorded")).toHaveLength(1)
   })
 })

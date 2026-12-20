@@ -640,32 +640,60 @@ fn tokens_from_json(value: Option<&Value>) -> Option<TokenMap> {
     Some(out)
 }
 
-/// When the newest **successful re-upload chain run** of `job_name` ended, if
-/// any (`BLD-37`). The chain sensor tags every run it starts
-/// `lakehouse/reupload-root` (`authored_factory.py`), so the lag check can
-/// recognise a refresh it did not request and consume the input tokens that
-/// run already loaded instead of requesting a duplicate run at the target
-/// window. `None` when the job has no such successful run.
+/// Whether a run carries the sensor tag that marks a re-upload chain run.
+/// The chain sensor tags every run it starts `lakehouse/reupload-root`
+/// (`authored_factory.py`); the value is the root run id, so an empty value
+/// is not one.
+fn is_reupload_chain_run(run: &DgRun) -> bool {
+    run.tags
+        .iter()
+        .any(|tag| tag.key == "lakehouse/reupload-root" && !tag.value.is_empty())
+}
+
+/// Whether a `Dagster` run status is terminal: it will not change again.
+/// `CANCELLING` is included as well as `Dagster`'s `CANCELING` spelling so
+/// either spelling counts as finished rather than as an in-flight refresh.
+fn is_terminal_run_status(status: &str) -> bool {
+    matches!(
+        status,
+        "SUCCESS" | "FAILURE" | "CANCELED" | "CANCELING" | "CANCELLING"
+    )
+}
+
+/// The re-upload chain sensor's recent activity on one job (`BLD-37`,
+/// `BLD-29`): whether a non-terminal chain run is still queued/running, and
+/// when the newest successful chain run ended, if any.
+struct ReuploadChainActivity {
+    /// A queued/running chain run is refreshing the same downstream job.
+    in_flight: bool,
+    /// End instant of the newest successful chain run, when one ended.
+    latest_success: Option<OffsetDateTime>,
+}
+
+/// Read the job's recent runs once for both the in-flight guard (`BLD-29`)
+/// and the successful-chain-run token consumption (`BLD-37`).
 ///
 /// # Errors
 ///
 /// Returns [`DgError`] when the orchestrator's run list cannot be read.
-async fn latest_reupload_chain_success(
+async fn reupload_chain_activity(
     dagster: &DgClient,
     job_name: &str,
-) -> Result<Option<OffsetDateTime>, DgError> {
+) -> Result<ReuploadChainActivity, DgError> {
     let runs = dagster.list_runs_for_job(job_name, 10).await?;
-    let newest = runs
+    let in_flight = runs
+        .iter()
+        .any(|run| is_reupload_chain_run(run) && !is_terminal_run_status(&run.status));
+    let latest_success = runs
         .iter()
         .filter(|run| run.status == "SUCCESS")
-        .filter(|run| {
-            run.tags
-                .iter()
-                .any(|tag| tag.key == "lakehouse/reupload-root" && !tag.value.is_empty())
-        })
-        .filter_map(|run: &DgRun| finish_time(run))
+        .filter(|run| is_reupload_chain_run(run))
+        .filter_map(finish_time)
         .max();
-    Ok(newest)
+    Ok(ReuploadChainActivity {
+        in_flight,
+        latest_success,
+    })
 }
 
 /// The instant a finished [`DgRun`] landed: `endTime`, else `startTime`, else
@@ -683,17 +711,35 @@ fn finish_time(run: &DgRun) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(whole).ok()
 }
 
+/// What the re-upload chain check tells [`decide`] for this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReuploadChainCheck {
+    /// No in-flight chain run and no new successful chain run to consume.
+    Idle,
+    /// A chain run on this job is queued or running (`BLD-29`): wait rather
+    /// than request a duplicate lag run for the same change.
+    InFlight,
+    /// A successful chain run landed after the change; its input tokens
+    /// were consumed (`BLD-37`).
+    Consumed,
+}
+
 /// Consume the current input tokens when a successful re-upload chain run of
-/// this pipeline landed after the change under check (`BLD-37` QA retest).
+/// this pipeline landed after the change under check (`BLD-37` QA retest),
+/// and report an in-flight chain run so the decision waits instead of
+/// requesting a duplicate run (`BLD-29`).
 ///
 /// A downstream pipeline with a target lag can be run by the re-upload chain
-/// sensor instead of the lag sensor. That successful run already consumed the
-/// changed input, but no lag request recorded it; without consuming the
-/// tokens here the lag check asks for a second run once the target window
-/// passes. Only a run whose end instant is newer than the last consumed run
-/// and either at/after the first check that saw this pending change or after
-/// the previous check (when the change was not seen yet) qualifies, so an old
-/// chain run cannot swallow a genuinely newer change.
+/// sensor instead of the lag sensor. While that chain run is queued or
+/// running it may still load the changed input, so the lag check treats it as
+/// outstanding and asks for no run (`BLD-29`). Once it finishes `SUCCESS` the
+/// successful run already consumed the changed input, but no lag request
+/// recorded it; without consuming the tokens here the lag check asks for a
+/// second run once the target window passes. Only a run whose end instant is
+/// newer than the last consumed run and either at/after the first check that
+/// saw this pending change or after the previous check (when the change was
+/// not seen yet) qualifies, so an old chain run cannot swallow a genuinely
+/// newer change.
 ///
 /// # Errors
 ///
@@ -705,11 +751,11 @@ async fn consume_reupload_chain_run(
     state: &mut CheckState,
     tokens: &TokenMap,
     job_name: &str,
-) -> Result<bool, ApiError> {
-    if state.requested_run_key.is_some() || state.consumed_tokens.is_none() {
-        return Ok(false);
+) -> Result<ReuploadChainCheck, ApiError> {
+    if state.requested_run_key.is_some() {
+        return Ok(ReuploadChainCheck::Idle);
     }
-    let Some(finished) = latest_reupload_chain_success(dagster, job_name)
+    let activity = reupload_chain_activity(dagster, job_name)
         .await
         .map_err(|err| {
             orchestrator_unavailable(
@@ -717,9 +763,15 @@ async fn consume_reupload_chain_run(
                 &pipeline.id,
                 "orchestrator unreachable; skipping this tick",
             )
-        })?
-    else {
-        return Ok(false);
+        })?;
+    if activity.in_flight {
+        return Ok(ReuploadChainCheck::InFlight);
+    }
+    if state.consumed_tokens.is_none() {
+        return Ok(ReuploadChainCheck::Idle);
+    }
+    let Some(finished) = activity.latest_success else {
+        return Ok(ReuploadChainCheck::Idle);
     };
     let after_change = match state.pending_since {
         Some(pending) => finished >= pending,
@@ -730,9 +782,9 @@ async fn consume_reupload_chain_run(
         state.consumed_at = Some(finished);
         state.pending_since = None;
         state.request_attempt = 0;
-        return Ok(true);
+        return Ok(ReuploadChainCheck::Consumed);
     }
-    Ok(false)
+    Ok(ReuploadChainCheck::Idle)
 }
 
 /// The outcome when no input changed since the last successful run: no run
@@ -1839,9 +1891,14 @@ async fn decide(
 
     // BLD-37 QA retest: a chain-sensor run already refreshed the changed
     // input; consume its tokens instead of requesting a duplicate lag run.
-    if consume_reupload_chain_run(dagster, pipeline, state, &tokens, job_name).await? {
+    // BLD-29: a chain run still queued/running is outstanding for this same
+    // job, so wait for it rather than requesting a duplicate lag run.
+    let chain_check =
+        consume_reupload_chain_run(dagster, pipeline, state, &tokens, job_name).await?;
+    if chain_check == ReuploadChainCheck::Consumed {
         return Ok(met_without_input_change(job_name, None, target_seconds));
     }
+    let outstanding = outstanding || chain_check == ReuploadChainCheck::InFlight;
 
     // BLD-11 F4/D5: start at the earliest changed input's commit time when
     // one is known; otherwise at now, the first check that saw the change.
@@ -2291,6 +2348,12 @@ pub const DEFAULT_BATCH_CONCURRENCY: usize = 4;
 /// before the next interval starts.
 pub const DEFAULT_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Extra grace after [`DEFAULT_BATCH_BUDGET`] for already-running lag checks
+/// to finish draining (`BLD-28` / PR #819 Opus review S1 follow-up). With the
+/// default 20 s budget the hard ceiling is 23 s, still under the consolidated
+/// `authored_lag_sensor`'s 25 s HTTP timeout.
+pub const BATCH_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Concurrency and wall-clock time budget for [`run_batch_with_config`].
 #[derive(Debug, Clone, Copy)]
 pub struct BatchConfig {
@@ -2471,6 +2534,10 @@ pub async fn run_batch(
 ///
 /// Returns [`ApiError::Internal`] if listing active lag pipelines or recording
 /// the cycle row in `PostgreSQL` fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "BLD-24/28 batch dispatch and capped drain share one loop over the in-flight futures; splitting it would separate the deadline from the drain accounting"
+)]
 pub async fn run_batch_with_config(
     pool: &PgPool,
     dagster: &DgClient,
@@ -2487,6 +2554,10 @@ pub async fn run_batch_with_config(
     let concurrency = config.concurrency.max(1);
     let started_wall = tokio::time::Instant::now();
     let deadline = started_wall + config.budget;
+    // BLD-28 (PR #819 Opus review): the S1 drain must not wait forever for a
+    // stuck in-flight check, or the batched tick can outlive the consolidated
+    // sensor's 25 s HTTP timeout. Give in-flight checks 3 s past `deadline`.
+    let drain_deadline = deadline + BATCH_DRAIN_GRACE;
 
     let mut iter = pipelines.into_iter().peekable();
     let mut in_flight = FuturesUnordered::new();
@@ -2518,7 +2589,15 @@ pub async fn run_batch_with_config(
             // drain every already-running future cleanly instead of dropping
             // `in_flight` mid-commit and losing a `Run` decision whose
             // `requested_run_key` was already committed in `PostgreSQL`.
-            in_flight.next().await
+            // BLD-28: the drain itself is capped at `deadline + 3 s` so a
+            // stuck check cannot push the tick past the sensor's 25 s timeout.
+            match tokio::time::timeout_at(drain_deadline, in_flight.next()).await {
+                Ok(item) => item,
+                Err(_elapsed) => {
+                    budget_exhausted = true;
+                    break;
+                }
+            }
         } else {
             match tokio::time::timeout_at(deadline, in_flight.next()).await {
                 Ok(item) => item,
@@ -2558,7 +2637,15 @@ pub async fn run_batch_with_config(
         }
     }
 
-    let waiting = iter.count();
+    let abandoned_in_flight = in_flight.len();
+    drop(in_flight);
+    if abandoned_in_flight > 0 {
+        tracing::warn!(
+            abandoned_in_flight,
+            "target lag batch: drain ceiling reached; remaining in-flight checks will be retried next cycle"
+        );
+    }
+    let waiting = iter.count() + abandoned_in_flight;
 
     // BLD-24 D4a Opus R1 S2: re-filter `Decision::Run` pipeline IDs against
     // `status = 'ready'` in one SQL query so a pipeline paused mid-batch never
@@ -2655,6 +2742,18 @@ mod tests {
         fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
             self
         }
+    }
+
+    /// BLD-28 (PR #819 Opus review): the S1 drain ceiling is
+    /// `deadline + 3 s`, which with the default 20 s batch budget stays under
+    /// the consolidated lag sensor's 25 s HTTP timeout.
+    #[test]
+    fn batch_drain_ceiling_stays_under_the_sensor_http_timeout() {
+        assert_eq!(BATCH_DRAIN_GRACE, std::time::Duration::from_secs(3));
+        assert!(
+            DEFAULT_BATCH_BUDGET + BATCH_DRAIN_GRACE < std::time::Duration::from_secs(25),
+            "a drained batch tick must finish before the sensor's 25 s HTTP timeout"
+        );
     }
 
     /// BLD-2 review R4 SHOULD-FIX 4: `lock_timeout` (55P03) and
@@ -2900,21 +2999,33 @@ mod tests {
         (DgClient::new(format!("{}/graphql", server.uri())), server)
     }
 
-    /// A Dagster mock whose job has one successful run tagged as a re-upload
-    /// chain run, ending at `end` seconds (creation/start seconds before it).
-    async fn dagster_with_reupload_success(job: &str, end: f64) -> (DgClient, MockServer) {
-        let results = vec![json!({
+    /// A Dagster mock whose job has one run carrying the re-upload chain
+    /// `lakehouse/reupload-root` tag (`BLD-29`/`BLD-37`). `end` supplies the
+    /// finished run's timestamps; `None` is a queued/running run with no
+    /// `endTime`.
+    async fn dagster_with_reupload_run(
+        job: &str,
+        status: &str,
+        end: Option<f64>,
+    ) -> (DgClient, MockServer) {
+        let mut run = json!({
             "runId": "reupload-chain-run",
             "jobName": job,
-            "status": "SUCCESS",
-            "creationTime": end - 15.0,
-            "startTime": end - 5.0,
-            "endTime": end,
+            "status": status,
             "tags": [
                 { "key": "lakehouse/reupload-root", "value": "root-1" },
                 { "key": "lakehouse/reupload-table", "value": "orders" }
             ],
-        })];
+        });
+        if let Some(end) = end {
+            run["creationTime"] = json!(end - 15.0);
+            run["startTime"] = json!(end - 5.0);
+            run["endTime"] = json!(end);
+        } else {
+            run["creationTime"] = json!(1_995.0);
+            run["startTime"] = json!(2_000.0);
+        }
+        let results = vec![run];
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2926,6 +3037,12 @@ mod tests {
             .mount(&server)
             .await;
         (DgClient::new(format!("{}/graphql", server.uri())), server)
+    }
+
+    /// A Dagster mock whose job has one successful run tagged as a re-upload
+    /// chain run, ending at `end` seconds (creation/start seconds before it).
+    async fn dagster_with_reupload_success(job: &str, end: f64) -> (DgClient, MockServer) {
+        dagster_with_reupload_run(job, "SUCCESS", Some(end)).await
     }
 
     /// [`dagster_with_runs`] for runs that were created and started at the
@@ -3205,6 +3322,196 @@ mod tests {
             "the later change stays unconsumed"
         );
         assert_eq!(stored.pending_since, Some(at(2_000)));
+    }
+
+    /// BLD-29: a re-upload chain run still queued or running on this job is
+    /// an outstanding refresh of the same downstream table. Once the target
+    /// window has passed the lag check must wait for that run instead of
+    /// requesting a duplicate lag run, and it must leave no request key.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_non_terminal_reupload_chain_run_waits_without_requesting_a_lag_run(pool: PgPool) {
+        let pipeline = seed_pipeline(&pool, "pl-x", 10).await;
+        let baseline = FakeTokens::new().with("bronze.orders", "iceberg:7");
+        let baseline_tokens = tokens_to_json(&tokens_of(&[("bronze.orders", "iceberg:7")]));
+        for status in ["NOT_STARTED", "QUEUED", "STARTING", "STARTED"] {
+            assert!(
+                seed_lag_baseline(&pool, &baseline, &pipeline, at(1_000))
+                    .await
+                    .expect("seed baseline succeeds")
+            );
+            let (dagster, _server) =
+                dagster_with_reupload_run(&job_name("pl-x"), status, None).await;
+            // The change committed at 1_300 and the check runs at 2_000:
+            // 700 s is past the 600 s target, so without the guard the
+            // decision would request a lag run.
+            let changed = FakeTokens::new().with_time("bronze.orders", "iceberg:8", at(1_300));
+            let outcome = run_lag_check(
+                &pool,
+                &dagster,
+                &changed,
+                &pipeline,
+                &[source_input()],
+                at(2_000),
+            )
+            .await
+            .expect("the check succeeds");
+            assert_eq!(outcome.decision, Decision::Wait, "{status}");
+            assert_eq!(outcome.run_key, None, "{status}");
+            assert_eq!(outcome.status, LagStatus::Behind, "{status}");
+            let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+                .await
+                .expect("read the lag state")
+                .expect("a row exists");
+            assert_eq!(stored.requested_run_key, None, "{status}");
+            assert_eq!(
+                stored.consumed_tokens,
+                Some(baseline_tokens.clone()),
+                "{status}: the in-flight chain run has not consumed the change yet"
+            );
+            assert_eq!(stored.pending_since, Some(at(1_300)), "{status}");
+        }
+    }
+
+    /// BLD-29: the in-flight guard also applies before any baseline was
+    /// consumed (the first check on a fresh pipeline would otherwise request
+    /// a run immediately for a chain refresh that is already loading it).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_non_terminal_reupload_chain_run_waits_before_a_baseline_exists(pool: PgPool) {
+        let pipeline = seed_pipeline(&pool, "pl-x", 10).await;
+        let (dagster, _server) =
+            dagster_with_reupload_run(&job_name("pl-x"), "STARTED", None).await;
+        let changed = FakeTokens::new().with_time("bronze.orders", "iceberg:8", at(1_300));
+        let outcome = run_lag_check(
+            &pool,
+            &dagster,
+            &changed,
+            &pipeline,
+            &[source_input()],
+            at(2_000),
+        )
+        .await
+        .expect("the check succeeds");
+        assert_eq!(outcome.decision, Decision::Wait);
+        assert_eq!(outcome.run_key, None);
+        assert_eq!(outcome.status, LagStatus::Behind);
+        let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+            .await
+            .expect("read the lag state")
+            .expect("a row exists");
+        assert_eq!(stored.requested_run_key, None);
+        assert_eq!(stored.consumed_tokens, None);
+        assert_eq!(stored.pending_since, Some(at(1_300)));
+    }
+
+    /// BLD-29: waiting on an in-flight chain run does not lose the change.
+    /// When that run finishes `SUCCESS`, the existing consume logic records
+    /// its tokens instead of requesting a duplicate lag run.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_in_flight_reupload_chain_run_waits_then_its_success_consumes_the_change(
+        pool: PgPool,
+    ) {
+        let pipeline = seed_pipeline(&pool, "pl-x", 10).await;
+        let baseline = FakeTokens::new().with("bronze.orders", "iceberg:7");
+        assert!(
+            seed_lag_baseline(&pool, &baseline, &pipeline, at(1_000))
+                .await
+                .expect("seed baseline succeeds")
+        );
+        let changed = FakeTokens::new().with_time("bronze.orders", "iceberg:8", at(1_300));
+        let (in_flight, _server) =
+            dagster_with_reupload_run(&job_name("pl-x"), "STARTED", None).await;
+        let first = run_lag_check(
+            &pool,
+            &in_flight,
+            &changed,
+            &pipeline,
+            &[source_input()],
+            at(2_000),
+        )
+        .await
+        .expect("the first check succeeds");
+        assert_eq!(first.decision, Decision::Wait);
+        assert_eq!(first.run_key, None);
+        let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+            .await
+            .expect("read the lag state")
+            .expect("a row exists");
+        assert_eq!(stored.requested_run_key, None);
+        assert_eq!(stored.pending_since, Some(at(1_300)));
+        assert_eq!(
+            stored.consumed_tokens,
+            Some(tokens_to_json(&tokens_of(&[(
+                "bronze.orders",
+                "iceberg:7"
+            )])))
+        );
+
+        let (finished, _server2) = dagster_with_reupload_success(&job_name("pl-x"), 2_010.0).await;
+        let second = run_lag_check(
+            &pool,
+            &finished,
+            &changed,
+            &pipeline,
+            &[source_input()],
+            at(2_030),
+        )
+        .await
+        .expect("the second check succeeds");
+        assert_eq!(second.decision, Decision::Wait);
+        assert_eq!(second.status, LagStatus::Met);
+        assert_eq!(second.run_key, None);
+        let stored = pipelines::get_lag_state(&pool, &pipeline.id)
+            .await
+            .expect("read the lag state")
+            .expect("a row exists");
+        assert_eq!(
+            stored.consumed_tokens,
+            Some(tokens_to_json(&tokens_of(&[(
+                "bronze.orders",
+                "iceberg:8"
+            )])))
+        );
+        assert_eq!(stored.consumed_at, Some(at(2_010)));
+        assert_eq!(stored.pending_since, None);
+        assert_eq!(stored.requested_run_key, None);
+    }
+
+    /// BLD-29: only a non-terminal chain run is outstanding. A chain run
+    /// that ended in `FAILURE`/`CANCELED`/`CANCELING` cannot consume the
+    /// change, so the normal lag decision still requests its own run when due.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_terminal_unsuccessful_reupload_chain_run_does_not_block_a_lag_run(pool: PgPool) {
+        let pipeline = seed_pipeline(&pool, "pl-x", 10).await;
+        let baseline = FakeTokens::new().with("bronze.orders", "iceberg:7");
+        let changed = FakeTokens::new().with_time("bronze.orders", "iceberg:8", at(1_300));
+        for status in ["FAILURE", "CANCELED", "CANCELING"] {
+            assert!(
+                seed_lag_baseline(&pool, &baseline, &pipeline, at(1_000))
+                    .await
+                    .expect("seed baseline succeeds")
+            );
+            let (dagster, _server) =
+                dagster_with_reupload_run(&job_name("pl-x"), status, Some(1_900.0)).await;
+            let outcome = run_lag_check(
+                &pool,
+                &dagster,
+                &changed,
+                &pipeline,
+                &[source_input()],
+                at(2_000),
+            )
+            .await
+            .expect("the check succeeds");
+            assert_eq!(outcome.decision, Decision::Run, "{status}");
+            assert!(
+                outcome
+                    .run_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("lag:pl-x:")),
+                "{status}: a due lag run carries its lag key, got {:?}",
+                outcome.run_key
+            );
+        }
     }
 
     /// `BLD-37`: after the baseline is seeded, a later real input change still

@@ -99,7 +99,11 @@ const ALWAYS: &[&str] = &[
 ];
 
 /// The pipeline tools a question about the pipelines must reach.
-const PIPELINE_TOOLS: &[&str] = &["list_pipeline_runs", "retry_pipeline_run"];
+const PIPELINE_TOOLS: &[&str] = &[
+    "list_pipeline_runs",
+    "get_pipeline_run_logs",
+    "retry_pipeline_run",
+];
 
 /// The bar for the compact JSON of the offered tools: about 17k tokens, so a
 /// 32k context holds the tools, the system prompt and the conversation.

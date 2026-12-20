@@ -11,7 +11,12 @@ from __future__ import annotations
 import pytest
 
 from dispar_orchestrate.ssrf_guard import ResolvedAddress, SsrfBlocked
-from dispar_orchestrate.ssrf_guard_kafka import BrokerMetadata, check_all_advertised_brokers
+from dispar_orchestrate.ssrf_guard_kafka import (
+    BrokerMetadata,
+    check_all_advertised_brokers,
+    check_bootstrap_servers,
+    parse_bootstrap_servers,
+)
 
 
 def _resolver(mapping: dict[str, str]):
@@ -79,3 +84,61 @@ def test_check_all_advertised_brokers_refuses_an_advertised_host_shaped_for_inje
         check_all_advertised_brokers(
             metadata, resolve_checked=lambda h, p: ResolvedAddress(ip="93.184.216.34", port=p, family=2)
         )
+
+
+# ── SEC-108: bootstrap servers checked before a load dials them ─────────────
+
+
+def test_parse_bootstrap_servers_handles_host_port_lists_brackets_and_bare_ipv6():
+    assert parse_bootstrap_servers(
+        [
+            "broker.example.com:9092",
+            "broker-a.example:9092,broker-b.example:9094",
+            "[2001:db8::1]:9093",
+            "[::1]:9092",
+            "::1",
+        ]
+    ) == [
+        ("broker.example.com", 9092),
+        ("broker-a.example", 9092),
+        ("broker-b.example", 9094),
+        ("2001:db8::1", 9093),
+        ("::1", 9092),
+        ("::1", 9092),
+    ]
+
+
+def test_check_bootstrap_servers_refuses_a_bare_ipv6_loopback_and_a_comma_list():
+    seen: list[tuple[str, int]] = []
+
+    def refuse(host, port):
+        seen.append((host, port))
+        raise SsrfBlocked("internal")
+
+    with pytest.raises(SsrfBlocked):
+        check_bootstrap_servers(["::1"], resolve_checked=refuse)
+    assert seen == [("::1", 9092)], "bare ::1 must reach the guard as an address, not ':'"
+
+    seen.clear()
+    with pytest.raises(SsrfBlocked):
+        check_bootstrap_servers(["10.0.0.1:9092,broker.example.com:9092"], resolve_checked=refuse)
+    assert seen == [("10.0.0.1", 9092)]
+
+
+def test_check_bootstrap_servers_refuses_malformed_entries_before_any_resolution():
+    calls: list[str] = []
+    for entry in ("broker.example:0", "broker.example:", "broker.example:notaport", "broker;evil=1:9092"):
+        with pytest.raises(ValueError):
+            check_bootstrap_servers(
+                [entry],
+                resolve_checked=lambda h, p: calls.append(h) or ResolvedAddress(ip="93.184.216.34", port=p, family=2),
+            )
+    assert calls == [], "a malformed entry must not reach DNS"
+
+
+def test_check_bootstrap_servers_approves_every_public_entry():
+    resolved = check_bootstrap_servers(
+        ["broker-a.example:9092", "broker-b.example:9093"],
+        resolve_checked=lambda h, p: ResolvedAddress(ip="93.184.216.34", port=p, family=2),
+    )
+    assert len(resolved) == 2

@@ -72,6 +72,9 @@ export function UsersPage() {
   const [roleSelection, setRoleSelection] = React.useState<string[]>([])
   // ADM-4 D7: the user a tenant is being taken away from.
   const [tenantTarget, setTenantTarget] = React.useState<User | null>(null)
+  // ADM-30 / QA LH-EXTRA-06: the tenant chosen in that dialog, confirmed
+  // in a second dialog naming the user and the tenant before the DELETE.
+  const [removeTenantChoice, setRemoveTenantChoice] = React.useState<Tenant | null>(null)
   // ADM-23 / QA LH-EXTRA-06: the user a tenant is being given to, the
   // tenant names added in this dialog (so the picker stops offering them),
   // and which tenant's Add button is in flight.
@@ -182,7 +185,13 @@ export function UsersPage() {
         onResetPassword: (user) => void handleResetPassword(user),
         onEditRoles: openRoleEditor,
         onAddToTenant: openAddTenant,
-        onRemoveFromTenant: (user) => setTenantTarget(user),
+        onRemoveFromTenant: (user) => {
+          // ADM-30 / QA LH-EXTRA-06: a fresh dialog starts with no chosen
+          // tenant and no stale refusal from the previous removal.
+          removeTenant.reset()
+          setRemoveTenantChoice(null)
+          setTenantTarget(user)
+        },
         onToggleStatus: (user) => setStatusTarget(user),
         onEditIdentity: (user) => {
           setEditTarget(user)
@@ -190,7 +199,7 @@ export function UsersPage() {
           setEditEmail(user.email ?? "")
         },
       }),
-    [canWrite, handleResetPassword, openRoleEditor, openAddTenant]
+    [canWrite, handleResetPassword, openRoleEditor, openAddTenant, removeTenant]
   )
 
   const filteredData = React.useMemo(() => {
@@ -255,6 +264,7 @@ export function UsersPage() {
   async function handleRemoveFromTenant(user: User, tenant: Tenant) {
     const result = await removeTenant.run(user.id, tenant.id)
     if (!result) return
+    setRemoveTenantChoice(null)
     setTenantTarget(null)
     reloadUsers()
   }
@@ -503,20 +513,25 @@ export function UsersPage() {
         </DialogContent>
       </Dialog>
 
-      {/* ADM-4 D2/D7: taking a user out of a tenant. The user's tenant
-          NAMES are what the directory shows, so the id behind each one
-          is looked up in the tenant list. */}
+      {/* ADM-4 D2/D7, ADM-30: taking a user out of a tenant. The user's
+          tenant NAMES are what the directory shows, so the id behind each
+          one is looked up in the tenant list. Choosing one opens the
+          confirmation dialog below — nothing is deleted from this list. */}
       <Dialog
-        open={tenantTarget !== null}
+        open={tenantTarget !== null && removeTenantChoice === null}
         onOpenChange={(open) => {
-          if (!open) setTenantTarget(null)
+          if (!open) {
+            setTenantTarget(null)
+            setRemoveTenantChoice(null)
+            removeTenant.reset()
+          }
         }}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Remove from tenant</DialogTitle>
             <DialogDescription>
-              The tenant {tenantTarget?.name ?? "this user"} should leave.
+              Choose the tenant {tenantTarget?.name ?? "this user"} should leave.
             </DialogDescription>
           </DialogHeader>
           <ul className="grid gap-1">
@@ -532,10 +547,12 @@ export function UsersPage() {
                     type="button"
                     size="xs"
                     variant="outline"
+                    aria-label={`Remove from ${tenantName}`}
                     disabled={!tenant || removeTenant.status === "pending"}
                     onClick={() => {
                       if (!tenant || !tenantTarget) return
-                      void handleRemoveFromTenant(tenantTarget, tenant)
+                      removeTenant.reset()
+                      setRemoveTenantChoice(tenant)
                     }}
                   >
                     Remove
@@ -546,6 +563,40 @@ export function UsersPage() {
           </ul>
         </DialogContent>
       </Dialog>
+
+      {/* ADM-30 / QA LH-EXTRA-06: taking a user out of a tenant asks for
+          confirmation first, naming the user and the tenant. A failed
+          removal (including the API's last-tenant refusal) keeps the
+          dialog open with the server's own sentence. */}
+      <ConfirmActionDialog
+        open={removeTenantChoice !== null && tenantTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRemoveTenantChoice(null)
+            removeTenant.reset()
+          }
+        }}
+        title="Remove from tenant?"
+        description={
+          removeTenantChoice && tenantTarget
+            ? `${tenantTarget.name} will be removed from ${removeTenantChoice.name}.`
+            : ""
+        }
+        impact="They lose access to this tenant's data and dashboards. Their account and other tenants stay."
+        confirmLabel="Remove from tenant"
+        destructive
+        confirming={removeTenant.status === "pending"}
+        onConfirm={() => {
+          if (!tenantTarget || !removeTenantChoice) return
+          void handleRemoveFromTenant(tenantTarget, removeTenantChoice)
+        }}
+      >
+        {removeTenant.status === "error" ? (
+          <p role="alert" className="text-sm text-destructive">
+            {removeTenant.error?.message ?? "Could not remove the user from the tenant."}
+          </p>
+        ) : null}
+      </ConfirmActionDialog>
 
       {/* ADM-23 / QA LH-EXTRA-06: giving a user a tenant. Same shape as the
           removal dialog above — tenant NAMES on the left, an action per

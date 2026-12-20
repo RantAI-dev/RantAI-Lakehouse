@@ -1,11 +1,9 @@
 "use client";
 
-import { governedPairLabels } from "@/features/catalog/governed-tags"
-import { Pill } from "@/components/patterns/status-badge"
 
 import * as React from "react";
 import { useTheme } from "next-themes";
-import { ArrowLeft, ChartColumn, CircleAlert, Code, Database, Pencil, RefreshCw, SlidersHorizontal, Table2 } from "lucide-react";
+import { ArrowLeft, ChartColumn, CircleAlert, Database, Pencil, RefreshCw, SlidersHorizontal, Table2 } from "lucide-react";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { EmptyState } from "@/components/patterns/page-states";
 import { Button } from "@/components/ui/button";
@@ -16,7 +14,7 @@ import { RequiredMarker } from "@/components/ui/required";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  Select, SelectContent, SelectGroup, SelectLabel, SelectItem, SelectTrigger, SelectValue,
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import type { ChartKind, ChartRenderSpec } from "@/lib/dashboard-specs";
 import {
@@ -70,7 +68,7 @@ import { DEFAULT_CHOROPLETH_MAP, DEFAULT_POINT_MAP, mapCredit } from "./echarts-
 import { useMapCatalogue } from "./use-map-catalogue";
 import { SqlRowsTable } from "@/components/patterns/sql-rows-table";
 import { SqlSourcePanel } from "./sql-source-panel";
-import { selectedMart, type Mart } from "./mart-marks";
+import { selectedMart, martRowsText, type Mart } from "./mart-marks";
 import { JoinsSection, type JoinTableInfo } from "./joins-section";
 import { LayersSection } from "./layers-section";
 import { layerDraftsFromDef, layerProblems, layersPayload, takesLayers, type LayerDraft } from "@/lib/chart-layers";
@@ -106,6 +104,7 @@ import {
   type TypeDefFields, type TypeDraft,
 } from "@/lib/type-b";
 import { useSqlSourceDraft } from "./use-sql-source-draft";
+import { SourcePicker } from "./source-picker";
 import type { TileFailure } from "@/services/contracts/dashboards";
 
 /** `kinds`: each column's kind, from its type, so the grain picker knows which dimensions are dates (BI-9). */
@@ -873,21 +872,30 @@ export function ChartBuilder({
   const panelColumns: PanelColumn[] = fields ? [...new Set([
     ...fields.dimensions, ...fields.measures,
     ...(takesMetrics ? (fields.metrics ?? []).map((m) => metricColumn(m.name)) : []),
-  ])].filter((name) => !slotParam(name)).map((name) => ({
-    name,
-    group: isMetricColumn(name) ? "number" : columnGroup(fields.kinds?.[name] ?? (fields.measures.includes(name) ? "number" : "text")),
-    table: joinedAlias(name),
-    role: takesX && name === dimension ? (isGantt ? "Task" : "X axis")
-      : !noMeasures && measureRows.some((r) => r.column === name) ? "Value"
-      : canBreakdown && name === breakdown ? (isGantt ? "Group" : "Split")
-      : null,
-    offers: {
-      x: takesX && xChoices.includes(name),
-      value: !noMeasures && measureColumns.includes(name),
-      split: canBreakdown && !rules.breakdownLocked && breakdownChoices.includes(name),
-      filter: rules.filters && columnChoices.some((c) => c.name === name),
-    },
-  })) : [];
+  ])].filter((name) => !slotParam(name)).map((name) => {
+    const group = isMetricColumn(name) ? "number" : columnGroup(fields.kinds?.[name] ?? (fields.measures.includes(name) ? "number" : "text"));
+    // BI-82: a date column can become the date-group split even while it is
+    // the X axis; choosing that role moves it from X axis to split.
+    const splitOffered =
+      canBreakdown &&
+      !rules.breakdownLocked &&
+      (breakdownChoices.includes(name) || (group === "date" && name === dimension));
+    return {
+      name,
+      group,
+      table: joinedAlias(name),
+      role: takesX && name === dimension ? (isGantt ? "Task" : "X axis")
+        : !noMeasures && measureRows.some((r) => r.column === name) ? "Value"
+        : canBreakdown && name === breakdown ? (isGantt ? "Group" : "Split")
+        : null,
+      offers: {
+        x: takesX && xChoices.includes(name),
+        value: !noMeasures && measureColumns.includes(name),
+        split: splitOffered,
+        filter: rules.filters && columnChoices.some((c) => c.name === name),
+      },
+    };
+  }) : [];
   // A filter asked for from the panel opens in the filters, which the sort-and-filter section shows.
   const [filterAsk, setFilterAsk] = React.useState<{ column: string; n: number } | null>(null);
   function applyColumnUse(name: string, use: ColumnUse) {
@@ -899,6 +907,9 @@ export function ChartBuilder({
       // The first value, with the chart's default aggregate.
       setMeasureRows((rows) => [{ column: name, aggregate: "" }, ...rows.slice(1)]);
     } else if (use === "split") {
+      // Moving the current X-axis date column to the date-group split
+      // clears the X axis first; dimension and split stay different columns.
+      if (name === dimension) pickDimension("");
       pickBreakdown(name);
     } else {
       setTab("sort");
@@ -1277,55 +1288,15 @@ export function ChartBuilder({
   const sourcePanel = (
             <div className="grid gap-1.5">
             <Label htmlFor="ch-source">Data source <Req /></Label>
-            <Select value={source} items={sourceLabels} onValueChange={(v) => onSourceChange(v ?? "")}>
-              <SelectTrigger id="ch-source" aria-required className="w-full"><SelectValue placeholder="Pick a mart or SQL source" /></SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  <SelectLabel>Gold marts</SelectLabel>
-                  {marts.map((m) => {
-                    const governed = governedPairLabels(m.governedTags)
-                    const tags = m.tags ?? []
-                    return (
-                      <SelectItem key={m.name} value={encodeSourceChoice({ kind: "mart", name: m.name })}>
-                        <span className="flex items-center gap-1.5 flex-wrap">
-                          <span>{m.name} · {formatLocaleNumber(m.rows)}</span>
-                          {/* DATA-12 part 3 & PR #106 review R1 BLOCKER 2: mark and tags */}
-                          <CertificationBadge certification={m.certification} />
-                          {governed.map((pair) => (
-                            <Pill key={`governed:${pair}`} tone="info" className="text-[10px]">
-                              {pair}
-                            </Pill>
-                          ))}
-                          {tags.map((tag) => (
-                            <Pill key={tag} tone="neutral" className="text-[10px]">
-                              {tag}
-                            </Pill>
-                          ))}
-                        </span>
-                      </SelectItem>
-                    )
-                  })}
-                </SelectGroup>
-                {sqlSources.length ? (
-                  <SelectGroup>
-                    <SelectLabel>SQL sources</SelectLabel>
-                    {sqlSources.map((s) => (
-                      <SelectItem key={s.id} value={encodeSourceChoice({ kind: "sql", id: s.id })}>
-                        {s.title}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                ) : null}
-                {canWriteSql ? (
-                  <SelectGroup>
-                    <SelectLabel>New</SelectLabel>
-                    <SelectItem value={NEW_SQL_CHOICE}>
-                      <Code className="size-4" aria-hidden /> Write custom SQL…
-                    </SelectItem>
-                  </SelectGroup>
-                ) : null}
-              </SelectContent>
-            </Select>
+            <SourcePicker
+              id="ch-source"
+              value={source}
+              onChange={onSourceChange}
+              marts={marts}
+              sqlSources={sqlSources}
+              canWriteSql={canWriteSql}
+              required
+            />
             {/* QA LH-DATA-12-17 F1 (DATA-54): the trigger shows the mart's name
                 only, so the mark of the list row was lost once a mart was
                 chosen. A deprecated mart has the notice below. */}
@@ -1411,7 +1382,11 @@ export function ChartBuilder({
         columns={panelColumns} fieldLabel={fieldLabel} textOf={titleText}
         xEmpty={!dimension} valueEmpty={!measureRows[0]?.column} onUse={applyColumnUse}
       />
-      {chosenMart ? <p className="px-2 text-xs text-muted-foreground tabular-nums">{formatLocaleNumber(chosenMart.rows)} rows in {chosenMart.name}</p> : null}
+      {chosenMart ? (
+        <p className="px-2 text-xs text-muted-foreground tabular-nums">
+          {martRowsText(chosenMart, (n) => `${formatLocaleNumber(n)} rows`)} in {chosenMart.name}
+        </p>
+      ) : null}
     </div>
   );
   const FORM_GRID = "grid min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-5 px-5 py-4 [&_.grid:not([class*=grid-cols])]:grid-cols-[minmax(0,1fr)]";

@@ -4,7 +4,7 @@ import * as React from "react"
 import { createPortal } from "react-dom"
 import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
-import { ChevronDown, ChevronRight, FileText } from "lucide-react"
+import { ChevronDown, ChevronRight } from "lucide-react"
 import { BrandPicture } from "@/components/brand-picture"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useBranding, type BrandingView } from "@/hooks/use-branding"
@@ -27,7 +27,6 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { useDashboardsRow } from "@/features/dashboards/dashboards-row"
 import { useSidebarGroups } from "@/hooks/use-sidebar-groups"
 import { PRODUCT_LOGO_DARK, PRODUCT_LOGO_LIGHT } from "@/lib/product-branding"
 import { cn } from "@/lib/utils"
@@ -129,7 +128,6 @@ export function AppSidebar() {
   const activeHref = activeNavHref(pathname)
   const { state, isMobile, setOpenMobile } = useSidebar()
   const iconMode = state === "collapsed"
-  const dashboardsRow = useDashboardsRow()
   const { user, hasPermission, logout } = useAuth()
 
   // `BI-44`: the deployment route is `settings:write`-gated, so only a
@@ -281,21 +279,12 @@ export function AppSidebar() {
     const first = group.items[0]
     const Icon = group.icon ?? first.icon
     // A group declared with one page shows that page's title, which is the
-    // more descriptive of the two.
-    // Only the Dashboards row is named after what it opens: the last dashboard or report
-    // opened (its own memory, cleared by Browse). Nothing remembered keeps "Dashboards".
-    const remembered = first.href === "/dashboards" ? dashboardsRow : null
-    const label = remembered?.name ?? (single ? first.title : group.label)
-    const labelHref = remembered
-      ? remembered.kind === "report"
-        ? `/dashboards/reports/${encodeURIComponent(remembered.id)}`
-        : `/dashboards/${encodeURIComponent(remembered.id)}`
-      : first.href === "/dashboards"
-        ? (first.action?.href ?? first.href)
-        : first.href
-    // The icon follows the kind. BI-61 T11 review: a dashboard keeps the row's own chart icon
-    // (the Browse part beside it already uses the grid); a report gets the document icon.
-    const RowIcon = remembered?.kind === "report" ? FileText : Icon
+    // more descriptive of the two. BI-78 (QA `LH-BI-59-01`): the Dashboards
+    // row always says "Dashboards" and goes to the list `/dashboards`; it is
+    // never renamed after, or sent to, the last board or report opened.
+    const label = single ? first.title : group.label
+    const labelHref = first.href
+    const RowIcon = Icon
     const active = group.items.some((it) => it.href === activeHref)
 
     // One page, or icon mode with one page: nothing to expand.
@@ -321,7 +310,6 @@ export function AppSidebar() {
                 <SidebarMenuButton
                   isActive={labelActive}
                   tooltip={label}
-                  aria-label={remembered ? `${remembered.kind === "report" ? "Report" : "Dashboard"}: ${remembered.name}` : undefined}
                   className={cn(
                     menuBtnClass(labelActive),
                     action && "min-w-0 flex-1 rounded-r-none group-data-[collapsible=icon]:flex-none group-data-[collapsible=icon]:rounded-md",

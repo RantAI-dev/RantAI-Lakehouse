@@ -3778,6 +3778,16 @@ impl RowFilterGuard {
             })
     }
 
+    /// A guard that withholds nothing, for tests whose `AppState` has no
+    /// policy read behind it.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self {
+            tables: HashSet::new(),
+            lookup_failed: false,
+        }
+    }
+
     /// [`withhold_counts`] on every asset of `assets` this guard covers.
     pub(crate) fn apply(&self, assets: &mut [Value]) {
         if !self.lookup_failed && self.tables.is_empty() {
@@ -3798,6 +3808,16 @@ pub(crate) fn withhold_counts(asset: &mut Value) {
     if let Some(o) = asset.as_object_mut() {
         o.insert("rows".to_owned(), Value::Null);
         o.insert("sizeBytes".to_owned(), Value::Null);
+        o.insert("countsWithheld".to_owned(), json!("row_filter"));
+    }
+}
+
+/// `GOV-29`: replaces a row count on an object that has no size field (a
+/// mart, an assistant layer) with `null` and says why in `countsWithheld`,
+/// the same wording `GOV-27` uses.
+pub(crate) fn withhold_row_count(value: &mut Value, rows_key: &str) {
+    if let Some(o) = value.as_object_mut() {
+        o.insert(rows_key.to_owned(), Value::Null);
         o.insert("countsWithheld".to_owned(), json!("row_filter"));
     }
 }

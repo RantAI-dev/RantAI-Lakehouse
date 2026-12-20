@@ -131,7 +131,7 @@ describe("ColumnLineageCard", () => {
 
     // Charts and dashboards, the dashboard linking to its board.
     expect(screen.getByText("Revenue")).toBeTruthy()
-    expect(screen.getByText("Sales").closest("a")?.getAttribute("href")).toBe("/dashboards?board=b1")
+    expect(screen.getByText("Sales").closest("a")?.getAttribute("href")).toBe("/dashboards/b1")
 
     expect(screen.getByText(/Column lineage is kept for 365 days; the oldest record you can see is from/)).toBeTruthy()
   })

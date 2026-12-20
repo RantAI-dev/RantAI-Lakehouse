@@ -12,6 +12,11 @@ const allowedDevOrigins = devOrigins(process.env.CONSOLE_ALLOWED_DEV_ORIGINS);
 const nextConfig: NextConfig = {
   allowedDevOrigins,
 
+  // `SEC-112` (QA `LH-WEB-15-04`): no `x-powered-by: Next.js` header on any
+  // response. The remaining security headers for console pages live in
+  // `src/proxy.ts`, next to the Content-Security-Policy.
+  poweredByHeader: false,
+
   // `OPS-40`: `next dev` writes a managed agent-rules block into the project
   // root's `AGENTS.md` whenever it detects an AI coding agent
   // (`node_modules/next/dist/server/lib/generate-agent-files.js`). That

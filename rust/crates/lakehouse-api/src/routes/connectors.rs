@@ -2481,6 +2481,7 @@ pub async fn set_credential(
     };
 
     let pending_dial = body.dial.take();
+    let changes_dial = pending_dial.is_some();
     let tenant = connectors::connector_tenant_id(pool(&state)?, &id)
         .await?
         .map(|tenant| tenant.to_string());
@@ -2491,6 +2492,26 @@ pub async fn set_credential(
         CredentialPolicy::of(&state, tenant.as_deref()),
     )?;
     let candidate = candidate_dial_info(&dial_info, &changes, pending_dial)?;
+    // `SEC-108`: a `PUT .../credential` carrying a new `dial` is an endpoint
+    // change, so it gets the same address check as a spec save before any
+    // credential is resolved or a probe dials it.
+    if changes_dial {
+        let Some(adapter) = candidate.adapter.as_deref() else {
+            return Err(ApiError::BadRequest(
+                "dial was sent, but this connector has no connection settings to replace"
+                    .to_owned(),
+            )
+            .into());
+        };
+        let parsed = Dial::parse(adapter, &candidate.dial)
+            .map_err(|err| ApiError::BadRequest(format!("dial: {err}")))?;
+        check_dial_ssrf(
+            &parsed,
+            &state.config.connector_internal_hosts(),
+            state.config.oauth_settings(),
+        )
+        .await?;
+    }
     // After the re-point rule, so a refused change makes no call to the
     // secret manager (SEC-14): "refused before any lookup or connection".
     resolve_references(&state, &mut changes, "the credential was NOT saved").await?;
@@ -3372,16 +3393,21 @@ pub struct IngestCredentialBody {
 }
 
 /// A second, non-authoritative SSRF check on `dial`'s host, run at
-/// `PUT .../ingest-spec` SAVE time — see [`ingest_spec_put`]'s doc comment
-/// for why this can only ever be advisory and what stays authoritative.
+/// `PUT .../ingest-spec` SAVE time, on a `PUT .../credential` that carries a
+/// new `dial`, and before a load launches — see [`ingest_spec_put`]'s doc
+/// comment for why this can only ever be advisory and what stays
+/// authoritative.
 ///
 /// Checks `sql`/`cdc` (`dial.host`/`dial.port` directly), `files` (only
 /// when `dial.endpoint` is set — a `files` dial with no endpoint override
-/// has no caller-supplied host to check) and `rest` (`dial.baseUrl`,
+/// has no caller-supplied host to check), `rest` (`dial.baseUrl`,
 /// parsed the same way [`connector_probe::probe_s3`] parses an S3
-/// endpoint) and `saas` (the vendor table's API and token addresses, built
-/// from `dial.account`) against [`connector_probe::resolve_checked`], gated the SAME
-/// way [`connector_probe::probe`] already is by
+/// endpoint), `kafka` (every bootstrap server in every comma-separated
+/// entry, including bracketed and bare IPv6 — `SEC-108`, QA
+/// `LH-SEC-15-07`) and `saas` (the vendor table's API and token addresses,
+/// built from `dial.account`) against
+/// [`connector_probe::resolve_checked`], gated the SAME way
+/// [`connector_probe::probe`] already is by
 /// `&state.config.connector_internal_hosts()`. Never checks
 /// `sheets`: its dial names a spreadsheet id, not a caller-chosen host —
 /// every `sheets` connector targets Google's own fixed hosts.
@@ -3393,7 +3419,8 @@ pub struct IngestCredentialBody {
 /// ([`connector_probe::INTERNAL_ADDRESS_REFUSED`], which names no address or
 /// setting: `SEC-15`, `SEC-99`) if a checked host resolves to a
 /// private/internal address that `internal_hosts` does not permit, or does
-/// not resolve.
+/// not resolve. A malformed stored bootstrap list is refused with
+/// [`dial_refusal`]'s fixed sentence rather than skipped.
 async fn check_dial_ssrf(
     dial: &Dial,
     internal_hosts: &crate::internal_hosts::InternalHosts,
@@ -3406,6 +3433,14 @@ async fn check_dial_ssrf(
         Dial::Saas(saas) => saas_dialled_urls(saas, oauth),
         _ => Vec::new(),
     };
+    let kafka_endpoints: Vec<(String, u16)> = match dial {
+        Dial::Kafka(kafka) => lakehouse_store::ingest_spec::kafka_bootstrap_host_ports(
+            "kafka",
+            &kafka.bootstrap_servers,
+        )
+        .map_err(|err| dial_refusal(&err))?,
+        _ => Vec::new(),
+    };
     let host_port: Option<(&str, u16)> = match dial {
         Dial::Sql(sql) => Some((sql.host.as_str(), sql.port)),
         Dial::Cdc(cdc) => Some((cdc.host.as_str(), cdc.port)),
@@ -3414,18 +3449,15 @@ async fn check_dial_ssrf(
             .as_deref()
             .and_then(connector_probe::parse_endpoint_host_port),
         Dial::Rest(rest) => connector_probe::parse_endpoint_host_port(&rest.base_url),
-        // Tier 2 adapters (`mongodb`/`kafka`/`sftp`): the authoritative
-        // SSRF check runs in Dagster (`ssrf_guard_mongo.py` /
-        // `ssrf_guard_kafka.py` / `ssrf_guard_sftp.py`) at dial time,
-        // not in this save-time pre-check; this function only fails
-        // fast on the common case (a caller pastes an obviously-internal
-        // host for a `sql`/`cdc`/`files`/`rest` connector and finds out
-        // immediately, at save time). The Rust-side
-        // `routes/connectors::check_dial_ssrf` match returns `None` for
-        // these variants by construction -- the same shape `sheets`
-        // already has (its dial names a spreadsheet id, not a
-        // caller-chosen host). The authoritative check for these
-        // adapters stays in Dagster, not here.
+        // Tier 2 adapters (`mongodb`/`sftp`): the authoritative SSRF check
+        // runs in Dagster (`ssrf_guard_mongo.py` / `ssrf_guard_sftp.py`)
+        // at dial time, not in this save-time pre-check; this function
+        // only fails fast on the common case (a caller pastes an
+        // obviously-internal host for a `sql`/`cdc`/`files`/`rest`
+        // connector and finds out immediately, at save time). `kafka` IS
+        // checked here, every bootstrap server, because the wizard saves
+        // it and the orchestrator dials it (`SEC-108`). `sheets` names a
+        // spreadsheet id, not a caller-chosen host.
         // `SRC-4` S5-b: a `MongoDB` change-capture dial has a `hosts` list (one entry), checked
         // below, so it has no single `host_port`.
         Dial::Sheets(_)
@@ -3435,6 +3467,16 @@ async fn check_dial_ssrf(
         | Dial::Sftp(_)
         | Dial::Saas(_) => None,
     };
+    // `SEC-108` (QA `LH-SEC-15-07`): every Kafka bootstrap broker is a
+    // caller-supplied dial target, so every one goes through the same
+    // `resolve_checked` guard as a REST or database dial, before the save or
+    // the load.
+    for (host, port) in &kafka_endpoints {
+        connector_probe::resolve_checked(host, *port, internal_hosts)
+            .await
+            .map(|_approved| ())
+            .map_err(ApiError::BadRequest)?;
+    }
     // `SRC-4` S5-b: every entry of `hosts` is checked (`Dial::parse` allows exactly one, review
     // BLOCKER 1). `Dial::parse` has already refused an entry that is not `host:port` with a
     // numeric port, but a check that skips what it cannot read fails open (review
@@ -4347,6 +4389,19 @@ async fn launch_ingest(
             "supported": false,
             "reason": STREAM_TABLE_ACTION_UNSUPPORTED,
         })));
+    }
+    // `SEC-108`: re-check a Kafka connector's bootstrap addresses before a
+    // load is launched — DNS can change after the save, and a row written
+    // before the save-time check existed is refused here (fail closed)
+    // before the orchestrator dials anything or an earlier run is stopped.
+    if adapter == "kafka" {
+        let dial = Dial::parse(&adapter, &spec.dial).map_err(|err| dial_refusal(&err))?;
+        check_dial_ssrf(
+            &dial,
+            &state.config.connector_internal_hosts(),
+            state.config.oauth_settings(),
+        )
+        .await?;
     }
 
     // One run at a time per connector, unless a run is past its limit

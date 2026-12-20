@@ -861,6 +861,30 @@ async fn a_deactivated_user_is_refused_at_an_oidc_sign_in(pool: PgPool) -> sqlx:
         .await
         .unwrap_err();
     assert!(matches!(err, AuthError::InvalidCredentials));
+    // QA LH-ADM-16-03 (`ADM-28`): the refusal is audited with the target
+    // account id and username, never the email or token.
+    let (kind, resource_id, detail, args): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT resource_kind, resource_id, detail, args::text \
+             FROM audit_event WHERE action = 'auth.oidc.login' AND outcome = 'refused'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(kind.as_deref(), Some("user"));
+    assert_eq!(resource_id.as_deref(), Some(user_id.to_string().as_str()));
+    assert_eq!(
+        detail.as_deref(),
+        Some("Single sign-on refused: the account is deactivated.")
+    );
+    assert!(args.contains("switched-off"), "{args}");
+    assert!(
+        !args.contains("switched-off@meridian.example") && !args.contains("id_token"),
+        "the audit row carries no email or token: {args}"
+    );
     Ok(())
 }
 

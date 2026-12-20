@@ -3,17 +3,18 @@ import * as fs from "node:fs"
 import { shellPlaceholderFor, sidebarPlaceholderFor } from "./shell-placeholder"
 
 describe("shellPlaceholderFor", () => {
-  it("gives the Dashboards page its own list placeholder", () => {
+  it("gives the Dashboards list its own placeholder at /dashboards and /dashboards/browse", () => {
+    expect(shellPlaceholderFor("/dashboards")).toBe("dashboard-list")
+    expect(shellPlaceholderFor("/dashboards/")).toBe("dashboard-list")
+    expect(shellPlaceholderFor("/dashboards?board=b1")).toBe("dashboard-list")
     expect(shellPlaceholderFor("/dashboards/browse")).toBe("dashboard-list")
     expect(shellPlaceholderFor("/dashboards/browse/")).toBe("dashboard-list")
     expect(shellPlaceholderFor("/dashboards/browse?tab=reports")).toBe("dashboard-list")
   })
 
-  it("gives one dashboard, and the resolver that forwards to one, the dashboard placeholder", () => {
+  it("gives one dashboard the dashboard placeholder", () => {
     expect(shellPlaceholderFor("/dashboards/default")).toBe("dashboard")
     expect(shellPlaceholderFor("/dashboards/7f3c2a90-1b2c-4d5e-8f90-123456789abc")).toBe("dashboard")
-    expect(shellPlaceholderFor("/dashboards")).toBe("dashboard")
-    expect(shellPlaceholderFor("/dashboards/")).toBe("dashboard")
   })
 
   it("gives the dashboard routes that are not a board the generic placeholder", () => {

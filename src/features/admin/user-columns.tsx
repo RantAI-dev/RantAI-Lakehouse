@@ -142,9 +142,10 @@ export function getUserColumns({
   onAddToTenant?: (user: User) => void
   /**
    * ADM-4 D2: take this user out of a tenant. Omitted when the caller
-   * may not, which hides the action entirely — and, since there is
-   * nothing to take away from a user in no tenant, the row only offers it
-   * when the user carries at least one (ADM-23 / QA `LH-EXTRA-06`).
+   * may not, which hides the action entirely — and a user in no tenant
+   * has nothing to remove while a user's last tenant cannot be removed
+   * (ADM-30 / QA `LH-EXTRA-06`), so the row only offers it when the user
+   * carries more than one.
    */
   onRemoveFromTenant?: (user: User) => void
   /**
@@ -334,10 +335,14 @@ export function getUserColumns({
                   <span>View details</span>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
+                {/* UX-13 / QA LH-EXTRA-02: each row-menu copy confirms it
+                    worked (and `copyTextWithToast` reports an honest
+                    failure). Over plain http the textarea fallback lands
+                    inside this open menu, where focus is held. */}
                 {user.email ? (
                   <DropdownMenuItem
                     onClick={() => {
-                      void copyTextWithToast(user.email ?? "")
+                      void copyTextWithToast(user.email ?? "", "Email copied")
                     }}
                   >
                     <Copy className="size-4" />
@@ -346,7 +351,7 @@ export function getUserColumns({
                 ) : null}
                 <DropdownMenuItem
                   onClick={() => {
-                    void copyTextWithToast(user.username)
+                    void copyTextWithToast(user.username, "Username copied")
                   }}
                 >
                   <Copy className="size-4" />
@@ -354,7 +359,7 @@ export function getUserColumns({
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={() => {
-                    void copyTextWithToast(user.id)
+                    void copyTextWithToast(user.id, "User ID copied")
                   }}
                 >
                   <UserIcon className="size-4" />
@@ -425,9 +430,11 @@ export function getUserColumns({
                   </>
                 ) : null}
                 {/* ADM-23 / QA LH-EXTRA-06: a user in no tenant has
-                    nothing to remove, so the item is hidden rather than
-                    opening a dialog that says so. */}
-                {onRemoveFromTenant && user.tenants.length > 0 ? (
+                    nothing to remove, and ADM-30 / QA LH-EXTRA-06: a
+                    user's last tenant cannot be removed either, so the
+                    item is hidden rather than opening a dialog that can
+                    only refuse. */}
+                {onRemoveFromTenant && user.tenants.length > 1 ? (
                   <DropdownMenuItem
                     disabled={!canWrite}
                     onClick={() => {

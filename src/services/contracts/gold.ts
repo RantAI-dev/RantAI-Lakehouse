@@ -5,7 +5,7 @@
  * Iceberg, a manual "Export now" trigger, export run history, and the
  * count of outside tools that read the published table (DATA-5).
  */
-import type { Measured } from "@/lib/measured"
+import type { CountsWithheld, Measured } from "@/lib/measured"
 
 /**
  * DATA-65: the publication zone. Silver reads `silver.<mart>` and writes
@@ -17,7 +17,12 @@ export type GoldZone = "silver" | "gold"
 /** One `serving.*` ClickHouse mart, as `GET /api/dashboard/fields` lists it. */
 export type GoldMart = {
   name: string
-  rows: number
+  /**
+   * `null` with `countsWithheld` when the API withheld the physical count
+   * because a row filter applies to the caller (`GOV-29`); never a 0.
+   */
+  rows: number | null
+  countsWithheld?: CountsWithheld
 }
 
 /** `POST /api/gold/export/{mart}` response — what the export just did. */

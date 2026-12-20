@@ -8,11 +8,9 @@
  * keeps drawing the same shapes until its data lands. A route without one
  * gets the generic list skeleton, as before.
  *
- * - `dashboard-list`: `/dashboards/browse`, the Dashboards page
- *   (`DashboardListPageSkeleton`).
- * - `dashboard`: one dashboard, `/dashboards/<id>`, and `/dashboards` itself,
- *   which forwards to the board last opened and draws the dashboard's
- *   placeholder while it decides (`DashboardPageSkeleton`).
+ * - `dashboard-list`: `/dashboards` and its earlier address
+ *   `/dashboards/browse`, the Dashboards page (`DashboardListPageSkeleton`).
+ * - `dashboard`: one dashboard, `/dashboards/<id>` (`DashboardPageSkeleton`).
  * - `home`: Home, `/` (`HomePlaceholder`, `WEB-17`): the lake band (or none,
  *   when this browser chose Background Off), the greeting, the composer,
  *   the chips and the bento's widgets in their loading look.
@@ -28,8 +26,7 @@ const DASHBOARD_PAGES: ReadonlySet<string> = new Set(["browse", "metrics", "repo
 export function shellPlaceholderFor(pathname: string): ShellPlaceholder {
   const path = pathname.split(/[?#]/)[0].replace(/\/+$/, "") || "/"
   if (path === "/") return "home"
-  if (path === "/dashboards/browse") return "dashboard-list"
-  if (path === "/dashboards") return "dashboard"
+  if (path === "/dashboards/browse" || path === "/dashboards") return "dashboard-list"
   const board = /^\/dashboards\/([^/]+)$/.exec(path)?.[1]
   if (board !== undefined && !DASHBOARD_PAGES.has(board)) return "dashboard"
   return "page"

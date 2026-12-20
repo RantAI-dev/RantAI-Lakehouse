@@ -436,14 +436,17 @@ async fn the_lock_sets_exactly_one_audit_event_naming_neither_the_email_nor_the_
     // first 12 hex characters of the identifier's unsalted SHA-256 in
     // `resource_id` — the hash a reader could match against guessed emails,
     // and a prefix of the hash of a password typed into the identifier box.
-    // The old assertion here described that leak.
-    assert!(
-        row["resource_kind"].is_null(),
-        "the lock row names no resource kind at all"
+    // QA LH-ADM-11-06 (`ADM-28`): when the identifier resolved to an
+    // account, the lock row now names that target user by id — never the
+    // email, identifier or password/hash.
+    assert_eq!(
+        row["resource_kind"], "user",
+        "the lock row names the locked account"
     );
-    assert!(
-        row["resource_id"].is_null(),
-        "the lock row holds no id, not even a hash prefix of the identifier"
+    assert_eq!(
+        row["resource_id"],
+        seeded_user_id(&pool).await.to_string().as_str(),
+        "the lock row holds the target user id, never a hash prefix of the identifier"
     );
     assert_eq!(
         row["detail"].as_str(),
@@ -527,9 +530,9 @@ async fn a_lock_is_listed_in_the_audit_log_as_the_sign_in_forms_and_not_the_assi
 /// saw for one administrator are six sign-ins, not one sign-in that
 /// repeats.
 ///
-/// The network address stays unrecorded (`ADM-14` D10; `SEC-82` may change
-/// that): the API has no trusted source for it, so the created session's
-/// `created_ip` is `null` whatever the request's peer or headers were.
+/// This one-shot request has no peer address (`ClientSource` uses its
+/// unknown bucket), so the created session's `created_ip` stays `null`
+/// (`ADM-29`: nothing is invented when the source is genuinely unknown).
 #[tokio::test]
 async fn a_sign_in_records_the_browser_and_creates_exactly_one_session() {
     let TestApp { router, pool } = spin_up_with_env(&env_with(MAX_FAILURES, "300")).await;
@@ -557,7 +560,7 @@ async fn a_sign_in_records_the_browser_and_creates_exactly_one_session() {
     assert_eq!(
         created_ip.as_deref(),
         None,
-        "the session records no network address (ADM-14 D10; SEC-82 may change this)"
+        "an unknown source records no network address (ADM-29)"
     );
 }
 
@@ -900,13 +903,39 @@ async fn a_refused_password_change_writes_a_refused_auth_password_change_row() {
     seed_password_identity(&pool).await;
     let cookie = common::session_cookie_for_seeded_user(&pool, THROTTLED_EMAIL).await;
 
-    let resp = change_password(
+    let mut resp = change_password(
         &router,
         &cookie,
         serde_json::json!({ "oldPassword": WRONG_PASSWORD, "newPassword": NEW_PASSWORD }),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // `ADM-27` (QA `LH-ADM-11-05`): a wrong current password is this
+    // change's 400 refusal with its own sentence, not `401
+    // invalid_or_expired` that makes a live session look expired.
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let refused = body_string(&mut resp).await;
+    assert!(
+        refused.contains("The current password is not right."),
+        "the fixed refusal sentence is in the body: {refused}"
+    );
+    assert!(!refused.contains("invalid_or_expired"), "{refused}");
+    // The session that asked for the change is still valid.
+    let me = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("router never fails a request outright");
+    assert_eq!(
+        me.status(),
+        StatusCode::OK,
+        "a wrong current password must not sign the session out"
+    );
     let resp = change_password(
         &router,
         &cookie,
@@ -928,7 +957,7 @@ async fn a_refused_password_change_writes_a_refused_auth_password_change_row() {
             );
         }
     }
-    assert_eq!(rows[0]["detail"], "The current password did not match.");
+    assert_eq!(rows[0]["detail"], "The current password is not right.");
     assert_eq!(
         rows[1]["detail"],
         "The new password does not meet the password rules."

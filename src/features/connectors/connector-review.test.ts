@@ -12,6 +12,26 @@ describe("connectionReviewItems for a REST connector (QA LH-SEC-15-02, SEC-99)",
     expect(items).toContainEqual({ label: "API key header", value: "X-API-Key" })
   })
 
+  test("includes each endpoint's records path so a records-path-only edit shows a change (SRC-79)", () => {
+    const items = connectionReviewItems("rest", {
+      baseUrl: "https://api.example.com",
+      auth: { type: "api_key", header: "X-API-Key" },
+      pagination: { type: "none" },
+      endpoints: [{ path: "/v1/items", recordsPath: "data.records" }],
+    })
+    expect(items).toContainEqual({ label: "Records path", value: "/v1/items: data.records" })
+  })
+
+  test("keeps the Records path item when empty so clearing it still shows as a change", () => {
+    const items = connectionReviewItems("rest", {
+      baseUrl: "https://api.example.com",
+      auth: { type: "api_key", header: "X-API-Key" },
+      pagination: { type: "none" },
+      endpoints: [{ path: "/v1/items", recordsPath: null }],
+    })
+    expect(items).toContainEqual({ label: "Records path", value: "" })
+  })
+
   test("adds no header item for an auth type that has no header", () => {
     for (const type of ["bearer", "basic", "oauth2_client_credentials"] as const) {
       const items = connectionReviewItems("rest", {

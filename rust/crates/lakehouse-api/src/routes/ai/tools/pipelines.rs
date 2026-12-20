@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Json, Path, State};
+use axum::extract::{Json, Path, Query, State};
 use axum::http::HeaderMap;
 use lakehouse_auth::Principal;
 use uuid::Uuid;
@@ -276,6 +276,172 @@ pub(super) async fn list_pipeline_runs(
             .await,
     )
     .await
+}
+
+/// Most log lines the assistant receives from one run log call. The route
+/// caps a page at 500; the tool keeps a small, relevant slice so the model's
+/// 8,000-character tool-result cap cannot cut the JSON in half.
+const MAX_RUN_LOG_LINES: usize = 40;
+/// Most `ERROR`/`CRITICAL` lines kept ahead of the latest lines.
+const MAX_RUN_LOG_ERROR_LINES: usize = 20;
+/// Longest single log message handed to the model, in characters.
+const MAX_RUN_LOG_MESSAGE_CHARS: usize = 400;
+/// Character budget for the whole `lines` array, keeping the JSON result
+/// comfortably below the chat loop's 8,000-character payload cap.
+const MAX_RUN_LOG_TOTAL_CHARS: usize = 5_000;
+
+fn truncate_line(text: &str, max: usize) -> (String, bool) {
+    if text.chars().count() <= max {
+        (text.to_owned(), false)
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        (out, true)
+    }
+}
+
+/// Turns the route's page of run-log lines into the bounded, redacted slice
+/// the assistant receives (`AI-51`, QA `LH-WEB-17-03`). Error lines are kept
+/// first (up to [`MAX_RUN_LOG_ERROR_LINES`], newest last) and the newest
+/// remaining lines fill the rest of [`MAX_RUN_LOG_LINES`] and
+/// [`MAX_RUN_LOG_TOTAL_CHARS`], so a long log still shows why it failed.
+/// Every message goes through [`crate::upstream_error::redact`] first (no
+/// credentials in a tool result) and is capped at
+/// [`MAX_RUN_LOG_MESSAGE_CHARS`].
+fn bounded_run_log_lines(raw: &[Value], route_page_full: bool) -> (Vec<Value>, bool) {
+    struct Entry {
+        value: Value,
+        is_error: bool,
+        size: usize,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut truncated = route_page_full;
+    for line in raw {
+        let Some(message) = line.get("message").and_then(Value::as_str) else {
+            continue;
+        };
+        if message.trim().is_empty() {
+            continue;
+        }
+        let redacted = crate::upstream_error::redact(message);
+        let (message, cut) = truncate_line(&redacted, MAX_RUN_LOG_MESSAGE_CHARS);
+        truncated |= cut;
+        let level = line
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("INFO")
+            .to_owned();
+        let is_error =
+            level.eq_ignore_ascii_case("ERROR") || level.eq_ignore_ascii_case("CRITICAL");
+        let value = json!({
+            "ts": line.get("ts").cloned().unwrap_or(Value::Null),
+            "level": level,
+            "stepKey": line.get("stepKey").cloned().unwrap_or(Value::Null),
+            "message": message,
+        });
+        let size = serde_json::to_string(&value).map_or(0, |text| text.chars().count());
+        entries.push(Entry {
+            value,
+            is_error,
+            size,
+        });
+    }
+    let total = entries.len();
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut error_count = 0usize;
+    let mut total_chars = 0usize;
+    for (pos, entry) in entries.iter().enumerate().rev() {
+        if !entry.is_error {
+            continue;
+        }
+        if error_count >= MAX_RUN_LOG_ERROR_LINES || chosen.len() >= MAX_RUN_LOG_LINES {
+            truncated = true;
+            continue;
+        }
+        if total_chars + entry.size > MAX_RUN_LOG_TOTAL_CHARS {
+            truncated = true;
+            continue;
+        }
+        chosen.push(pos);
+        error_count += 1;
+        total_chars += entry.size;
+    }
+    for (pos, entry) in entries.iter().enumerate().rev() {
+        if entry.is_error || chosen.contains(&pos) {
+            continue;
+        }
+        if chosen.len() >= MAX_RUN_LOG_LINES || total_chars + entry.size > MAX_RUN_LOG_TOTAL_CHARS {
+            truncated = true;
+            continue;
+        }
+        chosen.push(pos);
+        total_chars += entry.size;
+    }
+    if chosen.len() < total {
+        truncated = true;
+    }
+    chosen.sort_unstable();
+    let lines = chosen
+        .into_iter()
+        .map(|pos| entries[pos].value.clone())
+        .collect();
+    (lines, truncated)
+}
+
+/// `get_pipeline_run_logs` (`AI-51`, QA `LH-WEB-17-03`): reads one run's
+/// log through the real `GET /api/pipelines/{id}/runs/{runId}/logs` handler
+/// so the run's pipeline scope check (`enforce_run_id_pipeline_scope`), the
+/// 404 for a missing run, and the route's classified upstream failure all
+/// apply unchanged. `run_logs`'s response on a `Dagster` failure already
+/// carries `upstream_message`'s fixed sentence and reference, never the
+/// upstream text. The route's first page is bounded and redacted here before
+/// it reaches the model; the browser sees the same bounded slice in the
+/// tool step.
+pub(super) async fn get_pipeline_run_logs(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Map<String, Value>,
+) -> Value {
+    let run_id = arg_str(args, "runId");
+    if run_id.is_empty() {
+        return json!({ "error": "runId is required" });
+    }
+    let Some(principal) = principal else {
+        return json!({ "error": "reading a pipeline run's log needs a signed-in user" });
+    };
+    let response = crate::routes::pipelines::run_logs(
+        State(state.clone()),
+        Extension(principal.clone()),
+        HeaderMap::new(),
+        Path((String::new(), run_id.clone())),
+        Query(crate::routes::pipelines::LogsQuery {
+            cursor: None,
+            limit: Some(crate::routes::pipelines::MAX_LOG_LINES_PER_PAGE),
+        }),
+    )
+    .await;
+    let body = response_to_value(response).await;
+    if body.get("error").is_some() {
+        return body;
+    }
+    let raw = body
+        .get("lines")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let page_full = raw.len() >= crate::routes::pipelines::MAX_LOG_LINES_PER_PAGE as usize;
+    let (lines, truncated) = bounded_run_log_lines(raw, page_full);
+    let mut out = json!({
+        "runId": run_id,
+        "lines": lines,
+        "truncated": truncated,
+    });
+    if truncated && let Some(map) = out.as_object_mut() {
+        map.insert(
+            "note".to_owned(),
+            json!("Showing the error lines and newest lines of the run log here; the full log is on the pipeline run page."),
+        );
+    }
+    out
 }
 
 /// `principal` is forwarded as `Option<Extension<Principal>>` — the same
@@ -707,6 +873,167 @@ mod t1_3_tests {
             cancel_pipeline_run(&s, None, &Map::new()).await,
             json!({ "error": "runId is required" })
         );
+        assert_eq!(
+            get_pipeline_run_logs(&s, None, &Map::new()).await,
+            json!({ "error": "runId is required" })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_pipeline_run_logs_refuses_without_a_signed_in_user() {
+        let s = state();
+        let mut args = Map::new();
+        args.insert("runId".to_owned(), json!("run-1"));
+        assert_eq!(
+            get_pipeline_run_logs(&s, None, &args).await,
+            json!({ "error": "reading a pipeline run's log needs a signed-in user" })
+        );
+    }
+
+    /// `AI-51` (QA `LH-WEB-17-03`): the run-log tool keeps the error line and
+    /// newest bounded lines, drops empty events, redacts credentials, and
+    /// truncates one oversized message.
+    #[tokio::test]
+    async fn get_pipeline_run_logs_returns_bounded_redacted_lines() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("pipelineRunOrError"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "pipelineRunOrError": {
+                    "__typename": "Run",
+                    "pipelineName": "silver_rebuild",
+                } }
+            })))
+            .mount(&server)
+            .await;
+        let mut events = vec![
+            json!({
+                "timestamp": "1789668190285", "level": "INFO", "stepKey": null, "message": ""
+            }),
+            json!({
+                "timestamp": "1789668190286",
+                "level": "ERROR",
+                "stepKey": "silver_rebuild_op",
+                "message": "authored pipeline 'pl-x' failed during prepare (ValueError): root cause password=hunter2 postgres://admin:hunter2@db.internal:5432/x",
+            }),
+        ];
+        for i in 0..60_u32 {
+            events.push(json!({
+                "timestamp": format!("{}", 1_789_668_191_000_i64 + i64::from(i)),
+                "level": "INFO",
+                "stepKey": "silver_rebuild_op",
+                "message": format!("info line {i}"),
+            }));
+        }
+        events.push(json!({
+            "timestamp": "1789668199999",
+            "level": "INFO",
+            "stepKey": "silver_rebuild_op",
+            "message": "z".repeat(600),
+        }));
+        Mock::given(method("POST"))
+            .and(body_string_contains("logsForRun"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "logsForRun": {
+                    "__typename": "EventConnection",
+                    "events": events,
+                    "cursor": "cursor-1",
+                    "hasMore": true,
+                } }
+            })))
+            .mount(&server)
+            .await;
+
+        let state = state_with_dagster(&server.uri());
+        let principal = fixture_user_principal();
+        let mut args = Map::new();
+        args.insert("runId".to_owned(), json!("run-1"));
+        let body = get_pipeline_run_logs(&state, Some(&principal), &args).await;
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["runId"], json!("run-1"));
+        assert_eq!(body["truncated"], json!(true));
+        let lines = body["lines"].as_array().expect("lines array");
+        assert!(
+            !lines.is_empty(),
+            "the run log page must return lines: {body}"
+        );
+        assert!(
+            lines.len() <= MAX_RUN_LOG_LINES,
+            "bounded lines: {}",
+            lines.len()
+        );
+        let first = lines[0]["message"].as_str().unwrap_or_default();
+        assert!(first.contains("root cause"), "{first}");
+        assert!(!first.contains("hunter2"), "credentials redacted: {first}");
+        assert!(
+            first.contains("postgres://***@"),
+            "URL userinfo redacted: {first}"
+        );
+        assert!(
+            first.contains("password=***"),
+            "credential key redacted: {first}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line["message"].as_str().unwrap_or("").trim().is_empty()),
+            "empty lifecycle events are dropped"
+        );
+        let long = lines
+            .iter()
+            .map(|line| line["message"].as_str().unwrap_or(""))
+            .find(|message| message.ends_with('…'))
+            .expect("the oversized line is truncated with a marker");
+        assert!(
+            long.chars().count() <= MAX_RUN_LOG_MESSAGE_CHARS + 1,
+            "message length {}",
+            long.chars().count()
+        );
+        assert!(body["note"].is_string(), "{body}");
+        assert!(body.to_string().chars().count() <= 8_000, "{body}");
+    }
+
+    /// `AI-51`: a `Dagster` `PythonError` while reading the log reaches the
+    /// model as the fixed upstream failure sentence and reference, never the
+    /// orchestrator's own message.
+    #[tokio::test]
+    async fn get_pipeline_run_logs_classifies_an_orchestrator_error() {
+        const SENTINEL: &str = "PLANTED_DAGSTER_LOG_SENTINEL_9099";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("pipelineRunOrError"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "pipelineRunOrError": {
+                    "__typename": "Run",
+                    "pipelineName": "silver_rebuild",
+                } }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("logsForRun"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "logsForRun": {
+                    "__typename": "PythonError",
+                    "message": format!("log read refused — {SENTINEL}"),
+                } }
+            })))
+            .mount(&server)
+            .await;
+
+        let state = state_with_dagster(&server.uri());
+        let principal = fixture_user_principal();
+        let mut args = Map::new();
+        args.insert("runId".to_owned(), json!("run-2"));
+        let body = get_pipeline_run_logs(&state, Some(&principal), &args).await;
+        let text = body.to_string();
+        assert!(!text.contains(SENTINEL), "{text}");
+        let error = body["error"].as_str().unwrap_or_default();
+        let reference = error
+            .strip_prefix("The request to a backing service failed. Reference: ")
+            .unwrap_or_else(|| panic!("fixed sentence and reference: {error}"));
+        assert_eq!(reference.len(), 10, "{error}");
+        assert!(reference.chars().all(|c| c.is_ascii_hexdigit()), "{error}");
     }
 
     // ── F2.7 sentinels — see `LakehousePlanDay1.md` (Sentinel-Test

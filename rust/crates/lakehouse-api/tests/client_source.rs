@@ -396,11 +396,11 @@ async fn a_successful_signin_does_not_reset_the_source_count() {
     );
 }
 
-/// The session records no network address, even when a trusted proxy named a
-/// client in `X-Forwarded-For` — the Sessions page says "Not recorded"
-/// (`ADM-14` D10; `SEC-82` may change this).
+/// `ADM-29` (QA `LH-SEC-5-01`, `LH-ADM-19-02`): a trusted proxy's
+/// `X-Forwarded-For` address is recorded on the session and returned as
+/// `createdIp` by `GET /api/auth/sessions`.
 #[tokio::test]
-async fn the_session_does_not_record_the_source_of_the_signin() {
+async fn the_session_records_the_client_address_named_by_a_trusted_proxy() {
     let TestApp { router, pool } = spin_up_with_env(&env_with_trusted("127.0.0.1/32")).await;
     let addr = serve(router).await;
     let client = reqwest::Client::new();
@@ -415,11 +415,109 @@ async fn the_session_does_not_record_the_source_of_the_signin() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .expect("sign-in sets the session cookie")
+        .to_str()
+        .expect("ASCII cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
 
     let (created_ip,): (Option<String>,) =
         sqlx::query_as("SELECT created_ip FROM session ORDER BY created_at DESC LIMIT 1")
             .fetch_one(&pool)
             .await
             .expect("the session of the sign-in");
-    assert_eq!(created_ip, None, "the session records no network address");
+    assert_eq!(
+        created_ip.as_deref(),
+        Some("203.0.113.7"),
+        "the session records the client address the trusted proxy named"
+    );
+
+    let listed: serde_json::Value = client
+        .get(format!("http://{addr}/api/auth/sessions"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .expect("list sessions")
+        .json()
+        .await
+        .expect("sessions JSON");
+    assert_eq!(
+        listed[0]["createdIp"], "203.0.113.7",
+        "the Sessions API returns the recorded address: {listed}"
+    );
+}
+
+/// `ADM-29`: IPv6, bracketed IPv6 with a port and IPv4-mapped IPv6 are
+/// normalized on the way into `session.created_ip`.
+#[tokio::test]
+async fn the_recorded_session_address_normalizes_ipv6_and_mapped_forms() {
+    let TestApp { router, pool } = spin_up_with_env(&env_with_trusted("127.0.0.1/32")).await;
+    let addr = serve(router).await;
+    let client = reqwest::Client::new();
+    seed_password_identity(&pool).await;
+
+    for forwarded_for in ["[2001:db8::1]:443", "::ffff:203.0.113.7"] {
+        let resp = sign_in(
+            &client,
+            addr,
+            SIGNED_IN_EMAIL,
+            REAL_PASSWORD,
+            Some(forwarded_for),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{forwarded_for}");
+    }
+    let mut recorded: Vec<String> =
+        sqlx::query_scalar("SELECT created_ip FROM session WHERE created_ip IS NOT NULL")
+            .fetch_all(&pool)
+            .await
+            .expect("the sessions of the sign-ins");
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        vec!["2001:db8::1".to_owned(), "203.0.113.7".to_owned()]
+    );
+}
+
+/// `ADM-29`: `X-Real-IP` is a fallback from a trusted proxy, and with no
+/// trusted header the real direct peer address is recorded — "Not recorded"
+/// is kept only for a request with no peer and no trusted header.
+#[tokio::test]
+async fn the_session_records_x_real_ip_or_the_direct_peer() {
+    let TestApp { router, pool } = spin_up_with_env(&env_with_trusted("127.0.0.1/32")).await;
+    let addr = serve(router).await;
+    let client = reqwest::Client::new();
+    seed_password_identity(&pool).await;
+
+    let resp = client
+        .post(format!("http://{addr}/api/auth/login"))
+        .header("x-real-ip", "203.0.113.9")
+        .json(&serde_json::json!({ "email": SIGNED_IN_EMAIL, "password": REAL_PASSWORD }))
+        .send()
+        .await
+        .expect("the sign-in request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (from_real_ip,): (Option<String>,) =
+        sqlx::query_as("SELECT created_ip FROM session ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .expect("the session of the sign-in");
+    assert_eq!(from_real_ip.as_deref(), Some("203.0.113.9"));
+
+    let resp = sign_in(&client, addr, SIGNED_IN_EMAIL, REAL_PASSWORD, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (direct,): (i64,) = sqlx::query_as("SELECT count(*) FROM session WHERE created_ip = $1")
+        .bind(LOOPBACK)
+        .fetch_one(&pool)
+        .await
+        .expect("query the direct session");
+    assert_eq!(
+        direct, 1,
+        "a direct request records the peer address it came from"
+    );
 }

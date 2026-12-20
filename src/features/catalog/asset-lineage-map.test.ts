@@ -51,7 +51,7 @@ describe("mindmapModel", () => {
     const { nodes, edges } = mindmapModel({
       graph: GRAPH,
       self: SELF,
-      dependents: [{ id: "b_1", name: "Sales board", kind: "dashboard", href: "/dashboards?board=b_1" }],
+      dependents: [{ id: "b_1", name: "Sales board", kind: "dashboard", href: "/dashboards/b_1" }],
       relatedUpstream: [{ id: "orders-raw", name: "bronze.orders_raw", kind: "table", href: "/data/assets/orders-raw" }],
       relatedDownstream: [],
     })
@@ -70,7 +70,7 @@ describe("mindmapModel", () => {
     const { nodes } = mindmapModel({
       graph: empty,
       self: { label: "serving.mart_orders", kind: "gold" },
-      dependents: [{ id: "default", name: "Default dashboard", kind: "dashboard", href: "/dashboards?board=default" }],
+      dependents: [{ id: "default", name: "Default dashboard", kind: "dashboard", href: "/dashboards/default" }],
       relatedUpstream: [],
       relatedDownstream: [],
     })

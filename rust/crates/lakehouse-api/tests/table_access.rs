@@ -2028,27 +2028,29 @@ async fn the_paged_catalog_query_omits_a_hidden_table() {
     assert_eq!(body["totalItems"], json!(1), "{body}");
 }
 
+/// A `ClickHouse` with two `serving` marts for the picker tests.
+#[derive(Clone)]
+struct MartFake;
+impl Respond for MartFake {
+    fn respond(&self, request: &MockRequest) -> ResponseTemplate {
+        let sql = String::from_utf8_lossy(&request.body).into_owned();
+        if sql.contains("FROM system.tables") {
+            return rows(
+                &["name", "total_rows"],
+                &[
+                    json!({"name": "mart_ok", "total_rows": "10"}),
+                    json!({"name": "mart_hidden", "total_rows": "10"}),
+                ],
+            );
+        }
+        rows(&[], &[])
+    }
+}
+
 /// D6: the chart builder's mart picker drops a hidden mart, and a mart
 /// request for it answers the mart-not-found 404.
 #[tokio::test]
 async fn the_dashboard_field_picker_drops_a_hidden_mart() {
-    #[derive(Clone)]
-    struct MartFake;
-    impl Respond for MartFake {
-        fn respond(&self, request: &MockRequest) -> ResponseTemplate {
-            let sql = String::from_utf8_lossy(&request.body).into_owned();
-            if sql.contains("FROM system.tables") {
-                return rows(
-                    &["name", "total_rows"],
-                    &[
-                        json!({"name": "mart_ok", "total_rows": "10"}),
-                        json!({"name": "mart_hidden", "total_rows": "10"}),
-                    ],
-                );
-            }
-            rows(&[], &[])
-        }
-    }
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(MartFake)
@@ -2067,6 +2069,8 @@ async fn the_dashboard_field_picker_drops_a_hidden_mart() {
         .filter_map(|m| m["name"].as_str())
         .collect();
     assert_eq!(names, vec!["mart_ok"], "{body}");
+    assert_eq!(body["marts"][0]["rows"], json!(10), "{body}");
+    assert!(body["marts"][0].get("countsWithheld").is_none(), "{body}");
 
     let (status, hidden) = send_get(
         &router,
@@ -2082,4 +2086,63 @@ async fn the_dashboard_field_picker_drops_a_hidden_mart() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+}
+
+/// `GOV-29`: a caller whose role holds a row filter on a mart sees no raw
+/// `total_rows` in the chart builder's picker; the count is null and marked.
+#[tokio::test]
+async fn the_dashboard_field_picker_withholds_a_row_filtered_marts_count() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(MartFake)
+        .mount(&server)
+        .await;
+    let TestApp { router, pool } = app(&server).await;
+    let user = narrowed(
+        &pool,
+        "dashboard:read, catalog:read, query:read",
+        &[("serving", "mart_ok")],
+    )
+    .await;
+    let role_name: String = sqlx::query_scalar(
+        "SELECT r.name FROM role r JOIN app_user_role ur ON ur.role_id = r.id \
+         WHERE ur.user_id = $1 LIMIT 1",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .expect("the narrowed role's name");
+    governance::create_policy(
+        &pool,
+        &CreatePolicyInput {
+            name: "gov29-picker-row-filter".to_owned(),
+            kind: "Row filter".to_owned(),
+            subjects: role_name.clone(),
+            resources: "serving.mart_ok".to_owned(),
+            effect: "Permit with obligation".to_owned(),
+            conditions: Some(
+                json!({
+                    "roles": [role_name],
+                    "table": "serving.mart_ok",
+                    "rowFilter": "id <= 4",
+                })
+                .to_string(),
+            ),
+            activate: true,
+            owner: None,
+        },
+    )
+    .await
+    .expect("seeding the row filter policy must succeed");
+    let cookie = session_cookie_for_user(&pool, user).await;
+
+    let (status, body) = send_get(&router, &cookie, "/api/dashboard/fields").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["marts"][0]["name"], json!("mart_ok"), "{body}");
+    assert_eq!(body["marts"][0]["rows"], Value::Null, "{body}");
+    assert_eq!(
+        body["marts"][0]["countsWithheld"],
+        json!("row_filter"),
+        "{body}"
+    );
 }

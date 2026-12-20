@@ -7,6 +7,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useAuth } from "@/features/auth/auth-provider"
 import { useService } from "@/hooks/use-service"
 import { hiddenWords, LINEAGE_REFUSED } from "@/lib/lineage-words"
+import { boardHref } from "@/lib/dashboard-links"
 import { governanceService } from "@/services"
 
 const VIA_WORDS: Record<string, string> = { direct: "reads the table", sql_source: "through a SQL source", metric: "through a metric" }
@@ -45,7 +46,7 @@ export function UsedBy({ table, size = "sm" }: { readonly table: string; readonl
           <ul className="flex flex-col gap-1 text-sm">
             {state.data.charts.map((c) => (
               <li key={`${c.dashboardId}:${c.chartId}`}>
-                <Link href={`/dashboards?board=${encodeURIComponent(c.dashboardId)}`} className="text-primary hover:underline">
+                <Link href={boardHref(c.dashboardId)} className="text-primary hover:underline">
                   {c.chartTitle}
                 </Link>{" "}
                 <span className="text-muted-foreground">

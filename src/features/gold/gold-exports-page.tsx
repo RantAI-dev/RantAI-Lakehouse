@@ -4,6 +4,7 @@ import { RefreshCwIcon } from "lucide-react"
 import * as React from "react"
 import { PageHeader } from "@/components/patterns/page-header"
 import { ErrorState, LoadingSkeleton } from "@/components/patterns/page-states"
+import { WithheldCount } from "@/components/patterns/withheld-count"
 import { Button } from "@/components/ui/button"
 import {
   Table,
@@ -149,7 +150,13 @@ function MartRow({ mart }: { mart: GoldMart }) {
   return (
     <TableRow>
       <TableCell className="font-medium">{mart.name}</TableCell>
-      <TableCell>{formatCompactNumber(mart.rows)}</TableCell>
+      <TableCell>
+        {mart.rows === null ? (
+          <WithheldCount />
+        ) : (
+          formatCompactNumber(mart.rows)
+        )}
+      </TableCell>
       <MartPublicationCells state={publication} />
       <TableCell>
         {lastExport.status === "loading" ? (

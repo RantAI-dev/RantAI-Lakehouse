@@ -369,6 +369,107 @@ async fn a_failed_run_sql_shows_the_person_a_fixed_sentence_and_the_model_the_di
     );
 }
 
+/// `AI-48` (QA `LH-AI-33-01`): a failed `run_sql` whose tool result states
+/// a table does not exist must not let the model's prose name the engine's
+/// `UNKNOWN_TABLE` error name. The person sees the fixed sentence and
+/// reference; the draft is repaired once and the clean answer ships.
+#[tokio::test]
+async fn a_fabricated_engine_error_name_draft_is_repaired_before_it_ships() {
+    let llm = mock_model(vec![
+        model_round(None, &[("call_1", "run_sql", RUN_SQL_FAILING)]),
+        model_round(
+            Some("ClickHouse returned UNKNOWN_TABLE for this query."),
+            &[],
+        ),
+        model_round(Some("The query reads a table that does not exist."), &[]),
+    ])
+    .await;
+    let ch = mock_clickhouse_refusing(
+        "pengunjungg",
+        ResponseTemplate::new(400).set_body_string(
+            "Code: 60. DB::Exception: Table silver.orders does not exist. (UNKNOWN_TABLE) (version 26.8.1)",
+        ),
+    )
+    .await;
+
+    let (status, body) = chat(
+        &llm,
+        &ch,
+        "true",
+        Some(json!(["run_sql"])),
+        "why did my query fail?",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let trace = body["toolTrace"].as_array().expect("trace is a list");
+    let trace_error = trace[0]["result"]["error"].as_str().unwrap_or_default();
+    assert!(
+        trace_error.starts_with(
+            "This query reads a table that does not exist or that you cannot read. Reference: "
+        ),
+        "the person's tool result keeps the fixed sentence and reference: {trace_error}"
+    );
+    assert!(!trace_error.contains("UNKNOWN_TABLE"), "{trace_error}");
+    assert_eq!(
+        body["answer"], "The query reads a table that does not exist.",
+        "the repaired answer ships instead of the fabricated engine name: {body}"
+    );
+    let requests = llm.received_requests().await.expect("recording is on");
+    assert_eq!(requests.len(), 3, "tool round, draft, repair round");
+    let repair = String::from_utf8_lossy(&requests[2].body);
+    assert!(
+        repair.contains("engine or database errors") && repair.contains("UNKNOWN_TABLE"),
+        "the repair request names the unbacked engine error: {repair}"
+    );
+}
+
+/// `AI-48` (QA `LH-AI-33-01`): an engine error name that survives the one
+/// repair round is replaced by the fixed guard sentence, so it never ships.
+#[tokio::test]
+async fn a_fabricated_engine_error_name_that_survives_repair_does_not_ship() {
+    let llm = mock_model(vec![
+        model_round(None, &[("call_1", "run_sql", RUN_SQL_FAILING)]),
+        model_round(Some("ClickHouse returned UNKNOWN_TABLE."), &[]),
+        model_round(Some("ClickHouse returned UNKNOWN_TABLE again."), &[]),
+    ])
+    .await;
+    let ch = mock_clickhouse_refusing(
+        "pengunjungg",
+        ResponseTemplate::new(400).set_body_string(
+            "Code: 60. DB::Exception: Table silver.orders does not exist. (UNKNOWN_TABLE) (version 26.8.1)",
+        ),
+    )
+    .await;
+
+    let (status, body) = chat(
+        &llm,
+        &ch,
+        "true",
+        Some(json!(["run_sql"])),
+        "why did my query fail?",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let trace = body["toolTrace"].as_array().expect("trace is a list");
+    let answer = body["answer"].as_str().unwrap_or_default();
+    let trace_error = trace[0]["result"]["error"].as_str().unwrap_or_default();
+    assert!(
+        trace_error.starts_with(
+            "This query reads a table that does not exist or that you cannot read. Reference: "
+        ),
+        "{trace_error}"
+    );
+    assert_eq!(
+        answer,
+        format!("The tool call failed. {trace_error}"),
+        "AI-48 fallback repeats the tool's fixed sentence and reference"
+    );
+    assert!(!answer.contains("UNKNOWN_TABLE"), "{answer}");
+    assert!(!body.to_string().contains("ClickHouse returned"), "{body}");
+}
+
 /// SEC-20 follow-up (console internal tables, finding 2026-11-28): the
 /// assistant's `run_sql` uses the same classifier as Query Studio. A model
 /// call reading `console.chat_session` is refused with the fixed sentence and
@@ -718,8 +819,17 @@ const OFFERED_WITHOUT_ALLOWLIST: &[&str] = &[
 // empty `list_metrics` result note repeats the order, and `run_sql`'s tool
 // description asks for `list_metrics` + a no-match sentence before the call.
 // (Before: `64d5388f...642d`.)
+// Updated by hand for `AI-48` (QA `LH-AI-33-01`): the shared base prompt's
+// tool-failure rule now says to repeat only the error sentence and reference
+// the tool result gives, never an engine/database error name such as
+// `DB::Exception` or `UNKNOWN_TABLE` that the tool did not state (+179
+// characters). (Before: `b2f4c1a3...20b9`.)
+// Updated by hand for `AI-51` (QA `LH-WEB-17-03`): the shared base prompt
+// gained the pipeline-failure line naming `list_pipelines`,
+// `list_pipeline_runs` and `get_pipeline_run_logs` (+223 characters).
+// (Before: `1f67e482...c3a`.)
 const SYSTEM_SHA256_WITHOUT_ALLOWLIST: &str =
-    "b2f4c1a3e686703a08f507d2cc2b0082de60f2e6b0fa319d7e62b69f6b2820b9";
+    "9113acd1df08e208e596beb5f1cf4bfd4e676430c8c6ffbf7c5536288b8b7ecf";
 
 fn sha256_hex(text: &str) -> String {
     use std::fmt::Write as _;

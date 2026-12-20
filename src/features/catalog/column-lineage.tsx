@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import * as React from "react"
 import { useService } from "@/hooks/use-service"
 import { formatDate } from "@/lib/format"
+import { boardHref } from "@/lib/dashboard-links"
 import { governanceService } from "@/services"
 import type { ColumnLineage, ColumnMapping } from "@/services/contracts/governance"
 
@@ -97,7 +98,7 @@ function Charts({ down }: { down: ColumnLineage }) {
         <li key={c.chartId} className="flex flex-wrap items-baseline gap-x-2 py-1.5">
           <span>{c.chartTitle}</span>
           <span className="text-muted-foreground">on</span>
-          <Link href={`/dashboards?board=${encodeURIComponent(c.dashboardId)}`} className="text-primary hover:underline">
+          <Link href={boardHref(c.dashboardId)} className="text-primary hover:underline">
             {c.dashboardTitle}
           </Link>
         </li>

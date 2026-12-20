@@ -272,6 +272,7 @@ from dispar_orchestrate.bronze_catalog import (
     record_maintenance_verb_run,
 )
 from dispar_orchestrate.ingest_factory import job_tags
+from dispar_orchestrate.iso_timestamp import parse_iso_z_timestamp
 from dispar_orchestrate.op_metadata import DEFAULT_RETRY_POLICY, source_metadata
 
 CATALOG_DB = "icecat_maintenance"
@@ -997,9 +998,9 @@ def _parse_trino_timestamp(value: str) -> datetime:
     `/v1/statement` protocol — the documented rendering is
     `YYYY-MM-DD HH:MM:SS[.fff] <zone name>` (e.g.
     `2026-01-01 00:00:00.000 UTC`) — into an aware UTC `datetime`. Falls
-    back to `datetime.fromisoformat` for a plain ISO-8601 string with no
-    trailing zone name, so a differently-configured Trino session still
-    parses. Not measured against a live Trino response: the procedure
+    back to the shared `parse_iso_z_timestamp` parser for a plain ISO-8601
+    string with no trailing zone name, so a differently-configured Trino
+    session still parses. Not measured against a live Trino response: the procedure
     syntax is resolved from `ops/trino/optimize_bronze.sh`'s existing proof
     and Trino's documented form, not a fresh live capture; this job's own
     G2 gate exercises the real response shape."""
@@ -1008,22 +1009,20 @@ def _parse_trino_timestamp(value: str) -> datetime:
         text = text[: -len(" UTC")]
         fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in text else "%Y-%m-%d %H:%M:%S"
         return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
-    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
+    return parse_iso_z_timestamp(text)
 
 
 def _parse_run_at(value: str | None) -> datetime | None:
     """Parses `bronze_catalog._utc_now_iso`'s fixed
     `%Y-%m-%dT%H:%M:%SZ` format (the `bronze_meta.maintenance_run.run_at`
-    column's own shape) back into an aware UTC `datetime`, or `None` for
-    a missing/unparseable value — "never run before" is exactly the case
-    the schedule cadence gate below treats as "always allowed"."""
+    column's own shape) through the shared ISO parser into an aware UTC
+    `datetime`, or `None` for a missing/unparseable value — "never run
+    before" is exactly the case the schedule cadence gate below treats as
+    "always allowed"."""
     if not value:
         return None
     try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        return parse_iso_z_timestamp(value)
     except ValueError:
         return None
 

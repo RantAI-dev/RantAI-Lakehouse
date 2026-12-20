@@ -68,6 +68,7 @@ export const TOOL_LABEL: Record<string, string> = {
   rotate_connector_credential: "Rotate credential",
   create_pipeline: "Create pipeline",
   get_pipeline: "Pipeline detail",
+  get_pipeline_run_logs: "Pipeline run log",
   mark_pipeline_ready: "Mark pipeline ready",
   list_iceberg_tables: "Iceberg tables",
   describe_iceberg_table: "Iceberg table",
@@ -396,6 +397,36 @@ function StepBody({ step }: { step: ToolStep }) {
         </div>
       );
     }
+  }
+
+  if (step.tool === "get_pipeline_run_logs") {
+    const lines = Array.isArray(res.lines)
+      ? (res.lines as { level?: unknown; stepKey?: unknown; message?: unknown }[])
+      : []
+    const shown = lines
+      .filter((line) => typeof line.message === "string" && line.message.trim() !== "")
+      .slice(0, 4)
+    return (
+      <div className="mt-1 space-y-1 text-[11px]">
+        <p className="text-muted-foreground">
+          {lines.length} log line{lines.length === 1 ? "" : "s"}
+          {res.truncated ? " · bounded" : ""}
+        </p>
+        {shown.map((line, i) => {
+          const level = typeof line.level === "string" ? line.level : ""
+          const failed = /^(ERROR|CRITICAL)$/i.test(level)
+          return (
+            <p key={i} className={failed ? "text-destructive" : "text-muted-foreground"}>
+              {level ? <span className="mr-1 font-mono">{level}</span> : null}
+              {String(line.message)}
+            </p>
+          )
+        })}
+        {typeof res.note === "string" ? (
+          <p className="text-muted-foreground">{res.note}</p>
+        ) : null}
+      </div>
+    )
   }
 
   if (step.tool === "run_sql") {

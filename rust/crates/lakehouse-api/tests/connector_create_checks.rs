@@ -344,7 +344,7 @@ async fn saving_a_kafka_spec_with_no_source_object_stores_the_default_target_of_
             "adapter": "kafka",
             "ingestMode": "stream",
             "dial": {
-                "bootstrapServers": ["broker-a:9092"],
+                "bootstrapServers": ["203.0.113.10:9092"],
                 "topic": "events",
                 "auth": { "type": "none" },
                 "groupId": "lakehouse",
@@ -370,4 +370,159 @@ async fn saving_a_kafka_spec_with_no_source_object_stores_the_default_target_of_
     let (status, answer) = send(&fx, "PUT", &path, Some(put(chosen.clone()))).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["sourceObjects"], chosen, "{answer}");
+}
+
+/// A Kafka create with internal bootstrap addresses — host name, IPv4,
+/// bracketed IPv6, bare IPv6, decimal IPv4 and a comma-separated list — is
+/// refused by the internal-address guard and creates nothing (`SEC-108`,
+/// QA `LH-SEC-15-07`).
+#[tokio::test]
+async fn a_kafka_connection_with_an_internal_bootstrap_address_creates_nothing() {
+    let fx = fixture(false).await;
+    for (index, servers) in [
+        json!(["localhost:9092"]),
+        json!(["10.0.0.1:9092"]),
+        json!(["[::1]:9092"]),
+        json!(["::1"]),
+        json!(["2130706433:9092"]),
+        json!(["10.0.0.1:9092,localhost:9092"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("da-kafka-internal-{index}");
+        let mut body = create_body(&name, "Kafka");
+        body["connection"] = json!({
+            "adapter": "kafka",
+            "dial": {
+                "bootstrapServers": servers,
+                "topic": "events",
+                "auth": { "type": "none" },
+                "groupId": "lakehouse",
+                "microBatchSeconds": 30
+            }
+        });
+        let (status, answer) = send(&fx, "POST", "/api/connectors", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{servers}: {answer}");
+        assert_eq!(
+            answer["error"],
+            json!(lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED),
+            "{servers}: {answer}"
+        );
+        assert!(
+            !answer.to_string().contains("could not resolve host"),
+            "{servers}: {answer}"
+        );
+        assert_eq!(count(&fx, &name).await, 0, "{servers}: nothing created");
+    }
+}
+
+/// Saving a Kafka ingest spec whose bootstrap server resolves internally
+/// answers the standard internal-address refusal and stores nothing
+/// (`SEC-108`, QA `LH-SEC-15-07`).
+#[tokio::test]
+async fn saving_a_kafka_internal_bootstrap_address_is_refused_and_not_persisted() {
+    let fx = fixture(false).await;
+    let (status, answer) = send(
+        &fx,
+        "POST",
+        "/api/connectors",
+        Some(create_body("da-kafka-save-internal", "Kafka")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let id = answer["id"].as_str().expect("the created id").to_owned();
+    let path = format!("/api/connectors/{id}/ingest-spec");
+
+    for servers in [
+        json!(["localhost:9092"]),
+        json!(["10.0.0.1:9092"]),
+        json!(["[::1]:9092"]),
+        json!(["::1"]),
+        json!(["2130706433:9092"]),
+        json!(["10.0.0.1:9092,localhost:9092"]),
+    ] {
+        let put = json!({
+            "adapter": "kafka",
+            "ingestMode": "stream",
+            "dial": {
+                "bootstrapServers": servers,
+                "topic": "events",
+                "auth": { "type": "none" },
+                "groupId": "lakehouse",
+                "microBatchSeconds": 30
+            },
+            "sourceObjects": []
+        });
+        let (status, answer) = send(&fx, "PUT", &path, Some(put)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{servers}: {answer}");
+        assert_eq!(
+            answer["error"],
+            json!(lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED),
+            "{servers}: {answer}"
+        );
+        assert!(
+            !answer.to_string().contains("could not resolve host"),
+            "{servers}: {answer}"
+        );
+        // `dial` is `NOT NULL DEFAULT '{}'::jsonb` (`0033_connector_ingest_spec.sql`),
+        // so a connector that never saved a spec carries `{}`, not NULL. What
+        // must hold is that the refused servers were never written.
+        let stored: Value = sqlx::query_scalar("SELECT dial FROM connector WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&fx.app.pool)
+            .await
+            .expect("read the connector dial");
+        assert_eq!(
+            stored,
+            json!({}),
+            "{servers}: the refused dial must not be stored: {stored:?}"
+        );
+    }
+}
+
+/// A Kafka connector stored with an internal bootstrap address (for example
+/// by a direct database edit or before the save-time check existed) is
+/// re-checked before a load launches and refused with the same fixed
+/// sentence — before Dagster is asked to run anything (`SEC-108`).
+#[tokio::test]
+async fn a_kafka_load_refuses_a_stored_internal_bootstrap_before_launch() {
+    let fx = fixture(false).await;
+    let (status, answer) = send(
+        &fx,
+        "POST",
+        "/api/connectors",
+        Some(create_body("da-kafka-stored-internal", "Kafka")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let id = answer["id"].as_str().expect("the created id").to_owned();
+    sqlx::query(
+        "UPDATE connector SET adapter = 'kafka', ingest_mode = 'stream', dial = $2 WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(json!({
+        "bootstrapServers": ["[::1]:9092"],
+        "topic": "events",
+        "auth": { "type": "none" },
+        "groupId": "lakehouse",
+        "microBatchSeconds": 30
+    }))
+    .execute(&fx.app.pool)
+    .await
+    .expect("store a Kafka spec that bypassed the save-time check");
+
+    let (status, answer) = send(
+        &fx,
+        "POST",
+        &format!("/api/connectors/{id}/ingest/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(
+        answer["error"],
+        json!(lakehouse_api::connector_probe::INTERNAL_ADDRESS_REFUSED),
+        "{answer}"
+    );
 }

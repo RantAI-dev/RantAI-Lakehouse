@@ -188,8 +188,9 @@ class TestWriteIncrementally(unittest.TestCase):
 
     def test_full_refresh_of_an_incremental_pipeline_is_reported_as_requested(self) -> None:
         config = IncrementalConfig("incremental", "event_time", "append", "day", 0, True)
-        # BLD-17 S1-T9: before, staged, after — see the batch test above.
-        counts = iter([5, 9, 9])
+        # BLD-29: no before-row count is read; staged then after. The two
+        # watermark reads (before and after) are unchanged.
+        counts = iter([9, 9])
         watermarks = iter(["2026-01-02 03:00:00", "2026-01-02 05:00:00"])
 
         base = self._incremental_router()
@@ -213,6 +214,29 @@ class TestWriteIncrementally(unittest.TestCase):
         self.assertNotEqual(result.watermark_before, result.watermark_after)
         self.assertIn("watermark_before", result.metadata())
         self.assertIn("watermark_after", result.metadata())
+
+    def test_prepare_never_counts_the_live_table_before_commit(self) -> None:
+        # BLD-29: the unused `PreparedWrite.before` count query was dropped
+        # from all three strategy preparations; only the staged rows are
+        # counted before commit.
+        configs = [
+            (_BATCH, self._incremental_router()),
+            (_APPEND, self._incremental_router()),
+            (
+                _REPLACE_DAY,
+                self._incremental_router(partition_key="toYYYYMMDD(event_time)"),
+            ),
+        ]
+        live_count = f"SELECT count() AS n FROM {ZONE}.`{TABLE}`"
+        staged_count = f"SELECT count() AS n FROM {ZONE}.`__staging_{TABLE}`"
+        for config, router in configs:
+            with self.subTest(config=config):
+                stub = _ChStub(router)
+                with mock.patch("dispar_orchestrate.incremental_write._ch_exec", side_effect=stub.execute), \
+                     mock.patch("dispar_orchestrate.incremental_write._ch_query_json", side_effect=stub.query):
+                    prepare_write(TARGET, ZONE, TABLE, SELECT, False, config)
+                self.assertNotIn(live_count, stub.statements)
+                self.assertIn(staged_count, stub.statements)
 
     def test_first_run_runs_a_full_rebuild(self) -> None:
         result = self._run(_APPEND, self._incremental_router(exists=0, count=0, wm=None))
@@ -501,19 +525,19 @@ class TestWriteIncrementally(unittest.TestCase):
     # ── BLD-26 (`LH-BLD-15-03` finding 2 & `LH-BLD-15-05`): honest rows ───
 
     def test_full_rebuild_reports_actual_rows_written_when_table_size_is_unchanged(self) -> None:
-        # Existing table (exists=1), before: 5 rows, staged: 5 rows, after: 5 rows.
-        # Previously `after - before` reported 0 even though a new 5-row part
-        # was written and swapped in.
-        counts = iter([1, 5, 5, 5])
+        # Existing table (exists=1), BLD-29 drops the unused before count:
+        # exists, staged 5, after 5. Previously `after - before` reported 0
+        # even though a new 5-row part was written and swapped in.
+        counts = iter([1, 5, 5])
         result = self._run(_BATCH, lambda _s: [{"n": next(counts)}])
         self.assertEqual(result.materialization_mode, "full")
         self.assertEqual(result.rows, 5)
         self.assertEqual(result.metadata()["rows"], 5)
 
     def test_full_rebuild_reports_actual_rows_written_when_table_shrinks(self) -> None:
-        # Existing table (exists=1), before: 10 rows, staged: 4 rows, after: 4 rows.
-        # Must report 4 (rows written), never -6 (net delta).
-        counts = iter([1, 10, 4, 4])
+        # Existing table (exists=1), BLD-29 drops the unused before count:
+        # exists, staged 4, after 4. Must report 4 (rows written), never -6.
+        counts = iter([1, 4, 4])
         result = self._run(_BATCH, lambda _s: [{"n": next(counts)}])
         self.assertEqual(result.materialization_mode, "full")
         self.assertEqual(result.rows, 4)

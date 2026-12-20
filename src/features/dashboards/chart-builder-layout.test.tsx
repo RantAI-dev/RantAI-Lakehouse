@@ -256,6 +256,56 @@ describe("the data panel (BI-58 T2, spec T4)", () => {
   })
 })
 
+  it("offers a date column its date roles and applies the date dimension on the X axis (BI-82)", async () => {
+    renderBuilder(SAVED.bar)
+    const panel = screen.getByRole("complementary", { name: "Data" })
+    await within(panel).findByRole("group", { name: "Dates" })
+    fireEvent.click(within(panel).getByRole("button", { name: "begins" }))
+    const menu = await screen.findByRole("menu")
+    expect([...menu.querySelectorAll("[role=menuitem]")].map((i) => i.textContent)).toEqual([
+      "Use as X axis (date dimension)",
+      "Use as split (date group)",
+      "Use as filter",
+    ])
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Use as X axis (date dimension)" }))
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "begins, X axis" })).toBeTruthy())
+  })
+
+  it("offers the date-group split on a date column already used as the X axis (BI-82, LH-BI-58-01)", async () => {
+    renderBuilder(SAVED.line)
+    const panel = screen.getByRole("complementary", { name: "Data" })
+    await within(panel).findByRole("group", { name: "Dates" })
+    fireEvent.click(within(panel).getByRole("button", { name: "begins, X axis" }))
+    const menu = await screen.findByRole("menu")
+    const labels = [...menu.querySelectorAll("[role=menuitem]")].map((i) => i.textContent)
+    expect(labels).toContain("Use as split (date group)")
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Use as split (date group)" }))
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "begins, Split" })).toBeTruthy())
+  })
+
+  it("applies a date column as the date group split (BI-82)", async () => {
+    renderBuilder(SAVED.bar)
+    const panel = screen.getByRole("complementary", { name: "Data" })
+    await within(panel).findByRole("group", { name: "Dates" })
+    fireEvent.click(within(panel).getByRole("button", { name: "begins" }))
+    const menu = await screen.findByRole("menu")
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Use as split (date group)" }))
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "begins, Split" })).toBeTruthy())
+    // The date grouping control appears for a date split.
+    expect(screen.getByText("Group the split by")).toBeTruthy()
+  })
+
+  it("applies a date column as a filter and opens Sort & filter (BI-82)", async () => {
+    renderBuilder(SAVED.bar)
+    const panel = screen.getByRole("complementary", { name: "Data" })
+    await within(panel).findByRole("group", { name: "Dates" })
+    fireEvent.click(within(panel).getByRole("button", { name: "begins" }))
+    const menu = await screen.findByRole("menu")
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Use as filter" }))
+    await waitFor(() => expect(screen.getAllByRole("tab").find((t) => t.getAttribute("aria-selected") === "true")?.textContent).toBe("Sort & filter"))
+    await waitFor(() => expect(document.querySelector('[aria-label="Filter on begins"]')).not.toBeNull())
+  })
+
 describe("a preview cut by the chart's row limit (BI-79, QA LH-BI-16-03)", () => {
   it("says it shows the first N groups instead of '20 groups' as if complete", async () => {
     previewAnswer = (body) => ({
@@ -395,7 +445,8 @@ describe("the data panel before a source is picked", () => {
     expect(panel.firstElementChild?.className).toContain("grid-cols-[minmax(0,1fr)]")
     expect(panel.className).toContain("overflow-x-hidden")
     // The source field fits its label: the placeholder is short enough for the 16 rem panel.
-    expect(within(panel).getByText("Pick a mart or SQL source")).toBeTruthy()
+    const source = within(panel).getByRole("combobox", { name: "Data source" }) as HTMLInputElement
+    expect(source.placeholder).toBe("Pick a mart or SQL source")
     // The empty note goes once a source is picked.
     fireEvent.click(within(panel).getByRole("combobox"))
     fireEvent.click(await screen.findByRole("option", { name: /mart_visits/ }))

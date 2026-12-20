@@ -1,7 +1,7 @@
 "use client"
 
 import type { ColumnDef } from "@tanstack/react-table"
-import { MoreHorizontal } from "lucide-react"
+import { MoreHorizontal, UserPlus } from "lucide-react"
 
 import { DataTableColumnHeader } from "@/components/data-table/data-table-column-header"
 import { Button } from "@/components/ui/button"
@@ -10,6 +10,7 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import {
@@ -31,8 +32,19 @@ function computeQuota(r: Tenant): string {
 
 export function getTenantColumns({
   onSelect,
+  onAddMember,
+  canWrite = false,
 }: {
   onSelect: (tenant: Tenant) => void
+  /**
+   * ADM-30 / QA `LH-EXTRA-06`: add an active console user to this
+   * tenant through `PUT /api/identity/users/{id}/tenants/{tenant_id}`.
+   * Omitted when the row menu should not offer it; disabled when the
+   * caller may not write.
+   */
+  onAddMember?: (tenant: Tenant) => void
+  /** Whether the caller holds `identity:write`; disabled otherwise. */
+  canWrite?: boolean
 }): ColumnDef<Tenant>[] {
   return [
     {
@@ -151,7 +163,7 @@ export function getTenantColumns({
                   <MoreHorizontal className="size-4" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-40">
+              <DropdownMenuContent align="end" className="w-44">
                 <DropdownMenuLabel>Tenant</DropdownMenuLabel>
                 <DropdownMenuItem onClick={() => onSelect(item)}>
                   View details
@@ -163,6 +175,23 @@ export function getTenantColumns({
                 >
                   Copy tenant slug
                 </DropdownMenuItem>
+                {/* ADM-30 / QA LH-EXTRA-06: the row menu gained the one
+                    action the Tenants page did not have — adding an
+                    existing active user to this tenant. */}
+                {onAddMember ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      disabled={!canWrite}
+                      onClick={() => {
+                        onAddMember(item)
+                      }}
+                    >
+                      <UserPlus className="size-4" />
+                      <span>Add member</span>
+                    </DropdownMenuItem>
+                  </>
+                ) : null}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>

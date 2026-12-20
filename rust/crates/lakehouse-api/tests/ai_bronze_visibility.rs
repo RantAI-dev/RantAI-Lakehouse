@@ -426,6 +426,121 @@ async fn data_map_exposes_lakekeeper_bronze_tables_with_sql_ident_and_enforces_s
     }
 }
 
+/// `GOV-29` (`LH-GOV-7-02`, `LH-GOV-7-04`): a caller behind a row filter on
+/// `serving.mart_sales` sees no physical `total_rows` in the DATA MAP or in
+/// the assistant's mart/list tools; an unfiltered caller would still see the
+/// measured count.
+#[tokio::test]
+async fn data_map_and_mart_tools_withhold_a_row_filtered_marts_count() {
+    let catalog = MockServer::start().await;
+    mount_lakekeeper_tables(&catalog, &[]).await;
+
+    let ch = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(SilverGoldOnlyCh)
+        .mount(&ch)
+        .await;
+
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
+        })))
+        .mount(&llm)
+        .await;
+
+    let env = base_env(&catalog, &ch, Some(&llm), None);
+    let TestApp { router, pool } = spin_up_with_env(&env).await;
+
+    let analyst = member_in_tenant(
+        &pool,
+        CATALOG_TENANT,
+        "assistant:use, catalog:read, dashboard:read, query:read",
+    )
+    .await;
+    narrow_user(&pool, analyst, &[("serving", "mart_sales")]).await;
+    let analyst_role = role_name_for(&pool, analyst).await;
+    governance::create_policy(
+        &pool,
+        &CreatePolicyInput {
+            name: "gov29-mart-row-filter".to_owned(),
+            kind: "Row filter".to_owned(),
+            subjects: analyst_role.clone(),
+            resources: "serving.mart_sales".to_owned(),
+            effect: "Permit with obligation".to_owned(),
+            conditions: Some(
+                json!({
+                    "roles": [analyst_role],
+                    "table": "serving.mart_sales",
+                    "rowFilter": "revenue > 0",
+                })
+                .to_string(),
+            ),
+            activate: true,
+            owner: None,
+        },
+    )
+    .await
+    .unwrap();
+    let cookie = session_cookie_for_user(&pool, analyst).await;
+
+    let prompt = capture_system_prompt(&router, &llm, &cookie).await;
+    assert!(
+        prompt.contains("serving.mart_sales (row count hidden (a row filter applies))"),
+        "DATA MAP must withhold the pre-filter row count: {prompt}"
+    );
+    assert!(
+        !prompt.contains("42 rows"),
+        "DATA MAP must not reveal the raw row count: {prompt}"
+    );
+
+    let described = call_tool(&router, &cookie, "describe_mart", json!({})).await;
+    assert_eq!(
+        described["result"]["marts"][0]["mart"],
+        json!("mart_sales"),
+        "{described}"
+    );
+    assert_eq!(
+        described["result"]["marts"][0]["rows"],
+        Value::Null,
+        "{described}"
+    );
+    assert_eq!(
+        described["result"]["marts"][0]["countsWithheld"],
+        json!("row_filter"),
+        "{described}"
+    );
+
+    let suggested = call_tool(&router, &cookie, "suggest_dashboard", json!({})).await;
+    assert_eq!(
+        suggested["result"]["marts"][0]["mart"],
+        json!("mart_sales"),
+        "{suggested}"
+    );
+    assert_eq!(
+        suggested["result"]["marts"][0]["rows"],
+        Value::Null,
+        "{suggested}"
+    );
+    assert_eq!(
+        suggested["result"]["marts"][0]["countsWithheld"],
+        json!("row_filter"),
+        "{suggested}"
+    );
+
+    let overview = call_tool(&router, &cookie, "lakehouse_overview", json!({})).await;
+    let gold = overview["result"]["gold"]["tables"]
+        .as_array()
+        .expect("gold tables");
+    let mart = gold
+        .iter()
+        .find(|t| t["table"] == json!("serving.mart_sales"))
+        .unwrap_or_else(|| panic!("serving.mart_sales missing from overview: {overview}"));
+    assert_eq!(mart["rows"], Value::Null, "{overview}");
+    assert_eq!(mart["countsWithheld"], json!("row_filter"), "{overview}");
+}
+
 // ── 2. DATA MAP graceful degradation (SEC-11 safe) ──────────────────────────
 
 #[tokio::test]

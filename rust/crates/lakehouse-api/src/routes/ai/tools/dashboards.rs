@@ -1272,7 +1272,10 @@ pub(super) async fn list_boards(ch: &ChClient, viewer: &Viewer) -> Value {
     }
 }
 
-pub(super) async fn suggest_dashboard(ch: &ChClient) -> Value {
+pub(super) async fn suggest_dashboard(
+    ch: &ChClient,
+    row_filters: Option<&crate::routes::catalog::RowFilterGuard>,
+) -> Value {
     let marts = match ch
         .rows(
             "SELECT name, toString(total_rows) AS total_rows FROM system.tables \
@@ -1312,9 +1315,20 @@ pub(super) async fn suggest_dashboard(ch: &ChClient) -> Value {
             .and_then(Value::as_str)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        out.push(
-            json!({ "mart": name, "rows": rows_n, "dimensions": dimensions, "measures": measures }),
-        );
+        let mut entry = json!({
+            "mart": name,
+            "rows": rows_n,
+            "dimensions": dimensions,
+            "measures": measures,
+        });
+        // `GOV-29`: `total_rows` is the physical count before the caller's
+        // row filter; withhold it where one applies (and when no caller is
+        // attached, fail closed).
+        let key = format!("serving.{name}");
+        if row_filters.is_none_or(|filters| filters.withholds(Some(&key))) {
+            crate::routes::catalog::withhold_row_count(&mut entry, "rows");
+        }
+        out.push(entry);
     }
     json!({ "marts": out })
 }
@@ -1570,7 +1584,7 @@ mod tests {
         for result in [
             list_boards(&ch, &as_viewer(None)).await,
             list_charts(&ch, &as_viewer(None)).await,
-            suggest_dashboard(&ch).await,
+            suggest_dashboard(&ch, None).await,
             delete_chart(&ch, &as_viewer(None), None, &{
                 let mut a = Map::new();
                 a.insert("id".to_owned(), json!("c1"));
