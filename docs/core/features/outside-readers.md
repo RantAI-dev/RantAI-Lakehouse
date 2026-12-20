@@ -6,7 +6,7 @@
 | Backlog | `DATA-5` |
 | Kind | Task |
 | Spec | `docs/core/specs/data-5.md` (every target signed by the product owner, 2026-10-31) |
-| Status | In Acceptance (merged; the acceptance checklist is not run yet) |
+| Status | Released (accepted 2026-12-20 on gmktec `26338358a`; PR #292, #293) |
 | Priority | P3 |
 | Owner | In the base. |
 | Acceptor | In the base. |
