@@ -133,6 +133,8 @@ pub async fn record_chain_step(
     Path(id): Path<String>,
     axum::Json(body): axum::Json<ChainStepBody>,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     if !matches!(principal.id, PrincipalId::Service(_))
         && !crate::routes::catalog::is_unrestricted(&principal)
     {

@@ -469,6 +469,9 @@ pub(super) async fn require_upload_in_tenants(
     request: Request,
     next: Next,
 ) -> ApiResult<Response> {
+    // `BI-44` / QA `LH-BI-44-03`: refuse before the tenant lookup or any
+    // storage call, since a `bi-only` installation has no upload surface.
+    crate::routes::support::require_full_install(&state)?;
     let Some(id) = params.get("id") else {
         return Err(not_found().into());
     };
@@ -1249,6 +1252,8 @@ pub async fn create(
     headers: HeaderMap,
     form: Result<Multipart, MultipartRejection>,
 ) -> ApiResult<(StatusCode, ApiJson<CreateResponse>)> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -1705,6 +1710,8 @@ pub async fn list(
     headers: HeaderMap,
     query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<ApiJson<Vec<UploadView>>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -1766,6 +1773,8 @@ pub async fn get(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<UploadView>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let pool = pool(&state)?;
     let row = uploads::get(pool, &id).await?.ok_or_else(not_found)?;
     Ok(ApiJson(Settler::new(&state, pool).settle(row).await.into()))
@@ -1922,6 +1931,8 @@ pub async fn preview(
     Path(id): Path<String>,
     query: Result<Query<PreviewQuery>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<ApiJson<PreviewResponse>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Query(query) = query.map_err(|err| {
         tracing::warn!(%err, "a preview query string could not be read");
         ApiError::BadRequest(QUERY_STRING_UNREADABLE.to_owned())
@@ -3390,6 +3401,8 @@ pub async fn ingest(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<IngestResponse>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -3592,6 +3605,8 @@ pub async fn delete(
     principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };

@@ -217,6 +217,8 @@ pub async fn create_session(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, ApiJson<SessionResponse>)> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -316,6 +318,8 @@ pub async fn put_part(
     Path((id, number)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> ApiResult<ApiJson<PartResponse>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -402,6 +406,8 @@ pub async fn list_parts(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<PartsResponse>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let pool = pool(&state)?;
     let row = uploads::get(pool, &id).await?.ok_or_else(not_found)?;
     let (declared, _) = receiving_facts(&row)?;
@@ -508,6 +514,8 @@ pub async fn complete(
     principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<CreateResponse>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };

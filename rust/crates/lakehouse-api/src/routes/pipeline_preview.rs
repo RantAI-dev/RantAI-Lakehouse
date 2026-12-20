@@ -111,6 +111,8 @@ pub async fn preview(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let body: PreviewBody = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("body JSON is invalid".to_owned()))?;
     let up_to = body.up_to.trim();
@@ -184,10 +186,12 @@ struct StepSqlBody {
 /// refusal naming `inputs[i]`/`steps[i]`/`step` — the message built by
 /// [`definition_message`], exactly as the preview answers its refusals.
 pub async fn step_sql(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Extension(_principal): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let body: StepSqlBody = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("body JSON is invalid".to_owned()))?;
     let step = body.step.trim();

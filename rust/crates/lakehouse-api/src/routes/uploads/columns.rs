@@ -229,6 +229,8 @@ pub async fn check(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<CheckResponse>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let request: CheckRequest = serde_json::from_slice(&body)
         .map_err(|_err| ApiError::BadRequest(COLUMNS_FIELD.to_owned()))?;
     let row = uploads::get(pool(&state)?, &id)

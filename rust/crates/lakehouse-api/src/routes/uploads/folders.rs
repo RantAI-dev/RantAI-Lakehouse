@@ -178,6 +178,8 @@ pub async fn list(
     principal: Option<Extension<Principal>>,
     headers: HeaderMap,
 ) -> ApiResult<ApiJson<Vec<UploadFolder>>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -205,6 +207,8 @@ pub async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, ApiJson<UploadFolder>)> {
+    crate::routes::support::require_full_install(&state)?;
+
     let (principal, tenant_id) = caller_and_tenant(principal, &headers)?;
     let fields = json_object(&body)?;
     let name = match fields.get("name") {
@@ -250,6 +254,8 @@ pub async fn update(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<UploadFolder>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let (principal, tenant_id) = caller_and_tenant(principal, &headers)?;
     let fields = json_object(&body)?;
     let name = match fields.get("name") {
@@ -321,6 +327,8 @@ pub async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    crate::routes::support::require_full_install(&state)?;
+
     let (principal, tenant_id) = caller_and_tenant(principal, &headers)?;
     let pool = pool(&state)?;
     upload_folders::delete(pool, tenant_id, &id)
@@ -354,6 +362,8 @@ pub async fn move_uploads(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     let (principal, tenant_id) = caller_and_tenant(principal, &headers)?;
     let fields = json_object(&body)?;
     let upload_ids = upload_ids_of(&fields)?;

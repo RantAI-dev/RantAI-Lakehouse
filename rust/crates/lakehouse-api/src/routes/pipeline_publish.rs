@@ -96,6 +96,8 @@ pub async fn publish_check(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<ApiJson<Value>> {
+    crate::routes::support::require_full_install(&state)?;
+
     // D5/security rule 2: the same caller and author narrowing as `compile`,
     // through the one helper both handlers call.
     let (pipeline, _author) = runnable_pipeline_as_author(&state, &principal, &id).await?;
