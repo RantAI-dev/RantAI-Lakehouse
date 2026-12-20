@@ -3,6 +3,8 @@
 import * as React from "react"
 
 import { SqlEditor } from "@/components/sql-editor"
+import { Button } from "@/components/ui/button"
+import { queryEngineLabel } from "@/lib/status"
 import type { QueryEngine } from "@/services/contracts/queries"
 import { QueryParameterFields } from "./query-parameter-fields"
 import { StudioStatusBar } from "./studio-status-bar"
@@ -44,6 +46,8 @@ export function SqlPanel({
     running,
     batchRefusal,
     runSelectionOrAll,
+    engine,
+    engineRewrite,
   } = studio
 
   React.useEffect(() => {
@@ -102,6 +106,29 @@ export function SqlPanel({
           availableEngines={availableEngines}
         />
       </div>
+      {/* QS-16 (LH-UX-9-01): an edited query that still names the other
+          engine's Iceberg catalog is not rewritten behind the person's back;
+          say why it will not run here and offer the rewrite in one click. */}
+      {engineRewrite ? (
+        <div
+          role="note"
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-sm text-amber-900 dark:text-amber-200"
+        >
+          <p className="min-w-0 flex-1">
+            <code className="font-mono">{engineRewrite.catalog}</code> is a{" "}
+            {engine === "trino" ? "ClickHouse" : "Trino"} catalog name that{" "}
+            {queryEngineLabel(engine)} does not have, so this query will not run on{" "}
+            {queryEngineLabel(engine)} until its table names are rewritten (
+            {engine === "trino"
+              ? "for example iceberg.bronze.<table>"
+              : "for example icecat_api.`bronze.<table>`"}
+            ).
+          </p>
+          <Button size="sm" variant="outline" onClick={engineRewrite.apply}>
+            Rewrite for {queryEngineLabel(engine)}
+          </Button>
+        </div>
+      ) : null}
       {/* QS-11 (LH-QS-1-12), D9: a batch over the limit is refused here, in
           the page, not in a toast that disappears before it is read. */}
       {batchRefusal ? (

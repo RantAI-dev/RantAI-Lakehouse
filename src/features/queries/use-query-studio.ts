@@ -5,7 +5,14 @@ import * as React from "react"
 import { Prec } from "@codemirror/state"
 import { EditorView, keymap } from "@codemirror/view"
 
-import { assetQueryTarget, BRONZE_NAMESPACE, trinoBronzeName } from "@/lib/asset-query"
+import {
+  assetQueryTarget,
+  BRONZE_NAMESPACE,
+  CLICKHOUSE_ICEBERG_CATALOG,
+  rewriteStarterSqlForEngine,
+  TRINO_ICEBERG_CATALOG,
+  trinoBronzeName,
+} from "@/lib/asset-query"
 import { isIcebergCandidate } from "@/lib/lakehouse-view"
 import { useDebouncedCallback } from "@/hooks/use-debounced-callback"
 import { useService, useServiceAction } from "@/hooks/use-service"
@@ -115,6 +122,18 @@ export const RUN_LINK_UNAVAILABLE = "This run is not in your history of the last
 const SQL_TABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/
 
 export type StudioTab = "nl" | "sql"
+
+/**
+ * `QS-16` (`LH-UX-9-01`): the offer to rewrite an edited statement that still
+ * names the other engine's Iceberg catalog. Applying it replaces the open
+ * tab's SQL with `sql`; until then the notice says why the current name will
+ * not run on this engine.
+ */
+export type EngineRewriteOffer = {
+  readonly sql: string
+  readonly catalog: string
+  readonly apply: () => void
+}
 
 /**
  * What the studio knows about a Bronze table's Iceberg table: that it is
@@ -383,6 +402,12 @@ export function useQueryStudio(draftKey: string | null) {
   const sql = activeTab?.sql ?? ""
   const engine = activeTab?.engine ?? "clickhouse"
 
+  // `QS-16` (`LH-UX-9-01`): the SQL that each `?sql=` link opened its tab
+  // with, by tab id. A tab whose buffer still matches its starter — in the
+  // current engine's spelling — is rewritten with the tab when the engine
+  // changes; an edited buffer is left alone and offered the rewrite instead.
+  const starterSqlRef = React.useRef<Record<string, string>>({})
+
   // The `{{name}}` parameters of the open tab (`QS-5`). The tab keeps every
   // definition it has had; the fields are the ones whose name the SQL uses
   // now, so a name cut out of the SQL loses its field and not its
@@ -496,14 +521,52 @@ export function useQueryStudio(draftKey: string | null) {
     },
     [activeTabId, unmark]
   )
+  // `QS-16` (`LH-UX-9-01`): switching a tab to an engine that does not have
+  // the old catalog rewrites an untouched starter query automatically, so the
+  // starter never opens on a Run that can only fail. The starter stays the
+  // original text; comparing against its rewrite for the current engine
+  // keeps it "untouched" across ClickHouse → Trino → ClickHouse.
   const setEngine = React.useCallback(
     (next: QueryEngine) => {
       setTabs((previous) =>
-        previous.map((open) => (open.id === activeTabId ? { ...open, engine: next } : open))
+        previous.map((open) => {
+          if (open.id !== activeTabId) return open
+          const starter = starterSqlRef.current[open.id]
+          const untouched =
+            starter !== undefined &&
+            open.engine !== next &&
+            open.sql === rewriteStarterSqlForEngine(starter, open.engine)
+          const rewritten =
+            untouched ? rewriteStarterSqlForEngine(open.sql, next) : open.sql
+          if (rewritten === open.sql) return { ...open, engine: next }
+          return {
+            ...open,
+            engine: next,
+            sql: rewritten,
+            parameters: reconcileDefinitions(rewritten, open.parameters, open.values),
+          }
+        })
       )
     },
     [activeTabId]
   )
+
+  // `QS-16` (`LH-UX-9-01`): an edited statement that still names the other
+  // engine's catalog is not rewritten behind the person's back, but the page
+  // says why it will not run and offers the one-click rewrite.
+  const applyEngineRewrite = React.useCallback(() => {
+    const rewritten = rewriteStarterSqlForEngine(sql, engine)
+    if (rewritten !== sql) setSql(rewritten)
+  }, [sql, engine, setSql])
+  const engineRewrite = React.useMemo<EngineRewriteOffer | null>(() => {
+    const rewritten = rewriteStarterSqlForEngine(sql, engine)
+    if (rewritten === sql) return null
+    return {
+      sql: rewritten,
+      catalog: engine === "trino" ? CLICKHOUSE_ICEBERG_CATALOG : TRINO_ICEBERG_CATALOG,
+      apply: applyEngineRewrite,
+    }
+  }, [sql, engine, applyEngineRewrite])
 
   const generateAct = useServiceAction((signal, q: string) =>
     queryService.generateSql(q, signal)
@@ -960,6 +1023,7 @@ export function useQueryStudio(draftKey: string | null) {
           parameters: [],
           values: {},
         }
+        starterSqlRef.current[linked.id] = linkedSql
         setTabs([...stored.tabs, linked])
         setActiveTabId(linked.id)
         setTab("sql")
@@ -979,6 +1043,7 @@ export function useQueryStudio(draftKey: string | null) {
         parameters: [],
         values: {},
       }
+      starterSqlRef.current[linked.id] = linkedSql
       placeholderRef.current = false
       setTabs([linked])
       setActiveTabId(linked.id)
@@ -1708,6 +1773,8 @@ export function useQueryStudio(draftKey: string | null) {
     setSql,
     engine,
     setEngine,
+    /** `QS-16` (`LH-UX-9-01`): the rewrite an edited statement needs for this engine, if any. */
+    engineRewrite,
     /** The parameters whose `{{name}}` the open tab's SQL uses, in order, with their definitions. */
     parameters,
     /** The open tab's values by name; a parameter without one is not given. */

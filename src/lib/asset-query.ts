@@ -1,5 +1,6 @@
 import { isIcebergCandidate } from "@/lib/lakehouse-view"
 import { pinSnapshot } from "./snapshot-picker"
+import { tokenizeSql, type SqlToken } from "./sql-text"
 import type { AssetDetail } from "@/services/contracts/assets"
 import type { LakehouseTableDetail } from "@/services/contracts/lakehouse"
 import type { QueryEngine } from "@/services/contracts/queries"
@@ -25,6 +26,16 @@ export function quoteIdent(part: string) {
 export const BRONZE_NAMESPACE = "bronze"
 
 /**
+ * The Iceberg catalog names the two engines read (`QS-16`, `LH-UX-9-01`).
+ * Trino addresses Iceberg tables through `iceberg.<schema>.<table>`;
+ * ClickHouse exposes the same tables through its `DataLakeCatalog` database
+ * (`icecat_api`, the default `ICEBERG_QUERY_DB`) as one backtick-quoted
+ * identifier named `<schema>.<table>`.
+ */
+export const TRINO_ICEBERG_CATALOG = "iceberg"
+export const CLICKHOUSE_ICEBERG_CATALOG = "icecat_api"
+
+/**
  * A Bronze table's name in Trino: `iceberg.bronze.<table>`.
  *
  * A table name that is not a plain identifier comes out quoted
@@ -33,7 +44,7 @@ export const BRONZE_NAMESPACE = "bronze"
  * supported case.
  */
 export function trinoBronzeName(tableName: string): string {
-  return `iceberg.bronze.${quoteIdent(tableName)}`
+  return `${TRINO_ICEBERG_CATALOG}.bronze.${quoteIdent(tableName)}`
 }
 
 /**
@@ -113,6 +124,29 @@ export function assetStudioTarget(
     return { engine: "trino", table: trinoBronzeName(a.tableName) }
   }
   return assetClickHouseTarget(a)
+}
+
+/**
+ * `QS-16` (`LH-UX-9-01`): whether a Query Studio link's engine is still
+ * waiting on the asset page's Iceberg read.
+ *
+ * A Bronze table without a Silver stand-in opens on Trino once its Iceberg
+ * table is proven there. Until that read settles, `assetStudioTarget` can
+ * only name the ClickHouse fallback, so offering that link would quietly open
+ * the wrong engine; the page holds it and says it is still checking instead.
+ */
+export function assetStudioTargetPending(
+  a: Target & Pick<AssetDetail, "tableKey">,
+  table: LakehouseTableDetail | null,
+  loading: boolean
+): boolean {
+  return (
+    loading &&
+    table === null &&
+    isIcebergCandidate(a) &&
+    Boolean(a.tableName) &&
+    assetStandInTable(a) === null
+  )
 }
 
 /**
@@ -205,4 +239,139 @@ export function assetSnapshotQueryHref(
   if (sql === null) return null
   const params = new URLSearchParams({ sql, engine: target.engine })
   return `/query-studio?${params.toString()}`
+}
+
+/** A quoted identifier token's value (`"x"` or `` `x` ``); `null` for strings and words. */
+function quotedIdentifier(token: SqlToken | undefined): string | null {
+  if (!token || token.kind !== "quoted" || token.text.length < 2) return null
+  const quote = token.text[0]
+  if ((quote !== '"' && quote !== "`") || token.text[token.text.length - 1] !== quote) {
+    return null
+  }
+  return token.text
+    .slice(1, -1)
+    .split(quote + quote)
+    .join(quote)
+    .replace(/\\(.)/g, "$1")
+}
+
+/** A word or quoted identifier token's value. */
+function identifierValue(token: SqlToken | undefined): string | null {
+  if (!token) return null
+  if (token.kind === "word") return token.text
+  return quotedIdentifier(token)
+}
+
+function isDot(token: SqlToken | undefined): boolean {
+  return token?.kind === "punctuation" && token.text === "."
+}
+
+function isCatalog(token: SqlToken | undefined, catalog: string): boolean {
+  const value = identifierValue(token)
+  return value !== null && value.toLowerCase() === catalog
+}
+
+function clickHouseIcebergName(schema: string, table: string): string {
+  const identifier = `${schema}.${table}`.replace(/`/g, "``")
+  return `${CLICKHOUSE_ICEBERG_CATALOG}.\`${identifier}\``
+}
+
+/**
+ * `QS-16` (`LH-UX-9-01`): rewrites a SQL statement's Iceberg table names to
+ * the catalog syntax `targetEngine` has.
+ *
+ * Switching a tab's engine used to leave the old engine's catalog in the
+ * SQL: Trino has no `icecat_api` catalog and ClickHouse has no `iceberg`
+ * database, so the statement failed with only a reference. The rewrite is
+ * token-based (not a raw replace), so comments and string literals are left
+ * alone, and both the ClickHouse shorthand
+ * ``icecat_api.`<schema>.<table>` `` and Trino's
+ * `iceberg.<schema>.<table>` (quoted or not) come out in the target
+ * engine's form. SQL already written for `targetEngine`, or with no Iceberg
+ * catalog name, is returned unchanged.
+ */
+export function rewriteStarterSqlForEngine(
+  sql: string,
+  targetEngine: QueryEngine
+): string {
+  if (!sql) return sql
+  const tokens = tokenizeSql(sql)
+  const replacements: { from: number; to: number; text: string }[] = []
+
+  let i = 0
+  while (i < tokens.length) {
+    // A catalog name after a dot is a later qualifier, not a table reference.
+    if (i > 0 && isDot(tokens[i - 1])) {
+      i += 1
+      continue
+    }
+    if (targetEngine === "trino" && isCatalog(tokens[i], CLICKHOUSE_ICEBERG_CATALOG)) {
+      // ClickHouse's DataLakeCatalog form: ``icecat_api.`bronze.orders` ``.
+      const dotted = quotedIdentifier(tokens[i + 2])
+      if (isDot(tokens[i + 1]) && dotted?.includes(".")) {
+        const at = dotted.indexOf(".")
+        const schema = dotted.slice(0, at)
+        const table = dotted.slice(at + 1)
+        if (schema && table) {
+          replacements.push({
+            from: tokens[i].from,
+            to: tokens[i + 2].to,
+            text: `${TRINO_ICEBERG_CATALOG}.${quoteIdent(schema)}.${quoteIdent(table)}`,
+          })
+          i += 3
+          continue
+        }
+      }
+      // A three-part ClickHouse name typed as `icecat_api.bronze.orders`.
+      const schema = identifierValue(tokens[i + 2])
+      const table = identifierValue(tokens[i + 4])
+      if (
+        isDot(tokens[i + 1]) &&
+        schema &&
+        !schema.includes(".") &&
+        isDot(tokens[i + 3]) &&
+        table &&
+        !table.includes(".")
+      ) {
+        replacements.push({
+          from: tokens[i].from,
+          to: tokens[i + 4].to,
+          text: `${TRINO_ICEBERG_CATALOG}.${quoteIdent(schema)}.${quoteIdent(table)}`,
+        })
+        i += 5
+        continue
+      }
+    }
+    if (targetEngine === "clickhouse" && isCatalog(tokens[i], TRINO_ICEBERG_CATALOG)) {
+      // Trino's `iceberg.<schema>.<table>` -> ClickHouse's one-quoted-name form.
+      const schema = identifierValue(tokens[i + 2])
+      const table = identifierValue(tokens[i + 4])
+      if (
+        isDot(tokens[i + 1]) &&
+        schema &&
+        !schema.includes(".") &&
+        isDot(tokens[i + 3]) &&
+        table &&
+        !table.includes(".")
+      ) {
+        replacements.push({
+          from: tokens[i].from,
+          to: tokens[i + 4].to,
+          text: clickHouseIcebergName(schema, table),
+        })
+        i += 5
+        continue
+      }
+    }
+    i += 1
+  }
+
+  if (replacements.length === 0) return sql
+  let out = ""
+  let cursor = 0
+  for (const replacement of replacements) {
+    out += sql.slice(cursor, replacement.from) + replacement.text
+    cursor = replacement.to
+  }
+  return out + sql.slice(cursor)
 }
