@@ -6,7 +6,7 @@
 | Backlog | `DATA-66` |
 | Kind | Feature |
 | Spec | `docs/core/specs/data-66.md` (every *(proposed)* number is listed under Decisions) |
-| Status | Building |
+| Status | Released (accepted 2026-12-20 on gmktec `26338358a`; PR #742) |
 | Priority | P1 |
 | Owner | The module's owner, in the base. Not named here (the repo is public). |
 | Acceptor | Held in the base; not the Owner. |

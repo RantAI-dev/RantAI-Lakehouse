@@ -6,7 +6,7 @@
 | Backlog | `DATA-6` |
 | Kind | Feature |
 | Spec | `docs/core/specs/data-6.md` (every *(proposed)* number is signed under Decisions) |
-| Status | Planned |
+| Status | Released (accepted 2026-12-20 on gmktec `26338358a`; PR #612, #686) |
 | Priority | P2 |
 | Owner | The module's owner, in the base. Not named here (the repo is public). |
 | Acceptor | Held in the base; not the Owner. |
