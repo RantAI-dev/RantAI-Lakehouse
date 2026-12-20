@@ -166,6 +166,9 @@ describe("a failed step's reference (AI-33)", () => {
     const referenceLine = container.querySelector(".select-text")
     expect(referenceLine).not.toBeNull()
     expect(referenceLine?.textContent).toBe("Reference: 3fc37a0664")
+    // AI-40 / LH-AI-33-02: the shared reference line now carries its copy
+    // control, so the assistant's failed step gets it too.
+    expect(screen.getByRole("button", { name: "Copy reference" })).toBeTruthy()
   })
 
   it("shows a sentence without a reference as one block, with no reference line", () => {
