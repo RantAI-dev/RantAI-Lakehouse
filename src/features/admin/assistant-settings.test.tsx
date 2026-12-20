@@ -56,6 +56,22 @@ describe("AssistantSettingsForm (ADM-9)", () => {
     expect(screen.getAllByText("Set by the server").length).toBeGreaterThan(0)
   })
 
+  it("disables Save when the server owns the address, model and key (LH-ADM-9-01)", async () => {
+    const calls = mockApi({
+      ...SAVED,
+      url: { value: "https://env.example.com/v1", source: "server" },
+      model: { value: "env-model", source: "server" },
+      key: { set: true, source: "server" },
+    })
+    render(<AssistantSettingsForm canWrite />)
+    const url = (await screen.findByLabelText("Provider address")) as HTMLInputElement
+    await waitFor(() => expect(url.value).toBe("https://env.example.com/v1"))
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement
+    expect(save.disabled).toBe(true)
+    fireEvent.click(save)
+    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
+
   it("never pre-fills the key, and only asks for it when it is replaced", async () => {
     mockApi({ ...SAVED, key: { set: true, source: "console" } })
     render(<AssistantSettingsForm canWrite />)

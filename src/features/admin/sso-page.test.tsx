@@ -69,6 +69,12 @@ function mockApi(
     groups: ["engineering", "admins"],
     mappedRoles: ["developer", "admin"],
     overage: false,
+  },
+  testStart: { status?: number; body: unknown } = {
+    body: {
+      id: "test-run-uuid-456",
+      authorizeUrl: "https://auth.example.com/authorize?response_type=code",
+    },
   }
 ) {
   const calls: Call[] = []
@@ -93,10 +99,7 @@ function mockApi(
       return jsonResponse(testResult)
     }
     if (url.includes("/api/settings/sso/test")) {
-      return jsonResponse({
-        id: "test-run-uuid-456",
-        authorizeUrl: "https://auth.example.com/authorize?response_type=code",
-      })
+      return jsonResponse(testStart.body, testStart.status ?? 200)
     }
     if (url.includes("/api/settings/sso")) {
       return jsonResponse(ssoSettings)
@@ -323,6 +326,25 @@ describe("SsoPageForm (ADM-12, D9)", () => {
       expect(region.textContent).toContain("Email verified: Not reported")
       expect(region.textContent).toContain("Group overage: Not reported")
     })
+  })
+
+  it("shows the server's refusal when Test sign-in cannot start (LH-ADM-12-02)", async () => {
+    const calls = mockApi(DEFAULT_SSO, ROLES, undefined, {
+      status: 400,
+      body: { error: "issuer must start with https://." },
+    })
+
+    render(<SsoPageForm canWrite />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Test sign-in" }))
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("issuer must start with https://.")
+    expect(
+      calls.some(
+        (c) => c.method === "POST" && c.path.includes("/api/settings/sso/test")
+      )
+    ).toBe(true)
   })
 
   it("opens the provider's page without an opener and without a referrer", async () => {

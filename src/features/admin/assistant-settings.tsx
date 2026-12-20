@@ -43,6 +43,15 @@ export function AssistantSettingsForm({ canWrite }: { canWrite: boolean }) {
     settingsService.testAssistant(signal)
   )
   const loaded = state.status === "success" ? state.data : null
+  // QA `LH-ADM-9-01` (ADM-9): when the server's environment owns the
+  // address, the model and the key, every input is read-only and a save
+  // would send `{}` (which the route refuses with a 400), so Save is
+  // disabled.
+  const allServerManaged =
+    loaded !== null &&
+    loaded.url.source === "server" &&
+    loaded.model.source === "server" &&
+    loaded.key.source === "server"
 
   const [url, setUrl] = React.useState("")
   const [model, setModel] = React.useState("")
@@ -174,7 +183,7 @@ export function AssistantSettingsForm({ canWrite }: { canWrite: boolean }) {
               <Button
                 className="w-fit"
                 onClick={handleSave}
-                disabled={save.status === "pending"}
+                disabled={allServerManaged || save.status === "pending"}
               >
                 Save
               </Button>
