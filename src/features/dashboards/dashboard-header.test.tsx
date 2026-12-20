@@ -29,6 +29,7 @@ afterAll(() => {
   mock.module("./echart", () => realEchart)
 })
 
+import { DashboardHeader } from "./dashboard-header"
 import { DashboardPage } from "./dashboard-page"
 
 afterEach(() => {
@@ -257,6 +258,27 @@ describe("the page frame (BI-61 T7)", () => {
     expect(frame.className).toContain("var(--content-bottom,1.5rem)")
     expect(frame.className).not.toContain("var(--content-bottom,5rem)")
     expect((document.querySelector("[data-slot='dashboard-scroll']") as HTMLElement).className).toContain("lg:overflow-y-auto")
+  })
+})
+
+// WEB-22 review SHOULD-FIX 1: these tests of `DashboardHeader`'s unknown-title and
+// loading state lived in the deleted `app-shell-skeleton.test.tsx`; the header is
+// still the product's component (drawn by `DashboardPageSkeleton` and the page), so
+// they move here unchanged.
+describe("the dashboard's loading placeholders", () => {
+  it("keeps the title and facts lines at their size while the name is not known", () => {
+    render(<DashboardHeader folderPath={[]} title={null} facts={{}} loading={false} onStop={() => {}} actions={null} />)
+    expect(document.querySelector("[data-slot='title-placeholder']")).not.toBeNull()
+    expect(document.querySelector("[data-slot='facts-placeholder']")).not.toBeNull()
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Loading dashboard")
+  })
+
+  it("puts the real facts in the same line once there are some, with the title still a placeholder", () => {
+    render(<DashboardHeader folderPath={[]} title={null} facts={{ owner: "Ana" }} loading onStop={() => {}} actions={null} />)
+    expect(document.querySelector("[data-slot='title-placeholder']")).not.toBeNull()
+    expect(document.querySelector("[data-slot='facts-placeholder']")).toBeNull()
+    expect(screen.getByText("Ana")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy()
   })
 })
 
