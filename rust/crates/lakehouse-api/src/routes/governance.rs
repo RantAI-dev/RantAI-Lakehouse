@@ -3843,14 +3843,18 @@ mod tests {
             "roles": ["Platform Admin"],
             "unrelated": "never echoed",
         });
-        let detail = detail_of("identity.user.invite", &args).expect("a refused invite has a detail");
+        let detail =
+            detail_of("identity.user.invite", &args).expect("a refused invite has a detail");
         assert_eq!(
             detail,
             "Denied invite for qa_rem_denied_invite with role(s): Platform Admin"
         );
         assert!(!detail.contains("never echoed"));
         assert_eq!(
-            detail_of("identity.user.invite", &json!({ "username": "u", "roles": [] })),
+            detail_of(
+                "identity.user.invite",
+                &json!({ "username": "u", "roles": [] })
+            ),
             None
         );
     }
