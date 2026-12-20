@@ -16,9 +16,9 @@ export function TileBodyPlaceholder({ className }: { className?: string }) {
 }
 
 /**
- * The tiles while the dashboard's layout is not known yet (the session check,
- * then the first read of `/api/dashboard`, which answers the layout and the
- * cells together). Each placeholder is the real soft tile (`TileCard`'s
+ * The tiles while the dashboard's layout is not known yet (the first read of
+ * `/api/dashboard`, which answers the layout and the cells together). Each
+ * placeholder is the real soft tile (`TileCard`'s
  * `soft` look: no border, a soft fill, a large radius) with a grey bar where
  * the title sits and the body placeholder in the body; no pill where the
  * real tile keeps its ⋯ (owner QA 2026-11-14). Half width and as tall as a
@@ -47,14 +47,13 @@ export function DashboardTilesSkeleton({ tiles = 4 }: { tiles?: number }) {
 const TITLE_WIDTHS = ["10rem", "12.5rem", "8.5rem", "11rem"];
 
 /**
- * The dashboard page while the session is checked (`AppShellSkeleton`) and
- * while `/dashboards/<id>` loads its board: the page's own header, drawn by
- * `DashboardHeader` itself with the title and the facts line as grey bars of
- * their exact line height (the board's name is not known yet), grey blocks
- * where the reader's controls go (which of them a person gets depends on
- * permissions not known yet), then the tiles. The page mounts into the same
- * shapes: its header keeps the title placeholder until the name is known
- * (`DashboardHeader`, `title: null`).
+ * The dashboard page while `/dashboards/<id>` loads its board: the page's own
+ * header, drawn by `DashboardHeader` itself with the title and the facts line
+ * as grey bars of their exact line height (the board's name is not known
+ * yet), grey blocks where the reader's controls go (which of them a person
+ * gets depends on permissions not known yet), then the tiles. The page mounts
+ * into the same shapes: its header keeps the title placeholder until the name
+ * is known (`DashboardHeader`, `title: null`).
  */
 export function DashboardPageSkeleton() {
   return (

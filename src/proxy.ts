@@ -49,7 +49,102 @@ import { EMBED_TRANSPARENT_HEADER, parseEmbedLook } from "@/lib/embed-look"
  * the proxy runs on the server before any page code. The `/api` rewrite in
  * `next.config.ts` applies to a browser navigation, not to a server-side
  * fetch, so this asks `RUST_API_URL` directly (read at run time).
+ *
+ * `WEB-22` (QA `LH-WEB-15-05`): a protected page requested with no
+ * `lh_session` cookie is redirected to `/login?next=<path>` here, before
+ * Next renders the layout, instead of letting the browser discover the
+ * missing session from `/api/auth/me`'s 401 after the console frame has
+ * flashed. A request that carries the cookie passes through even when the
+ * session is dead: the API's 401 and the client's session check own that
+ * case. The public, share, embed and print surfaces, `/health`, the API and
+ * Next rewrites, Next assets and the files in `public/` are never redirected.
  */
+
+/**
+ * `WEB-22` / QA `LH-WEB-15-05`: the browser session cookie. Mirrors
+ * `SESSION_COOKIE_NAME` in `rust/crates/lakehouse-api/src/auth.rs`;
+ * `routes/auth.rs` sets it and clears it with `Max-Age=0`.
+ */
+const SESSION_COOKIE_NAME = "lh_session"
+
+/**
+ * Paths that work without a console session and must never be redirected to
+ * `/login` (`WEB-22`, QA `LH-WEB-15-05`).
+ *
+ * - `/login`: establishes the session.
+ * - `/public`, `/embed`, `/render`: token-only surfaces shared outside the
+ *   console, mirroring `PUBLIC_PREFIXES` in
+ *   `src/features/auth/auth-provider.tsx` (`BI-1`, `SEC-12`).
+ * - `/health`: kept out of the redirect as `WEB-22` requires; an anonymous
+ *   visit still reaches the client's session guard.
+ * - `/api`, `/_next`: the Rust service rewrite and Next's own assets.
+ *
+ * A prefix matches only itself and its subpaths, so lookalikes such as
+ * `/login-help` or `/apiary` stay protected.
+ */
+const NON_SESSION_PREFIXES = [
+  "/login",
+  "/public",
+  "/embed",
+  "/render",
+  "/health",
+  "/api",
+  "/_next",
+] as const
+
+/**
+ * Extensions of static files Next serves from `public/` (logos, `/geo/*.geojson`,
+ * `site.webmanifest`) and its own asset pipeline. They carry no session and
+ * must never redirect to `/login`: the sign-in page's own logo and background
+ * are among them.
+ */
+const STATIC_ASSET_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".avif",
+  ".css",
+  ".gif",
+  ".geojson",
+  ".ico",
+  ".jpeg",
+  ".jpg",
+  ".js",
+  ".json",
+  ".map",
+  ".mjs",
+  ".mp4",
+  ".otf",
+  ".png",
+  ".svg",
+  ".ttf",
+  ".txt",
+  ".wasm",
+  ".webm",
+  ".webmanifest",
+  ".webp",
+  ".woff",
+  ".woff2",
+  ".xml",
+])
+
+function underPrefix(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`)
+}
+
+/** Whether `pathname` names a static file rather than a console page (`WEB-22`). */
+export function isStaticAssetPath(pathname: string): boolean {
+  const slash = pathname.lastIndexOf("/")
+  const file = pathname.slice(slash + 1)
+  const dot = file.lastIndexOf(".")
+  return dot > 0 && STATIC_ASSET_EXTENSIONS.has(file.slice(dot).toLowerCase())
+}
+
+/** Whether `pathname` works without a session and must not redirect to `/login` (`WEB-22`). */
+export function isNonSessionPath(pathname: string): boolean {
+  if (pathname === "/favicon.ico") return true
+  return (
+    NON_SESSION_PREFIXES.some((prefix) => underPrefix(pathname, prefix)) ||
+    isStaticAssetPath(pathname)
+  )
+}
 
 /** The API this console serves; the same target `next.config.ts` rewrites `/api` to. */
 function apiBase(): string {
@@ -110,6 +205,25 @@ export async function proxy(request: NextRequest) {
   const nonce = newNonce()
   const development = process.env.NODE_ENV === "development"
   const { pathname } = request.nextUrl
+
+  // `WEB-22` / QA `LH-WEB-15-05`: no session cookie, protected page. Redirect
+  // to the sign-in page with the original path and query before Next renders
+  // the layout; otherwise the browser sees the app frame until `/api/auth/me`
+  // answers 401. A present cookie (even a dead one) falls through to the 401
+  // path, where the client shows no frame until the session is known.
+  if (!request.cookies.has(SESSION_COOKIE_NAME) && !isNonSessionPath(pathname)) {
+    const next = `${pathname}${request.nextUrl.search}`
+    const loginUrl = new URL("/login", request.url)
+    loginUrl.searchParams.set("next", next)
+    // The redirect is still a console response: keep the same fail-closed
+    // policy and security headers as a rendered page (`SEC-112`). The login
+    // page builds its own nonce policy when the browser follows it.
+    const redirect = NextResponse.redirect(loginUrl, 307)
+    redirect.headers.set(CSP_HEADER, contentSecurityPolicy({ nonce, development }))
+    redirect.headers.set("X-Content-Type-Options", "nosniff")
+    redirect.headers.set("Referrer-Policy", "strict-origin-when-cross-origin")
+    return redirect
+  }
 
   let policy: string
   let embedTransparent = false

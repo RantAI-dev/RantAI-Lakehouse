@@ -52,11 +52,12 @@ export async function generateMetadata(): Promise<Metadata> {
  *
  * Wires up the global providers in this exact order (outer → inner):
  * `ConsoleThemeProvider` (light/dark via next-themes, from the Rantai Design System) →
- * `TooltipProvider` (shadcn tooltips) → `AuthProvider` (session + route
- * guard) → `TableProviders` (nuqs URL state + React Query cache for the
- * Advanced Data Table) → `SidebarProvider` (collapsible sidebar
- * context). Inside, every page gets the `AppSidebar` on the left and the
- * `AppNavbar` on top, with the routed page rendered inside the
+ * `TooltipProvider` (shadcn tooltips) → `TableProviders` (nuqs URL state +
+ * React Query cache for the Advanced Data Table; outside `AuthProvider` so
+ * `logout` can clear the cache through `QueryClientContext`, `WEB-22`) →
+ * `AuthProvider` (session + route guard) → `SidebarProvider` (collapsible
+ * sidebar context). Inside, every page gets the `AppSidebar` on the left and
+ * the `AppNavbar` on top, with the routed page rendered inside the
  * `<div className="flex-1 p-4">{children}</div>` container.
  *
  * Fonts (Geist + Geist Mono) and semantic color tokens come from the shared
@@ -114,11 +115,11 @@ export default async function RootLayout({
               pointer passing over a toolbar does not flash labels; once one is open, the
               next opens at once (Base UI's `timeout`, 400 ms) with no animation. */}
           <TooltipProvider delay={350}>
-            <AuthProvider>
-              <TableProviders>
+            <TableProviders>
+              <AuthProvider>
                 <AppFrame>{children}</AppFrame>
-              </TableProviders>
-            </AuthProvider>
+              </AuthProvider>
+            </TableProviders>
             {/* Umpan balik aksi mutasi (simpan/hapus/test) — dipanggil lewat
                 `notify` di `@/lib/notify`, bukan `toast()` langsung, supaya
                 pesan error ServiceError diterjemahkan seragam. */}

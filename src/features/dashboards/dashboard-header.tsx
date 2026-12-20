@@ -128,7 +128,7 @@ export function DashboardHeader({
   /** The folder names from the root, empty when the dashboard is in no folder. */
   readonly folderPath: readonly string[];
   /**
-   * The dashboard's name; null while it is not known yet (the session check, the first read):
+   * The dashboard's name; null while it is not known yet (the first read):
    * the title's line then holds a grey bar of its size, never a stand-in name that changes.
    */
   readonly title: string | null;

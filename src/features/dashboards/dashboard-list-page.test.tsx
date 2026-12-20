@@ -602,7 +602,7 @@ describe("the header row (BI-59 review rounds 1 and 2, SHOULD-FIX 1 and 3)", () 
 })
 
 // Owner QA 2026-11-14 ("kenapa kita punya dua skeleton page?"): while its reads are on their way
-// the page draws the same placeholders the loading shell drew for this route
+// the page draws the same placeholders its route fallback drew for this route
 // (`dashboard-list-skeleton.tsx`), under its real header and filter row.
 describe("the page while it loads", () => {
   /** Serves the session and holds the boards read until `release` is called. */

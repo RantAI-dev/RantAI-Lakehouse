@@ -82,10 +82,7 @@ function BrandLogo({ branding }: { branding: BrandingView }) {
 }
 
 /**
- * The sidebar's header: the logo and the product's name. Nothing in it
- * depends on who is signed in, so the loading shell (`AppShellSkeleton`)
- * draws this same component while the session is checked, and the header
- * does not change at all when the real sidebar mounts.
+ * The sidebar's header: the logo and the product's name.
  */
 export function SidebarBrand() {
   // `--app-navbar-h`, so the header is exactly as tall as the navbar (`app-navbar.tsx` reads the
@@ -93,7 +90,7 @@ export function SidebarBrand() {
   // header used to take its height from its content (padding and the logo row), 69 px, 5 px lower
   // than the navbar, and the break showed right where the sidebar meets the content.
   // The workspace's own name and logo (`ADM-2`); the product's own stand in for whatever it did
-  // not set. The loading shell draws this too: the route is public, so it needs no session.
+  // not set. The branding route is public, so it needs no session.
   const branding = useBranding()
   return (
     // The logo sits 8 px in, centred on the 48 px rail, in both states; the name fades.

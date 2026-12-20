@@ -91,7 +91,7 @@ export function CardSection({
         action={link ? <WidgetLink href={link.href}>{link.label}</WidgetLink> : undefined}
       />
       {/* Micro-interaction audit 2026-11-14: the rows fade in when they land; the placeholder rows
-          (`aria-hidden`, the same ones the loading shell drew) do not, so loading never blinks. */}
+          (`aria-hidden`, the same ones the route fallback drew) do not, so loading never blinks. */}
       <div className="mt-2 -mx-1.5 [&>:not([aria-hidden])]:transition-opacity [&>:not([aria-hidden])]:duration-200 [&>:not([aria-hidden])]:ease-ui starting:[&>:not([aria-hidden])]:opacity-0">{children}</div>
     </section>
   )

@@ -6,21 +6,16 @@
  * search, the Table / Gallery switch, ⋯ and New, every control 32 px), the
  * Recent cards, the type filter row, and the table rows or gallery cards.
  *
- * One component for both loading phases (owner QA 2026-11-14, "kenapa kita
- * punya dua skeleton page?"):
- * - while `AuthProvider` checks the session, `AppShellSkeleton` draws
- *   `DashboardListPageSkeleton` inside the shell's frame;
- * - once the page mounts, it draws its real header and filter row and the
- *   same `DashboardListRecentSkeleton` and `DashboardListRowsSkeleton`
- *   below them until its reads land.
- * So the handoff between the two is real controls replacing grey shapes in
- * the same places, never a second, different placeholder.
+ * One component for the page's loading phases (owner QA 2026-11-14, "kenapa
+ * kita punya dua skeleton page?"): the route's Suspense fallback and the page
+ * while its reads are on their way draw the same header, filter row and rows
+ * or cards, so real controls replace grey shapes in the same places, never a
+ * second, different placeholder.
  *
  * Nothing here depends on the person's permissions (the tick column and the
- * Templates choice do): the session is not known in the first phase, and a
- * shape that changed between the phases is the jump this file exists to
- * remove. The Table / Gallery choice is per browser, not per person, so both
- * phases read it from the same key.
+ * Templates choice do): a shape that changed when the session answered is
+ * the jump this file exists to remove. The Table / Gallery choice is per
+ * browser, not per person, so both phases read it from the same key.
  */
 import * as React from "react"
 
@@ -179,12 +174,12 @@ function GallerySkeleton() {
 }
 
 /**
- * The whole page while the session is checked, inside the shell's padded
- * `main`. The title is the page's own fixed name; every control in the header
- * and the filter row is a grey block of its size, because which of them a
- * person gets (New, the Templates choice) depends on permissions not known
- * yet. The frame mirrors `PageFrame` and `ScrollRegion`, whose negative
- * margins and paddings cancel out on screen.
+ * The whole page while it loads, inside the shell's padded `main`. The title
+ * is the page's own fixed name; every control in the header and the filter
+ * row is a grey block of its size, because which of them a person gets (New,
+ * the Templates choice) depends on permissions. The frame mirrors `PageFrame`
+ * and `ScrollRegion`, whose negative margins and paddings cancel out on
+ * screen.
  */
 export function DashboardListPageSkeleton() {
   const view = useStoredListView()

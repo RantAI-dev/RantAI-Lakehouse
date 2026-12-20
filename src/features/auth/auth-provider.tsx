@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { QueryClientContext } from "@tanstack/react-query";
 import * as authClient from "@/services/clients/auth";
 import type { AuthUser } from "@/services/clients/auth";
 import { clearActiveTenantId, readActiveTenantId, writeActiveTenantId } from "@/services/http";
@@ -183,13 +184,17 @@ function permissionGrants(granted: string, requested: string): boolean {
  * to the whole tree. Also owns route protection: any non-public path
  * rendered while `status === "unauthenticated"` bounces to
  * `/login?next=<path>` (see the effect below) — this is a client-side
- * redirect, so `AppFrame` additionally withholds the authenticated chrome
- * while `status` is `"loading"`/`"unauthenticated"` to avoid a flash of
- * console UI before the redirect lands (see `app-frame.tsx`).
+ * redirect, so `AppFrame` renders no shell at all while `status` is
+ * `"loading"`/`"unauthenticated"` to avoid a flash of console UI before the
+ * redirect lands (see `app-frame.tsx`, `WEB-22`).
  */
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() ?? "/";
   const router = useRouter();
+  // `TableProviders` wraps this provider in the root layout (`WEB-22`), so
+  // the React Query cache can be cleared at sign-out even when a test renders
+  // `AuthProvider` without it (`undefined` here).
+  const queryClient = React.useContext(QueryClientContext);
   const [user, setUser] = React.useState<AuthUser | null>(null);
   const [status, setStatus] = React.useState<AuthStatus>("loading");
   // The locally-persisted active tenant id, as the last session check resolved
@@ -269,6 +274,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     router.replace(PASSWORD_CHANGE_PATH);
   }, [status, rotationPending, pathname, router]);
 
+  // `WEB-22` / QA `LH-WEB-15-05`: when the session ends (sign-out, a dead
+  // cookie's 401, or a token-only surface), cached API rows from it must not
+  // survive for the next person on this browser. `logout` also clears at the
+  // click, before the request answers; this catches every other transition.
+  React.useEffect(() => {
+    if (status === "unauthenticated") queryClient?.clear();
+  }, [status, queryClient]);
+
   const logout = React.useCallback(async () => {
     // ADM-15 (#483 review, D5): the key goes before the request, so it is gone
     // even when that request never returns — otherwise the next person to sign
@@ -282,6 +295,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // QS-18 (d): the Studio's results can hold governed rows and are kept in
     // memory for the session only; they go at the same moment.
     forgetAllRuns();
+    // `WEB-22` / QA `LH-WEB-15-05`: the React Query cache holds API rows
+    // fetched with this session; it goes with them, before the request, so a
+    // slow or failed sign-out cannot leave the previous person's rows in it.
+    queryClient?.clear();
     const result = await authClient.logout();
     setStoredActiveTenantId(null);
     setUser(null);
@@ -296,7 +313,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     router.push("/login");
-  }, [router]);
+  }, [queryClient, router]);
 
   const setActiveTenant = React.useCallback(
     (id: string) => {

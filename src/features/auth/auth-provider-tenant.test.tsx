@@ -18,6 +18,7 @@ mock.module("next/navigation", () => ({
 }))
 
 import * as React from "react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import {
   ACTIVE_TENANT_STORAGE_KEY,
@@ -143,6 +144,32 @@ describe("AuthProvider and the stored tenant (ADM-15)", () => {
     const logout = carried("/api/auth/logout")
     expect(logout.length).toBe(1)
     expect(logout[0]!.tenant).toBeNull()
+  })
+
+  // `WEB-22` / QA `LH-WEB-15-05`: cached API rows from the signed-in session
+  // leave with it, before the sign-out request answers.
+  it("signing out clears the client query cache", async () => {
+    const client = new QueryClient()
+    let answerLogout: () => void = () => {}
+    logoutAnswer = new Promise<void>((resolve) => {
+      answerLogout = resolve
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <AuthProvider>
+          <Harness />
+          <Controls />
+        </AuthProvider>
+      </QueryClientProvider>,
+    )
+    await settled()
+    client.setQueryData(["catalog"], [{ id: "asset-1" }])
+    fireEvent.click(screen.getByRole("button", { name: "sign out" }))
+    await waitFor(() => expect(carried("/api/auth/logout").length).toBe(1))
+    // The request is in flight and still unanswered.
+    expect(client.getQueryData(["catalog"])).toBeUndefined()
+    answerLogout()
+    await waitFor(() => expect(screen.getByTestId("status").textContent).toBe("unauthenticated"))
   })
 
   // D5 (review round 1, R6): the key goes before the request, so it is gone even

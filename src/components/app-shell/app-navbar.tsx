@@ -27,11 +27,6 @@ import { notificationsService } from "@/services"
 import { TenantSwitcher } from "./tenant-switcher"
 import { useCopilot } from "@/features/copilot/use-copilot"
 
-/*
- * The navbar's boxes, shared with the loading shell (`AppShellSkeleton`),
- * which draws the same bar while the session is checked: one set of classes,
- * so the skeleton cannot drift from the real navbar.
- */
 // As tall as `--app-navbar-h` (set on the shell root in `app-frame.tsx`; 48 px since owner
 // 2026-11-14, "navbar ini terlalu tinggi"): its 32 px controls, the console's height, with 8 px
 // above and below. The sidebar's logo row (`SidebarBrand`) reads the same variable, so their bottom
@@ -53,9 +48,8 @@ export function NavbarTitle({ title }: { readonly title: string }) {
 
 /**
  * The search box in the middle of the navbar. It holds nothing about the
- * person signed in, so the loading shell draws it too; a click there before
- * the palette is mounted does nothing.
- * About 400 px, narrower on a small laptop; hidden on a phone as before.
+ * person signed in. About 400 px, narrower on a small laptop; hidden on a
+ * phone as before.
  */
 export function NavbarSearch() {
   return (
@@ -88,7 +82,7 @@ export function NavbarSearch() {
  * never sparkles (DESIGN.md). Below `lg` it is the mark alone, the name in its tooltip and label.
  * There is no keyboard shortcut for the panel, so the tooltip names none.
  */
-export const COPILOT_BUTTON_CLASS = "h-8 gap-1.5 rounded-lg px-[7px] lg:px-[9px]" // the 1 px border adds the rest: 32 px icon-only, the same widths as the skeleton
+export const COPILOT_BUTTON_CLASS = "h-8 gap-1.5 rounded-lg px-[7px] lg:px-[9px]" // the 1 px border adds the rest: 32 px icon-only
 export function CopilotButton({ open, onToggle }: { readonly open: boolean; readonly onToggle: () => void }) {
   const label = open ? "Collapse AI Copilot" : "Open AI Copilot"
   return (

@@ -14,7 +14,6 @@ import { CommandPalette } from "@/components/command-palette";
 import { canBuildAssistant, isPublicPath, useAuth } from "@/features/auth/auth-provider";
 import { SsoNotice } from "@/features/auth/sso-notice";
 import { VersionBanner } from "@/features/version/version-banner";
-import { AppShellSkeleton } from "@/components/app-shell/app-shell-skeleton";
 
 import { RouteGuard } from "@/components/app-shell/route-guard";
 import { BrandingProvider } from "@/components/app-shell/branding-provider";
@@ -29,9 +28,8 @@ import { BrandingProvider } from "@/components/app-shell/branding-provider";
  * For other routes (which need a session), the chrome only renders once
  * `AuthProvider` confirms `status === "authenticated"`. This is NOT a
  * security boundary (the server still returns 401/403 without a valid
- * session cookie) — it merely prevents a "flash" of an empty/broken
- * console before `AuthProvider`'s redirect effect to `/login` has a
- * chance to run.
+ * session cookie) — it prevents a "flash" of the console before
+ * `AuthProvider`'s redirect effect to `/login` has a chance to run.
  */
 export function AppFrame({ children }: Readonly<{ children: React.ReactNode }>) {
   const pathname = usePathname() ?? "/";
@@ -54,15 +52,13 @@ export function AppFrame({ children }: Readonly<{ children: React.ReactNode }>) 
 
 function AuthenticatedShell({ children }: Readonly<{ children: React.ReactNode }>) {
   const { status, hasPermission } = useAuth();
-  const pathname = usePathname();
 
   if (status !== "authenticated") {
-    // `status === "unauthenticated"` still renders this (rather than
-    // `null`) for one tick while `AuthProvider`'s redirect effect fires —
-    // a frame-shaped skeleton is a better transient state than a blank
-    // page, and it never lingers since the redirect is synchronous with
-    // the status flip.
-    return <AppShellSkeleton pathname={pathname ?? "/"} />;
+    // `WEB-22` / QA `LH-WEB-15-05`: a present-but-dead cookie passes the
+    // proxy and reaches this tree; render neither the shell nor its
+    // skeleton until `/api/auth/me` confirms the session, so a dead cookie
+    // shows no frame before `AuthProvider` sends the browser to `/login`.
+    return null;
   }
 
   const hasAssistant =

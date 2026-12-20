@@ -2,12 +2,15 @@
 // for the sidebar, the navbar, the palette and the General settings page,
 // and shows the product's name for none of them before the answer. Only
 // `fetch` is stubbed; the real `apiFetch`, services and shell run.
+let replaced: string[] = []
 mock.module("next/navigation", () => ({
   usePathname: () => "/admin/settings",
   useSearchParams: () => new URLSearchParams(""),
   useRouter: () => ({
     push: () => {},
-    replace: () => {},
+    replace: (href: string) => {
+      replaced.push(href)
+    },
     refresh: () => {},
     back: () => {},
     forward: () => {},
@@ -29,6 +32,7 @@ const originalFetch = global.fetch
 afterEach(() => {
   cleanup()
   global.fetch = originalFetch
+  replaced = []
 })
 
 const json = (body: unknown, status = 200) =>
@@ -123,5 +127,37 @@ describe("the console shell reads the workspace's branding once (adm-121)", () =
     release()
     await waitFor(() => expect(container.textContent).toContain("Acme Data"))
     expect(container.textContent).not.toContain(PRODUCT_NAME)
+  })
+})
+
+// `WEB-22` / QA `LH-WEB-15-05`: a present-but-dead cookie passes the proxy
+// and reaches the shell, so no app frame may render while `/api/auth/me` is
+// still checking; once it answers 401 the browser goes to `/login`.
+describe("no app frame before the session is known (WEB-22)", () => {
+  it("renders no frame while the session check is pending, then bounces to login", async () => {
+    let releaseMe: () => void = () => {}
+    const held = new Promise<void>((resolve) => {
+      releaseMe = resolve
+    })
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes("/api/auth/me")) {
+        await held
+        return json({ error: "unauthorized" }, 401)
+      }
+      return json({ workspaceName: null, logo: null, logoDark: null, icon: null })
+    }) as unknown as typeof fetch
+
+    const { container } = renderShell()
+    // The session check is in flight: neither the shell nor the page is drawn.
+    expect(container.querySelector("[data-slot='sidebar']")).toBeNull()
+    expect(container.textContent).toBe("")
+
+    releaseMe()
+    await waitFor(() => expect(replaced).toContain("/login?next=%2Fadmin%2Fsettings"))
+    // The dead-cookie 401 still shows no frame before the redirect lands.
+    expect(container.querySelector("[data-slot='sidebar']")).toBeNull()
+    expect(container.textContent).toBe("")
+    expect(screen.queryByLabelText("Workspace name")).toBeNull()
   })
 })

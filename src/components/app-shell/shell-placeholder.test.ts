@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test"
 import * as fs from "node:fs"
-import { shellPlaceholderFor, sidebarPlaceholderFor } from "./shell-placeholder"
+import { shellPlaceholderFor } from "./shell-placeholder"
 
 describe("shellPlaceholderFor", () => {
   it("gives the Dashboards list its own placeholder at /dashboards and /dashboards/browse", () => {
@@ -40,7 +40,7 @@ describe("shellPlaceholderFor", () => {
 
   it("names every single-segment dashboards route that is a page of its own", () => {
     // A new `/dashboards/<name>/page.tsx` would otherwise be taken for a board id
-    // and drawn as a dashboard while the session is checked.
+    // and drawn as a dashboard while the route loads.
     const dir = "src/app/(overview)/dashboards"
     const pages = fs
       .readdirSync(dir, { withFileTypes: true })
@@ -50,16 +50,5 @@ describe("shellPlaceholderFor", () => {
     for (const name of pages) {
       expect(shellPlaceholderFor(`/dashboards/${name}`)).not.toBe("dashboard")
     }
-  })
-})
-
-describe("sidebarPlaceholderFor (WEB-18 T5)", () => {
-  it("draws the chat list on a conversation, and the menu elsewhere", () => {
-    expect(sidebarPlaceholderFor("/copilot")).toBe("chats")
-    expect(sidebarPlaceholderFor("/copilot?id=c1")).toBe("chats")
-    expect(sidebarPlaceholderFor("/copilot/")).toBe("chats")
-    expect(sidebarPlaceholderFor("/")).toBe("menu")
-    expect(sidebarPlaceholderFor("/catalog")).toBe("menu")
-    expect(sidebarPlaceholderFor("/copilot/history")).toBe("menu")
   })
 })

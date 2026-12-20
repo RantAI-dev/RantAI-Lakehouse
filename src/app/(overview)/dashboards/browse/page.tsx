@@ -7,8 +7,8 @@ import { DashboardListPageSkeleton } from "@/features/dashboards/dashboard-list-
  * also reachable at `/dashboards` and through the board switcher. BI-78:
  * `/dashboards` no longer forwards to the last board. Suspense, because the
  * table's state (search, filters) is read from the query string; while it
- * waits it draws the page's own placeholder, the one the loading shell draws
- * for this route, not a line of text (owner QA 2026-11-14).
+ * waits it draws the page's own placeholder, not a line of text (owner QA
+ * 2026-11-14).
  */
 export default function Page() {
   return (

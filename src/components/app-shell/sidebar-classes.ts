@@ -1,11 +1,9 @@
 import { cn } from "@/lib/utils"
 
 /*
- * The sidebar's boxes, shared by the main menu (`AppSidebar`), the chat list
- * that replaces it on a conversation (`SidebarChats`, `WEB-18`) and the
- * loading shell (`AppShellSkeleton`), which draws the same frame with grey
- * rows while the session is checked: one set of classes, so neither view nor
- * the skeleton can drift from the others.
+ * The sidebar's boxes, shared by the main menu (`AppSidebar`) and the chat
+ * list that replaces it on a conversation (`SidebarChats`, `WEB-18`): one set
+ * of classes, so the two views cannot drift apart.
  */
 export const SIDEBAR_CLASS = "border-r border-sidebar-border bg-sidebar shadow-sm"
 //

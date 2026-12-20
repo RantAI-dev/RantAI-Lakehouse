@@ -85,10 +85,10 @@ const TAB_KIND: Record<TabValue, KindFilter> = { all: "all", dashboards: "dashbo
  * with storage blocked: the page then works and only forgets.
  *
  * The stored choice is read during the first render (`useStoredListView`,
- * which the loading shell reads too), not after mount: the page's loading
- * placeholder is the table's or the gallery's, the same one the shell drew a
- * moment before, so it must not start on the table and then switch (owner QA
- * 2026-11-14, one loading state from refresh to data).
+ * which the route fallback reads too), not after mount: the page's loading
+ * placeholder is the table's or the gallery's, the same one the fallback drew
+ * a moment before, so it must not start on the table and then switch (owner
+ * QA 2026-11-14, one loading state from refresh to data).
  */
 type ViewMode = DashboardListView
 
@@ -569,7 +569,7 @@ export function DashboardListPage() {
             ) : null}
 
             {state.status === "error" ? <ErrorState error={state.error} onRetry={reload} /> : null}
-            {/* The rows or cards of the view shown, the same placeholder the loading shell drew
+            {/* The rows or cards of the view shown, the same placeholder the route fallback drew
                 for this page (`dashboard-list-skeleton.tsx`), not a generic one. */}
             {state.status !== "error" && loading ? <DashboardListRowsSkeleton view={view} /> : null}
             {state.status === "success" && !loading ? (

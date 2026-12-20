@@ -5,19 +5,19 @@
  *
  * DESIGN.md "satu halaman, satu tampilan loading": from a refresh of `/`
  * to the data there is one placeholder, in the shape of the page. So the
- * shell's placeholder for `/` (`AppShellSkeleton`, `shell-placeholder.ts`)
- * and Home while its layout loads are built from the same pieces as Home
- * itself: the same scroller and band (`HomeFrame`), the composer's own
- * component (inert), the same row above the bento, and the bento drawn by
- * the real widgets in their loading state. Each piece is then replaced by
- * the real one in place; nothing moves.
+ * route fallback's placeholder for `/` (`shell-placeholder.ts`) and Home
+ * while its layout loads are built from the same pieces as Home itself: the
+ * same scroller and band (`HomeFrame`), the composer's own component (inert),
+ * the same row above the bento, and the bento drawn by the real widgets in
+ * their loading state. Each piece is then replaced by the real one in place;
+ * nothing moves.
  *
- * The Background choice lives in this browser, and the shell's placeholder
- * is rendered on the server, where it is not known. A small script in the
- * root layout (`HOME_BACKGROUND_SCRIPT`) marks `<html data-home-bg="off">`
- * before the first paint, and the placeholder's band follows that mark in
- * CSS, so an Off page never shows the band's colour. The layout is the same
- * for every Background (owner QA 2026-11-14), so nothing else depends on it.
+ * The Background choice lives in this browser, and the placeholder is
+ * rendered on the server, where it is not known. A small script in the root
+ * layout (`HOME_BACKGROUND_SCRIPT`) marks `<html data-home-bg="off">` before
+ * the first paint, and the placeholder's band follows that mark in CSS, so an
+ * Off page never shows the band's colour. The layout is the same for every
+ * Background (owner QA 2026-11-14), so nothing else depends on it.
  */
 import * as React from "react"
 import { Database } from "lucide-react"
@@ -297,7 +297,7 @@ export function BentoSkeleton() {
 }
 
 /**
- * Home while the session is checked: the shell draws this for `/`
+ * Home while its layout loads: the route fallback draws this for `/`
  * (`shellPlaceholderFor`), and Home mounts into the same shapes.
  */
 export function HomePlaceholder() {

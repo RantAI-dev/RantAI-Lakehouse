@@ -7,10 +7,10 @@ import { DashboardListPageSkeleton } from "@/features/dashboards/dashboard-list-
 import { shellPlaceholderFor } from "./shell-placeholder";
 
 /**
- * The page-shaped placeholder for a route's main area. One source for the auth
- * check (`AppShellSkeleton`) and the route fallback (`app/loading.tsx`), so a
- * refresh, a navigation and the page's own loading all draw the same shapes
- * (owner QA 2026-11-15). It draws no padding: the caller's main area supplies it.
+ * The page-shaped placeholder for a route's main area: the route fallback
+ * (`app/loading.tsx`) and the pages' own loading states, so a navigation and
+ * the page's own loading draw the same shapes (owner QA 2026-11-15). It draws
+ * no padding: the caller's main area supplies it.
  */
 export function ShellMainPlaceholder({ pathname }: { pathname: string }) {
   const placeholder = shellPlaceholderFor(pathname);

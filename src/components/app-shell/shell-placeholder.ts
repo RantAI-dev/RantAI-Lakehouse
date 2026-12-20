@@ -1,12 +1,12 @@
 /**
- * Which page-shaped placeholder the loading shell (`AppShellSkeleton`) draws
- * in its main area while `AuthProvider` checks the session.
+ * Which page-shaped placeholder `ShellMainPlaceholder` draws for a route
+ * (`src/app/loading.tsx` and the pages' own loading states).
  *
  * The rule (owner QA 2026-11-14, "kenapa kita punya dua skeleton page?"): a
  * route that has its own loading placeholder gets that same component here,
- * so a refresh shows one continuous loading state: the page, once mounted,
- * keeps drawing the same shapes until its data lands. A route without one
- * gets the generic list skeleton, as before.
+ * so loading shows one continuous state: the page keeps drawing the same
+ * shapes until its data lands. A route without one gets the generic list
+ * skeleton, as before.
  *
  * - `dashboard-list`: `/dashboards` and its earlier address
  *   `/dashboards/browse`, the Dashboards page (`DashboardListPageSkeleton`).
@@ -30,16 +30,4 @@ export function shellPlaceholderFor(pathname: string): ShellPlaceholder {
   const board = /^\/dashboards\/([^/]+)$/.exec(path)?.[1]
   if (board !== undefined && !DASHBOARD_PAGES.has(board)) return "dashboard"
   return "page"
-}
-
-/**
- * Which of the sidebar's two views the loading shell draws (`WEB-18` T5):
- * the chat list on a conversation (`/copilot`), where the real sidebar lists
- * the chats instead of the menu, and the menu everywhere else.
- */
-export type SidebarPlaceholder = "menu" | "chats"
-
-export function sidebarPlaceholderFor(pathname: string): SidebarPlaceholder {
-  const path = pathname.split(/[?#]/)[0].replace(/\/+$/, "") || "/"
-  return path === "/copilot" ? "chats" : "menu"
 }
