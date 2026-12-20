@@ -167,6 +167,10 @@ export function formatSql(sql: string, options?: FormatOptions): string {
     !line.endsWith(".") &&
     !",)".includes(next[0]) &&
     !next.startsWith(".") &&
+    // Keep multi-character SQL operators together (`>=`, `<=`, `!=`, `<>`,
+    // `::`, `||`, `->`); each character is its own token.
+    !(/[<>=!|:]$/.test(line) && /[=<>|:]/.test(next[0])) &&
+    !(line.endsWith("-") && next === ">") &&
     !(next === "(" && /[A-Za-z0-9_]$/.test(line))
 
   let i = 0

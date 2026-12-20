@@ -39,6 +39,13 @@ test("formatSql membiarkan buffer kosong apa adanya", () => {
   assert.equal(formatSql("   "), "   ")
 })
 
+test("formatSql keeps multi-character comparison operators together (LH-BLD-1-16)", () => {
+  assert.equal(
+    formatSql("select a from t where a >= 1 and b != 2 and c <= 3 and d <> 4"),
+    "SELECT a\nFROM t\nWHERE a >= 1 AND b != 2 AND c <= 3 AND d <> 4"
+  )
+})
+
 test("formatSql tanpa pilihan sama dengan pilihan baku", () => {
   const sql = "select a, b from t where a > 1 group by a order by b limit 10"
   assert.equal(formatSql(sql), formatSql(sql, { keywordCase: "upper", indent: 0 }))
