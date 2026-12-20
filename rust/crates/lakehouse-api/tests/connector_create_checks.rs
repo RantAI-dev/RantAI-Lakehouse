@@ -465,14 +465,18 @@ async fn saving_a_kafka_internal_bootstrap_address_is_refused_and_not_persisted(
             !answer.to_string().contains("could not resolve host"),
             "{servers}: {answer}"
         );
-        let stored: Option<Value> = sqlx::query_scalar("SELECT dial FROM connector WHERE id = $1")
+        // `dial` is `NOT NULL DEFAULT '{}'::jsonb` (`0033_connector_ingest_spec.sql`),
+        // so a connector that never saved a spec carries `{}`, not NULL. What
+        // must hold is that the refused servers were never written.
+        let stored: Value = sqlx::query_scalar("SELECT dial FROM connector WHERE id = $1")
             .bind(&id)
             .fetch_one(&fx.app.pool)
             .await
             .expect("read the connector dial");
-        assert!(
-            stored.is_none(),
-            "{servers}: dial must not be stored: {stored:?}"
+        assert_eq!(
+            stored,
+            json!({}),
+            "{servers}: the refused dial must not be stored: {stored:?}"
         );
     }
 }
