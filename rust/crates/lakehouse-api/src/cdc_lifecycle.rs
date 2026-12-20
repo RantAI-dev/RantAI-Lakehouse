@@ -565,6 +565,8 @@ async fn write_password_files(state: &AppState) -> Result<Vec<Prepared>, ApiErro
         .await?
         .into_iter()
         .filter(|c| c.adapter == "cdc")
+        // `ADM-5` D12: a connector whose type is switched off does not load.
+        .filter(|c| !state.config.is_connector_type_disabled(&c.kind))
         .map(|c| c.id)
         .collect();
     let mut ready = Vec::new();

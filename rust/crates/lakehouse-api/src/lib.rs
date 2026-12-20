@@ -157,6 +157,11 @@ pub async fn run() -> anyhow::Result<()> {
     // See that function's doc comment.
     bring_database_up(&state).await?;
 
+    // `ADM-5` D8/D12: a switch that names a connector type the database does
+    // not know must stop the process, not silently leave that type on. Runs
+    // after the pool is up and before the listener binds.
+    validate_disabled_connector_types(&state).await?;
+
     // DATA-41 D4: build the catalog search copy once, in the background,
     // now that the application database is up. On a catalog of 10,000
     // tables the build takes about five seconds, and the first person to
@@ -326,6 +331,68 @@ fn spawn_trusted_proxy_refresh(state: &AppState) {
             crate::client_source::refresh_trusted_proxies(&state.trusted_proxies).await;
         }
     });
+}
+
+/// `ADM-5` D8/D12: check every name in `LAKEHOUSE_DISABLED_CONNECTOR_TYPES`
+/// against `connector_type.name` before the API starts serving.
+///
+/// Empty list is always fine (no database needed). A non-empty list with no
+/// pool, an unreadable `connector_type` table, or any name not in the table
+/// refuses start-up and names both the wrong value(s) and the valid names.
+///
+/// # Errors
+///
+/// Returns an error when a configured connector type name is unknown, or
+/// when the database (or its pool) cannot be read to check the names.
+pub async fn validate_disabled_connector_types(state: &AppState) -> anyhow::Result<()> {
+    if state.config.disabled_connector_types.is_empty() {
+        return Ok(());
+    }
+    let Some(pool) = state.pg.as_deref() else {
+        tracing::error!(
+            "LAKEHOUSE_DISABLED_CONNECTOR_TYPES is set but no application database pool is \
+             configured; refusing to start"
+        );
+        anyhow::bail!(
+            "LAKEHOUSE_DISABLED_CONNECTOR_TYPES is set but the application database is \
+             unavailable, so the connector type names cannot be checked; refusing to start"
+        );
+    };
+    let types = match lakehouse_store::connector_type::list_connector_types(pool).await {
+        Ok(types) => types,
+        Err(err) => {
+            tracing::error!(
+                error = ?err,
+                "failed to read connector_type to validate LAKEHOUSE_DISABLED_CONNECTOR_TYPES"
+            );
+            anyhow::bail!(
+                "LAKEHOUSE_DISABLED_CONNECTOR_TYPES could not be checked because the \
+                 application database could not be read; refusing to start"
+            );
+        }
+    };
+    let valid: Vec<String> = types.into_iter().map(|row| row.name).collect();
+    let unknown: Vec<String> = state
+        .config
+        .disabled_connector_types
+        .iter()
+        .filter(|name| !valid.iter().any(|known| known == *name))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        tracing::error!(
+            unknown = ?unknown,
+            valid = ?valid,
+            "LAKEHOUSE_DISABLED_CONNECTOR_TYPES names unknown connector type(s); refusing to start"
+        );
+        anyhow::bail!(
+            "LAKEHOUSE_DISABLED_CONNECTOR_TYPES has unknown connector type(s): {}; \
+             valid connector types are: {}",
+            unknown.join(", "),
+            valid.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// How often [`spawn_database_retry`] re-checks an unreachable application

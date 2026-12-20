@@ -2412,6 +2412,13 @@ async fn apply_swaps(
 pub struct IngestibleConnector {
     /// `connector.id`.
     pub id: String,
+    /// The connector's type label (`connector.type`, an exact
+    /// `connector_type.name` value). Carried for the API's `ADM-5` D12
+    /// filter, which drops connectors whose type the operator switched off;
+    /// `serde(skip)` keeps the `/api/connectors/ingestible` wire shape
+    /// unchanged.
+    #[serde(skip)]
+    pub kind: String,
     /// One of `sql | cdc | files | rest | sheets | mongodb | kafka | sftp`
     /// — never `NULL` here, since [`list_ingestible_connectors`] only
     /// selects rows where `adapter IS NOT NULL`.
@@ -2451,11 +2458,12 @@ pub struct IngestibleConnector {
 }
 
 /// The raw tuple shape [`list_ingestible_connectors`] decodes from its
-/// `SELECT`, naming the same ten columns in the same order: `id,
+/// `SELECT`, naming the same eleven columns in the same order: `id, type,
 /// adapter, ingest_mode, dial, source_objects, schedule_cron, secret_ref,
 /// secret_ref_secondary, paused, schema_change_policy`. A module-level alias rather than an
 /// inline type, same `clippy::type_complexity` reason [`IngestSpecRow`] exists for.
 type IngestibleConnectorRow = (
+    String,
     String,
     Option<String>,
     Option<String>,
@@ -2507,7 +2515,7 @@ async fn list_ingestible(
     tenant_id: Option<Uuid>,
 ) -> Result<Vec<IngestibleConnector>, StoreError> {
     let rows: Vec<IngestibleConnectorRow> = sqlx::query_as(
-        "SELECT id, adapter, ingest_mode, dial, source_objects, schedule_cron, secret_ref, \
+        "SELECT id, type, adapter, ingest_mode, dial, source_objects, schedule_cron, secret_ref, \
          secret_ref_secondary, paused_at IS NOT NULL, schema_change_policy FROM connector \
          WHERE adapter IS NOT NULL \
          AND ($1::uuid IS NULL OR tenant_id = $1)",
@@ -2520,6 +2528,7 @@ async fn list_ingestible(
         .filter_map(
             |(
                 id,
+                kind,
                 adapter,
                 ingest_mode,
                 dial,
@@ -2540,6 +2549,7 @@ async fn list_ingestible(
                 // against a hand-edited or future-migration-violated row.
                 Some(IngestibleConnector {
                     id,
+                    kind,
                     adapter: adapter?,
                     ingest_mode: ingest_mode?,
                     dial,
