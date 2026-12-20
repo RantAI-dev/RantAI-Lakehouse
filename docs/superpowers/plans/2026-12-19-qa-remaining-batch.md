@@ -306,3 +306,146 @@ than editing it again.
 - ESLint on all changed TS/TSX files -> 0 errors, 1 pre-existing warning
   (`react-hooks/exhaustive-deps` in `users-page.tsx`).
 - Rust full build/tests and Dagster/console gmktec retests: pending.
+
+## Final fixes, verification and QA retests (2026-12-20)
+
+### Code merged after the five tracks
+
+- `5b8afb4db` merged `origin/main` into the branch (includes Tharreq PR #882
+  fixes `bd7d65993`/`6b540aecd` and docs PR #883).
+- `41b261b7c` (ADM-28): refused deactivated-account audit row omits an
+  email-shaped username; test asserts no email/token.
+- `0eaf20a3e` (AI-51): mock Dagster run-log events use `timestamp` so the
+  bounded-redaction test gets lines.
+- `3699787de` (BLD-32 / QA `LH-BLD-2-01`): pipeline detail slow-polls every
+  30 s while the tab is visible when no live/launch poll is active, refreshing
+  detail and runs so sensor-started runs appear without reload; new test
+  `picks up a run a sensor started without a reload...`; pipeline-detail test
+  file 35 pass.
+- `5b06337e0` / merge `826b8a804` (BLD-29): dropped `PreparedWrite.before` and
+  its unused live-count queries; `decide` treats an in-flight non-terminal
+  `lakehouse/reupload-root` run on the same job as outstanding (wait, no
+  duplicate lag request) and consumes tokens when it succeeds; 4 new Rust
+  tests and Dagster tests added.
+- `c5a82fc88` / merge `d0cb61224` (BLD-28): capped S1 lag batch drain at
+  `deadline + 3s` under 25 s timeout, pruned `settled` cursor lists to active
+  6-hour `open_roots`, `-5.0 <=` clock-skew grace on new-pipeline floor, shared
+  ISO-Z timestamp parser across `reupload_chain.py`/`maintenance.py`/
+  `cdc_apply.py`, `--include-lag-checks` opt-in in `ops/scale`, additive
+  `sensorKind` on `/schedule-ticks`.
+- `23fa3df6a` (BI-82 / QA `LH-BI-58-01`): date column already used as X axis
+  keeps `Use as split (date group)` in its Use menu and applies it by moving
+  from X axis to split; test added.
+- `2f820835c` (AI-48 / QA `LH-AI-33-01`): guard recognises engine error phrases
+  (`unknown expression or function identifier`, `in scope select`, etc.) and
+  the final fallback repeats the tool result's own fixed sentence + Reference;
+  unit test and integration test updated.
+- `093239376` (ci): AI-51 clippy cleanups (`map_or`, literal grouping,
+  assertion messages), BLD-28 `too_many_lines` allow with reason, `ClickHouse`
+  doc backtick.
+- `f45fb970c` (test): bind `trace` in the AI-48 fallback integration test.
+- `9abe6aec5` (QA `LH-BLD-1-16`): `formatSql` keeps multi-character SQL
+  operators together (`>=`, `<=`, `!=`, `<>`, `::`, `||`, `->`); test added
+  (`sql-format.test.ts` 16 pass), fixing Show as SQL printing `HAVING ...
+  > = 500`.
+- `0ec390716` (ADM-28 / QA `LH-ADM-16-06`): `detail_of` renders a denied invite
+  audit row's Detail as `Denied invite for <username> with role(s): <roles>`
+  from its stored args; unit test added.
+- `77ae059f1` (style): rustfmt of the governance test.
+
+### Verification run on the final branch
+
+- gmktec warm worktree `/home/gmktec/rantai/wt-qa-rem-verify` at `77ae059f1`:
+  `cargo fmt --all -- --check` exit 0; `CARGO_BUILD_JOBS=8 cargo clippy
+  --workspace --all-targets --all-features -- -D warnings` exit 0 (48s), clean.
+- Local Rust targeted tests before the final TS/audit follow-ups:
+  - `ai_sql_help::a_fabricated_engine_error_name_draft_is_repaired_before_it_ships`
+    and `..._that_survives_repair_does_not_ship` -> 2 passed;
+  - `engine_error_guard_tests` -> 3 passed (including live phrase test);
+  - `batch_drain_ceiling_stays_under_the_sensor_http_timeout` -> 1 passed;
+  - BLD-29 new tests (`a_non_terminal_reupload_chain_run_waits...` x2,
+    `an_in_flight_reupload_chain_run_waits_then_its_success_consumes_the_change`,
+    `a_terminal_unsuccessful_reupload_chain_run_does_not_block_a_lag_run`) ->
+    4 passed;
+  - `cargo test -p lakehouse-api --lib routes::auth::tests::oidc_callback_refuses_a_deactivated_account_without_creating_one`
+    and AI-51 tool tests -> passed;
+  - full local `cargo test --workspace` earlier exposed the two failures above
+    (AI-47 expected answer and AI-44/AI-47 tool-list size); both fixed in
+    `bd7d65993` and verified by PR #882 CI (51 checks green).
+- Python guards pass; `py_compile` on touched Dagster/ops files pass.
+- gmktec dev stack was redeployed at various points; final product code in the
+  stack is `0ec390716` (API/Dagster commit match; console built at the same
+  tree; health 200 on 8080/3010/3002; headers no X-Powered-By, nosniff,
+  strict-origin-when-cross-origin, CSP frame-ancestors none).
+- PR CI full verification runs after opening the PR; merge only when all checks
+  are green.
+
+### QA retests on gmktec (bluefin DeepSeek high Playwright testers + planner)
+
+- Remaining 14 tickets / 22 QA cases:
+  - PASS: `LH-SEC-15-07` (SEC-108), `LH-WEB-15-04` (SEC-112), `LH-ADM-11-05`
+    (ADM-27), `LH-ADM-11-06`, `LH-ADM-16-03`, `LH-ADM-16-06`, `LH-ADM-12-03`
+    (ADM-28), `LH-SEC-5-01`, `LH-ADM-19-02` (ADM-29), `LH-EXTRA-06` (ADM-30),
+    `LH-EXTRA-02` (UX-13), `TC-1723`, `LH-DATA-13-02`, `LH-BI-59-01` (BI-78),
+    `LH-BI-58-01` (BI-82), `LH-BI-62-01` (BI-83), `LH-GOV-7-02` (GOV-29),
+    `LH-SEC-15-02` (SRC-79), `LH-AI-33-01` (AI-48), `LH-WEB-17-03` (AI-51).
+  - **BLOCKED (upstream LLM):** `LH-GOV-7-04` — `/api/ai/chat` returned
+    503 AI Copilot unavailable detail `The AI service returned an error
+    (HTTP 402). Try again later.` before any answer; picker side already passed.
+  - `LH-ADM-12-05` PASS after `26338358a` (JIT temporarily off server-side; SSO
+    refused notice, no qa-rem-jit account created; Audit Detail shows
+    `Single sign-on attempt via provider oidc:keycloak for subject
+    dcb03122-881b-49f3-ae85-5fdfcf863a9b` and JIT-off Reason, no email/token;
+    env restored to JIT true afterwards).
+- BLD stuck cases:
+  - `LH-BLD-1-14` PASS (AC13 text form roundtrip; YAML byte-identical).
+  - `LH-BLD-1-15` PASS WITH FINDINGS (left join rows match Query Studio; missing
+    side is NULL as BLD-34 UI states; old AC15 text `0/empty` is stale and
+    should be updated).
+  - `LH-BLD-1-16` PASS after `9abe6aec5` (Show as SQL `>= 500`, Query Studio
+    qualified table returns identical aggregate row).
+  - `LH-BLD-1-17` PASS (filter all/any vs Query Studio AND/OR).
+  - `LH-BLD-1-18` PASS (switch form to SQL; output unchanged; no switch back).
+  - `LH-BLD-1-19` PASS (masked author preview/output `***`; Carol preview
+    unmasked; output masked in storage).
+  - `LH-BLD-1-20` BLOCKED — AI service HTTP 402 on three build-mode attempts.
+  - `LH-BLD-1-21` PASS (missing column in form refused at save with fixed
+    sentence on Step 1; no pipeline persisted).
+  - `LH-BLD-1-22` PASS (published step 2-input pipeline; second pipeline reads
+    published Silver; 720 rows identical, EXCEPT 0/0).
+  - `LH-BLD-1-23` PASS (Catalog/asset/lineage edges from both inputs).
+  - `LH-BLD-1-24` PASS (masked author published table `negara` stored `***` for
+    Carol too).
+  - `LH-BLD-1-25` PASS (Stop the run on removed column; error names column;
+    table keeps last rows).
+  - `LH-BLD-1-26` PASS (Allow new columns publish add; remove fails naming
+    column; table keeps last version).
+  - `LH-BLD-1-27` PASS (blocking quality rule fails run naming rule/threshold;
+    table kept; rule history failed run by pipeline and incident opened).
+  - `LH-BLD-1-28` PASS (pre-part-3 Take new columns pipeline took new input
+    column on rerun).
+  - `LH-BLD-1-29` PASS (Assistant create_pipeline confirmation draft has
+    published step; detail shows published table).
+  - `LH-BLD-1-30` PASS (incremental append + blocking rule: passing rows
+    append; failing rows fail naming rule and append nothing).
+  - `LH-BLD-2-01` PASS after BLD-32 (page open without reload; sensor run
+    appeared at +196s, page updated to Completed/Met/Up to date at +212–244s;
+    total insert-to-caught-up 243.7s < 5 min).
+  - `LH-BLD-2-02` PASS via unmeasurable-input path (dropped source table wrote
+    not_measured; UI pill/Current lag Not measured; note fresh target-lag draft
+    shows Met immediately due BLD-37 baseline-seed behavior; literal
+    orchestrator-down precondition not exercised).
+
+### Notes / follow-ups
+
+- Temp QA fixtures were created on gmktec during blocked-case testing
+  (`qa-rem-inviter`, `qa-rem-rowfilter`, `qa-bld-mask`, role
+  `QA BLD Pipeline`, policy `qa_rem_row_filter_mart_wisman`, Keycloak user
+  `qa-rem-jit`, plus some temp tables from BLD runs); cleanup commands are
+  recorded in the agent reports and should be run after retests finish.
+- `LH-BLD-1-15` documentation mismatch: `pipeline-joins-and-sql.md` still says
+  missing side is `0` or empty while BLD-34/UI and ClickHouse 26.8 return NULL;
+  update the feature doc/QA case wording to NULL (or decide engine change, not
+  recommended).
+- `LH-BLD-1-20` and `LH-GOV-7-04` need a retry when the upstream AI service
+  stops returning HTTP 402; neither has a product failure.
