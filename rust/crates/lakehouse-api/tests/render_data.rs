@@ -559,6 +559,73 @@ async fn a_revoked_permission_or_a_download_switch_inside_the_tokens_life_stops_
     );
 }
 
+/// QA `LH-ADM-6-01`: an SSO user whose only permissions come from the live
+/// session's `oidc_mapped_roles` (`OIDC_ROLE_MAP`), with no local
+/// `app_user_role` row, is admitted by `POST /api/render/data`; revoking the
+/// session withdraws the mapped permissions and the route refuses at once
+/// (`BI-1` review fix (SHOULD-FIX) R9).
+#[tokio::test]
+async fn an_sso_mapped_user_renders_until_their_session_is_revoked() {
+    let f = fixture(Some(SECRET)).await;
+    let sso_user = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO app_user (id, name, username, email, status) \
+         VALUES ($1, 'Carol Admin', $2, $3, 'active')",
+    )
+    .bind(sso_user)
+    .bind(format!("carol-{sso_user}"))
+    .bind(format!("carol-{sso_user}@test.invalid"))
+    .execute(&f.app.pool)
+    .await
+    .unwrap();
+    common::in_the_catalog_tenant(&f.app.pool, sso_user).await;
+
+    // The mapped role is never written to `app_user_role`; it lives only on
+    // the session row, exactly as `oidc_callback` records it.
+    let local_roles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM app_user_role WHERE user_id = $1")
+            .bind(sso_user)
+            .fetch_one(&f.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(local_roles, 0);
+    lakehouse_auth::session::create_session(
+        &f.app.pool,
+        sso_user,
+        lakehouse_auth::session::DEFAULT_SESSION_TTL,
+        None,
+        None,
+        &["Platform Admin".to_owned()],
+    )
+    .await
+    .expect("mint a live session with a mapped role");
+
+    // A download deny list that would refuse an unmapped empty-role user
+    // still allows the SSO Platform Admin (`*:*` in `permissions`, empty
+    // `role_names`) — `may_download`'s `grants_unrestricted` branch.
+    sqlx::query(
+        "INSERT INTO reporting_settings (singleton, time_zone, week_start, download_denied_roles) \
+         VALUES (TRUE, 'UTC', 'monday', ARRAY['Owner Role'])",
+    )
+    .execute(&f.app.pool)
+    .await
+    .unwrap();
+
+    let token = render_token(sso_user, PUBLIC_BOARD, 5.0, 120.0);
+    let (status, body) = post(&f.app, &json!({ "token": token }), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["render"]["requestedBy"], "Carol Admin");
+
+    sqlx::query("UPDATE session SET revoked_at = now() WHERE app_user_id = $1")
+        .bind(sso_user)
+        .execute(&f.app.pool)
+        .await
+        .unwrap();
+    let (status, body) = post(&f.app, &json!({ "token": token }), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "render token is invalid or expired");
+}
+
 /// A token for one chart of a board.
 fn chart_token(user: Uuid, board: &str, chart: &str) -> String {
     chart_token_for(user, board, chart, None)

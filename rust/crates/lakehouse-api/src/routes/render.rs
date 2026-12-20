@@ -644,12 +644,21 @@ pub(crate) async fn principal_of(
         crate::error::ApiRejection(upstream_error::internal_error(&upstream_error::STORE, err))
             .into_response()
     };
+    // As `authored_pipelines` reports it: the `sqlx` source goes to the log
+    // under a reference, the response is the fixed message.
+    let database_failed = |source: &sqlx::Error| {
+        crate::error::ApiRejection(
+            upstream_error::report_sqlx(&upstream_error::STORE, source)
+                .into_api_error(upstream_error::FailedAs::Internal),
+        )
+        .into_response()
+    };
     match lakehouse_store::identity::user_status(pool, user_id).await {
         Ok(Some(status)) if status == "active" => {}
         Ok(_) => return Ok(None),
         Err(err) => return Err(store_failed(&err)),
     }
-    match lakehouse_auth::repository::load_principal_for_user(
+    let mut principal = match lakehouse_auth::repository::load_principal_for_user(
         pool,
         user_id,
         "render".to_owned(),
@@ -657,18 +666,41 @@ pub(crate) async fn principal_of(
     )
     .await
     {
-        Ok(principal) => Ok(Some(principal)),
+        Ok(principal) => principal,
         // Raced with a delete between the two reads.
-        Err(lakehouse_auth::AuthError::NotFound) => Ok(None),
-        // As `authored_pipelines` reports it: the `sqlx` source goes to the
-        // log under a reference, the response is the fixed message.
-        Err(lakehouse_auth::AuthError::Database(source)) => Err(crate::error::ApiRejection(
-            upstream_error::report_sqlx(&upstream_error::STORE, &source)
-                .into_api_error(upstream_error::FailedAs::Internal),
-        )
-        .into_response()),
-        Err(other) => Err(store_failed(&other)),
+        Err(lakehouse_auth::AuthError::NotFound) => return Ok(None),
+        Err(lakehouse_auth::AuthError::Database(source)) => return Err(database_failed(&source)),
+        Err(other) => return Err(store_failed(&other)),
+    };
+    // QA `LH-ADM-6-01`: an SSO user's permissions can live only in the role
+    // names their live sessions recorded from `OIDC_ROLE_MAP`
+    // (`session.oidc_mapped_roles`), never in `app_user_role`, so
+    // `load_principal_for_user` alone misses them. Resolve those names live
+    // through the same `role` lookup `session::validate_session` uses and
+    // merge into `permissions` (never `role_names`). Reading only unrevoked,
+    // unexpired sessions preserves `BI-1` review fix (SHOULD-FIX) R9:
+    // signing out or revoking the session withdraws render access at once.
+    let mapped_roles = match lakehouse_auth::repository::active_oidc_mapped_roles(pool, user_id)
+        .await
+    {
+        Ok(roles) => roles,
+        Err(lakehouse_auth::AuthError::Database(source)) => return Err(database_failed(&source)),
+        Err(other) => return Err(store_failed(&other)),
+    };
+    if !mapped_roles.is_empty() {
+        let mapped =
+            match lakehouse_auth::repository::permissions_for_role_names(pool, &mapped_roles).await
+            {
+                Ok(mapped) => mapped,
+                Err(lakehouse_auth::AuthError::Database(source)) => {
+                    return Err(database_failed(&source));
+                }
+                Err(other) => return Err(store_failed(&other)),
+            };
+        principal.permissions =
+            lakehouse_auth::PermissionSet::merge([principal.permissions, mapped]);
     }
+    Ok(Some(principal))
 }
 
 #[cfg(test)]
