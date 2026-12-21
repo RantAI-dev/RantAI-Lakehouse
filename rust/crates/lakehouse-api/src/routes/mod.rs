@@ -121,6 +121,7 @@ mod quality_load;
 mod quality_schedules;
 mod query_cancel;
 mod query_limits;
+mod query_pin;
 // `pub(crate)`, not private: `SEC-50`'s shared tenant gate
 // (`query::gate_statement` and `query::GateActor`) is asked by every site
 // that runs a statement through the policy rewrite — the query path, the

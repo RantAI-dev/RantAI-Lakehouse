@@ -47,6 +47,11 @@ unchanged.
 7. Asserts the admin's count at the older version is below the current
    version's count and equals the snapshot's own recorded total, so the pin
    is shown to have read the past and not the present.
+8. Pins a version id the table does not have (checked against the ids the
+   table lists) and asserts `422` with the exact sentence `DATA-85` D2 gives,
+   then a Reference, on each engine. This is the proof against the real
+   engines and the real catalog that a version which expired says so,
+   instead of the default "The engine could not run this statement."
 
 # The engine this run proves (DATA-21 S2)
 
@@ -100,6 +105,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -157,6 +163,18 @@ ENGINE_TRINO = "trino"
 # canonical name, `bronze.<table>`.
 ICEBERG_TABLE = f"{ICEBERG_DB}.`bronze.{BRONZE_TABLE_NAME}`"
 TRINO_TABLE = f"iceberg.bronze.{BRONZE_TABLE_NAME}"
+
+# `DATA-85` D2: what a statement pinned to a version the table does not
+# have answers, whatever the engine. It names no version and no table; a
+# reference (ten hex characters) follows, the one of the log line.
+MISSING_VERSION_SENTENCE = (
+    "This version of the table does not exist or has expired. Choose another version."
+)
+MISSING_VERSION_ANSWER = re.compile(
+    re.escape(MISSING_VERSION_SENTENCE) + r" Reference: [0-9a-f]{10}"
+)
+# A version id no table has: far beyond the ids a test table's loads draw.
+UNLISTED_VERSION_START = 1234567890123456789
 
 # The predicate that selects every row, per engine: `Trino` has no
 # integer truth value (`WHERE 1` does not parse there), so it takes a
@@ -586,6 +604,42 @@ def step_assert_nested_pins_not_clear(
         print(f"[g8-tt] pin in a {name} was masked, acceptable")
 
 
+def unlisted_version(snapshots: list[dict]) -> str:
+    """A version id the table does not list (`DATA-85`): the first of the
+    ids from `UNLISTED_VERSION_START` up that is not among the listed ones.
+    The ids are compared as text, as they come from the API."""
+    listed = {str(s["id"]) for s in snapshots}
+    candidate = UNLISTED_VERSION_START
+    while str(candidate) in listed:
+        candidate += 1
+    return str(candidate)
+
+
+def step_assert_missing_version_says_so(
+    admin: requests.Session, snapshots: list[dict], engine: str
+) -> None:
+    """A statement pinned to a version the table does not have answers `422`
+    with the sentence `DATA-85` D2 gives and a reference, and nothing of the
+    engine's own text. The id is checked against the ids the table lists
+    first, so the gate cannot pass by asking for a version that exists."""
+    gone = unlisted_version(snapshots)
+    sql = count_sql(engine, ALL_ROWS_PREDICATE[engine], gone)
+    resp = run_query(admin, sql, engine)
+    if resp.status_code != 422:
+        raise G8TimeTravelFailure(
+            f"a version the table does not have must answer 422, got {resp.status_code}: "
+            f"{resp.text}\nSQL: {sql}"
+        )
+    error = resp.json().get("error", "")
+    if not MISSING_VERSION_ANSWER.fullmatch(error):
+        raise G8TimeTravelFailure(
+            f"a version the table does not have must say so, got: {error!r}"
+        )
+    if gone in error:
+        raise G8TimeTravelFailure(f"the answer names the version id: {error!r}")
+    print(f"[g8-tt] a version the table does not have says so on {engine}")
+
+
 def main() -> int:
     try:
         engine = parse_engine(sys.argv[1:])
@@ -604,6 +658,7 @@ def main() -> int:
             step_wait_for_trino()
         step_assert_pinned_reads(admin, analyst, older, engine)
         step_assert_nested_pins_not_clear(analyst, older, engine)
+        step_assert_missing_version_says_so(admin, table_snapshots(admin), engine)
     except G8TimeTravelFailure as exc:
         print(f"[g8-tt] FAILED: {exc}", file=sys.stderr)
         return 1

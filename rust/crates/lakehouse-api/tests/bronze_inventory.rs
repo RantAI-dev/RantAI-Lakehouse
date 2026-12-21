@@ -44,7 +44,7 @@ use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTempla
 
 const OTHER_TENANT: &str = "11111111-1111-4111-8111-000000000002";
 
-fn token_file(name: &str) -> String {
+pub(crate) fn token_file(name: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(name);
     std::fs::write(&file, "test-token").unwrap();
@@ -64,7 +64,7 @@ fn ch_rows(meta: &[(&str, &str)], data: &[Value]) -> ResponseTemplate {
     }))
 }
 
-fn iceberg_table_json(table: &str, fields: &[Value], total_files_size: u64) -> String {
+pub(crate) fn iceberg_table_json(table: &str, fields: &[Value], total_files_size: u64) -> String {
     let last_column_id = fields.len().max(1);
     json!({
         "metadata-location": format!("s3://lakehouse-warehouse/bronze/{table}/metadata/00001.metadata.json"),
@@ -109,7 +109,7 @@ fn iceberg_table_json(table: &str, fields: &[Value], total_files_size: u64) -> S
     .to_string()
 }
 
-async fn mount_lakekeeper_config(server: &MockServer) {
+pub(crate) async fn mount_lakekeeper_config(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/v1/config"))
         .respond_with(

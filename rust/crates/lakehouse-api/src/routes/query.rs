@@ -33,6 +33,7 @@ use crate::audit_coverage;
 use crate::error::ApiResult;
 use crate::json::ApiJson;
 use crate::routes::QUERY_STRING_UNREADABLE;
+use crate::routes::query_pin;
 use crate::routes::saved_queries::{
     FolderField, SavedQueryListQuery, TITLE_AND_SQL_REQUIRED, parse_folder_filter,
     parse_folder_reference, refuse_unless_storable, require_query_placement,
@@ -1057,7 +1058,7 @@ pub(crate) fn table_is_reachable(reach: TenantReach, claim: TableClaim) -> bool 
 /// is the upload table `orders` and no other namespace holds an upload.
 /// A bare one-part name is not it: `orders` alone names whatever the
 /// caller's default database holds.
-fn raw_table_name(table: &str) -> Option<&str> {
+pub(crate) fn raw_table_name(table: &str) -> Option<&str> {
     table
         .strip_prefix(lakehouse_iceberg::bronze::BRONZE_NAMESPACE)?
         .strip_prefix('.')
@@ -1550,7 +1551,7 @@ const SETTINGS_REFUSAL_MESSAGE: &str =
 
 /// The one setting a statement may name: the version picker's
 /// (`src/lib/snapshot-picker.ts`, `DATA-16`).
-const ALLOWED_SETTING: &str = "iceberg_snapshot_id";
+pub(crate) const ALLOWED_SETTING: &str = "iceberg_snapshot_id";
 
 /// Finds a `SETTINGS` clause other than [`ALLOWED_SETTING`] anywhere in a
 /// parsed statement. The `Visitor` below reaches every `Query` (a
@@ -1666,6 +1667,11 @@ struct EngineFailure {
     status: &'static str,
     /// What the History row says.
     message: String,
+    /// `DATA-85` D4: the reference of the log line of a statement the engine
+    /// refused for a cause that is not named, so that the default sentence is
+    /// the one this failure carries. `None` for every other failure, which
+    /// the table-version check never touches.
+    unnamed_reference: Option<String>,
 }
 
 impl EngineFailure {
@@ -1677,6 +1683,7 @@ impl EngineFailure {
             response,
             status: "failed",
             message,
+            unnamed_reference: None,
         }
     }
 
@@ -1688,6 +1695,7 @@ impl EngineFailure {
             response: failure.response,
             status: "failed",
             message: failure.recorded,
+            unnamed_reference: failure.unnamed_reference,
         }
     }
 
@@ -1697,7 +1705,27 @@ impl EngineFailure {
             response: ApiError::Unprocessable(crate::query_limits::STOPPED_SENTENCE.to_owned()),
             status: "stopped",
             message: crate::query_limits::STOPPED_SENTENCE.to_owned(),
+            unnamed_reference: None,
         }
+    }
+
+    /// `DATA-85` D2, D7: the catalog showed that the table has not the
+    /// version the statement pins, so the failure says so. The History row
+    /// (and the assistant's browser copy) keeps the new sentence under the
+    /// reference of the one log line, which still holds the engine's text.
+    /// The console's response is the same text; the assistant's response,
+    /// the model's copy, keeps the engine's trimmed diagnosis (the SEC-11
+    /// exception, unchanged).
+    fn with_missing_version(mut self, text: FailureText) -> Self {
+        let Some(reference) = self.unnamed_reference.take() else {
+            return self;
+        };
+        let sentence = upstream_error::version_missing_message(&reference);
+        if text == FailureText::Console {
+            self.response = ApiError::Unprocessable(sentence.clone());
+        }
+        self.message = sentence;
+        self
     }
 }
 
@@ -1948,7 +1976,7 @@ async fn run_engine_and_record(call: DetachedRun) -> Result<EngineRows, EngineFa
         if call.run.is_stopped() {
             Err(EngineFailure::stopped())
         } else {
-            outcome
+            name_a_missing_version(&call, outcome).await
         }
     };
     if let Err(failure) = &outcome {
@@ -1971,6 +1999,49 @@ async fn run_engine_and_record(call: DetachedRun) -> Result<EngineRows, EngineFa
         .await;
     }
     outcome
+}
+
+/// `DATA-85`: a statement the engine refused for a cause this API does not
+/// name, and that pins a raw table to a version, is checked against the
+/// Iceberg catalog; when the table does not have the version the failure says
+/// so (`EngineFailure::with_missing_version`). Anything else (a named cause, a
+/// limit, a Stop, an outage, no pin, a catalog that cannot answer) comes back
+/// as it was (D4, D6), and a successful run never gets here.
+///
+/// A Stop wins (D8): the check is dropped the moment the run is stopped, and
+/// the run is `stopped`, not `failed`.
+async fn name_a_missing_version(
+    call: &DetachedRun,
+    outcome: Result<EngineRows, EngineFailure>,
+) -> Result<EngineRows, EngineFailure> {
+    let failure = match outcome {
+        Err(failure) if failure.unnamed_reference.is_some() => failure,
+        other => return other,
+    };
+    let pins = query_pin::pins_in(&call.rewritten, is_trino_engine(&call.engine));
+    if pins.is_empty() {
+        return Err(failure);
+    }
+    let missing = tokio::select! {
+        missing = query_pin::any_version_missing(&call.state, &pins) => missing,
+        () = until_stopped(&call.run) => false,
+    };
+    if call.run.is_stopped() {
+        Err(EngineFailure::stopped())
+    } else if missing {
+        Err(failure.with_missing_version(call.text))
+    } else {
+        Err(failure)
+    }
+}
+
+/// Resolves when the person presses Stop on `run`. The stop mark has no
+/// notification to wait on, so it is polled; a check that only waits for it
+/// is cheap and ends at once with the run.
+async fn until_stopped(run: &crate::query_limits::QueryRun) {
+    while !run.is_stopped() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// What [`run_statement_detached`] needs, all owned (see [`DetachedRun`]).
