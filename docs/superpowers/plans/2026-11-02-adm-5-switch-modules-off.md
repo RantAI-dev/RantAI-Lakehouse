@@ -139,4 +139,50 @@ One PR, because the API, the console and Dagster must change together to be hone
 
 ## 6. Handoff (developer appends below)
 
+### Developer handoff — 2026-12-21
+
+**Branch:** `feat/adm-5-switch-modules-off` (from `origin/main` `c06b9f8e9`), not pushed.
+
+**Commits (oldest first):**
+- `340580fac` docs(adm-5): bring in feature page, spec and plan with signed decisions
+- `241e9f746` feat(adm-5): module map, env switches and config validation (T1)
+- `d07f89d1c` feat(adm-5): gate switched-off module routes with 404 module_disabled (T2)
+- `9d59e64fa` feat(adm-5): switch connector types off per installation (T3)
+- `f5db306ad` feat(adm-5): filter assistant tools for switched-off modules (T4)
+- `108b81d32` feat(adm-5): report disabled modules and connector types in /api/auth/me (T5)
+- `a1d72e30c` feat(adm-5): treat 404 module_disabled as graceful skip in Dagster schedules (T6)
+- `a0f5c5635` Merge feat/adm-5-api-dagster (T1–T6)
+- `fb10750db` feat(admin): ADM-5 console module and connector-type switches (T7)
+- `884ebc1b7` Merge feat/adm-5-console (T7)
+- `3b6a47928` feat(adm-5): wire module and connector-type switches in compose and docs (T8)
+- `2e1b4db18` fix(adm-5): clear clippy findings in config, connector gates and tool test
+
+**T8 changes:** `docker-compose.yml` passes both `LAKEHOUSE_DISABLED_*` variables to `lakehouse-api` with an `ADM-5` why-comment; `.env.example` adds a commented switch block with the valid module keys and connector-type names; `README.md` lists both variables and explains the restart; `docs/CONFIGURATION.md` adds the anchor and both rows; the feature page Status moves Planned → Building. The fix commit renders both fields in `Config`'s manual `Debug`, replaces two `is_empty` assertions, inlines one format arg, and extracts `refuse_disabled_connector_type`.
+
+**Verification (on the final code of `2e1b4db18`):**
+
+- Rust (`CARGO_TARGET_DIR` reused from the existing shared build; no `cargo clean`):
+  - `cd rust && cargo fmt --check` — pass.
+  - `cd rust && cargo clippy -p lakehouse-api --all-targets -- -D warnings` — pass (0 errors).
+  - `cd rust && cargo test -p lakehouse-api --lib` — 4397 passed, 0 failed, 19 ignored.
+  - `cd rust && cargo test -p lakehouse-api --test it adm5` — 12 passed, 0 failed (2306 filtered).
+  - `cd rust && cargo test -p lakehouse-api --test it route_auth::` — 122 passed, 0 failed (2196 filtered).
+  - `cd rust && cargo test -p lakehouse-api --test it sec11_guard` — 4 passed, 0 failed (2314 filtered).
+  - `git diff --exit-code origin/main -- rust/crates/lakehouse-api/tests/fixtures/tool_schemas.json` — unchanged.
+- TypeScript (node_modules symlinked from the T7 worktree; none was installed in this one):
+  - `bun run typecheck` — pass.
+  - `bun run lint` — pass (0 errors, 14 existing warnings).
+  - `bun run test` — 6014 pass, 1 skip, 1 fail. The single failure is pre-existing on `main` and reproduced there: `src/features/queries/query-studio-download.test.tsx` "ticks every second while the run is in flight" throws `ReferenceError: jest is not defined` inside `@testing-library/dom` wait-for under Bun. Unrelated to ADM-5; needs a backend/QA backlog item.
+- Python / Dagster:
+  - `python3 ops/lint/check_intra_package_imports.py && python3 ops/lint/check_bare_iceberg_count.py` — pass.
+  - `/home/shiro/rantai/venv-bld3/bin/pytest` on the five files — 124 passed, 1 failed (`test_iceberg_sync` definitions test imports `upload_formats` → missing `fastavro`), and `test_authored_factory.py` / `test_reupload_chain.py` fail collection on the same missing `fastavro`. No `test_module_gate.py` exists; module-gate tests live in those files.
+  - `/home/shiro/rantai/venv-pr186/bin/python -m pytest` on all seven files (has `fastavro`) — 313 passed, 0 failed, 2 subtests passed.
+- Compose:
+  - `POSTGRES_PASSWORD=x RUSTFS_ACCESS_KEY=x RUSTFS_SECRET_KEY=x LAKEKEEPER_ENCRYPTION_KEY=x LAKEHOUSE_DB_APP_PASSWORD=x LAKEHOUSE_DB_DAGSTER_PASSWORD=x LAKEHOUSE_DB_SOURCE_READER_PASSWORD=x CONNECTOR_SECRETS_KEY=x docker compose --profile '*' config --quiet` — pass. (The four variables named in the task were not enough: the compose file also requires the four role/key secrets above.)
+
+**Not verified / deferred:**
+- Live `docker compose up` of the default profile with `LAKEHOUSE_DISABLED_MODULES=pipelines` showing AC3 and AC4 (rule 8): not run here; planned on `gmktec` during QA.
+- Acceptance checklist `ADM-5-AC1`–`AC12` remains Not run (owner/QA).
+- The pre-existing `bun run test` `query-studio-download.test.tsx` failure on `main` is not fixed by this branch.
+
 ## 7. Review (planner appends below)
