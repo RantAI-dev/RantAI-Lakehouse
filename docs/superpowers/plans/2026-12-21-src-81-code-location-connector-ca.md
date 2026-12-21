@@ -140,3 +140,80 @@ bundle contains the staging QA CA (re-append to `lakehouse_postgres_ca/ca.crt`
 code-location via the deploy, then re-run the MSSQL wrongpw
 connector: expect attempt 1 `sign_in_refused`, no retry. Only then
 write `LH-SRC-11-05` Pass to Lark (diff shown first).
+
+## Handoff
+
+Developer (Muse Code, `muse-ember-1.1`), 2026-12-21. Branch
+`fix/src-81-code-location-ca`, off `origin/main` (`ea041b580`), on top
+of the plan commit (`d87a3d04e`). One PR slice. Not pushed; no PR
+opened.
+
+### Commits
+
+| Task | Commit | What |
+|---|---|---|
+| 1–4 | this commit (`SRC-81 fix(compose): the orchestrator trusts the configured connector CA`) | `postgres-cert-init` writes the durable `stack-ca.crt` always and seeds `ca.crt` only when absent; new `connector-ca-init` service builds the combined bundle into the new `lakehouse_connector_ca` volume; `dagster-code-location` gains the `connector-ca-init` dependency, the read-only `/run/certs/connector` mount and `SSL_CERT_FILE`; `docs/CONFIGURATION.md` `CONNECTOR_TLS_CA_FILE` row updated |
+
+Files changed: `docker-compose.yml`, `docs/CONFIGURATION.md`, and this
+plan file (this handoff only). No Rust, Python or TypeScript changes.
+
+### Commands run (compose only, throwaway SEC-18 values inline, no `.env` written)
+
+```
+cd /home/hv/lakehouse-src81 && POSTGRES_PASSWORD=x RUSTFS_ACCESS_KEY=x RUSTFS_SECRET_KEY=x LAKEKEEPER_ENCRYPTION_KEY=x LAKEHOUSE_DB_APP_PASSWORD=x LAKEHOUSE_DB_DAGSTER_PASSWORD=x LAKEHOUSE_DB_SOURCE_READER_PASSWORD=x CONNECTOR_SECRETS_KEY=x docker compose --profile '*' config --quiet
+# exit=0 (no output)
+```
+
+```
+cd /home/hv/lakehouse-src81 && POSTGRES_PASSWORD=x RUSTFS_ACCESS_KEY=x RUSTFS_SECRET_KEY=x LAKEKEEPER_ENCRYPTION_KEY=x LAKEHOUSE_DB_APP_PASSWORD=x LAKEHOUSE_DB_DAGSTER_PASSWORD=x LAKEHOUSE_DB_SOURCE_READER_PASSWORD=x CONNECTOR_SECRETS_KEY=x docker compose --profile '*' config 2>/dev/null | grep -E "SSL_CERT_FILE|connector-ca-init|/run/certs/connector" | sort -u
+# exit=0; lines: `connector-ca-init:` (twice: service + depends_on),
+# `SSL_CERT_FILE: /run/certs/connector/ca-bundle.crt`,
+# `target: /run/certs/connector`
+```
+
+A parsed-YAML spot-check of the same rendered config confirmed:
+`dagster-code-location` depends on `connector-ca-init`
+(`service_completed_successfully`), its volumes include
+`lakehouse_connector_ca` at `/run/certs/connector` read-only,
+`connector-ca-init` uses the pinned `postgres:16.15` digest image with
+`restart: "no"`, depends on `postgres-cert-init`, mounts
+`lakehouse_postgres_ca:/postgres-ca:ro` and
+`lakehouse_connector_ca:/out`, and top-level `lakehouse_connector_ca`
+is declared.
+
+```
+cd /home/hv/lakehouse-src81 && POSTGRES_PASSWORD=x RUSTFS_ACCESS_KEY=x RUSTFS_SECRET_KEY=x LAKEKEEPER_ENCRYPTION_KEY=x LAKEHOUSE_DB_APP_PASSWORD=x LAKEHOUSE_DB_DAGSTER_PASSWORD=x LAKEHOUSE_DB_SOURCE_READER_PASSWORD=x CONNECTOR_SECRETS_KEY=x MYSQL_ROOT_PASSWORD=x CONNECTOR_MYSQL_PASSWORD=x MSSQL_SA_PASSWORD=x MARIADB_G6_ROOT_PASSWORD=x CONNECTOR_MARIADB_PASSWORD=x MONGO_G6_ROOT_USER=x MONGO_G6_ROOT_PASSWORD=x SFTP_G6_PASSWORD=x docker compose -f docker-compose.yml -f ops/g6/docker-compose.g6.override.yml --profile '*' config --quiet
+# exit=0 (no output): the G6 override still parses with this change
+```
+
+```
+cd /home/hv/lakehouse-src81 && POSTGRES_PASSWORD=x RUSTFS_ACCESS_KEY=x RUSTFS_SECRET_KEY=x LAKEKEEPER_ENCRYPTION_KEY=x LAKEHOUSE_DB_APP_PASSWORD=x LAKEHOUSE_DB_DAGSTER_PASSWORD=x LAKEHOUSE_DB_SOURCE_READER_PASSWORD=x CONNECTOR_SECRETS_KEY=x MYSQL_ROOT_PASSWORD=x CONNECTOR_MYSQL_PASSWORD=x MSSQL_SA_PASSWORD=x MARIADB_G6_ROOT_PASSWORD=x CONNECTOR_MARIADB_PASSWORD=x MONGO_G6_ROOT_USER=x MONGO_G6_ROOT_PASSWORD=x SFTP_G6_PASSWORD=x docker compose -f docker-compose.yml -f ops/g6/docker-compose.g6.override.yml --profile '*' config 2>/dev/null | grep -A2 -B2 "SSL_CERT_FILE"
+# exit=0; shows `SSL_CERT_FILE: /etc/mssql-tls/ca.crt` — the gate's own
+# key still wins under compose merge, as task 3 requires
+```
+
+Shell syntax of both init commands (`/bin/sh -n` over the parsed YAML
+`command[0]` for `postgres-cert-init` and `connector-ca-init`): both
+exit 0.
+
+Task 1/2 logic simulated locally in a temp dir with the exact shell
+fragments from the compose file (fake stack/system certs): fresh
+volume seeds both `stack-ca.crt` and `ca.crt`; after appending an
+operator cert to `ca.crt` and bumping the stack CA, a re-run leaves
+`ca.crt` byte-identical (sha256 unchanged) with `stack-ca.crt`
+current; the bundle concatenation yields
+`SYSTEM + stack-ca.crt + ca.crt`. All assertions passed.
+
+### Not verified
+
+- `docker compose up` of the affected profile (would build/pull the
+  Dagster image stack): not run. Per the plan's Verification section
+  this slice is proven by `config` checks; the live proof is the
+  staging retest under "After merge" (attempt 1 `sign_in_refused`, no
+  retry), which only the planner runs.
+- `connector-ca-init` building a real bundle from the pinned
+  `postgres:16.15` image's `/etc/ssl/certs/ca-certificates.crt`:
+  *not verified* by execution; reasoned from the pinned image (the
+  plan's task 2 premise) plus the local concatenation simulation.
+- Rust, Python and TypeScript checks: not run, correctly — this slice
+  touches none of them (scoped verification per the plan).

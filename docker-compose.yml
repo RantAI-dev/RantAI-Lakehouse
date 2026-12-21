@@ -36,6 +36,12 @@ services:
   # `lakehouse_postgres_tls`, with the key owned by the `postgres` user
   # (uid 999) and mode 0600. Idempotent: does nothing if the certificate files
   # already exist in the volume.
+  # SRC-81 (LH-SRC-11-05): the stack CA is always copied to the durable
+  # `stack-ca.crt` in `lakehouse_postgres_ca`, but `ca.crt` (the API's
+  # `CONNECTOR_TLS_CA_FILE`) is seeded from it only when absent. An operator
+  # appends private CAs to `ca.crt`; overwriting it on every deploy via
+  # `cp -f` destroyed those appended certs, so a re-run must leave an
+  # existing `ca.crt` byte-identical while `stack-ca.crt` stays current.
   postgres-cert-init:
     image: postgres:16.15@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
     restart: "no"
@@ -64,8 +70,45 @@ services:
         chmod 0600 /tls/server.key &&
         chmod 0644 /tls/server.crt /tls/ca.crt; } &&
         rm -f /tls/ca.key /tls/ca.srl &&
-        cp -f /tls/ca.crt /ca/ca.crt &&
-        chmod 0644 /ca/ca.crt
+        cp -f /tls/ca.crt /ca/stack-ca.crt &&
+        { test -f /ca/ca.crt || cp /tls/ca.crt /ca/ca.crt; } &&
+        chmod 0644 /ca/ca.crt /ca/stack-ca.crt
+
+  # SRC-81 (LH-SRC-11-05), SEC-14 part B: build the combined bundle the
+  # orchestrator trusts. `dagster-code-location` dials SQL sources over
+  # ODBC (Driver 18, `Encrypt=yes;TrustServerCertificate=no`), which
+  # verifies against the OpenSSL default trust store named by
+  # `SSL_CERT_FILE`; without the configured connector CA there, a
+  # private-CA server fails verification, classifies as `unreachable`
+  # (transient) and retries instead of failing at once. This init
+  # container concatenates the image's system bundle, the stack CA
+  # (`stack-ca.crt`) and the operator-extensible configured CA
+  # (`ca.crt`, if present) into `lakehouse_connector_ca`. When `ca.crt`
+  # was seeded from the stack CA it holds a duplicate of `stack-ca.crt`
+  # in the bundle; that duplicate is harmless (OpenSSL ignores a
+  # repeated cert). Same pinned `postgres:16.15` image as
+  # `postgres-cert-init`: its `/etc/ssl/certs/ca-certificates.crt`
+  # system bundle path is certain and no new image pull is needed.
+  # Mechanism mirrors the G6 gate precedent
+  # (`ops/g6/docker-compose.g6.override.yml` `g6-ca-bundle-init`).
+  connector-ca-init:
+    image: postgres:16.15@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
+    restart: "no"
+    depends_on:
+      postgres-cert-init:
+        condition: service_completed_successfully
+    volumes:
+      - lakehouse_postgres_ca:/postgres-ca:ro
+      - lakehouse_connector_ca:/out
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        cat /etc/ssl/certs/ca-certificates.crt > /out/ca-bundle.crt &&
+        cat /postgres-ca/stack-ca.crt >> /out/ca-bundle.crt &&
+        if [ -f /postgres-ca/ca.crt ]; then
+          cat /postgres-ca/ca.crt >> /out/ca-bundle.crt;
+        fi &&
+        chmod 0644 /out/ca-bundle.crt
 
   postgres:
     image: postgres:16.15@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
@@ -2508,6 +2551,11 @@ services:
         condition: service_completed_successfully
       lakekeeper-authz-init:
         condition: service_completed_successfully
+      # SRC-81 (LH-SRC-11-05): run execution happens here (multiprocess
+      # executor), so the combined connector CA bundle must exist before
+      # this service starts dialling SQL sources over ODBC.
+      connector-ca-init:
+        condition: service_completed_successfully
     volumes:
       # DATA-2 review BLOCKER 3: no source bind-mount in deployment template (image carries code)
       # PR #33 review, should-fix: single-file subpath mount — this
@@ -2539,7 +2587,26 @@ services:
       - type: volume
         source: lakehouse_dagster_catalog_cache
         target: /var/lib/dispar/catalog-cache
+      # SRC-81 (LH-SRC-11-05), SEC-14 part B: the combined connector CA
+      # bundle built by `connector-ca-init` (system roots + stack CA +
+      # operator-appended configured CA), read-only. `SSL_CERT_FILE`
+      # below points OpenSSL consumers (ODBC Driver 18, Python `ssl`)
+      # at it so private-CA and public-CA servers verify alike; this
+      # generalises the G6 gate precedent in
+      # `ops/g6/docker-compose.g6.override.yml`, whose own
+      # `SSL_CERT_FILE` still wins under compose merge for the gate.
+      - lakehouse_connector_ca:/run/certs/connector:ro
     environment:
+      # SRC-81 (LH-SRC-11-05), SEC-14 part B: one configured bundle,
+      # combined with the system roots — never instead of them, and
+      # never via `TrustServerCertificate=yes`. Without this, a
+      # wrong-password MSSQL run against a private-CA server fails
+      # certificate verification, classifies as `unreachable`
+      # (transient) and retries at 1/5/15 min instead of failing at
+      # once with `sign_in_refused`. Mirrors the G6 gate override;
+      # the gate's own `SSL_CERT_FILE` key still wins under compose
+      # merge when that override is layered on.
+      SSL_CERT_FILE: /run/certs/connector/ca-bundle.crt
       # How many steps the multiprocess executor of THIS code location may
       # run at the same time.
       #
@@ -4607,6 +4674,11 @@ volumes:
   # postgres service, generated by postgres-cert-init.
   lakehouse_postgres_tls:
   lakehouse_postgres_ca:
+  # SRC-81 (LH-SRC-11-05), SEC-14 part B: the combined connector CA bundle
+  # (`ca-bundle.crt`: system roots + stack CA + operator-appended configured
+  # CA) built by `connector-ca-init` from `lakehouse_postgres_ca` and mounted
+  # read-only into `dagster-code-location` as its `SSL_CERT_FILE`.
+  lakehouse_connector_ca:
   lakehouse_postgres_data:
   # ADR 0002 Addendum 4 — user-supplied connector credentials, plaintext at
   # rest (Docker-secret posture). NOT part of a database backup: back this
