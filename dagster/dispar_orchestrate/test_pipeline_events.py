@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 
 import requests
 
-from dispar_orchestrate import pipeline_events
+from dispar_orchestrate import module_gate, pipeline_events
 from dispar_orchestrate.pipeline_events import (
     PipelineEventsConfig,
     _headers,
@@ -140,6 +140,34 @@ class PostRunFinishedTests(unittest.TestCase):
 
 
 class SensorEvaluationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        module_gate.reset_logged_for_tests()
+
+    def test_a_404_module_disabled_logs_once_and_skips_cleanly(self) -> None:
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        first = _FakeContext("run-1", "authored__pl_orders")
+        second = _FakeContext("run-2", "authored__pl_orders")
+        with mock.patch.dict(
+            "os.environ", {"PIPELINE_RUN_TOKEN": "tok-pf"}, clear=False
+        ):
+            with mock.patch.object(
+                pipeline_events.requests, "post", return_value=response
+            ) as mocked_post:
+                evaluate_failed_run(first)
+                evaluate_failed_run(second)
+        self.assertEqual(mocked_post.call_count, 2)
+        first.log.warning.assert_called_once()
+        second.log.warning.assert_not_called()
+        self.assertIn("module_disabled", first.log.warning.call_args.args[0])
+
     def test_a_failed_run_posts_its_run_id_and_job_name(self) -> None:
         response = mock.Mock(spec=requests.Response)
         response.raise_for_status.return_value = None
@@ -200,6 +228,30 @@ class FinishedSensorEvaluationTests(unittest.TestCase):
     """Plan 1f: the SUCCESS sensor's evaluation body has the same
     posture as the failure sensor's, so the test set mirrors
     [`SensorEvaluationTests`] one for one."""
+
+    def setUp(self) -> None:
+        module_gate.reset_logged_for_tests()
+
+    def test_a_404_module_disabled_logs_once_and_skips_cleanly(self) -> None:
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        context = _FakeContext("run-2", "authored__pl_orders")
+        with mock.patch.dict(
+            "os.environ", {"PIPELINE_RUN_TOKEN": "tok-pf"}, clear=False
+        ):
+            with mock.patch.object(
+                pipeline_events.requests, "post", return_value=response
+            ):
+                evaluate_finished_run(context)
+        context.log.warning.assert_called_once()
+        self.assertIn("module_disabled", context.log.warning.call_args.args[0])
 
     def test_a_successful_run_posts_its_run_id_and_job_name(self) -> None:
         response = mock.Mock(spec=requests.Response)

@@ -3318,16 +3318,27 @@ pub fn reach_offers(
 /// (`tools::dashboard_anywhere`), so a person who holds only a rule on a
 /// dashboard is offered the listed tools (`BI-37` D10). `None`: no rules and no
 /// starting point, or not worked out — the plain check decides.
+///
+/// `ADM-5` D13: `disabled_modules` is the installation's switched-off set
+/// (already expanded by `Config`); every tool whose
+/// `crate::modules::module_for_tool` names a disabled module is dropped.
+/// `tests/fixtures/tool_schemas.json` and [`tool_schemas`] stay the full list.
 #[must_use]
 pub fn tool_schemas_for(
     perms: Option<&lakehouse_auth::PermissionSet>,
     anywhere: Option<lakehouse_bi::access::Level>,
+    disabled_modules: &[crate::modules::Module],
 ) -> Vec<Value> {
     let access = super::AssistantAccess::from_perms(perms);
     TOOLS
         .iter()
         .zip(tool_schemas())
         .filter(|(t, _)| {
+            if crate::modules::module_for_tool(t.name)
+                .is_some_and(|module| crate::modules::is_disabled(disabled_modules, module))
+            {
+                return false;
+            }
             if access.is_ask_only() && t.risk != Risk::Read {
                 return false;
             }
@@ -3346,6 +3357,37 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// `ADM-5` D9: every tool in [`TOOLS`] has exactly one row in
+    /// `crate::modules::TOOL_MODULES` (a module key or an explicit `None`
+    /// for a core module), and no row names a retired tool. Adding a tool
+    /// without deciding which module owns it fails here.
+    #[test]
+    fn every_registered_tool_has_exactly_one_module_assignment() {
+        let mut assigned: std::collections::HashMap<&str, Option<crate::modules::Module>> =
+            std::collections::HashMap::new();
+        for (name, module) in crate::modules::TOOL_MODULES {
+            assert!(
+                assigned.insert(name, *module).is_none(),
+                "duplicate module assignment for tool {name}"
+            );
+        }
+        for tool in TOOLS {
+            assert!(
+                assigned.contains_key(tool.name),
+                "tool {:?} has no module assignment in modules::TOOL_MODULES",
+                tool.name
+            );
+        }
+        for name in assigned.keys() {
+            assert!(
+                TOOLS.iter().any(|tool| tool.name == *name),
+                "modules::TOOL_MODULES names {:?}, which is not a registered tool",
+                name
+            );
+        }
+        assert_eq!(assigned.len(), TOOLS.len());
+    }
 
     #[test]
     fn tool_schemas_lists_every_registered_tool() {
@@ -4395,7 +4437,35 @@ mod tests {
     #[test]
     fn tool_schemas_for_admin_offers_every_tool() {
         let perms = lakehouse_auth::PermissionSet::parse("*:*");
-        assert_eq!(tool_schemas_for(Some(&perms), None).len(), TOOLS.len());
+        assert_eq!(tool_schemas_for(Some(&perms), None, &[]).len(), TOOLS.len());
+    }
+
+    /// `ADM-5` D13: a switched-off module's tools are not offered, while
+    /// the full `tool_schemas()` snapshot stays untouched.
+    #[test]
+    fn tool_schemas_for_drops_the_tools_of_a_switched_off_module() {
+        let perms = lakehouse_auth::PermissionSet::parse("*:*");
+        let offered = tool_schemas_for(Some(&perms), None, &[crate::modules::Module::Pipelines]);
+        let names: Vec<&str> = offered
+            .iter()
+            .map(|v| v["function"]["name"].as_str().expect("name"))
+            .collect();
+        assert!(!names.contains(&"list_pipelines"));
+        assert!(!names.contains(&"create_pipeline"));
+        assert!(names.contains(&"run_sql"));
+        assert!(names.contains(&"create_chart"));
+        assert_eq!(tool_schemas().len(), TOOLS.len());
+
+        // D6: dashboards off also hides reports and embed tools.
+        let no_dashboards =
+            tool_schemas_for(Some(&perms), None, &[crate::modules::Module::Dashboards]);
+        let names: Vec<&str> = no_dashboards
+            .iter()
+            .map(|v| v["function"]["name"].as_str().expect("name"))
+            .collect();
+        assert!(!names.contains(&"create_chart"));
+        assert!(!names.contains(&"create_report_subscription"));
+        assert!(!names.contains(&"enable_embed"));
     }
 
     /// `BI-37` D10: every listed tool exists, carries one of the two dashboard
@@ -4459,14 +4529,14 @@ mod tests {
                 .map(|v| v["function"]["name"].as_str().expect("name").to_owned())
                 .collect()
         };
-        let plain = names(tool_schemas_for(Some(&analyst), None));
+        let plain = names(tool_schemas_for(Some(&analyst), None, &[]));
         assert!(!plain.contains(&"list_charts".to_owned()));
-        let granted = names(tool_schemas_for(Some(&analyst), Some(Level::View)));
+        let granted = names(tool_schemas_for(Some(&analyst), Some(Level::View), &[]));
         assert!(granted.contains(&"list_charts".to_owned()), "{granted:?}");
         assert!(granted.contains(&"export_chart".to_owned()));
         // `View` is not `Edit`: the write tools wait for one.
         assert!(!granted.contains(&"create_chart".to_owned()));
-        let editor = names(tool_schemas_for(Some(&analyst), Some(Level::Edit)));
+        let editor = names(tool_schemas_for(Some(&analyst), Some(Level::Edit), &[]));
         assert!(editor.contains(&"create_chart".to_owned()));
         // An unlisted dashboard tool is not offered for a level either.
         assert!(!editor.contains(&"delete_calculated_field".to_owned()));
@@ -4479,7 +4549,7 @@ mod tests {
     #[test]
     fn tool_schemas_for_analyst_excludes_dashboard_tools() {
         let perms = lakehouse_auth::PermissionSet::parse("query:read, catalog:read, lineage:read");
-        let offered = tool_schemas_for(Some(&perms), None);
+        let offered = tool_schemas_for(Some(&perms), None, &[]);
         let offered_names: Vec<&str> = offered
             .iter()
             .map(|v| v["function"]["name"].as_str().expect("name"))
@@ -4498,7 +4568,7 @@ mod tests {
     #[test]
     fn tool_schemas_for_assistant_ask_only_offers_only_read_tools() {
         let perms = lakehouse_auth::PermissionSet::parse("assistant:ask");
-        let offered = tool_schemas_for(Some(&perms), None);
+        let offered = tool_schemas_for(Some(&perms), None, &[]);
         assert_ne!(offered.len(), 0);
         for schema in &offered {
             let name = schema["function"]["name"].as_str().expect("tool name");
@@ -4529,7 +4599,7 @@ mod tests {
     /// With no principal at all, only empty-`permission` tools are offered.
     #[test]
     fn tool_schemas_for_none_offers_only_empty_permission_tools() {
-        let offered_names: Vec<String> = tool_schemas_for(None, None)
+        let offered_names: Vec<String> = tool_schemas_for(None, None, &[])
             .iter()
             .map(|v| v["function"]["name"].as_str().expect("name").to_owned())
             .collect();
@@ -4659,7 +4729,7 @@ mod tests {
     #[test]
     fn assistant_ask_only_is_offered_none_of_d10_tools_and_refused_each_with_permission_message() {
         let perms = lakehouse_auth::PermissionSet::parse("assistant:ask");
-        let offered: Vec<String> = tool_schemas_for(Some(&perms), None)
+        let offered: Vec<String> = tool_schemas_for(Some(&perms), None, &[])
             .iter()
             .map(|v| v["function"]["name"].as_str().expect("name").to_owned())
             .collect();

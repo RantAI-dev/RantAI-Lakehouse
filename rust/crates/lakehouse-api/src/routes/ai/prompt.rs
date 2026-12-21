@@ -1319,9 +1319,14 @@ const DOMAINS: &[Domain] = &[
 /// Ask mode is unchanged by [`CHART_CORE`]: the write tools a domain brings
 /// in are dropped by the caller (`prepare_chat`), which is the one place
 /// that knows the mode and the risk of each tool.
+///
+/// `ADM-5` D13: `disabled_modules` drops every tool whose
+/// `crate::modules::module_for_tool` names a switched-off module, so the
+/// per-turn selection never offers a tool the installation turned off.
 pub(super) fn select_tools(
     recent: &[&str],
     is_build: bool,
+    disabled_modules: &[crate::modules::Module],
 ) -> std::collections::HashSet<&'static str> {
     let text = recent
         .iter()
@@ -1339,6 +1344,10 @@ pub(super) fn select_tools(
             out.extend(domain.tools.iter().copied());
         }
     }
+    out.retain(|name| {
+        !crate::modules::module_for_tool(name)
+            .is_some_and(|module| crate::modules::is_disabled(disabled_modules, module))
+    });
     out
 }
 
@@ -1476,16 +1485,39 @@ mod tests {
             vec!["Why does this query fail? Fix it."],
             vec!["Explain what this query does."],
         ] {
-            assert!(!select_tools(&recent, false).contains(super::super::registry::PROPOSE_SQL));
+            assert!(
+                !select_tools(&recent, false, &[]).contains(super::super::registry::PROPOSE_SQL)
+            );
         }
     }
 
     #[test]
     fn a_data_question_gets_only_the_data_tools_and_listings() {
-        let tools = select_tools(&["How many foreign tourists came in 2024?"], false);
+        let tools = select_tools(&["How many foreign tourists came in 2024?"], false, &[]);
         assert_eq!(tools.len(), ALWAYS.len());
         assert!(tools.contains("run_sql"));
         assert!(!tools.contains("create_chart"));
+    }
+
+    #[test]
+    fn a_switched_off_module_is_not_offered_by_select_tools() {
+        let tools = select_tools(
+            &["Which pipelines failed?"],
+            false,
+            &[crate::modules::Module::Pipelines],
+        );
+        assert!(!tools.contains("list_pipelines"));
+        assert!(!tools.contains("get_pipeline_run_logs"));
+        assert!(tools.contains("run_sql"));
+
+        let tools = select_tools(
+            &["Make a bar chart of events per year"],
+            true,
+            &[crate::modules::Module::Dashboards],
+        );
+        assert!(!tools.contains("create_chart"));
+        assert!(!tools.contains("create_report_subscription"));
+        assert!(!tools.contains("enable_embed"));
     }
 
     /// `AI-4` (plan 72): a question about a field must reach
@@ -1498,7 +1530,7 @@ mod tests {
             "Jelaskan field total_tamu di mart_event",
             "What does the calculated field per_event do?",
         ] {
-            let tools = select_tools(&[question], false);
+            let tools = select_tools(&[question], false, &[]);
             assert!(
                 tools.contains("list_calculated_fields"),
                 "`{question}` should offer list_calculated_fields: {tools:?}"
@@ -1515,7 +1547,7 @@ mod tests {
             "How many foreign tourists came in 2024?",
             "Berapa kolom di mart_event?",
         ] {
-            let tools = select_tools(&[question], false);
+            let tools = select_tools(&[question], false, &[]);
             assert!(
                 !tools.contains("list_calculated_fields"),
                 "`{question}` should not offer list_calculated_fields: {tools:?}"
@@ -1535,7 +1567,7 @@ mod tests {
             "batalkan perubahan tadi",
             "kembalikan yang tadi",
         ] {
-            let tools = select_tools(&[question], true);
+            let tools = select_tools(&[question], true, &[]);
             assert!(
                 tools.contains("undo_last_change"),
                 "`{question}` should offer undo_last_change: {tools:?}"
@@ -1557,7 +1589,7 @@ mod tests {
             "How many foreign tourists came in 2024?",
             "Which province had the most visitors last year?",
         ] {
-            let tools = select_tools(&[question], false);
+            let tools = select_tools(&[question], false, &[]);
             assert!(
                 !tools.contains("undo_last_change"),
                 "`{question}` should not offer undo_last_change: {tools:?}"
@@ -1572,6 +1604,7 @@ mod tests {
         let tools = select_tools(
             &["Write a report on visitors this quarter with the trend chart"],
             false,
+            &[],
         );
         for tool in [
             "create_report",
@@ -1584,6 +1617,7 @@ mod tests {
         let tools = select_tools(
             &["Start a dashboard from the Sales overview template"],
             false,
+            &[],
         );
         for tool in ["list_templates", "create_dashboard_from_template"] {
             assert!(tools.contains(tool), "{tool}");
@@ -1630,7 +1664,7 @@ mod tests {
             build.contains(SAVE_QUALITY),
             "saving goes through the draft"
         );
-        let tools = select_tools(&["Why did quality fail on bronze.orders?"], false);
+        let tools = select_tools(&["Why did quality fail on bronze.orders?"], false, &[]);
         assert!(
             tools.contains("list_quality_incidents"),
             "the quality domain offers the incident read"
@@ -1643,7 +1677,7 @@ mod tests {
     #[test]
     fn the_build_prompt_tells_the_model_to_suggest_sensitive_columns_and_save_only_on_request() {
         let question = "Which columns in group_sales_ledger are sensitive? Suggest masking.";
-        let tools = select_tools(&[question], true);
+        let tools = select_tools(&[question], true, &[]);
         assert!(tools.contains("draft_classification_rule"), "{tools:?}");
         assert!(tools.contains("describe_dataset"), "{tools:?}");
         let build = format!("{SYSTEM_BASE}{SYSTEM_BUILD_SUFFIX}");
@@ -1711,10 +1745,10 @@ mod tests {
 
     #[test]
     fn a_domain_word_brings_in_that_domain_only() {
-        let tools = select_tools(&["Make a bar chart of events per year"], false);
+        let tools = select_tools(&["Make a bar chart of events per year"], false, &[]);
         assert!(tools.contains("create_chart"));
         assert!(!tools.contains("kill_query"));
-        let tools = select_tools(&["Kenapa pipeline gold gagal?"], false);
+        let tools = select_tools(&["Kenapa pipeline gold gagal?"], false, &[]);
         assert!(tools.contains("list_pipeline_runs"));
         assert!(tools.contains("get_pipeline_run_logs"));
     }
@@ -1728,7 +1762,7 @@ mod tests {
             "Siapa yang bisa melihat dashboard ini?",
             "Who can see this dashboard?",
         ] {
-            let tools = select_tools(&[question], false);
+            let tools = select_tools(&[question], false, &[]);
             assert!(tools.contains("list_dashboard_access"), "{question}");
         }
     }
@@ -1738,7 +1772,7 @@ mod tests {
         // Merge of main's per-domain tool selection with SQL sources: a
         // tool missing from every domain is never offered, so chart-from-
         // SQL-source requests would have silently lost list_sql_sources.
-        let tools = select_tools(&["Buat grafik dari sumber sql material"], false);
+        let tools = select_tools(&["Buat grafik dari sumber sql material"], false, &[]);
         assert!(tools.contains("list_sql_sources"));
         assert!(tools.contains("create_chart"));
     }
@@ -1748,6 +1782,7 @@ mod tests {
         let tools = select_tools(
             &["Which pipelines failed?", "ok, retry the second one"],
             false,
+            &[],
         );
         assert!(tools.contains("retry_pipeline_run"));
     }
@@ -1813,7 +1848,7 @@ mod tests {
     /// "filter to last year" — no dataset words, no year words.
     #[test]
     fn a_filter_word_brings_in_set_board_view_filters() {
-        let tools = select_tools(&["filter to last year"], false);
+        let tools = select_tools(&["filter to last year"], false, &[]);
         assert!(
             tools.contains("set_board_view_filters"),
             "filter word should offer set_board_view_filters: {tools:?}"
@@ -2845,7 +2880,7 @@ mod tests {
             "Query apa yang sedang berjalan?",
             "Query apa yang sedang jalan sekarang?",
         ] {
-            let tools = select_tools(&[question], false);
+            let tools = select_tools(&[question], false, &[]);
             assert!(
                 tools.contains("list_workloads"),
                 "`{question}` should offer list_workloads: {tools:?}"
@@ -2855,7 +2890,7 @@ mod tests {
 
     #[test]
     fn a_message_without_a_workloads_word_does_not_offer_list_workloads() {
-        let tools = select_tools(&["How many foreign tourists came in 2024?"], false);
+        let tools = select_tools(&["How many foreign tourists came in 2024?"], false, &[]);
         assert!(!tools.contains("list_workloads"), "{tools:?}");
     }
 
@@ -2938,7 +2973,7 @@ administrator. Do not write the permission's technical name";
             "Kenapa grafik ini terpotong?",
             "Kenapa hasilnya dipotong?",
         ] {
-            let tools = select_tools(&[question], false);
+            let tools = select_tools(&[question], false, &[]);
             assert!(
                 tools.contains("get_query_limits"),
                 "`{question}` should offer get_query_limits: {tools:?}"
@@ -2950,7 +2985,7 @@ administrator. Do not write the permission's technical name";
     /// because "shortcut" contains it.
     #[test]
     fn a_shortcut_request_does_not_offer_get_query_limits() {
-        let tools = select_tools(&["Add a shortcut to the dashboard"], false);
+        let tools = select_tools(&["Add a shortcut to the dashboard"], false, &[]);
         assert!(!tools.contains("get_query_limits"), "{tools:?}");
     }
 
@@ -3061,7 +3096,7 @@ administrator. Do not write the permission's technical name";
     /// lookup, so the model can learn a real id.
     #[test]
     fn a_request_to_send_a_report_to_a_named_colleague_offers_the_recipient_lookup() {
-        let tools = select_tools(&["kirim dashboard ini tiap senin ke Fajar"], true);
+        let tools = select_tools(&["kirim dashboard ini tiap senin ke Fajar"], true, &[]);
         assert!(
             tools.contains("find_report_recipients"),
             "the lookup must be offered for a named colleague: {tools:?}"

@@ -74,6 +74,7 @@ from typing import Any
 import requests
 
 from dagster import Definitions, Field, ScheduleDefinition, job, op
+from dispar_orchestrate import module_gate
 from dispar_orchestrate.bronze_catalog import ClickHouseTarget, record_maintenance_run
 from dispar_orchestrate.ingest_factory import job_tags
 from dispar_orchestrate.op_metadata import DEFAULT_RETRY_POLICY, source_metadata
@@ -236,6 +237,26 @@ def run_agent_employee(context) -> dict[str, Any]:
         )
         raise
 
+    if module_gate.response_is_module_disabled(resp):
+        # `ADM-5` D15: the intelligence module is switched off. Log once and
+        # treat this job as a clean skip, not a failed trigger.
+        module_gate.log_module_disabled_once(
+            "intelligence",
+            f"/api/agents/employees/{employee_id}/run",
+            getattr(context, "log", None),
+        )
+        record_maintenance_run(
+            table_name=f"agent_employee.{employee_id}",
+            dry_run_metrics={},
+            applied_metrics={},
+            skipped_verbs=["module_disabled"],
+            target=ClickHouseTarget.from_env(),
+        )
+        context.add_output_metadata(
+            {"employee_id": employee_id, "outcome": "skipped_module_disabled"}
+        )
+        return {"employee_id": employee_id, "outcome": "skipped_module_disabled"}
+
     if resp.status_code == 409:
         # A refusal the API states in its own `error` sentence — see the doc
         # comment above for why this is a deliberate success, not a failure.
@@ -331,6 +352,13 @@ def _fetch_schedulable_employees(cfg: AgentRunConfig) -> list[dict[str, Any]]:
             headers=_headers(cfg),
             timeout=10,
         )
+        if module_gate.response_is_module_disabled(resp):
+            # `ADM-5` D15: intelligence is switched off; build no schedules
+            # and log the reason once rather than warning every code load.
+            module_gate.log_module_disabled_once(
+                "intelligence", "/api/agents/employees"
+            )
+            return []
         resp.raise_for_status()
     except requests.RequestException as exc:
         print(

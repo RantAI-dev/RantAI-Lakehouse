@@ -62,7 +62,7 @@ from dagster import (
     sensor,
 )
 
-from dispar_orchestrate import pipeline_events
+from dispar_orchestrate import module_gate, pipeline_events
 from dispar_orchestrate.authored_factory import (
     CHAIN_WAIT_LIMIT_SECONDS,
     FILE_INGEST_JOB,
@@ -213,12 +213,16 @@ def _post_chain_step(cfg: pipeline_events.PipelineEventsConfig, path: str, body:
     """
     for attempt in range(1, pipeline_events.POST_ATTEMPTS + 1):
         try:
-            requests.post(
+            response = requests.post(
                 f"{cfg.api_url}{path}",
                 json=body,
                 headers=pipeline_events._headers(cfg),
                 timeout=pipeline_events.POST_TIMEOUT,
-            ).raise_for_status()
+            )
+            if module_gate.response_is_module_disabled(response):
+                module_gate.log_module_disabled_once("pipelines", path)
+                return True
+            response.raise_for_status()
             return True
         except requests.RequestException as err:
             if attempt == pipeline_events.POST_ATTEMPTS or not pipeline_events._retryable(err):
@@ -420,6 +424,12 @@ def build_authored_chain_sensor(
 
         try:
             triggers = _fetch_runnable_triggers(cfg_)
+        except module_gate.ModuleDisabledError as exc:
+            module_gate.log_module_disabled_once(
+                exc.feature, exc.path, getattr(context, "log", None)
+            )
+            yield SkipReason("pipelines is switched off on this installation; skipping tick")
+            return
         except (requests.RequestException, ValueError) as exc:
             _log_warning(
                 context,

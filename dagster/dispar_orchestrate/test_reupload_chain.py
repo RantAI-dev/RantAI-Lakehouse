@@ -9,6 +9,9 @@ after the record was accepted" rule (D8, P4, P5, P10).
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
+from dispar_orchestrate import module_gate
 from dispar_orchestrate.authored_factory import (
     FILE_INGEST_JOB,
     RUN_DOWNSTREAM_TAG,
@@ -804,6 +807,30 @@ def test_consolidated_chain_sensor_name_interval_and_default_status() -> None:
     assert sensor.name == AUTHORED_CHAIN_SENSOR_NAME == "authored_chain_sensor"
     assert sensor.minimum_interval_seconds == 30
     assert sensor.default_status.name == "RUNNING"
+
+
+def test_a_404_module_disabled_skips_chain_tick_and_logs_once() -> None:
+    module_gate.reset_logged_for_tests()
+    cfg = AuthoredPipelineConfig(api_url="http://api.invalid", run_token="token")
+    sensor = build_authored_chain_sensor([], cfg)
+    ctx = _StubContext('{"floor": 0, "settled": {}}', _StubInstance([]))
+    err = module_gate.ModuleDisabledError(
+        "pipelines", "/api/pipelines/runnable/triggers"
+    )
+    with (
+        patch(
+            "dispar_orchestrate.reupload_chain._fetch_runnable_triggers",
+            side_effect=err,
+        ),
+        patch("dispar_orchestrate.module_gate._LOGGER.warning") as warn,
+    ):
+        first = list(sensor._raw_fn(ctx))
+        second = list(sensor._raw_fn(ctx))
+    assert len(first) == 1 and isinstance(first[0], SkipReason)
+    assert "switched off" in first[0].skip_message
+    assert len(second) == 1 and isinstance(second[0], SkipReason)
+    warn.assert_called_once()
+    assert "module_disabled" in warn.call_args[0][0]
 
 
 def test_no_token_skips_chain_tick_without_http_calls() -> None:

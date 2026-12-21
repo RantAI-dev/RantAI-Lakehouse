@@ -26,7 +26,7 @@ from unittest import mock
 import requests
 from dagster import build_op_context
 
-from dispar_orchestrate import agent_runs
+from dispar_orchestrate import agent_runs, module_gate
 
 
 def _cfg(run_token: str = "a-real-token") -> agent_runs.AgentRunConfig:
@@ -47,6 +47,9 @@ class HeadersTest(unittest.TestCase):
 
 
 class FetchSchedulableEmployeesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        module_gate.reset_logged_for_tests()
+
     def test_unset_token_returns_empty_list_with_no_http_call(self) -> None:
         with mock.patch.object(agent_runs.requests, "get") as mocked_get:
             result = agent_runs._fetch_schedulable_employees(_cfg(run_token=""))
@@ -115,6 +118,28 @@ class FetchSchedulableEmployeesTest(unittest.TestCase):
         _, kwargs = mocked_get.call_args
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tok-xyz")
         self.assertEqual(kwargs["headers"]["x-run-token"], "tok-xyz")
+
+    def test_a_404_module_disabled_returns_no_schedules_and_logs_once(self) -> None:
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        with mock.patch.object(
+            agent_runs.requests, "get", return_value=response
+        ):
+            with self.assertLogs("dispar_orchestrate.module_gate", level="WARNING") as logs:
+                first = agent_runs._fetch_schedulable_employees(_cfg())
+                second = agent_runs._fetch_schedulable_employees(_cfg())
+        self.assertEqual(first, [])
+        self.assertEqual(second, [])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("module_disabled", logs.records[0].getMessage())
+        self.assertIn("intelligence", logs.records[0].getMessage())
 
 
 class BuildAgentRunSchedulesTest(unittest.TestCase):
@@ -236,6 +261,31 @@ class RunAgentEmployeeConflictReasonTest(unittest.TestCase):
                     self._run_and_record_skip(response),
                     ["run_skipped: the agent cannot run now (409)"],
                 )
+
+    def test_a_404_module_disabled_is_a_clean_skip_not_a_failure(self) -> None:
+        module_gate.reset_logged_for_tests()
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        with (
+            mock.patch.object(agent_runs, "post_run", return_value=response),
+            mock.patch.object(agent_runs, "ClickHouseTarget"),
+            mock.patch.object(agent_runs, "record_maintenance_run") as record,
+        ):
+            context = build_op_context(op_config={"employee_id": "emp-x"})
+            first = agent_runs.run_agent_employee(context)
+            second = agent_runs.run_agent_employee(context)
+
+        self.assertEqual(first["outcome"], "skipped_module_disabled")
+        self.assertEqual(second["outcome"], "skipped_module_disabled")
+        record.assert_called()
+        self.assertEqual(record.call_args.kwargs["skipped_verbs"], ["module_disabled"])
 
 
 if __name__ == "__main__":
