@@ -86,13 +86,19 @@ services:
   # (`ca.crt`, if present) into `lakehouse_connector_ca`. When `ca.crt`
   # was seeded from the stack CA it holds a duplicate of `stack-ca.crt`
   # in the bundle; that duplicate is harmless (OpenSSL ignores a
-  # repeated cert). Same pinned `postgres:16.15` image as
-  # `postgres-cert-init`: its `/etc/ssl/certs/ca-certificates.crt`
-  # system bundle path is certain and no new image pull is needed.
+  # repeated cert). PR #907 CI blocker (SRC-81): the pinned
+  # `postgres:16.15` slim image ships no `ca-certificates` package, so
+  # `/etc/ssl/certs/ca-certificates.crt` does not exist there (only
+  # `ssl-cert-snakeoil.pem`, and `/usr/lib/ssl/cert.pem` is a dangling
+  # symlink to the missing bundle) and this init exited 1, blocking
+  # `dagster-code-location`. Use the pinned `alpine:3.20` image already
+  # used by `seaweedfs-iam-init`/`trino-host-port` in this file, which
+  # ships the system bundle at the same path, so no new image pull is
+  # needed and the first `cat` still fails closed if the bundle is absent.
   # Mechanism mirrors the G6 gate precedent
   # (`ops/g6/docker-compose.g6.override.yml` `g6-ca-bundle-init`).
   connector-ca-init:
-    image: postgres:16.15@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     restart: "no"
     depends_on:
       postgres-cert-init:
