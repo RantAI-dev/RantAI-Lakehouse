@@ -565,6 +565,21 @@ pub fn ch_message_for_author(ctx: &Context, err: &ChError) -> String {
 /// the one for every cause this module does not name.
 pub const STATEMENT_FAILED_SENTENCE: &str = "The engine could not run this statement.";
 
+/// `DATA-85` D2: the sentence for a statement pinned to a table version the
+/// table does not have (it never existed, or it has expired). It names no
+/// version id and no table. A run says it only after the Iceberg catalog
+/// showed the version missing (`routes::query_pin`); the engine's own text is
+/// never read for it.
+pub const VERSION_MISSING_SENTENCE: &str =
+    "This version of the table does not exist or has expired. Choose another version.";
+
+/// [`VERSION_MISSING_SENTENCE`] and the `reference` of the log line that
+/// holds the engine's text, in the form every statement failure takes.
+#[must_use]
+pub fn version_missing_message(reference: &str) -> String {
+    format!("{VERSION_MISSING_SENTENCE} Reference: {reference}")
+}
+
 /// QS-11 (LH-QS-4-02), D6: the one sentence for a statement the parser cannot
 /// read. `ClickHouse` error code 62 and both policy-rewrite `Unparseable` paths
 /// use it, so a syntax error is never described as a policy or access-rule
@@ -579,15 +594,19 @@ pub const SYNTAX_SENTENCE: &str = "The statement could not be read: check its sy
 /// `UNKNOWN_IDENTIFIER` and `16` `NO_SUCH_COLUMN_IN_TABLE`; `62`
 /// `SYNTAX_ERROR`; `43` `ILLEGAL_TYPE_OF_ARGUMENT`, `53` `TYPE_MISMATCH` and
 /// `386` `NO_COMMON_TYPE`; `241` `MEMORY_LIMIT_EXCEEDED`. Any other code is
-/// [`STATEMENT_FAILED_SENTENCE`].
-const fn clickhouse_statement_sentence(code: Option<u32>) -> &'static str {
+/// not named: the answer is `None`, and the failure then says
+/// [`STATEMENT_FAILED_SENTENCE`] and carries its reference as
+/// [`StatementFailure::unnamed_reference`] (`DATA-85`).
+const fn clickhouse_statement_sentence(code: Option<u32>) -> Option<&'static str> {
     match code {
-        Some(60 | 81) => "This query reads a table that does not exist or that you cannot read.",
-        Some(47 | 16) => "This query names a column that does not exist.",
-        Some(62) => SYNTAX_SENTENCE,
-        Some(43 | 53 | 386) => "A value in this query has the wrong type.",
-        Some(241) => "The query needed more memory than it is allowed.",
-        _ => STATEMENT_FAILED_SENTENCE,
+        Some(60 | 81) => {
+            Some("This query reads a table that does not exist or that you cannot read.")
+        }
+        Some(47 | 16) => Some("This query names a column that does not exist."),
+        Some(62) => Some(SYNTAX_SENTENCE),
+        Some(43 | 53 | 386) => Some("A value in this query has the wrong type."),
+        Some(241) => Some("The query needed more memory than it is allowed."),
+        _ => None,
     }
 }
 
@@ -606,6 +625,12 @@ pub struct StatementFailure {
     /// The History row's message: the cause as a fixed sentence, then the
     /// reference. No engine text, no catalog name (`AGENTS.md` principle 4).
     pub recorded: String,
+    /// `DATA-85` D4: the reference of the log line when the cause is not
+    /// named (`recorded` is then [`STATEMENT_FAILED_SENTENCE`] and the
+    /// reference), `None` when a cause is named or the failure is not a
+    /// statement error. The route reads it to know that the one cause it can
+    /// check for itself, a table version that is gone, is still open.
+    pub unnamed_reference: Option<String>,
 }
 
 /// [`ch_error`] for the assistant's paths, with the message History keeps
@@ -634,7 +659,11 @@ pub fn ch_failure_for_author(ctx: &Context, err: &ChError) -> StatementFailure {
 fn not_a_statement_error(ctx: &Context, err: &ChError) -> StatementFailure {
     let response = ch_error(ctx, err);
     let recorded = response.to_string();
-    StatementFailure { response, recorded }
+    StatementFailure {
+        response,
+        recorded,
+        unnamed_reference: None,
+    }
 }
 
 /// [`ch_failure_for_author`] for the console (owner 2026-11-12, LH-QS-2-08):
@@ -667,10 +696,12 @@ pub fn ch_message_for_console(ctx: &Context, err: &ChError) -> String {
 /// here: `recorded` is always [`STATEMENT_FAILED_SENTENCE`] with the
 /// reference. Parsing the message for a cause would be guessing
 /// (`AGENTS.md` principle 2); naming the cause needs `lakehouse-trino` to
-/// carry the name.
+/// carry the name. The one cause the route settles by asking the catalog
+/// instead (a table version that is gone, `DATA-85`) replaces the sentence
+/// there, from [`StatementFailure::unnamed_reference`].
 #[must_use]
 pub fn query_failure_for_author(ctx: &Context, raw: &str) -> StatementFailure {
-    statement_failure(ctx, raw, STATEMENT_FAILED_SENTENCE)
+    statement_failure(ctx, raw, None)
 }
 
 /// [`query_failure_for_author`] for the console (owner 2026-11-12,
@@ -679,26 +710,31 @@ pub fn query_failure_for_author(ctx: &Context, raw: &str) -> StatementFailure {
 /// keeps.
 #[must_use]
 pub fn query_failure_for_console(ctx: &Context, raw: &str) -> StatementFailure {
-    console_statement_failure(ctx, raw, STATEMENT_FAILED_SENTENCE)
+    console_statement_failure(ctx, raw, None)
 }
 
-/// Logs `raw` once; the response and the History row both say `sentence` and
-/// the one reference.
-fn console_statement_failure(ctx: &Context, raw: &str, sentence: &str) -> StatementFailure {
+/// Logs `raw` once; the response and the History row both say the `named`
+/// sentence (or [`STATEMENT_FAILED_SENTENCE`] when the cause is not named)
+/// and the one reference.
+fn console_statement_failure(ctx: &Context, raw: &str, named: Option<&str>) -> StatementFailure {
     let reference = report(ctx, Class::Failed, &raw).reference().to_owned();
+    let sentence = named.unwrap_or(STATEMENT_FAILED_SENTENCE);
     let recorded = format!("{sentence} Reference: {reference}");
     StatementFailure {
         response: ApiError::Unprocessable(recorded.clone()),
         recorded,
+        unnamed_reference: named.is_none().then_some(reference),
     }
 }
 
 /// Logs `raw` once and builds both messages around the one reference.
-fn statement_failure(ctx: &Context, raw: &str, sentence: &str) -> StatementFailure {
+fn statement_failure(ctx: &Context, raw: &str, named: Option<&str>) -> StatementFailure {
     let (shown, reference) = author_message(ctx, raw);
+    let sentence = named.unwrap_or(STATEMENT_FAILED_SENTENCE);
     StatementFailure {
         response: ApiError::Unprocessable(shown),
         recorded: format!("{sentence} Reference: {reference}"),
+        unnamed_reference: named.is_none().then_some(reference),
     }
 }
 

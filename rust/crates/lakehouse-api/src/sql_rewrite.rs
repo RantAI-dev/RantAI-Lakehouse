@@ -5698,7 +5698,7 @@ mod default_expression_analysis {
     }
 }
 
-fn canonical_object_name(name: &ObjectName) -> String {
+pub(crate) fn canonical_object_name(name: &ObjectName) -> String {
     canonicalize(&object_name_parts(name))
 }
 

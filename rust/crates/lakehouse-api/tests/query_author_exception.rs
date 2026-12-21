@@ -25,11 +25,15 @@ use common::{
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use wiremock::matchers::method;
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
+
+use crate::bronze_inventory::{iceberg_table_json, mount_lakekeeper_config, token_file};
 
 const HOST: &str = "ch-internal.example.net:8123";
 const ADDR: &str = "10.9.8.7";
+/// Text only `UNNAMED_ENGINE_ERROR` carries; no response may repeat it.
+const SNAPSHOT_MARKER: &str = "SNAPSHOT-MARKER-NINE";
 const ENGINE_ERROR: &str = "Code: 47. DB::Exception: Unknown identifier 'nope' in scope SELECT nope FROM serving.t, reached via ch-internal.example.net:8123 (10.9.8.7). (UNKNOWN_IDENTIFIER) (version 24.8.1.1)";
 
 /// A `ClickHouse` that fails every query with a planted statement error.
@@ -106,6 +110,7 @@ fn assert_no_engine_text(body: &str) {
         "Code: ",
         "version 24.8",
         "ch-internal",
+        SNAPSHOT_MARKER,
         HOST,
         ADDR,
     ] {
@@ -558,4 +563,233 @@ async fn a_layer_whose_sql_sources_cannot_be_read_fails_alone_in_a_signed_embed(
         tile["layers"][0]["error"], "this question's SQL source could not be read.",
         "{json}"
     );
+}
+
+// `DATA-85`: a statement pinned to a table version the table does not have
+// says so, on both engines, after the Iceberg catalog showed it. The engine's
+// own answer is a code this API does not name (`ClickHouse`) or has no code
+// at all (`Trino`), so the default sentence used to be all a person read.
+
+/// `DATA-85` D2: the sentence, written out here on purpose.
+const VERSION_MISSING_SENTENCE: &str =
+    "This version of the table does not exist or has expired. Choose another version.";
+const DEFAULT_SENTENCE: &str = "The engine could not run this statement.";
+/// A version id `bronze.orders` does not hold (it holds `1`).
+const GONE_VERSION: &str = "1234567890123456789";
+/// A version id of digits that does not fit 64 bits.
+const OVERSIZED_VERSION: &str = "99999999999999999999";
+/// A statement error with a code this API does not name, and the marker.
+const UNNAMED_ENGINE_ERROR: &str = "Code: 1000. DB::Exception: Snapshot SNAPSHOT-MARKER-NINE was not found, reached via ch-internal.example.net:8123 (10.9.8.7). (POCO_EXCEPTION) (version 24.8.1.1)";
+/// A catalog that cannot be reached.
+const DEAD_CATALOG: &str = "http://127.0.0.1:1";
+
+/// A Lakekeeper that holds `bronze.orders` with one version, `1`.
+async fn catalog_holding_orders() -> MockServer {
+    let lakekeeper = MockServer::start().await;
+    mount_lakekeeper_config(&lakekeeper).await;
+    let fields = vec![json!({ "id": 1, "name": "id", "required": true, "type": "long" })];
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces/bronze/tables/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(iceberg_table_json("orders", &fields, 4096)),
+        )
+        .mount(&lakekeeper)
+        .await;
+    lakekeeper
+}
+
+/// The two engines, each failing every statement with `error`, as the
+/// engine words it. `ClickHouse` answers the rewrite's own `system.` lookups
+/// with an empty table first.
+async fn failing_engines(error: &str) -> (MockServer, MockServer) {
+    let clickhouse = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system."))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [
+                { "name": "name", "type": "String" },
+                { "name": "type", "type": "String" },
+                { "name": "default_kind", "type": "String" },
+                { "name": "default_expression", "type": "String" },
+            ],
+            "data": [],
+            "rows": 0,
+        })))
+        .mount(&clickhouse)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(error.to_owned()))
+        .mount(&clickhouse)
+        .await;
+    let trino = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/statement"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "q1",
+            "error": { "message": error, "errorCode": 65_536, "errorName": "GENERIC" },
+        })))
+        .mount(&trino)
+        .await;
+    (clickhouse, trino)
+}
+
+/// `bronze.orders` read at `version`, in the form `engine` reads it.
+fn pinned_sql(engine: &str, version: &str) -> String {
+    if engine == "trino" {
+        format!("SELECT * FROM bronze.orders FOR VERSION AS OF {version}")
+    } else {
+        format!("SELECT * FROM bronze.orders SETTINGS iceberg_snapshot_id = {version}")
+    }
+}
+
+/// Runs `sql` on `engine`, which fails it with `error`, in a deployment whose
+/// catalog is at `catalog_uri`. Returns what the response said and what the
+/// History row kept.
+async fn run_failing(
+    engine: &str,
+    sql: &str,
+    error: &str,
+    catalog_uri: &str,
+) -> (String, Option<String>) {
+    let (clickhouse, trino) = failing_engines(error).await;
+    let app = app_with(&[
+        ("CH_URL", clickhouse.uri()),
+        ("TRINO_URL", trino.uri()),
+        ("LAKEKEEPER_CATALOG_URI", catalog_uri.to_owned()),
+        ("LAKEKEEPER_WAREHOUSE", "default".to_owned()),
+        ("LAKEKEEPER_READ_TOKEN_FILE", token_file("read-data-85.jwt")),
+    ])
+    .await;
+    let (status, body) = post_as_author(
+        &app,
+        "/api/query/run",
+        &json!({ "sql": sql, "engine": engine }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{engine}: {body}");
+    let json: Value = serde_json::from_str(&body).expect("json");
+    let shown = json["error"].as_str().expect("an error message").to_owned();
+    let recorded: Option<String> =
+        sqlx::query_scalar("SELECT message FROM query_history ORDER BY at DESC LIMIT 1")
+            .fetch_one(&app.pool)
+            .await
+            .expect("the run's row is recorded");
+    (shown, recorded)
+}
+
+/// How many requests the catalog received.
+async fn requests_to(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("the mock records requests")
+        .len()
+}
+
+#[tokio::test]
+async fn a_run_pinned_to_a_version_the_table_lacks_says_so_on_both_engines() {
+    for engine in ["clickhouse", "trino"] {
+        let catalog = catalog_holding_orders().await;
+        let (shown, recorded) = run_failing(
+            engine,
+            &pinned_sql(engine, GONE_VERSION),
+            UNNAMED_ENGINE_ERROR,
+            &catalog.uri(),
+        )
+        .await;
+        assert_fixed_sentence_and_reference(&shown, VERSION_MISSING_SENTENCE);
+        assert!(!shown.contains(GONE_VERSION), "{engine}: {shown}");
+        assert_eq!(
+            recorded.as_deref(),
+            Some(shown.as_str()),
+            "{engine}: the row says what the response said"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_run_pinned_to_a_version_the_table_holds_keeps_the_default_sentence() {
+    for engine in ["clickhouse", "trino"] {
+        let catalog = catalog_holding_orders().await;
+        let (shown, recorded) = run_failing(
+            engine,
+            &pinned_sql(engine, "1"),
+            UNNAMED_ENGINE_ERROR,
+            &catalog.uri(),
+        )
+        .await;
+        assert_fixed_sentence_and_reference(&shown, DEFAULT_SENTENCE);
+        assert_eq!(recorded.as_deref(), Some(shown.as_str()), "{engine}");
+        assert!(
+            requests_to(&catalog).await > 0,
+            "{engine}: the catalog was asked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_run_pinned_while_the_catalog_is_down_keeps_the_default_sentence() {
+    for engine in ["clickhouse", "trino"] {
+        let (shown, recorded) = run_failing(
+            engine,
+            &pinned_sql(engine, GONE_VERSION),
+            UNNAMED_ENGINE_ERROR,
+            DEAD_CATALOG,
+        )
+        .await;
+        assert_fixed_sentence_and_reference(&shown, DEFAULT_SENTENCE);
+        assert_eq!(recorded.as_deref(), Some(shown.as_str()), "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_pinned_to_an_id_over_sixty_four_bits_says_so_without_the_catalog() {
+    for engine in ["clickhouse", "trino"] {
+        let (shown, recorded) = run_failing(
+            engine,
+            &pinned_sql(engine, OVERSIZED_VERSION),
+            UNNAMED_ENGINE_ERROR,
+            DEAD_CATALOG,
+        )
+        .await;
+        assert_fixed_sentence_and_reference(&shown, VERSION_MISSING_SENTENCE);
+        assert_eq!(recorded.as_deref(), Some(shown.as_str()), "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_column_with_a_missing_version_keeps_the_column_sentence() {
+    let catalog = catalog_holding_orders().await;
+    let (shown, recorded) = run_failing(
+        "clickhouse",
+        &format!("SELECT nope FROM bronze.orders SETTINGS iceberg_snapshot_id = {GONE_VERSION}"),
+        ENGINE_ERROR,
+        &catalog.uri(),
+    )
+    .await;
+    assert_fixed_sentence_and_reference(&shown, "This query names a column that does not exist.");
+    assert_eq!(recorded.as_deref(), Some(shown.as_str()));
+    assert_eq!(
+        requests_to(&catalog).await,
+        0,
+        "a cause already named is not checked against the catalog"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_run_with_no_pin_does_not_ask_the_catalog() {
+    for engine in ["clickhouse", "trino"] {
+        let catalog = catalog_holding_orders().await;
+        let (shown, recorded) = run_failing(
+            engine,
+            "SELECT * FROM bronze.orders",
+            UNNAMED_ENGINE_ERROR,
+            &catalog.uri(),
+        )
+        .await;
+        assert_fixed_sentence_and_reference(&shown, DEFAULT_SENTENCE);
+        assert_eq!(recorded.as_deref(), Some(shown.as_str()), "{engine}");
+        assert_eq!(requests_to(&catalog).await, 0, "{engine}");
+    }
 }
