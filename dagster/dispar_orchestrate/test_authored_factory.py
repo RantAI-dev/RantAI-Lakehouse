@@ -51,7 +51,7 @@ from dagster import (
     op,
 )
 
-from dispar_orchestrate import authored_factory, iceberg_sync, reupload_chain
+from dispar_orchestrate import authored_factory, iceberg_sync, module_gate, reupload_chain
 from dispar_orchestrate.incremental_write import IncrementalConfig, MaterializationResult
 from dispar_orchestrate.authored_factory import (
     AUTHORED_DEPENDENCY_SENSOR_NAME,
@@ -126,6 +126,31 @@ class HeadersTest(unittest.TestCase):
 
 
 class FetchAuthoredPipelinesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        module_gate.reset_logged_for_tests()
+
+    def test_a_404_module_disabled_returns_empty_list_and_logs_once(self) -> None:
+        resp = mock.Mock(status_code=404)
+        resp.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        resp.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        with mock.patch.object(
+            authored_factory.requests, "get", return_value=resp
+        ) as mocked_get:
+            with self.assertLogs("dispar_orchestrate.module_gate", level="WARNING") as logs:
+                first = authored_factory._fetch_authored_pipelines(_cfg())
+                second = authored_factory._fetch_authored_pipelines(_cfg())
+        self.assertEqual(first, [])
+        self.assertEqual(second, [])
+        # No retry loop and no cache fallback when the module is simply off.
+        self.assertEqual(mocked_get.call_count, 2)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("module_disabled", logs.records[0].getMessage())
+
     def test_empty_token_returns_empty_list_with_no_http_call(self) -> None:
         with mock.patch.object(authored_factory.requests, "get") as mocked_get:
             result = authored_factory._fetch_authored_pipelines(_cfg(run_token=""))
@@ -1245,6 +1270,26 @@ def _eval_dep_sensor(
 
 class TestDependencySensor:
     """Sensor-body tests for consolidated `authored_dependency_sensor` (BLD-24 D4b)."""
+
+    def test_a_404_module_disabled_skips_tick_cleanly_and_logs_once(self) -> None:
+        module_gate.reset_logged_for_tests()
+        sensor = build_authored_dependency_sensor([], cfg=_cfg())
+        ctx = _StubContext(_StubInstance({}), cursor='{"floor": 0.0}')
+        with mock.patch.object(
+            authored_factory,
+            "_fetch_runnable_triggers",
+            side_effect=module_gate.ModuleDisabledError(
+                "pipelines", "/api/pipelines/runnable/triggers"
+            ),
+        ):
+            first = list(sensor._raw_fn(ctx))
+            second = list(sensor._raw_fn(ctx))
+        assert len(first) == 1
+        assert isinstance(first[0], SkipReason)
+        assert "switched off" in first[0].skip_message
+        assert len(second) == 1
+        assert len(ctx.warnings) == 1
+        assert "module_disabled" in ctx.warnings[0]
 
     def test_target_lag_pipeline_is_skipped_live_even_when_depends_on_is_populated(self) -> None:
         """BLD-2 D3 + BLD-24 D4b: a pipeline with targetLag (either kind) is
@@ -2693,6 +2738,35 @@ class TestLagSensor:
         )
         assert len(items_net) == 1
         assert isinstance(items_net[0], SkipReason)
+
+    def test_a_404_module_disabled_skips_lag_tick_cleanly_and_logs_once(self) -> None:
+        from dagster import build_sensor_context
+
+        module_gate.reset_logged_for_tests()
+        resp = mock.Mock(status_code=404)
+        resp.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        resp.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        cfg = authored_factory.AuthoredPipelineConfig(
+            api_url="http://fake-api:8080",
+            run_token="test-token",
+        )
+        sensor_def = authored_factory.build_authored_lag_sensor([self._order_job], cfg=cfg)
+        ctx = build_sensor_context()
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            with mock.patch.object(ctx.log, "warning") as mock_warn:
+                items = list(sensor_def(ctx))
+                items_again = list(sensor_def(ctx))
+        assert len(items) == 1
+        assert isinstance(items[0], SkipReason)
+        assert "switched off" in items[0].skip_message
+        assert len(items_again) == 1
+        mock_warn.assert_called_once()
+        assert "module_disabled" in mock_warn.call_args[0][0]
 
     def test_sensor_logs_warning_once_when_run_token_unset(self) -> None:
         """BLD-2 R2 SHOULD-FIX 12: unset DISPAR_RUN_TOKEN logs once via cursor and yields SkipReason."""

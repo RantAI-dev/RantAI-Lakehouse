@@ -49,6 +49,7 @@ from dagster import (
     sensor,
 )
 
+from dispar_orchestrate import module_gate
 from dispar_orchestrate.gold_export import (
     ZONE_GOLD,
     ZONE_SILVER,
@@ -150,7 +151,7 @@ def iceberg_sync_job() -> None:
     trim_gold_mart(target, export_gold_mart(target))
 
 
-def evaluate_sync_due(cfg: GoldExportConfig):
+def evaluate_sync_due(cfg: GoldExportConfig, context: Any = None):
     """The sensor body, split out of the decorator so tests can drive it
     with a config and a patched `requests` (the same split
     `pipeline_events.py::evaluate_finished_run` uses).
@@ -158,7 +159,8 @@ def evaluate_sync_due(cfg: GoldExportConfig):
     Yields one `RunRequest` per due item with the API's own `runKey` (so
     Dagster drops a key it has seen) and both D6 tags; a malformed body
     is a non-retryable `Failure` rather than "nothing is due", which would
-    silently stop every sync.
+    silently stop every sync. `ADM-5` D15: a 404 `module_disabled` is one
+    clean `SkipReason`, not a failure.
     """
     if not cfg.run_token:
         yield SkipReason(NO_TOKEN_SKIP_REASON)
@@ -166,6 +168,14 @@ def evaluate_sync_due(cfg: GoldExportConfig):
     resp = requests.get(
         f"{cfg.api_url}/api/gold/sync-due", headers=_headers(cfg), timeout=30
     )
+    if module_gate.response_is_module_disabled(resp):
+        module_gate.log_module_disabled_once(
+            "gold_exports",
+            "/api/gold/sync-due",
+            getattr(context, "log", None) if context is not None else None,
+        )
+        yield SkipReason("gold_exports is switched off on this installation; skipping tick")
+        return
     resp.raise_for_status()
     try:
         body = resp.json()
@@ -252,7 +262,7 @@ def iceberg_sync_sensor(context):
     this sensor cannot disagree with the API's own answer; the run key it
     passes makes each answer start at most one run.
     """
-    yield from evaluate_sync_due(GoldExportConfig.from_env())
+    yield from evaluate_sync_due(GoldExportConfig.from_env(), context)
 
 
 def request_iceberg_sync(target_zone: str, target_table: str, log: Any) -> None:
@@ -292,6 +302,13 @@ def request_iceberg_sync(target_zone: str, target_table: str, log: Any) -> None:
             headers=_headers(cfg),
             timeout=10,
         )
+        if module_gate.response_is_module_disabled(resp):
+            module_gate.log_module_disabled_once(
+                "gold_exports",
+                f"/api/gold/export/{target_table}/after-write",
+                log,
+            )
+            return
         if resp.ok:
             return
         status = resp.status_code

@@ -92,6 +92,7 @@ from dagster import (
     op,
 )
 
+from dispar_orchestrate import module_gate
 from dispar_orchestrate.bronze_catalog import ClickHouseTarget, _ch_exec, record_maintenance_run
 from dispar_orchestrate.ingest_factory import job_tags
 from dispar_orchestrate.maintenance import maintenance_paused
@@ -324,6 +325,12 @@ def export_one_mart(
         headers=_headers(cfg),
         timeout=60,
     )
+    # `ADM-5` D15: a switched-off gold_exports module answers 404
+    # module_disabled; raise the typed skip so the op logs once and skips.
+    if module_gate.response_is_module_disabled(resp):
+        raise module_gate.ModuleDisabledError(
+            "gold_exports", f"/api/gold/export/{mart}"
+        )
     resp.raise_for_status()
     return resp.json()
 
@@ -338,6 +345,10 @@ def _enabled_publication_marts(cfg: GoldExportConfig) -> list[str]:
     resp = requests.get(
         f"{cfg.api_url}/api/gold/publications", headers=_headers(cfg), timeout=30
     )
+    if module_gate.response_is_module_disabled(resp):
+        raise module_gate.ModuleDisabledError(
+            "gold_exports", "/api/gold/publications"
+        )
     resp.raise_for_status()
     publications = resp.json().get("publications")
     if not isinstance(publications, list):
@@ -506,7 +517,15 @@ def list_gold_marts(context) -> Any:
     otherwise collapse into one mapped step doing two marts' work, which
     is a failure mode only the fan-out can detect."""
     cfg = GoldExportConfig.from_env()
-    enabled = _enabled_publication_marts(cfg)
+    try:
+        enabled = _enabled_publication_marts(cfg)
+    except module_gate.ModuleDisabledError as exc:
+        # `ADM-5` D15: gold_exports is switched off. Log once and skip the
+        # whole fan-out cleanly (no marts), rather than failing the run.
+        module_gate.log_module_disabled_once(
+            exc.feature, exc.path, getattr(context, "log", None)
+        )
+        return
     context.log.info(
         f"enabled publications: {enabled}; GOLD_EXPORT_MARTS override: {cfg.marts}"
     )
@@ -590,6 +609,13 @@ def export_gold_mart(context, mart: Any) -> dict[str, Any]:
             body = export_one_mart(cfg, mart)
         else:
             body = export_one_mart(cfg, mart, zone)
+    except module_gate.ModuleDisabledError as exc:
+        # `ADM-5` D15: gold_exports is switched off while the job was queued.
+        # Log once and skip this mart cleanly, with no failure row.
+        module_gate.log_module_disabled_once(
+            exc.feature, exc.path, getattr(context, "log", None)
+        )
+        return {"skipped": True, "reason": "module_disabled"}
     except requests.HTTPError as exc:
         # PR slice C review C-B1: HTTP 409 — the API's single-flight lock
         # (an export of this mart is already running) — is a skip, not a

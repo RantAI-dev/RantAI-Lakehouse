@@ -23,7 +23,7 @@ from dagster import (
     build_op_context,
 )
 
-from dispar_orchestrate import iceberg_sync
+from dispar_orchestrate import iceberg_sync, module_gate
 from dispar_orchestrate.gold_export import GoldExportConfig
 
 
@@ -129,6 +129,29 @@ class IcebergSyncSensorTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertIsInstance(results[0], SkipReason)
         self.assertIn("no publication is due", results[0].skip_message)
+
+    def test_a_404_module_disabled_is_one_skip_reason_and_logs_once(self) -> None:
+        module_gate.reset_logged_for_tests()
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        context = _FakeContext()
+        with mock.patch.object(
+            iceberg_sync.requests, "get", return_value=response
+        ):
+            first = list(iceberg_sync.evaluate_sync_due(_cfg(), context))
+            second = list(iceberg_sync.evaluate_sync_due(_cfg(), context))
+        self.assertEqual(len(first), 1)
+        self.assertIn("switched off", getattr(first[0], "skip_message", str(first[0])))
+        self.assertEqual(len(second), 1)
+        context.log.warning.assert_called_once()
+        self.assertIn("module_disabled", context.log.warning.call_args.args[0])
 
     def test_a_body_without_a_due_list_is_a_non_retryable_failure(self) -> None:
         with mock.patch.object(
@@ -320,3 +343,15 @@ class RequestIcebergSyncTests(unittest.TestCase):
             iceberg_sync.request_iceberg_sync("serving", "orders_clean", context.log)
         mocked_post.assert_not_called()
         context.log.warning.assert_called_once()
+
+    def test_a_404_module_disabled_logs_once_and_does_nothing(self) -> None:
+        module_gate.reset_logged_for_tests()
+        context = _FakeContext()
+        response = _answer({"error": "module_disabled"}, status=404)
+        with mock.patch.object(
+            iceberg_sync.GoldExportConfig, "from_env", return_value=_cfg()
+        ), mock.patch.object(iceberg_sync.requests, "post", return_value=response):
+            iceberg_sync.request_iceberg_sync("serving", "orders_clean", context.log)
+            iceberg_sync.request_iceberg_sync("serving", "orders_clean", context.log)
+        context.log.warning.assert_called_once()
+        self.assertIn("module_disabled", context.log.warning.call_args.args[0])

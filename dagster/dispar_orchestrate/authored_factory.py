@@ -128,7 +128,7 @@ from dagster import (
     sensor,
 )
 
-from dispar_orchestrate import op_metadata
+from dispar_orchestrate import module_gate, op_metadata
 from dispar_orchestrate.bronze_catalog import (
     ClickHouseTarget,
     _ch_exec,
@@ -317,6 +317,13 @@ def _fetch_authored_pipelines(cfg: AuthoredPipelineConfig) -> list[dict[str, Any
                 headers=_headers(cfg),
                 timeout=10,
             )
+            # `ADM-5` D15: pipelines is switched off. Build no authored jobs
+            # (including no stale cache) and log it once, not once per retry.
+            if module_gate.response_is_module_disabled(resp):
+                module_gate.log_module_disabled_once(
+                    "pipelines", "/api/pipelines/runnable"
+                )
+                return []
             resp.raise_for_status()
             body = resp.json()
         except requests.RequestException as exc:
@@ -1629,6 +1636,10 @@ def _fetch_runnable_triggers(cfg: AuthoredPipelineConfig) -> list[dict[str, Any]
         headers=_headers(cfg),
         timeout=TRIGGERS_FETCH_TIMEOUT_SECONDS,
     )
+    if module_gate.response_is_module_disabled(resp):
+        raise module_gate.ModuleDisabledError(
+            "pipelines", "/api/pipelines/runnable/triggers"
+        )
     resp.raise_for_status()
     body = resp.json()
     if not isinstance(body, dict) or not isinstance(body.get("pipelines"), list):
@@ -1660,6 +1671,13 @@ def _post_trigger_checks(
                 json={"checks": chunk},
                 timeout=TRIGGER_CHECKS_TIMEOUT_SECONDS,
             )
+            if module_gate.response_is_module_disabled(resp):
+                module_gate.log_module_disabled_once(
+                    "pipelines",
+                    "/api/pipelines/runnable/trigger-checks",
+                    getattr(context, "log", None) if context is not None else None,
+                )
+                continue
             resp.raise_for_status()
         except requests.RequestException as exc:
             _log_warning(
@@ -1782,6 +1800,12 @@ def build_authored_dependency_sensor(
 
         try:
             triggers = _fetch_runnable_triggers(cfg_)
+        except module_gate.ModuleDisabledError as exc:
+            module_gate.log_module_disabled_once(
+                exc.feature, exc.path, getattr(context, "log", None)
+            )
+            yield SkipReason("pipelines is switched off on this installation; skipping tick")
+            return
         except (requests.RequestException, ValueError) as exc:
             _log_warning(
                 context,
@@ -2212,7 +2236,17 @@ def build_authored_lag_sensor(
                 headers=_headers(cfg_),
                 timeout=LAG_BATCH_TIMEOUT_SECONDS,
             )
+            if module_gate.response_is_module_disabled(resp):
+                raise module_gate.ModuleDisabledError(
+                    "pipelines", "/api/pipelines/runnable/lag-checks"
+                )
             resp.raise_for_status()
+        except module_gate.ModuleDisabledError as exc:
+            module_gate.log_module_disabled_once(
+                exc.feature, exc.path, getattr(context, "log", None)
+            )
+            yield SkipReason("pipelines is switched off on this installation; skipping tick")
+            return
         except requests.RequestException as exc:
             # Transport, timeout, 4xx, or 5xx: skip this tick cleanly and retry next interval.
             context.log.warning(

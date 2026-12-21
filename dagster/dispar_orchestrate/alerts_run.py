@@ -52,6 +52,7 @@ from typing import Any
 import requests
 from dagster import DefaultScheduleStatus, ScheduleDefinition, job, op
 
+from dispar_orchestrate import module_gate
 from dispar_orchestrate.ingest_factory import job_tags
 from dispar_orchestrate.op_metadata import DEFAULT_RETRY_POLICY, source_metadata
 
@@ -113,6 +114,13 @@ def run_alerts(context: Any, cfg: AlertsRunConfig) -> dict[str, Any]:
         headers=_headers(cfg),
         timeout=30,
     )
+    # `ADM-5` D15: a switched-off alerts module answers 404 module_disabled.
+    # That is a degraded-but-continuable condition, not a broken schedule:
+    # log it once and return a skipped result so the tick succeeds.
+    if module_gate.response_is_module_disabled(response):
+        log = getattr(context, "log", None)
+        module_gate.log_module_disabled_once("alerts", "/api/alerts/run", log)
+        return {"skipped": True, "reason": "module_disabled"}
     response.raise_for_status()
     result = response.json()
     context.log.info(f"alerts run: {result.get('ran')} rule(s) evaluated")

@@ -68,6 +68,8 @@ from dagster import (
     run_status_sensor,
 )
 
+from dispar_orchestrate import module_gate
+
 DEFAULT_API_URL = "http://lakehouse-api:8080"
 RUN_FAILED_PATH = "/api/pipelines/events/run-failed"
 RUN_FINISHED_PATH = "/api/pipelines/events/run-finished"
@@ -137,20 +139,30 @@ def _post_event(cfg: PipelineEventsConfig, path: str, run_id: str, job_name: str
     """
     for attempt in range(1, POST_ATTEMPTS + 1):
         try:
-            requests.post(
+            response = requests.post(
                 f"{cfg.api_url}{path}",
                 json={"runId": run_id, "jobName": job_name},
                 headers=_headers(cfg),
                 timeout=POST_TIMEOUT,
-            ).raise_for_status()
+            )
+            if module_gate.response_is_module_disabled(response):
+                raise module_gate.ModuleDisabledError("pipelines", path)
+            response.raise_for_status()
             return
+        except module_gate.ModuleDisabledError:
+            raise
         except requests.RequestException as err:
             if attempt == POST_ATTEMPTS or not _retryable(err):
                 raise
             _sleep(POST_PAUSE_SECONDS)
 
 
-def post_run_failed(cfg: PipelineEventsConfig, run_id: str, job_name: str) -> None:
+def post_run_failed(
+    cfg: PipelineEventsConfig,
+    run_id: str,
+    job_name: str,
+    log: object | None = None,
+) -> None:
     """POST one failed-run notification, retrying inside the tick (see
     `_post_event`). With no token, posts nothing. Raises
     `requests.RequestException` when the attempts are used up or the API
@@ -158,20 +170,34 @@ def post_run_failed(cfg: PipelineEventsConfig, run_id: str, job_name: str) -> No
     moves past the run whether the function raised or not (module
     docstring). The API's dedupe makes a repeated delivery safe
     (`{matched: 0}`).
+
+    `ADM-5` D15: a 404 `module_disabled` logs once and returns cleanly
+    instead of raising, because the pipelines module is switched off.
     """
     if not cfg.run_token:
         # Degraded mode: same posture as `authored_factory.run_jobs` — log
         # through the caller-provided context, do not POST.
         return
-    _post_event(cfg, RUN_FAILED_PATH, run_id, job_name)
+    try:
+        _post_event(cfg, RUN_FAILED_PATH, run_id, job_name)
+    except module_gate.ModuleDisabledError as err:
+        module_gate.log_module_disabled_once(err.feature, err.path, log)
 
 
-def post_run_finished(cfg: PipelineEventsConfig, run_id: str, job_name: str) -> None:
-    """POST one successful-run notification (plan 1f); same retry and the
-    same limit as `post_run_failed`."""
+def post_run_finished(
+    cfg: PipelineEventsConfig,
+    run_id: str,
+    job_name: str,
+    log: object | None = None,
+) -> None:
+    """POST one successful-run notification (plan 1f); same retry, the same
+    limit and the same `ADM-5` skipped-module handling as `post_run_failed`."""
     if not cfg.run_token:
         return
-    _post_event(cfg, RUN_FINISHED_PATH, run_id, job_name)
+    try:
+        _post_event(cfg, RUN_FINISHED_PATH, run_id, job_name)
+    except module_gate.ModuleDisabledError as err:
+        module_gate.log_module_disabled_once(err.feature, err.path, log)
 
 
 def evaluate_failed_run(context: RunFailureSensorContext) -> None:
@@ -196,7 +222,7 @@ def evaluate_failed_run(context: RunFailureSensorContext) -> None:
         )
         return
     try:
-        post_run_failed(cfg, run.run_id, run.job_name)
+        post_run_failed(cfg, run.run_id, run.job_name, getattr(context, "log", None))
     except requests.RequestException as err:
         # Dagster does not retry (module docstring): the cursor has moved
         # past this run, so after the in-tick attempts this report is lost.
@@ -225,7 +251,7 @@ def evaluate_finished_run(context: RunStatusSensorContext) -> None:
         )
         return
     try:
-        post_run_finished(cfg, run.run_id, run.job_name)
+        post_run_finished(cfg, run.run_id, run.job_name, getattr(context, "log", None))
     except requests.RequestException as err:
         context.log.warning(
             "POST /api/pipelines/events/run-finished gave up for run %s (job %s), "
