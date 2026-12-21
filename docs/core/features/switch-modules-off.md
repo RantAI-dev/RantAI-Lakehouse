@@ -6,7 +6,7 @@
 | Backlog | `ADM-5` |
 | Kind | Feature |
 | Spec | `docs/core/specs/adm-5.md` |
-| Status | Planned |
+| Status | Building |
 | Priority | P1 (wanted before the first production install) |
 | Owner | In the base |
 | Acceptor | In the base (QA) |

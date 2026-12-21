@@ -130,10 +130,19 @@ linked section.
 | Email: alerts, digests and scheduled reports | `SMTP_HOST` and the other `SMTP_*` settings; `CONSOLE_PUBLIC_URL` for the link in a report |
 | Single sign-on | Set in the console under **Settings → Sign-in**, or in `/opt/rantai-lakehouse/.env` with `OIDC_ISSUER`, `OIDC_CLIENT_ID` and the sign-in URLs |
 | Signed dashboard embeds | `EMBED_SECRET` |
+| Switch a module or connector type off | `LAKEHOUSE_DISABLED_MODULES` and `LAKEHOUSE_DISABLED_CONNECTOR_TYPES` (comma-separated names; empty keeps everything on; restart the API) |
 
 Each one is explained in [docs/OPERATIONS.md](docs/OPERATIONS.md), "Features
 unavailable in the local stack". Every setting is listed in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+To hide and refuse features that are already built, set
+`LAKEHOUSE_DISABLED_MODULES` (for example `pipelines,reports`) or
+`LAKEHOUSE_DISABLED_CONNECTOR_TYPES` (for example `Kafka,MongoDB`) in
+`/opt/rantai-lakehouse/.env` and restart the `lakehouse-api` service. The
+switch covers the whole installation, keeps all data, and a mistyped name
+stops the API at start with the list of valid names. See
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md#switch-modules-off).
 
 ## Keep it running
 

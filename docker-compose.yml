@@ -323,6 +323,13 @@ services:
       # SAME value the code location's image is built with, and the two
       # agree.
       GIT_SHA: ${GIT_SHA:-unknown}
+      # ADM-5: hide and refuse modules and connector types for this whole
+      # installation. Comma-separated names; empty keeps everything on. A
+      # mistyped name stops the API at start and lists the valid ones. The
+      # console reads the switched-off lists from GET /api/auth/me, so only
+      # the API needs a restart (no console rebuild) and no data is deleted.
+      LAKEHOUSE_DISABLED_MODULES: ${LAKEHOUSE_DISABLED_MODULES:-}
+      LAKEHOUSE_DISABLED_CONNECTOR_TYPES: ${LAKEHOUSE_DISABLED_CONNECTOR_TYPES:-}
       # ── ClickHouse: points at the compose service by default ──
       CH_URL: ${CH_URL:-http://clickhouse:8123}
       CH_USER: ${CH_USER:-default}
