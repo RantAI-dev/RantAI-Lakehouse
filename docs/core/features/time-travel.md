@@ -77,6 +77,7 @@ Signed by the product owner on 2026-10-09.
 - On Trino the version belongs to the table it is written on: a query that
   reads two raw tables can pin one of them only.
 - A past version cannot be selected by date and time, on either engine.
+- A version that has expired (versions are kept 7 days by default) or never existed cannot be read. The query says so, "This version of the table does not exist or has expired. Choose another version.", and the person picks another one from the version menu (`DATA-85`). The check asks the catalog for the table's versions, so when the catalog cannot answer in 5 seconds the person still reads the general "The engine could not run this statement." with its reference.
 - The version menu lists the namespaces the person may read. When their grants name a namespace whose table count timed out, it is still listed, with no count; a namespace they hold no grant on is not. When there is none, the menu says "No namespace you can read" (`DATA-73`).
 
 ## Acceptance checklist
