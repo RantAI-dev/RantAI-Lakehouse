@@ -132,7 +132,99 @@ saved query with an old pin ends up here and the person is not told why.
 
 ## Handoff
 
-(developer appends here)
+Developer, 2026-12-21. Branch `fix/data-85-missing-version-says-so`, not pushed
+by me.
+
+Commits:
+
+- `ab1574726` tasks 1 and 2 in ONE commit. The pin reader and the catalog
+  check have no caller until the route uses them, so a separate task 1 commit
+  would need an `allow(dead_code)` that task 2 removes at once.
+- `81889dbfd` task 3, the `ops/g8` gate.
+- `2d8b02003` task 4, the feature page.
+
+What changed per decision:
+
+- **D1, D5.** New `rust/crates/lakehouse-api/src/routes/query_pin.rs`:
+  `pins_in(sql, trino)` reads the pins from the parse (`ClickHouseDialect`:
+  every `iceberg_snapshot_id` of a query `SETTINGS`, paired with every raw
+  table from `referenced_tables`; `TrinoDialect` after
+  `normalize_past_version_clause`: each `VERSION AS OF <id>` with its own
+  table). A table-function's or an `INSERT`'s settings are not read. Ids are
+  plain digits only; digits over `i64` are `PinnedVersion::OutOfRange`;
+  anything else is no pin. Only `bronze.<name>` tables are listed
+  (`raw_table_name`, made `pub(crate)`, as are `ALLOWED_SETTING` and
+  `sql_rewrite::canonical_object_name`).
+- **D1, D6.** `any_version_missing` loads each pinned table with
+  `lakehouse_catalog::call` + `rest::load_table_detail` (metadata only) under
+  one 5 s `tokio::time::timeout`; a load error or a timeout logs a warning
+  (no engine text) and answers "not shown". `OutOfRange` is missing without a
+  catalog call.
+- **D2, D3.** `upstream_error::VERSION_MISSING_SENTENCE` and
+  `version_missing_message(reference)`; status stays 422.
+- **D4.** `StatementFailure` gained `unnamed_reference: Option<String>`.
+  `clickhouse_statement_sentence` now returns `Option<&str>` (`None` = not
+  named), and `statement_failure` / `console_statement_failure` take that
+  `Option`, so nothing compares strings. `EngineFailure` carries it too;
+  `run_engine_and_record` calls `name_a_missing_version` only for a failure
+  with it set and at least one pin. Time limits, Stop, outages and row caps
+  never carry it.
+- **D7.** `EngineFailure::with_missing_version`: console response and row get
+  the new text; for `FailureText::Assistant` only `message` (the row and the
+  browser copy) changes, the response (model copy) keeps the engine's trimmed
+  diagnosis.
+- **D8.** The check is raced against `until_stopped` (polls
+  `QueryRun::is_stopped` every 100 ms) in a `tokio::select!`; after it, a
+  stopped run returns `EngineFailure::stopped()`.
+- **D9.** No migration, no console change, no route.
+
+Tests added:
+
+- `src/routes/query_pin.rs` unit tests: ClickHouse plain, through the
+  `icecat_api.` name, subquery, CTE, join with a non-raw table; Trino two
+  pinned tables plus an unpinned one, subquery, CTE; pin only in a literal or
+  a comment (both engines); non-raw tables; `0` and an id over `i64`;
+  non-numeric ids; no pin / unparseable.
+- `tests/query_author_exception.rs` (route, planted engine error, mocked
+  catalog reused from `tests/bronze_inventory.rs`, whose `token_file`,
+  `iceberg_table_json` and `mount_lakekeeper_config` became `pub(crate)`):
+  version missing on both engines (response and History row equal, new
+  sentence, reference, no engine text); version present; catalog down; id
+  over 64 bits with a dead catalog; unknown column with a missing version
+  keeps the column sentence and the catalog gets zero requests; no pin gets
+  zero catalog requests on both engines.
+- `ops/g8/g8_time_travel_test.py`: `step_assert_missing_version_says_so`, on
+  the engine the leg proves.
+
+Verification:
+
+- `python3 -m py_compile ops/g8/g8_time_travel_test.py`: ok.
+- Cargo (fmt, clippy, test, nextest), `bun`, `docker compose`: **cargo not run
+  locally (owner rule); not verified.** Formatting was done by hand.
+- The g8 gate: **not verified** (no containers here).
+
+Where I am unsure it compiles or matches the real client:
+
+1. `tokio::select!` is new in this crate (the `macros` feature is on in the
+   workspace `tokio`); the future of `any_version_missing` must be `Send`
+   inside `tokio::spawn`.
+2. `Err(failure) if failure.unnamed_reference.is_some() => failure` (a move
+   binding with a guard) in `name_a_missing_version`.
+3. The Trino mock answers `POST /v1/statement` with `{"id", "error": {"message",
+   "errorCode", "errorName"}}`, copied from `lakehouse-trino`'s own test; the
+   ClickHouse mock answers `system.` lookups first, as `query_history.rs` does.
+   I could not confirm that a run of `bronze.orders` reaches the engine in
+   these tests without a registered upload claim (the principal sits in the
+   catalog's tenant, as the other tests in that file do).
+4. The catalog mock (`bronze_inventory.rs`'s `iceberg_table_json`) holds one
+   snapshot, id `1`; `GET /v1/namespaces/bronze/tables/orders` is the route
+   `load_table_detail` calls there too.
+5. "Catalog down" uses `http://127.0.0.1:1` with a real token file; I expect
+   `lakehouse_catalog::call` to fail fast (one reconnect), not to time out.
+6. rustfmt: the import line in `query_pin.rs` and the chained calls are
+   formatted by eye; `cargo fmt --check` may ask for small changes.
+
+Skipped: nothing from the plan. A `#[allow]` was not needed.
 
 ## Review
 
