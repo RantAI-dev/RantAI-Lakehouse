@@ -471,6 +471,18 @@ const HOST_CHANGE_NEEDS_CREDENTIALS: &str = "This connector connects using its h
 const NAME_IGNORES_CASE_CONFLICT: &str =
     "A connector with that name already exists (names ignore case).";
 
+/// `ADM-5` D12: refuse a connector type the operator switched off, before
+/// any row, credential or probe exists, or before Dagster is asked anything.
+fn refuse_disabled_connector_type(state: &AppState, kind: &str) -> ApiResult<()> {
+    if state.config.is_connector_type_disabled(kind) {
+        return Err(ApiError::BadRequest(
+            crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE.to_owned(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// `SEC-14` (decision D4): the refusal for `PATCH` changing `host` on a
 /// connector that dials from that column — only a row with no adapter (the
 /// original `kind` dispatch reads `<user>@<host>:<port>/<database>` from
@@ -529,13 +541,8 @@ pub async fn update(
     .collect();
     let stored = connectors::get_connector_dial_info(pool(&state)?, &id).await?;
     // `ADM-5` D12: a connector of a switched-off type cannot be edited.
-    if let Some(stored) = &stored
-        && state.config.is_connector_type_disabled(&stored.kind)
-    {
-        return Err(ApiError::BadRequest(
-            crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE.to_owned(),
-        )
-        .into());
+    if let Some(stored) = &stored {
+        refuse_disabled_connector_type(&state, &stored.kind)?;
     }
     // SEC-14: before anything is written — a connector that dials from
     // `host` would send its stored credential to the new one.
@@ -948,12 +955,7 @@ pub async fn create(
     let kind = required("type", &body.kind)?;
     // `ADM-5` D12: a connector type the operator switched off is refused
     // before any row, credential or probe exists.
-    if state.config.is_connector_type_disabled(&kind) {
-        return Err(ApiError::BadRequest(
-            crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE.to_owned(),
-        )
-        .into());
-    }
+    refuse_disabled_connector_type(&state, &kind)?;
     let direction = required("direction", &body.direction)?;
     if !VALID_DIRECTIONS.contains(&direction.as_str()) {
         return Err(ApiError::BadRequest(format!(
@@ -4417,12 +4419,7 @@ async fn launch_ingest(
     let dial_info = connectors::get_connector_dial_info(pool(&state)?, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
-    if state.config.is_connector_type_disabled(&dial_info.kind) {
-        return Err(ApiError::BadRequest(
-            crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE.to_owned(),
-        )
-        .into());
-    }
+    refuse_disabled_connector_type(&state, &dial_info.kind)?;
     // `SRC-8` F6: a paused connector starts nothing, and this is answered
     // before Dagster is asked anything. Unknown ids stay a 404.
     match schema_change::is_paused(pool(&state)?, &id).await? {

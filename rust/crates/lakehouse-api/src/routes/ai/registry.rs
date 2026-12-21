@@ -3382,8 +3382,7 @@ mod tests {
         for name in assigned.keys() {
             assert!(
                 TOOLS.iter().any(|tool| tool.name == *name),
-                "modules::TOOL_MODULES names {:?}, which is not a registered tool",
-                name
+                "modules::TOOL_MODULES names {name:?}, which is not a registered tool"
             );
         }
         assert_eq!(assigned.len(), TOOLS.len());

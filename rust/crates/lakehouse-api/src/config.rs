@@ -1409,6 +1409,8 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("install_mode", &self.install_mode)
             .field("query_engine", &self.query_engine)
+            .field("disabled_modules", &self.disabled_modules)
+            .field("disabled_connector_types", &self.disabled_connector_types)
             .field("ch_url", &self.ch_url)
             .field("ch_user", &self.ch_user)
             .field("ch_password", &REDACTED)
@@ -4297,8 +4299,8 @@ mod tests {
     #[test]
     fn adm5_disabled_modules_parse_and_expand_d6() {
         let cfg = Config::from_map(&map(&[])).unwrap();
-        assert!(cfg.disabled_modules.is_empty());
-        assert!(cfg.disabled_connector_types.is_empty());
+        assert_eq!(cfg.disabled_modules, Vec::<crate::modules::Module>::new());
+        assert_eq!(cfg.disabled_connector_types, Vec::<String>::new());
 
         let cfg = Config::from_map(&map(&[
             (
