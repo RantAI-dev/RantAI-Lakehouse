@@ -299,6 +299,8 @@ export type { ServerHealth } from "./contracts/version"
 // other auth methods (login/logout/me/change-password) stay imported
 // directly by `AuthProvider` and the login/change-password pages; see
 // `services/clients/auth.ts`'s module doc comment for why the split.
+/** The installation-wide module switch shapes (`ADM-5` D14) a feature reads from `@/services`. */
+export type { AuthMe, ModuleKey } from "./contracts/auth"
 export const authService = {
   providers: authClient.providers,
   listSessions: authClient.listSessions,

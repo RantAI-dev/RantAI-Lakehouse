@@ -8,6 +8,7 @@ import { Popover, PopoverAnchor, PopoverContent, PopoverDescription, PopoverHead
 import { Textarea } from "@/components/ui/textarea";
 import { useSlidingIndicator } from "@/hooks/use-sliding-indicator";
 import { useService } from "@/hooks/use-service";
+import { useOptionalAuth } from "@/features/auth/auth-provider";
 import { cn } from "@/lib/utils";
 import { assetService, type Asset } from "@/services";
 import { useCopilotSelect, type Mode, type TableMention } from "./use-copilot";
@@ -92,7 +93,9 @@ export function ToolsMenu({
   enabledCaps: Set<string>;
   toggleCap: (key: string) => void;
 }) {
-  const avail = capsForMode(mode);
+  // `ADM-5` D13: a switched-off module's group is not offered in the Tools menu.
+  const disabledModules = useOptionalAuth()?.disabledModules ?? [];
+  const avail = capsForMode(mode, disabledModules);
   const onCount = avail.filter((c) => enabledCaps.has(c.key)).length;
   const limited = onCount < avail.length;
 

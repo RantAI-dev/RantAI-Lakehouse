@@ -53,7 +53,7 @@ export function AppFrame({ children }: Readonly<{ children: React.ReactNode }>) 
 }
 
 function AuthenticatedShell({ children }: Readonly<{ children: React.ReactNode }>) {
-  const { status, hasPermission } = useAuth();
+  const { status, hasPermission, isModuleDisabled } = useAuth();
   const pathname = usePathname();
 
   if (status !== "authenticated") {
@@ -65,8 +65,12 @@ function AuthenticatedShell({ children }: Readonly<{ children: React.ReactNode }
     return <AppShellSkeleton pathname={pathname ?? "/"} />;
   }
 
+  // `ADM-5` decisions 5 and D14: with the assistant module switched off the
+  // Copilot provider, dock and side panel do not mount at all, so no page
+  // sends an AI request the server would answer with module_disabled.
   const hasAssistant =
-    hasPermission("assistant:use") || hasPermission("assistant:ask");
+    (hasPermission("assistant:use") || hasPermission("assistant:ask")) &&
+    !isModuleDisabled("assistant");
 
   if (hasAssistant) {
     return (

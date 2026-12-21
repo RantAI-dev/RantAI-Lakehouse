@@ -16,6 +16,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { formatRelativeTime } from "@/lib/format"
+import {
+  isConnectorSwitchedOff,
+  SWITCHED_OFF_LABEL,
+  SWITCHED_OFF_TITLE,
+} from "@/lib/connectors/switched-off"
 import { HEALTH_LABEL, type Health } from "@/lib/status"
 import type { Connector } from "@/services/contracts/connectors"
 
@@ -68,7 +73,10 @@ export function failureStreakLabel(streak: number): string | null {
  * the row opens it too (`onRowClick` in `connectors-page.tsx`), so the row's
  * own controls stop their clicks from reaching the row.
  */
-export function getConnectorColumns(): ColumnDef<Connector>[] {
+export function getConnectorColumns(
+  /** `ADM-5` D14: the session's switched-off connector types, for the row badge fallback. */
+  disabledConnectorTypes: readonly string[] = []
+): ColumnDef<Connector>[] {
   return [
     {
       accessorKey: "name",
@@ -79,16 +87,25 @@ export function getConnectorColumns(): ColumnDef<Connector>[] {
         const r = row.original
         return (
           <div>
-            <Link
-              href={`/connectors/${r.id}`}
-              // Without this a press on the name also reaches the row's own
-              // press, which would push the page a second time, and a
-              // "new tab" click would open it in this tab as well.
-              onClick={(event) => event.stopPropagation()}
-              className="text-left font-medium hover:underline focus-visible:underline focus:outline-none"
-            >
-              {r.name}
-            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                href={`/connectors/${r.id}`}
+                // Without this a press on the name also reaches the row's own
+                // press, which would push the page a second time, and a
+                // "new tab" click would open it in this tab as well.
+                onClick={(event) => event.stopPropagation()}
+                className="text-left font-medium hover:underline focus-visible:underline focus:outline-none"
+              >
+                {r.name}
+              </Link>
+              {/* `ADM-5` D12 / `ADM-5-AC8`: a connector of a switched-off type
+                  stays listed, marked so nobody expects it to load or run. */}
+              {isConnectorSwitchedOff(r, disabledConnectorTypes) ? (
+                <Pill tone="warning" title={SWITCHED_OFF_TITLE}>
+                  {SWITCHED_OFF_LABEL}
+                </Pill>
+              ) : null}
+            </div>
             <p className="text-xs text-muted-foreground">{r.type}</p>
           </div>
         )

@@ -1,7 +1,36 @@
 import { describe, expect, it } from "bun:test"
 import { readFileSync } from "node:fs"
 
-import { CAPABILITIES, toolsFromCaps } from "./capabilities"
+import { CAPABILITIES, capsForMode, toolsFromCaps } from "./capabilities"
+
+// ADM-5 D13: the Tools menu hides capability groups whose module is switched
+// off, and the turn's allowlist carries none of that group's tools.
+describe("capabilities with modules switched off (ADM-5)", () => {
+  it("hides the group of a switched-off module from the Tools menu, in both modes", () => {
+    expect(capsForMode("build", ["pipelines"]).map((c) => c.key)).not.toContain("pipeline")
+    expect(capsForMode("ask", ["pipelines"]).map((c) => c.key)).not.toContain("pipeline")
+    expect(capsForMode("build", ["dashboards"]).map((c) => c.key)).not.toContain("dashboard")
+    expect(capsForMode("ask", ["dashboards"]).map((c) => c.key)).not.toContain("dashboard")
+    expect(capsForMode("build", ["query_studio"]).map((c) => c.key)).not.toContain("queries")
+    expect(capsForMode("build", ["governance"]).map((c) => c.key)).not.toContain("governance")
+    // Alerts is a write capability, so Ask already hides it; Build hides it when alerts is off.
+    expect(capsForMode("build", ["alerts"]).map((c) => c.key)).not.toContain("alerts")
+    // The core Query Data group stays: it spans catalog/core reads.
+    expect(capsForMode("ask", ["pipelines", "dashboards"]).map((c) => c.key)).toContain("data")
+  })
+
+  it("sends no tools of a switched-off module and keeps the unrelated ones", () => {
+    expect(toolsFromCaps(new Set(["pipeline"]), "build", ["pipelines"])).toEqual([])
+    expect(toolsFromCaps(new Set(["dashboard"]), "build", ["dashboards"])).toEqual([])
+    expect(toolsFromCaps(new Set(["alerts"]), "build", ["alerts"])).toEqual([])
+    expect(toolsFromCaps(new Set(["pipeline", "data"]), "build", ["pipelines"])).toContain("run_sql")
+    expect(toolsFromCaps(new Set(["pipeline", "data"]), "build", ["pipelines"])).not.toContain("list_pipelines")
+    // Another module's switch leaves pipelines alone.
+    expect(toolsFromCaps(new Set(["pipeline"]), "build", ["dashboards"])).toContain("list_pipelines")
+    // Nothing switched off keeps the full list.
+    expect(toolsFromCaps(new Set(["pipeline"]), "build", [])).toContain("list_pipelines")
+  })
+})
 
 describe("the pipeline run log tool (AI-51)", () => {
   it("is offered in ask and build with the pipeline capability", () => {

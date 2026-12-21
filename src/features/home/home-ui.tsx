@@ -11,6 +11,14 @@ import { cn } from "@/lib/utils"
 
 export { EASE, FOCUS }
 
+/** The time-of-day greeting shared by Home and its assistant-off fallback. */
+export function greeting(): string {
+  const h = new Date().getHours()
+  if (h < 12) return "Good morning"
+  if (h < 18) return "Good afternoon"
+  return "Good evening"
+}
+
 /**
  * The surface every Home widget sits on (`WEB-17`): the dashboard page's
  * soft tile (`SOFT_TILE_FRAME`, `BI-61`), so Home and a dashboard read as

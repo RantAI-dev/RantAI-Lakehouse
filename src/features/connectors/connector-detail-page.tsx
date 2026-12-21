@@ -23,6 +23,12 @@ import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { useService, useServiceAction } from "@/hooks/use-service"
 import { SECRET_MANAGER_LABEL, type SecretManager } from "@/lib/connectors/secret-reference"
+import {
+  isConnectorSwitchedOff,
+  SWITCHED_OFF_LABEL,
+  SWITCHED_OFF_RUN_REASON,
+  SWITCHED_OFF_TITLE,
+} from "@/lib/connectors/switched-off"
 import { runConnectionTest } from "@/lib/connectors/run-connection-test"
 import { TEST_OUTCOME_TOAST, testOutcome, type TestOutcome } from "@/lib/connectors/test-result"
 import { formatDateTime, formatRelativeTime } from "@/lib/format"
@@ -221,7 +227,14 @@ function SourcesLink() {
  * the number of saved tables, and Connection tests a red `1` while the latest
  * test failed.
  */
-export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }) {
+export function ConnectorDetailPage({
+  connectorId: id,
+  disabledConnectorTypes = [],
+}: {
+  connectorId: string
+  /** `ADM-5` D14: the installation's switched-off connector type names, passed by the route. */
+  disabledConnectorTypes?: readonly string[]
+}) {
   const router = useRouter()
   const pathname = usePathname()
   const searchParams = useSearchParams()
@@ -346,6 +359,9 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
     )
   }
   const c = state.data
+  // `ADM-5` D12 / `ADM-5-AC8`: an existing connector of a switched-off type
+  // stays readable and listed, marked here, and cannot be run.
+  const switchedOff = isConnectorSwitchedOff(c, disabledConnectorTypes)
   const pausedPill = c.pausedReason ? <Pill tone="warning">Paused: {c.pausedReason}</Pill> : null
   const inUse = c.dependentPipelines.length
   const latest = latestProbe.data?.results[0]
@@ -375,6 +391,13 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
         title={c.name}
         titleAccessory={
           <>
+            {/* `ADM-5` D12 / `ADM-5-AC8`: an existing connector of a switched-off
+                type stays listed and readable, marked "Switched off". */}
+            {switchedOff ? (
+              <Pill tone="warning" title={SWITCHED_OFF_TITLE}>
+                {SWITCHED_OFF_LABEL}
+              </Pill>
+            ) : null}
             {/* `SRC-75` D7 (QA `LH-SRC-3-09` finding 6): while paused, the pause takes the health badge's place.
                 The stored health describes the last runs and is shown again after resume. */}
             {signedOut ? <Pill tone="warning">Not signed in</Pill> : (pausedPill ?? <HealthBadge health={c.health} />)}
@@ -496,6 +519,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
               onPaused={state.reload}
               onRunEnded={handleRunEnded}
               signInReason={signedOut ? "Sign in on the connector page before running." : null}
+              switchedOffReason={switchedOff ? SWITCHED_OFF_RUN_REASON : null}
             />
           </TabsContent>
           {capturesChanges ? (

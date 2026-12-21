@@ -138,16 +138,19 @@ export function AppNavbar() {
   const branding = useBranding()
   const pageTitle = pageTitleFor(pathname, branding.name)
   const router = useRouter()
-  const { user, activeTenantId, setActiveTenant, hasPermission } = useAuth()
+  const { user, activeTenantId, setActiveTenant, hasPermission, isModuleDisabled } = useAuth()
   const copilot = useCopilot()
-  const hasAssistant = hasPermission("assistant:use") || hasPermission("assistant:ask")
+  // `ADM-5` D14: a switched-off assistant hides the Copilot entry, and a
+  // switched-off alerts module hides the bell's Alerts link (its mention and
+  // report rows stay: they open dashboards, which may still be on).
+  const hasAssistant = (hasPermission("assistant:use") || hasPermission("assistant:ask")) && !isModuleDisabled("assistant")
   // QA LH-ADM-13-04 (ADM-22): the bell's /alerts parts are drawn only for a
   // caller the route guard lets into /alerts, asked through the same table the
   // guard and the sidebar ask (`canOpen`, `nav-config.ts`) — no second list of
   // permissions lives here. The mention list is NOT one of those parts: its
   // rows open `/dashboards/<board>?comments=1`, so a Dashboard Viewer who was
   // @mentioned keeps the bell (review 1 on ADM-22).
-  const canOpenAlerts = canOpen("/alerts", hasPermission)
+  const canOpenAlerts = canOpen("/alerts", hasPermission) && !isModuleDisabled("alerts")
   const isCopilotPage = pathname?.startsWith("/copilot")
   // Bell dot lights only for a real, currently open/pending item — never
   // on `supported: false` (an unsupported deployment shows no dot, not a

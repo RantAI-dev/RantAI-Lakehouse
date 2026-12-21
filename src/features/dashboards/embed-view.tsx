@@ -17,6 +17,7 @@ import type { BoardTab, LayoutMap, PhoneTile } from "@/services";
 import { TabBar } from "./tab-bar";
 import type { TileFailure } from "@/services/contracts/dashboards";
 import { EMBED_UNAVAILABLE, embedRefusalMessage } from "./embed-refusal";
+import { MODULE_DISABLED_MESSAGE } from "@/lib/modules";
 import { PasswordGate, TICKET_HEADER, openPublic, readTicket } from "./public-link-access";
 import { DEFAULT_EMBED_LOOK, EMBED_TRANSPARENT_CLASS, themeFor, type EmbedLook } from "@/lib/embed-look";
 import { EmbedFilterBar, type EmbedFilter, type ViewerFilter } from "./embed-filter-bar";
@@ -133,6 +134,7 @@ export function EmbedView({
           // unlock route). Deliberately NOT `apiFetch`, as below.
           const result = await openPublic<Payload>(token ?? "");
           if (!alive) return;
+          if (result.kind === "switched_off") { setRefusal(MODULE_DISABLED_MESSAGE); setState("notfound"); return; }
           if (result.kind === "gone") { setRefusal(LINK_GONE); setState("notfound"); return; }
           if (result.kind === "password") { setState("password"); return; }
           if (result.kind === "error") { setState("error"); return; }

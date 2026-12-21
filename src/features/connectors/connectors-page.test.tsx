@@ -96,10 +96,10 @@ function stubFetch(connectors: unknown[] = []): string[] {
   return urls
 }
 
-function renderPage() {
+function renderPage(props: { disabledConnectorTypes?: string[]; uploadsDisabled?: boolean } = {}) {
   return render(
     <TableProviders>
-      <ConnectorsPage />
+      <ConnectorsPage {...props} />
     </TableProviders>
   )
 }
@@ -150,6 +150,17 @@ describe("ConnectorsPage tabs", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Connectors" }))
     await waitFor(() => expect(screen.getByRole("tab", { name: "Connectors" }).getAttribute("aria-selected")).toBe("true"))
     expect(window.history.replaceState).toHaveBeenLastCalledWith(null, "", "/connectors")
+  })
+
+  it("hides Upload file and the Uploaded files tab when the uploads module is switched off (ADM-5)", async () => {
+    url.search = "?tab=uploads"
+    const urls = stubFetch()
+    renderPage({ uploadsDisabled: true })
+    expect(await screen.findByText("No connectors")).toBeDefined()
+    expect(screen.getByRole("tab", { name: "Connectors" }).getAttribute("aria-selected")).toBe("true")
+    expect(screen.queryByRole("tab", { name: "Uploaded files" })).toBeNull()
+    expect(screen.queryByText("Upload file")).toBeNull()
+    expect(urls).not.toContain("/api/uploads")
   })
 })
 
@@ -260,6 +271,30 @@ describe("ConnectorsPage paused connectors", () => {
     expect(within(row).queryByText("Healthy")).toBeNull()
     const other = screen.getByRole("link", { name: "events" }).closest("tr") as HTMLElement
     expect(within(other).queryByText(/Paused/)).toBeNull()
+  })
+})
+
+// ADM-5 D12/D14 / ADM-5-AC8: a connector of a switched-off type stays
+// listed, marked "Switched off".
+describe("ConnectorsPage switched-off connector types (ADM-5)", () => {
+  function rowOf(name: string): HTMLElement {
+    return screen.getByRole("link", { name }).closest("tr") as HTMLElement
+  }
+
+  it("marks a connector the API flagged switchedOff, and no other row", async () => {
+    stubFetch([{ ...CONNECTORS[0], switchedOff: true }, CONNECTORS[1]])
+    renderPage()
+    await screen.findByRole("link", { name: "db demo" })
+    expect(within(rowOf("db demo")).getByText("Switched off")).toBeDefined()
+    expect(within(rowOf("events")).queryByText("Switched off")).toBeNull()
+  })
+
+  it("also marks a connector whose type is in the session's disabledConnectorTypes list", async () => {
+    stubFetch(CONNECTORS)
+    renderPage({ disabledConnectorTypes: ["Kafka"] })
+    await screen.findByRole("link", { name: "events" })
+    expect(within(rowOf("events")).getByText("Switched off")).toBeDefined()
+    expect(within(rowOf("db demo")).queryByText("Switched off")).toBeNull()
   })
 })
 

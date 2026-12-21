@@ -5,6 +5,8 @@ import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
 import { KeyRound } from "lucide-react"
 import { PASSWORD_CHANGE_PATH, useAuth } from "@/features/auth/auth-provider"
+import { ModuleSwitchedOff } from "@/components/module-gate"
+import { isModuleDisabledIn, moduleForPath } from "@/lib/modules"
 import { canOpen, isKnownRoute, NAV_GROUPS } from "./nav-config"
 import { Button } from "@/components/ui/button"
 import { EmptyState, NotFoundState, PermissionState } from "@/components/patterns/page-states"
@@ -44,7 +46,7 @@ function queryStudioDenial(pathname: string): ServiceError | undefined {
 export function RouteGuard({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() ?? "/"
   const router = useRouter()
-  const { hasPermission, user } = useAuth()
+  const { hasPermission, user, disabledModules } = useAuth()
 
   const hasAssistant =
     hasPermission("assistant:use") || hasPermission("assistant:ask")
@@ -54,13 +56,19 @@ export function RouteGuard({ children }: { children: React.ReactNode }) {
   const firstAllowedHref = React.useMemo(() => {
     for (const group of NAV_GROUPS) {
       for (const item of group.items) {
-        if (item.href !== "/" && canOpen(item.href, hasPermission)) {
+        if (
+          item.href !== "/" &&
+          canOpen(item.href, hasPermission) &&
+          // `ADM-5` D14: the landing fallback never sends a person to a
+          // module the installation switched off.
+          !isModuleDisabledIn(disabledModules, item.module)
+        ) {
           return item.href
         }
       }
     }
     return null
-  }, [hasPermission])
+  }, [hasPermission, disabledModules])
 
   React.useEffect(() => {
     if (pathname === "/" && !hasAssistant && firstAllowedHref) {
@@ -87,6 +95,16 @@ export function RouteGuard({ children }: { children: React.ReactNode }) {
         }
       />
     )
+  }
+
+  // `ADM-5` D14 / `ADM-5-AC3`: a switched-off module's URL shows the fixed
+  // switched-off page, even for a caller whose role would not open the page
+  // — never the module content, never a permission error, and the page
+  // component never mounts or sends a request. Home is excluded: decision 5
+  // gives it the Data Explorer fallback instead.
+  const pathModule = moduleForPath(pathname)
+  if (pathModule && isModuleDisabledIn(disabledModules, pathModule)) {
+    return <ModuleSwitchedOff />
   }
 
   // Exception for Home ('/'):
