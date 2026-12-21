@@ -229,3 +229,19 @@ Skipped: nothing from the plan. A `#[allow]` was not needed.
 ## Review
 
 (planner appends here)
+
+### Review round 1 (planner, 2026-12-21, head `8a83aeb28`)
+
+Diff read against D1–D9 and `AGENTS.md`. No `BLOCKER`, no `SHOULD-FIX`.
+
+- D1, D5: the pins come from the parse with each engine's dialect, and the
+  catalog answers. The engine's text is not read.
+- D4: `clickhouse_statement_sentence` returns `None` for an unnamed code, and
+  `unnamed_reference` carries it. No sentence is compared.
+- D6: a catalog that is down, slow or without the table keeps the default
+  sentence; there is one 5 s limit for the whole check.
+- D7, D8: the model's copy is untouched, and a Stop ends the check.
+- Tasks 1 and 2 are one commit: the module has no caller before task 2.
+  Accepted.
+- Not verified locally (no cargo on this VM). CI on the PR is the check, and
+  the `g8-time-travel` legs are the proof against both real engines.
