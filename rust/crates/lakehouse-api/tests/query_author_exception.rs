@@ -591,8 +591,7 @@ async fn catalog_holding_orders() -> MockServer {
     Mock::given(method("GET"))
         .and(path("/v1/namespaces/bronze/tables/orders"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(iceberg_table_json("orders", &fields, 4096)),
+            ResponseTemplate::new(200).set_body_string(iceberg_table_json("orders", &fields, 4096)),
         )
         .mount(&lakekeeper)
         .await;

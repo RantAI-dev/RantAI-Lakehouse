@@ -25,7 +25,9 @@ use std::time::Duration;
 
 use iceberg::TableIdent;
 use lakehouse_iceberg::rest;
-use sqlparser::ast::{Expr, Query, TableFactor, TableVersion, Value, ValueWithSpan, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, Query, TableFactor, TableVersion, Value, ValueWithSpan, Visit, Visitor,
+};
 use sqlparser::dialect::ClickHouseDialect;
 use sqlparser::parser::Parser;
 
@@ -221,9 +223,10 @@ async fn check_pins(state: &AppState, pins: &[Pin]) -> bool {
         let Some(held) = snapshot_ids(state, table).await else {
             continue;
         };
-        let lacks = pins.iter().filter(|pin| pin.table == table).any(|pin| {
-            matches!(pin.version, PinnedVersion::Id(id) if !held.contains(&id))
-        });
+        let lacks = pins
+            .iter()
+            .filter(|pin| pin.table == table)
+            .any(|pin| matches!(pin.version, PinnedVersion::Id(id) if !held.contains(&id)));
         if lacks {
             return true;
         }
@@ -246,7 +249,13 @@ async fn snapshot_ids(state: &AppState, table: &str) -> Option<Vec<i64>> {
     })
     .await;
     match detail {
-        Ok(detail) => Some(detail.snapshots.iter().map(|snapshot| snapshot.id).collect()),
+        Ok(detail) => Some(
+            detail
+                .snapshots
+                .iter()
+                .map(|snapshot| snapshot.id)
+                .collect(),
+        ),
         Err(err) => {
             tracing::warn!(
                 ?err,

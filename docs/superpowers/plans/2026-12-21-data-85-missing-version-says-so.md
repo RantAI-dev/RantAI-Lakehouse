@@ -226,6 +226,8 @@ Where I am unsure it compiles or matches the real client:
 
 Skipped: nothing from the plan. A `#[allow]` was not needed.
 
+rustfmt follow-up (PR #904 CI): four layout changes applied as the coordinator gave them, no other change; cargo not run, not verified.
+
 ## Review
 
 (planner appends here)
