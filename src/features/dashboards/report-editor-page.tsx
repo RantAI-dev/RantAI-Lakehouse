@@ -176,7 +176,8 @@ function ReportEditor({ view }: { view: ReportView | null }) {
   const auth = useAuth()
   const me = auth.user?.id
   // BI-62 D8: the assistant's entries are for a person who may use it, as the app frame decides (`app-frame.tsx`).
-  const hasAssistant = auth.hasPermission("assistant:use") || auth.hasPermission("assistant:ask")
+  // `ADM-5 Opus review fix (S8)`: also hidden when the installation switched `assistant` off.
+  const hasAssistant = (auth.hasPermission("assistant:use") || auth.hasPermission("assistant:ask")) && !auth.isModuleDisabled("assistant")
   const charts = useReportCharts()
   const foldersState = useService((s) => dashboardService.listFolders(s), [])
   const folders = React.useMemo(() => folderChoices(labelledFolders(foldersState.data ?? [], me), me), [foldersState.data, me])

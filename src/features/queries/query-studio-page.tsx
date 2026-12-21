@@ -52,9 +52,12 @@ const PANEL_BESIDE_WIDTH = 1024
 
 /** Query Studio: SQL or a question in words, run against the lakehouse, with the plan before and the rows after. */
 export function QueryStudioPage() {
-  const { user, activeTenantId } = useAuth()
+  const { user, activeTenantId, isModuleDisabled } = useAuth()
   // QA LH-QS-1-04 (QS-8): the draft belongs to one person in one tenant.
   const draftKey = user ? queryDraftKey(user.id, activeTenantId) : null
+  // `ADM-5 Opus review fix (S8)`: no Ask tab or natural-language controls
+  // when the installation switched the assistant module off.
+  const askEnabled = !isModuleDisabled("assistant")
   // A different owner gets a new workspace. The first key is not a change:
   // the session may answer after the page has mounted.
   const [generation, setGeneration] = React.useState(0)
@@ -66,7 +69,7 @@ export function QueryStudioPage() {
   }, [draftKey])
   // `key` remounts the workspace, so the old one flushes its tabs under its
   // own key as it unmounts and the new one starts from its owner's entry.
-  return <QueryStudioWorkspace key={generation} draftKey={draftKey} />
+  return <QueryStudioWorkspace key={generation} draftKey={draftKey} askEnabled={askEnabled} />
 }
 
 type StudioDialog = "format" | "shortcuts" | "time-travel" | null
@@ -82,10 +85,10 @@ type StudioDialog = "format" | "shortcuts" | "time-travel" | null
  * The Saved and History cards that sat beside the editor are gone: the
  * sections are their pages, and their rows open a query here.
  */
-function QueryStudioWorkspace({ draftKey }: { draftKey: string | null }) {
+function QueryStudioWorkspace({ draftKey, askEnabled }: { draftKey: string | null; askEnabled: boolean }) {
   // All the query state lives in the hook; this file is the layout and the
   // page's own controls (panel, dialogs, command menu).
-  const studio = useQueryStudio(draftKey)
+  const studio = useQueryStudio(draftKey, askEnabled)
   const { engine: studioEngine, setEngine } = studio
   const router = useRouter()
   const { hasPermission } = useAuth()
@@ -199,6 +202,7 @@ function QueryStudioWorkspace({ draftKey }: { draftKey: string | null }) {
 
   const actions = studioActions({
     studio,
+    askEnabled,
     onSave: () => openSavePage(),
     onSaveAsNew: () => openSavePage("create"),
     onSaveAsSource: canAuthorSources ? openSaveSourcePage : undefined,
@@ -282,14 +286,14 @@ function QueryStudioWorkspace({ draftKey }: { draftKey: string | null }) {
       <div className="-mx-4 mt-4 flex flex-col border-t border-border sm:-mx-5 lg:-mx-6 lg:flex-row lg:items-start">
         <Tabs
           value={studio.tab}
-          onValueChange={(v) => studio.setTab(v === "sql" ? "sql" : "nl")}
+          onValueChange={(v) => studio.setTab(v === "sql" || !askEnabled ? "sql" : "nl")}
           className="min-w-0 flex-1 gap-0"
         >
           <div className="flex h-11 items-center border-b border-border px-3 sm:px-4">
             <QueryTabBar studio={studio} />
           </div>
           <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 sm:px-4">
-            <ModeTabs />
+            <ModeTabs askEnabled={askEnabled} />
             <TimeTravelChip
               sql={studio.sql}
               known={picked}
@@ -322,9 +326,11 @@ function QueryStudioWorkspace({ draftKey }: { draftKey: string | null }) {
               availableEngines={availableEngines}
             />
           </TabsContent>
-          <TabsContent value="nl" className="px-3 sm:px-4">
-            <NaturalLanguagePanel studio={studio} />
-          </TabsContent>
+          {askEnabled ? (
+            <TabsContent value="nl" className="px-3 sm:px-4">
+              <NaturalLanguagePanel studio={studio} />
+            </TabsContent>
+          ) : null}
 
           <div className="mt-3 space-y-3 border-t border-border px-3 pt-3 pb-4 sm:px-4">
             {studio.explain.error ? (

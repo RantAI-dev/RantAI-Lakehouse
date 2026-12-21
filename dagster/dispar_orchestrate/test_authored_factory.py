@@ -592,6 +592,67 @@ class CompileSqlTest(unittest.TestCase):
             self._post_returning(200, {"sql": None, "readsIceberg": False})
         )
 
+    def test_a_404_module_disabled_raises_the_typed_skip_before_raise_for_status(self) -> None:
+        """`ADM-5 Opus review fix (B2)`: pipelines off is a clean skip, not a
+        refusal failure or a retry."""
+        module_gate.reset_logged_for_tests()
+        resp = self._post_returning(
+            404,
+            {
+                "error": "module_disabled",
+                "message": "This feature is switched off on this installation.",
+            },
+        )
+        resp.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        with mock.patch.object(authored_factory.requests, "post", return_value=resp):
+            with self.assertRaises(module_gate.ModuleDisabledError) as raised:
+                authored_factory._compiled_sql(_cfg(), "pl-s1")
+        self.assertEqual(raised.exception.feature, "pipelines")
+        self.assertEqual(
+            raised.exception.path, "/api/pipelines/runnable/pl-s1/compile"
+        )
+
+    def test_module_disabled_on_compile_skips_the_run_cleanly_and_logs_once(self) -> None:
+        module_gate.reset_logged_for_tests()
+        resp = mock.Mock(status_code=404)
+        resp.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        resp.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        run_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx = build_op_context(op_config={"full_refresh": False})
+        warnings: list[str] = []
+        ctx.log.warning = lambda msg, *a, **kw: warnings.append(str(msg))
+        with (
+            mock.patch.object(
+                authored_factory.AuthoredPipelineConfig,
+                "from_env",
+                return_value=_cfg(),
+            ),
+            mock.patch.object(
+                authored_factory.ClickHouseTarget,
+                "from_env",
+                return_value=ClickHouseTarget("http://ch", "default", ""),
+            ),
+            mock.patch.object(
+                authored_factory.requests, "post", return_value=resp
+            ) as mocked_post,
+            mock.patch.object(authored_factory, "_ch_exec") as mocked_exec,
+        ):
+            first = run_fn(ctx)
+            second = run_fn(ctx)
+        self.assertEqual(first, {"rows": 0, "skipped_verbs": ["module_disabled"]})
+        self.assertEqual(second, {"rows": 0, "skipped_verbs": ["module_disabled"]})
+        self.assertEqual(mocked_post.call_count, 2)
+        mocked_exec.assert_not_called()
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("module_disabled", warnings[0])
+
 
 class OpForPipelineTest(unittest.TestCase):
     """Executes the built op's own function directly (not through a full
@@ -3459,6 +3520,79 @@ class PublishCheckTest(unittest.TestCase):
         with self.assertRaises(requests_module.ConnectionError):
             self._run(fail, published=self._published())
         self.assertFalse(any(s.startswith("EXCHANGE TABLES") for s in self.exec_calls))
+
+    def test_a_404_module_disabled_raises_the_typed_skip_before_raise_for_status(self) -> None:
+        module_gate.reset_logged_for_tests()
+        response = mock.Mock(status_code=404)
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        with mock.patch.object(
+            authored_factory.requests, "post", return_value=response
+        ):
+            with self.assertRaises(module_gate.ModuleDisabledError) as raised:
+                authored_factory._publish_check(_cfg(), "pl-s1", "run-1", [])
+        self.assertEqual(raised.exception.feature, "pipelines")
+        self.assertEqual(
+            raised.exception.path, "/api/pipelines/runnable/pl-s1/publish-check"
+        )
+
+    def test_module_disabled_on_publish_check_aborts_staging_and_skips_cleanly(
+        self,
+    ) -> None:
+        module_gate.reset_logged_for_tests()
+        response = mock.Mock(status_code=404)
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        op_fn = authored_factory._op_for_pipeline(_ready_pipeline())
+        ctx = build_op_context(op_config={"full_refresh": False})
+        warnings: list[str] = []
+        ctx.log.warning = lambda msg, *a, **kw: warnings.append(str(msg))
+        fake_prepared = mock.Mock(zone="silver", table="orders_clean")
+        with (
+            mock.patch.object(
+                authored_factory,
+                "_compiled_sql",
+                return_value=_compiled_run(self.OUTPUT, False),
+            ),
+            mock.patch.object(
+                authored_factory.AuthoredPipelineConfig,
+                "from_env",
+                return_value=_cfg(),
+            ),
+            mock.patch.object(
+                authored_factory.ClickHouseTarget,
+                "from_env",
+                return_value=ClickHouseTarget("http://ch", "default", ""),
+            ),
+            mock.patch.object(
+                authored_factory, "prepare_write", return_value=fake_prepared
+            ),
+            mock.patch.object(authored_factory, "abort_write") as mocked_abort,
+            mock.patch.object(authored_factory, "commit_write") as mocked_commit,
+            mock.patch.object(
+                authored_factory.requests, "post", return_value=response
+            ) as mocked_post,
+        ):
+            first = op_fn(ctx)
+            second = op_fn(ctx)
+        self.assertEqual(first, {"rows": 0, "skipped_verbs": ["module_disabled"]})
+        self.assertEqual(second, {"rows": 0, "skipped_verbs": ["module_disabled"]})
+        self.assertEqual(mocked_post.call_count, 2)
+        self.assertIn("/publish-check", mocked_post.call_args.args[0])
+        self.assertEqual(mocked_abort.call_count, 2)
+        mocked_commit.assert_not_called()
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("module_disabled", warnings[0])
 
     def test_the_check_is_sent_the_mode_and_rows_of_each_staged_table(self) -> None:
         pipeline = _ready_pipeline()

@@ -69,6 +69,17 @@ function open() {
 
 const writes = (calls: Call[]) => calls.filter((c) => c.method !== "GET")
 
+describe("ShareDialog: switched-off embed module (ADM-5 review fix S3)", () => {
+  it("hides public-link and signed-embedding controls and does not read embed-info", async () => {
+    const calls = stub(INFO)
+    render(<ShareDialog board="b_1" dashName="Sales" open onOpenChange={() => {}} embedDisabled />)
+    await screen.findByText("People")
+    expect(screen.queryByText("Public link")).toBeNull()
+    expect(screen.queryByLabelText("Signed embedding")).toBeNull()
+    expect(calls.some((call) => call.url.includes("/api/dashboard/embed-info"))).toBe(false)
+  })
+})
+
 describe("ShareDialog: signed embedding (SEC-12)", () => {
   it("says signed embedding is not configured when the server has no secret, and offers no token or withdrawal", async () => {
     stub({ enabled: true, supported: false, reason: "embedding is not configured", maxLifetimeSeconds: 86400, revokedBefore: null, allowedOrigins: [] })

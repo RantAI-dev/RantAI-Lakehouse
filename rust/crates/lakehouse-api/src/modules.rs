@@ -40,10 +40,16 @@
 //! - `/api/agents/approvals*` is the human approval queue shared with access
 //!   requests and destructive assistant tools, so it belongs to `governance`
 //!   (D9). The rest of `/api/agents*` is `intelligence`.
-//! - `/api/dashboard`, `/api/maps` are `dashboards`; `/api/reports` is
-//!   `reports`; `/api/embed` and `/api/public` are `embed`. When
-//!   `dashboards` is off, [`parse_disabled_modules`] expands the set to
+//! - `/api/dashboard` and `/api/maps` are `dashboards`; `/api/reports` and
+//!   `/api/dashboard/reports*` are `reports`; `/api/embed`, `/api/public`,
+//!   `/api/dashboard/public-link` and `/api/dashboard/embed-*` are `embed`.
+//!   When `dashboards` is off, [`parse_disabled_modules`] expands the set to
 //!   include `reports` and `embed` (D6).
+//! - `ADM-5 Opus review fix (S2/S3)`: reports and embed also live under
+//!   `/api/dashboard/`; they map to their own modules rather than
+//!   `dashboards` so switching off `reports` alone gates both the report
+//!   editor routes and scheduled reports, and switching off `embed` alone
+//!   gates public links and embed settings while dashboards stay on.
 //!
 //! The gate itself reads the concrete request path, not the matched pattern,
 //! because `/api/governance/{kind}` serves both gated kinds (`quality`,
@@ -253,6 +259,42 @@ fn under(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a raw URI path, returning `None` when the decoded bytes are
+/// not UTF-8 (`ADM-5 Opus review fix (S6)`). Malformed `%` sequences are kept
+/// literally so a bad request never panics.
+fn percent_decode_path(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_owned());
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).copied().and_then(hex_value),
+                bytes.get(index + 2).copied().and_then(hex_value),
+            )
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// The module that owns `path`, or `None` for a core/shared route that can
 /// never be switched off.
 ///
@@ -263,10 +305,29 @@ fn under(path: &str, prefix: &str) -> bool {
 #[must_use]
 pub fn module_for_path(path: &str) -> Option<Module> {
     let path = path.split('?').next().unwrap_or(path);
+    // `ADM-5 Opus review fix (S6)`: `Request::uri().path()` keeps the raw
+    // percent-encoding, so `/api/governance/qualit%79` would bypass the
+    // plain-prefix match below while the route handler decodes the `{kind}`
+    // segment to `quality`. Decode once before matching (the handler decodes
+    // once too); malformed/invalid UTF-8 falls back to the raw path, which
+    // still fails closed for unmatched routes.
+    let decoded = percent_decode_path(path);
+    let path = decoded.as_deref().unwrap_or(path);
     // Nested lineage route: must be checked before the `/api/dashboard`
     // prefix it sits under.
     if path.starts_with("/api/dashboard/charts/") && path.ends_with("/lineage") {
         return Some(Module::Lineage);
+    }
+    // `ADM-5 Opus review fix (S2)`: reports under the dashboard prefix belong
+    // to the reports module, not dashboards (D6 still turns them off with
+    // dashboards through is_disabled/parse expansion).
+    if under(path, "/api/dashboard/reports") {
+        return Some(Module::Reports);
+    }
+    // `ADM-5 Opus review fix (S3)`: public links and embed settings live
+    // under `/api/dashboard` but belong to the embed module.
+    if under(path, "/api/dashboard/public-link") || path.starts_with("/api/dashboard/embed-") {
+        return Some(Module::Embed);
     }
     if under(path, "/api/ai") {
         return Some(Module::Assistant);
@@ -468,10 +529,12 @@ pub const TOOL_MODULES: &[(&str, Option<Module>)] = &[
     ("create_public_link", Some(Module::Embed)),
     ("revoke_public_link", Some(Module::Embed)),
     ("list_dashboard_access", Some(Module::Dashboards)),
-    ("list_reports", Some(Module::Dashboards)),
-    ("create_report", Some(Module::Dashboards)),
-    ("update_report", Some(Module::Dashboards)),
-    ("delete_report", Some(Module::Dashboards)),
+    // `ADM-5 Opus review fix (S2)`: report tools belong to reports, alongside
+    // the scheduled-report subscription tools below.
+    ("list_reports", Some(Module::Reports)),
+    ("create_report", Some(Module::Reports)),
+    ("update_report", Some(Module::Reports)),
+    ("delete_report", Some(Module::Reports)),
     ("list_templates", Some(Module::Dashboards)),
     ("create_dashboard_from_template", Some(Module::Dashboards)),
     ("delete_template", Some(Module::Dashboards)),
@@ -580,8 +643,14 @@ mod tests {
             ("/api/dashboard/boards", Module::Dashboards),
             ("/api/maps", Module::Dashboards),
             ("/api/reports/subscriptions", Module::Reports),
+            ("/api/dashboard/reports", Module::Reports),
+            ("/api/dashboard/reports/id/pdf", Module::Reports),
             ("/api/embed/data", Module::Embed),
             ("/api/public/dashboard/token", Module::Embed),
+            ("/api/dashboard/public-link", Module::Embed),
+            ("/api/dashboard/embed-info", Module::Embed),
+            ("/api/dashboard/embed-settings", Module::Embed),
+            ("/api/dashboard/embed-revoke", Module::Embed),
             ("/api/pipelines", Module::Pipelines),
             ("/api/pipelines/id/trigger", Module::Pipelines),
             ("/api/uploads", Module::Uploads),
@@ -589,6 +658,8 @@ mod tests {
             ("/api/governance/tag-keys", Module::Governance),
             ("/api/governance/classification", Module::Governance),
             ("/api/governance/quality", Module::Governance),
+            ("/api/governance/qualit%79", Module::Governance),
+            ("/api/%70ipelines", Module::Pipelines),
             ("/api/governance/sla", Module::Governance),
             ("/api/governance/lineage", Module::Lineage),
             ("/api/governance/lineage/columns", Module::Lineage),
@@ -648,7 +719,22 @@ mod tests {
         }
         assert_eq!(module_for_tool("list_pipelines"), Some(Module::Pipelines));
         assert_eq!(module_for_tool("get_lineage"), Some(Module::Lineage));
+        assert_eq!(module_for_tool("list_reports"), Some(Module::Reports));
+        assert_eq!(module_for_tool("create_report"), Some(Module::Reports));
+        assert_eq!(module_for_tool("update_report"), Some(Module::Reports));
+        assert_eq!(module_for_tool("delete_report"), Some(Module::Reports));
         assert_eq!(module_for_tool("get_audit_history"), None);
         assert_eq!(module_for_tool("not_a_tool"), None);
+    }
+
+    #[test]
+    fn malformed_or_invalid_percent_escapes_do_not_panic_and_do_not_fake_a_gate() {
+        assert_eq!(module_for_path("/api/pipelines%ZZ"), None);
+        assert_eq!(module_for_path("/api/pipelines%2"), None);
+        assert_eq!(
+            percent_decode_path("/api/pipelines%2Fid"),
+            Some("/api/pipelines/id".to_owned())
+        );
+        assert_eq!(percent_decode_path("/api/%FF"), None);
     }
 }

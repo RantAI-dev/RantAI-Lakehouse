@@ -199,6 +199,22 @@ async fn dashboards_off_expands_to_reports_and_embed() {
     );
 }
 
+/// `ADM-5 Opus review fix (S6)`: a percent-encoded path still maps to its
+/// decoded module and is refused with D3's fixed 404.
+#[tokio::test]
+async fn percent_encoded_paths_are_gated_with_404_module_disabled() {
+    let env = HashMap::from([(
+        "LAKEHOUSE_DISABLED_MODULES".to_owned(),
+        "governance".to_owned(),
+    )]);
+    let app = spin_up_with_env(&env).await;
+    let cookie = session_cookie_for_seeded_user(&app.pool, "fajar@meridian.example").await;
+
+    let (status, body) = send(&app, "GET", "/api/governance/qualit%79", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, fixed_body(), "{body}");
+}
+
 /// `module_for_path` is the same map the middleware uses; a sanity check that
 /// all twelve keys are represented in the module enum.
 #[test]

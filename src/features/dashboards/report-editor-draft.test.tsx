@@ -164,13 +164,13 @@ const LOADED = [
 ]
 
 /** A console with a person holding `permissions`; the report saves and every PUT is recorded. */
-function serve(permissions: string[]) {
+function serve(permissions: string[], disabledModules: string[] = []) {
   const calls: Call[] = []
   spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     const call: Call = { method: init?.method ?? "GET", url, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined }
     calls.push(call)
-    if (url.includes("/api/auth/me")) return Promise.resolve(json({ id: "u1", name: "Rina", email: null, roles: ["R"], permissions, tenants: [] }))
+    if (url.includes("/api/auth/me")) return Promise.resolve(json({ id: "u1", name: "Rina", email: null, roles: ["R"], permissions, tenants: [], disabledModules }))
     if (url.startsWith("/api/dashboard/reports/r1") && call.method === "GET") return Promise.resolve(json(view))
     if (url.startsWith("/api/dashboard/reports/r1") && call.method === "PUT") return Promise.resolve(json({ ok: true, report: { ...report, ...(call.body as object) } }))
     if (url.startsWith("/api/dashboard/boards")) return Promise.resolve(json({ boards: [{ id: "b_1", name: "Sales" }] }))
@@ -184,8 +184,8 @@ const saves = (calls: Call[]) => calls.filter((c) => c.method === "PUT" || c.met
 
 const WRITER = ["dashboard:read", "dashboard:write", "assistant:ask"]
 
-async function openEditor(permissions = WRITER) {
-  const calls = serve(permissions)
+async function openEditor(permissions = WRITER, disabledModules: string[] = []) {
+  const calls = serve(permissions, disabledModules)
   const { container } = render(
     <AuthProvider>
       <ReportEditorPage id="r1" />
@@ -447,6 +447,17 @@ describe("one draft at a time (BI-62 D8)", () => {
 
   it("offers neither to a person without the assistant", async () => {
     const { editor, container } = await openEditor(["dashboard:read", "dashboard:write"])
+    emptyLineAtEnd(editor)
+    act(() => {
+      editor.commands.insertContent("/")
+    })
+    expect(await screen.findByRole("option", { name: /Heading 1/ })).toBeTruthy()
+    expect(screen.queryByRole("option", { name: /Ask AI to write/ })).toBeNull()
+    expect(within(container.querySelector('[data-chart-id="c_one"]') as HTMLElement).queryByRole("button", { name: "Describe" })).toBeNull()
+  })
+
+  it("offers neither when the assistant module is switched off (ADM-5 review fix S8)", async () => {
+    const { editor, container } = await openEditor(WRITER, ["assistant"])
     emptyLineAtEnd(editor)
     act(() => {
       editor.commands.insertContent("/")

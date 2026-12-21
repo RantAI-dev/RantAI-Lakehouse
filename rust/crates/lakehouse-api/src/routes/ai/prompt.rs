@@ -36,6 +36,7 @@
 use lakehouse_store::chat_term::{ChatTerm, MAX_MEANING_CHARS, MAX_TERM_CHARS};
 
 use crate::config::ReplyLanguage;
+use crate::modules::{self, Module};
 
 /// The system prompt shared by both modes.
 pub(super) const SYSTEM_BASE: &str = "\
@@ -698,6 +699,68 @@ pub(super) fn with_permission_note(
     if note.is_empty() {
         return sys;
     }
+    match sys.strip_suffix(closing) {
+        Some(head) => format!("{head}\n\n{note}{closing}"),
+        None => format!("{sys}\n\n{note}"),
+    }
+}
+
+/// The user-facing name and canonical key of a switched-off module in the
+/// assistant prompt (`ADM-5 Opus review fix (B3)`). Both are named so the
+/// model can match either the console label or the operator's key.
+const fn module_prompt_label(module: Module) -> &'static str {
+    match module {
+        Module::Assistant => "Assistant (assistant)",
+        Module::Dashboards => "Dashboards (dashboards)",
+        Module::Reports => "Reports (reports)",
+        Module::Embed => "Embeds and public links (embed)",
+        Module::QueryStudio => "Query Studio (query_studio)",
+        Module::Pipelines => "Pipelines (pipelines)",
+        Module::Uploads => "Uploads (uploads)",
+        Module::Governance => "Governance (governance)",
+        Module::Lineage => "Lineage (lineage)",
+        Module::Alerts => "Alerts (alerts)",
+        Module::GoldExports => "Gold exports (gold_exports)",
+        Module::Intelligence => "Digital employees (intelligence)",
+    }
+}
+
+/// `ADM-5 Opus review fix (B3)`: what the model is told when the operator
+/// switched one or more modules off. The tool lists already withhold those
+/// modules' tools, but without this note the model pretended the feature was
+/// available or blamed the session; it must plainly tell the person the
+/// feature is switched off on this installation instead.
+pub(in crate::routes) fn disabled_modules_note(disabled: &[Module]) -> Option<String> {
+    let names: Vec<&str> = Module::ALL
+        .into_iter()
+        .filter(|module| modules::is_disabled(disabled, *module))
+        .map(module_prompt_label)
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[Features switched off: these modules are switched off on this installation: {}. \
+Their tools are not offered because the feature is switched off, not because of a permission \
+or missing data. Never pretend you can use a switched-off feature and never say its tools are \
+unavailable only in this session. When the person asks for something a switched-off module \
+would do, your first sentence, in the language of the person's message, tells them plainly \
+that it is switched off on this installation (for example, \"Pipelines are switched off on \
+this installation.\"), then say what you can still do with the features that remain on.]",
+        names.join(", ")
+    ))
+}
+
+/// Inserts [`disabled_modules_note`] before the closing language line, in the
+/// same place as [`with_permission_note`] (`ADM-5 Opus review fix (B3)`).
+pub(super) fn with_disabled_modules_note(
+    sys: String,
+    disabled: &[Module],
+    closing: &str,
+) -> String {
+    let Some(note) = disabled_modules_note(disabled) else {
+        return sys;
+    };
     match sys.strip_suffix(closing) {
         Some(head) => format!("{head}\n\n{note}{closing}"),
         None => format!("{sys}\n\n{note}"),
@@ -3101,6 +3164,42 @@ administrator. Do not write the permission's technical name";
             tools.contains("find_report_recipients"),
             "the lookup must be offered for a named colleague: {tools:?}"
         );
+    }
+
+    /// `ADM-5 Opus review fix (B3)`: switched-off modules are named in the
+    /// system prompt, with the plain switched-off sentence, and an installation
+    /// with none switched off leaves the prompt unchanged.
+    #[test]
+    fn disabled_modules_note_names_each_switched_off_module_and_is_absent_when_none_are_off() {
+        assert!(disabled_modules_note(&[]).is_none());
+        let disabled = [Module::Pipelines, Module::Reports];
+        let note = disabled_modules_note(&disabled).unwrap_or_default();
+        assert!(!note.is_empty(), "a note for switched-off modules");
+        for fragment in [
+            "Pipelines (pipelines)",
+            "Reports (reports)",
+            "switched off on this installation",
+            "Pipelines are switched off on this installation.",
+            "Never pretend you can use a switched-off feature",
+        ] {
+            assert!(note.contains(fragment), "{fragment:?} missing from: {note}");
+        }
+        assert!(
+            !note.contains("Dashboards (dashboards)"),
+            "an on module is not named: {note}"
+        );
+
+        let sys = "HEAD\n\nLANGUAGE: x".to_owned();
+        assert_eq!(
+            with_disabled_modules_note(sys.clone(), &[], "\n\nLANGUAGE: x"),
+            sys
+        );
+        let full = with_disabled_modules_note(sys, &disabled, "\n\nLANGUAGE: x");
+        assert!(
+            full.starts_with("HEAD\n\n[Features switched off:"),
+            "{full}"
+        );
+        assert!(full.ends_with("]\n\nLANGUAGE: x"), "{full}");
     }
 }
 

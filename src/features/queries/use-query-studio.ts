@@ -319,15 +319,26 @@ function newTabId(): string {
  * later, different key is ignored here because the page mounts a new
  * workspace for it — the old one flushes its tabs under its own key as it
  * unmounts. `null` reads and writes nothing (fail closed).
+ *
+ * `ADM-5 Opus review fix (S8)`: `askEnabled` is false when the installation
+ * switched `assistant` off, so the studio starts and stays on the SQL tab and
+ * never persists `nl` as the open tab while the Ask tab is hidden.
  */
-export function useQueryStudio(draftKey: string | null) {
+export function useQueryStudio(draftKey: string | null, askEnabled = true) {
   // The owner is latched: the session may answer after this hook has mounted,
   // so the first non-null key is taken and every later one is not.
   const [ownKey, setOwnKey] = React.useState<string | null>(draftKey)
   React.useEffect(() => {
     if (ownKey === null && draftKey !== null) setOwnKey(draftKey)
   }, [ownKey, draftKey])
-  const [tab, setTab] = React.useState<StudioTab>("nl")
+  const [tab, setTabState] = React.useState<StudioTab>(askEnabled ? "nl" : "sql")
+  const setTab = React.useCallback(
+    (next: StudioTab) => setTabState(!askEnabled && next === "nl" ? "sql" : next),
+    [askEnabled]
+  )
+  React.useEffect(() => {
+    if (!askEnabled) setTabState("sql")
+  }, [askEnabled])
   const [question, setQuestion] = React.useState("")
   const [tabs, setTabs] = React.useState<QueryTab[]>(() => [
     {
@@ -1049,7 +1060,7 @@ export function useQueryStudio(draftKey: string | null) {
       setActiveTabId(linked.id)
       setTab("sql")
     }
-  }, [ownKey])
+  }, [ownKey, askEnabled, setTab])
 
   const persistDraft = useDebouncedCallback((key: string, next: QueryTabs) => {
     writeTabs(key, next)
@@ -1174,7 +1185,7 @@ export function useQueryStudio(draftKey: string | null) {
       }
       setTab("sql")
     },
-    [setSql, activeTabId]
+    [setSql, activeTabId, setTab]
   )
 
   /**
@@ -1674,7 +1685,7 @@ export function useQueryStudio(draftKey: string | null) {
     })
     setActiveTabId(openedId)
     setTab("sql")
-  }, [hydrated, linkedSaved])
+  }, [hydrated, linkedSaved, setTab])
 
   // Handoff from History: /query-studio?run=<id> asks the server for that one
   // run (the caller's own, last 14 days — the same scope as the list) and
@@ -1730,7 +1741,7 @@ export function useQueryStudio(draftKey: string | null) {
     })
     setActiveTabId(openedId)
     setTab("sql")
-  }, [hydrated, linkedRun])
+  }, [hydrated, linkedRun, setTab])
 
   // The rows on screen for each tab: the result of the statement that is
   // open on it. The per-statement state behind it is `runs`.

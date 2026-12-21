@@ -256,6 +256,71 @@ async fn update_and_run_now_refuse_a_switched_off_connector() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// `ADM-5 Opus review fix (S5)`: the remaining connector mutations — saving
+/// an ingest spec, resuming a paused connector and restarting change
+/// capture — all refuse a switched-off connector type with the fixed 400.
+#[tokio::test]
+async fn ingest_spec_resume_and_restart_refuse_a_switched_off_connector() {
+    let (app, cookie, _secrets) = disabled_kafka_app().await;
+    let dial = json!({
+        "bootstrapServers": ["kafka.invalid:9092"],
+        "topic": "events",
+        "auth": {"type": "none"},
+        "groupId": "lakehouse",
+        "microBatchSeconds": 30
+    });
+    seed_connector(
+        &app.pool,
+        "adm5-kafka-mutations",
+        "Kafka",
+        Some("kafka"),
+        Some("stream"),
+        Some(dial.clone()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/api/connectors/adm5-kafka-mutations/ingest-spec",
+        &cookie,
+        Some(GROUP_TENANT),
+        Some(json!({
+            "adapter": "kafka",
+            "ingestMode": "stream",
+            "dial": dial,
+            "sourceObjects": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], json!(SWITCHED_OFF_MESSAGE), "{body}");
+
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/api/connectors/adm5-kafka-mutations/resume",
+        &cookie,
+        Some(GROUP_TENANT),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], json!(SWITCHED_OFF_MESSAGE), "{body}");
+
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/api/connectors/adm5-kafka-mutations/change-capture/restart",
+        &cookie,
+        Some(GROUP_TENANT),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], json!(SWITCHED_OFF_MESSAGE), "{body}");
+}
+
 /// `GET /api/connectors/ingestible` drops connectors of the switched-off
 /// type, so the orchestrator's sensor and replication metrics never load them.
 #[tokio::test]

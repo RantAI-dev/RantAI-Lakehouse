@@ -65,7 +65,9 @@ use super::schema_changes::{check_name, require_orchestrator};
 use crate::audit_coverage;
 use crate::error::ApiResult;
 use crate::json::ApiJson;
-use crate::routes::connectors::{connector_audit_event, parse_body, pool};
+use crate::routes::connectors::{
+    connector_audit_event, parse_body, pool, refuse_disabled_connector_type,
+};
 use crate::state::AppState;
 
 /// The longest run id accepted; the orchestrator's (`Dagster`) are 36 characters.
@@ -325,11 +327,17 @@ pub async fn resume(
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<ResumeResponse>> {
     let pool = pool(&state)?;
+    let stored = connectors::get_connector_dial_info(pool, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
+    // `ADM-5 Opus review fix (S5)`: a connector of a switched-off type cannot
+    // be resumed, so no worker or row is touched for it.
+    refuse_disabled_connector_type(&state, &stored.kind)?;
     // `SRC-4` decision S2-e: the worker's connector is resumed BEFORE the row
     // is, so a worker that cannot be reached leaves the connector paused (and
     // this call repeatable) instead of resumed here and stopped there. Only a
     // pause this route would lift is acted on.
-    if crate::cdc_lifecycle::is_change_capture(&state, &id).await? {
+    if stored.adapter.as_deref() == Some("cdc") {
         let detail = connectors::get_connector(pool, &id).await?;
         let liftable = detail
             .and_then(|d| d.connector.paused_reason)
@@ -432,7 +440,13 @@ pub async fn restart_capture(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<RestartCaptureResponse>> {
-    if !crate::cdc_lifecycle::is_change_capture(&state, &id).await? {
+    let stored = connectors::get_connector_dial_info(pool(&state)?, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
+    // `ADM-5 Opus review fix (S5)`: restarting capture is a mutation of the
+    // connector, refused when its type is switched off.
+    refuse_disabled_connector_type(&state, &stored.kind)?;
+    if stored.adapter.as_deref() != Some("cdc") {
         return Err(ApiError::Conflict(NOT_CHANGE_CAPTURE.to_owned()).into());
     }
     crate::cdc_lifecycle::restart_capture(&state, &id).await?;

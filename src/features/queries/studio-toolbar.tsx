@@ -23,18 +23,22 @@ type Studio = ReturnType<typeof useQueryStudio>
 /**
  * SQL | Ask: how the question is written (`UX-9`: Ask stays a tab, owner
  * 2026-11-21). The panels are the page's, under the same `Tabs` root.
+ * `ADM-5 Opus review fix (S8)`: the Ask tab is omitted when the installation
+ * switched the `assistant` module off.
  */
-export function ModeTabs() {
+export function ModeTabs({ askEnabled = true }: { readonly askEnabled?: boolean }) {
   return (
     <TabsList aria-label="Write in" className="h-8 shrink-0 dark:bg-input/30">
       <TabsTrigger value="sql" className="px-2.5 text-[13px]">
         <FileCode2 className="size-3.5" aria-hidden />
         SQL
       </TabsTrigger>
-      <TabsTrigger value="nl" className="px-2.5 text-[13px]">
-        <Bot className="size-3.5" aria-hidden />
-        Ask
-      </TabsTrigger>
+      {askEnabled ? (
+        <TabsTrigger value="nl" className="px-2.5 text-[13px]">
+          <Bot className="size-3.5" aria-hidden />
+          Ask
+        </TabsTrigger>
+      ) : null}
     </TabsList>
   )
 }

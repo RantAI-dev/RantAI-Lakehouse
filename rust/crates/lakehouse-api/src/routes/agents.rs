@@ -1526,12 +1526,14 @@ async fn write_headless_audit(
 /// `SYSTEM_ASK_SUFFIX`/`SYSTEM_BUILD_SUFFIX` constants (this route cannot
 /// reach those — see the module doc comment on [`run_employee`]), but the
 /// same intent: read-only in `ask` mode, tool-using in `build` mode.
-fn headless_system_prompt(is_build: bool) -> String {
+/// `ADM-5 Opus review fix (B3)`: switched-off modules are named here too, so
+/// a headless employee does not pretend it can use them.
+fn headless_system_prompt(is_build: bool, disabled_modules: &[crate::modules::Module]) -> String {
     let base = "Kamu adalah digital employee di RantAI Lakehouse, berjalan tanpa pengawasan \
                 langsung (headless). Selesaikan instruksi berikut menggunakan tool yang \
                 tersedia. Jawab ringkas dalam Bahasa Indonesia berdasarkan HASIL TOOL yang \
                 nyata; jangan mengarang angka.";
-    if is_build {
+    let mut prompt = if is_build {
         format!(
             "{base}\n\nMODE: BUILD. Kamu boleh memanggil tool tulis (write) yang tersedia \
              sesuai izinmu."
@@ -1541,7 +1543,12 @@ fn headless_system_prompt(is_build: bool) -> String {
             "{base}\n\nMODE: ASK (read-only). Jangan memanggil tool tulis apa pun — hanya \
              baca dan analisis."
         )
+    };
+    if let Some(note) = crate::routes::ai::prompt::disabled_modules_note(disabled_modules) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&note);
     }
+    prompt
 }
 
 /// The tool list a headless run is offered: every tool the employee's
@@ -1701,7 +1708,10 @@ async fn run_headless_loop_inner(
     let mut messages = vec![
         LlmMessage {
             role: LlmMessageRole::System,
-            content: Some(headless_system_prompt(is_build)),
+            content: Some(headless_system_prompt(
+                is_build,
+                &state.config.disabled_modules,
+            )),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -2952,6 +2962,31 @@ mod tests {
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect()
+    }
+
+    /// `ADM-5 Opus review fix (B3)`: the headless system prompt names the
+    /// switched-off modules and leaves the prompt unchanged when none are off.
+    #[test]
+    fn headless_system_prompt_names_switched_off_modules() {
+        for is_build in [false, true] {
+            let on = headless_system_prompt(is_build, &[]);
+            assert!(!on.contains("[Features switched off:"), "{on}");
+        }
+        let disabled = [
+            crate::modules::Module::Pipelines,
+            crate::modules::Module::Reports,
+        ];
+        let off = headless_system_prompt(false, &disabled);
+        assert!(off.contains("Pipelines (pipelines)"), "{off}");
+        assert!(off.contains("Reports (reports)"), "{off}");
+        assert!(
+            off.contains("Pipelines are switched off on this installation."),
+            "{off}"
+        );
+        assert!(
+            off.contains("MODE: ASK (read-only)."),
+            "the mode line stays before the note: {off}"
+        );
     }
 
     #[test]

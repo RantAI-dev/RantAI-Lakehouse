@@ -1498,6 +1498,17 @@ describe("useQueryStudio draft owner", () => {
     }
   }
 
+  it("starts on SQL and ignores a stored Ask tab when the assistant is switched off (ADM-5 review fix S8)", async () => {
+    stubLists()
+    window.localStorage.setItem(MINE, JSON.stringify({ ...storedTabs("SELECT 1"), tab: "nl" }))
+    const hook = renderHook(() => useQueryStudio(MINE, false))
+    expect(hook.result.current.tab).toBe("sql")
+    await waitFor(() => expect(hook.result.current.tabs[0]?.sql).toBe("SELECT 1"))
+    expect(hook.result.current.tab).toBe("sql")
+    act(() => hook.result.current.setTab("nl"))
+    expect(hook.result.current.tab).toBe("sql")
+  })
+
   it("does not show a draft stored under another person's key", async () => {
     stubLists()
     window.localStorage.setItem(THEIRS, JSON.stringify(storedTabs("SELECT 'theirs'")))

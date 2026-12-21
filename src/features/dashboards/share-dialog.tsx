@@ -53,7 +53,7 @@ type SampleState = "idle" | "loading" | "ready" | "failed";
 
 /** Public link, iframe embed and signed embedding for one user dashboard. */
 export function ShareDialog({
-  board, dashName, open, onOpenChange, canWrite = true,
+  board, dashName, open, onOpenChange, canWrite = true, embedDisabled = false,
 }: {
   readonly board: string;
   readonly dashName: string;
@@ -61,6 +61,8 @@ export function ShareDialog({
   readonly onOpenChange: (open: boolean) => void;
   /** Whether the caller may save filter modes; the server checks it too (`dashboard:write`). */
   readonly canWrite?: boolean;
+  /** `ADM-5 Opus review fix (S3)`: hide and do not read public-link/embed controls when `embed` is off. */
+  readonly embedDisabled?: boolean;
 }) {
   const [info, setInfo] = React.useState<EmbedInfo>(EMPTY_INFO);
   const [infoState, setInfoState] = React.useState<"loading" | "ready" | "failed">("loading");
@@ -92,7 +94,7 @@ export function ShareDialog({
   }, [board, open]);
 
   React.useEffect(() => {
-    if (!open) return;
+    if (!open || embedDisabled) return;
     const chooseChart = target === "chart";
     const chartId = chooseChart ? chart : "";
     const noChartYet = chooseChart && !chartId;
@@ -131,7 +133,7 @@ export function ShareDialog({
       }
     })();
     return () => { cancelled = true; };
-  }, [open, board, target, chart, sampleNonce, selection]);
+  }, [open, embedDisabled, board, target, chart, sampleNonce, selection]);
 
   // Tick at the sample token's `exp` so an expired token stops being offered
   // as valid even while the dialog stays open.
@@ -197,6 +199,8 @@ export function ShareDialog({
         </DialogHeader>
         <div className="space-y-3">
           <PeoplePanel kind="board" id={board} />
+          {!embedDisabled ? (
+            <>
           <PublicLinkPanel board={board} />
 
           <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
@@ -294,6 +298,8 @@ export function ShareDialog({
           {!unsupportedReason ? (
             <AllowedSitesEditor board={board} saved={info.allowedOrigins}
               onSaved={(origins) => setInfo((cur) => ({ ...cur, allowedOrigins: origins }))} />
+          ) : null}
+            </>
           ) : null}
         </div>
         {copyFailed ? <p role="alert" className="text-xs text-destructive">Could not copy — select the text and copy it</p> : null}

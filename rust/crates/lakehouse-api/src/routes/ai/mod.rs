@@ -27,7 +27,7 @@ mod citations;
 // test that pins the system prompt's bytes (`AI-32`).
 pub(crate) mod data_map;
 pub(in crate::routes) mod gate;
-mod prompt;
+pub(in crate::routes) mod prompt;
 pub(in crate::routes) mod registry;
 pub(crate) mod semantic;
 pub(crate) mod semantic_api;
@@ -1015,6 +1015,8 @@ fn without_tool_in_explain(tools: Vec<Value>, newest_user: Option<&str>) -> Vec<
 
 /// R30 and GOV-22: inserts every permission note that applies (the dashboard
 /// note and the query note) before the closing language line, which stays last.
+/// `ADM-5 Opus review fix (B3)`: also attaches the switched-off modules note
+/// for interactive chat, before the same closing line.
 fn with_permission_note(
     state: &AppState,
     sys: String,
@@ -1025,7 +1027,8 @@ fn with_permission_note(
         recent_user.last().copied().unwrap_or_default(),
         state.config.ai_default_reply_language,
     );
-    prompt::with_permission_note(sys, perms, &closing)
+    let sys = prompt::with_permission_note(sys, perms, &closing);
+    prompt::with_disabled_modules_note(sys, &state.config.disabled_modules, &closing)
 }
 
 /// The user and assistant turns of a request as model messages.
@@ -3829,6 +3832,55 @@ mod tests {
             ("AI_ASK_BACK", switch),
             ("DATABASE_URL", "not a postgres url"),
         ])
+    }
+
+    /// `ADM-5 Opus review fix (B3)`: interactive chat attaches the
+    /// switched-off modules note before the closing language line, and omits
+    /// it when no module is switched off.
+    #[tokio::test]
+    async fn a_switched_off_module_is_named_in_the_chat_system_prompt() {
+        let headers = axum::http::HeaderMap::new();
+        let who = holding("assistant:use, query:read, catalog:read");
+        let body = || ChatBody {
+            messages: vec![IncomingMessage {
+                role: "user".to_owned(),
+                content: FIXED_QUESTION.to_owned(),
+            }],
+            ..ChatBody::default()
+        };
+
+        let off = state_with_env(&[
+            ("LAKEHOUSE_DISABLED_MODULES", "pipelines"),
+            ("DATABASE_URL", "not a postgres url"),
+        ]);
+        let prepared = prepare_chat(&off, Some(&who), &headers, body())
+            .await
+            .map_err(|_| "a valid body")
+            .expect("a prepared chat");
+        let system = prepared.messages[0]
+            .content
+            .clone()
+            .expect("a system message");
+        assert!(system.contains("Pipelines (pipelines)"), "{system}");
+        assert!(
+            system.contains("Pipelines are switched off on this installation."),
+            "{system}"
+        );
+        let closing = prompt::closing(FIXED_QUESTION, None);
+        let note_at = system.find("[Features switched off:").expect("the note");
+        let closing_at = system.rfind(&closing).expect("the closing language line");
+        assert!(note_at < closing_at, "{system}");
+
+        let on = state_with_env(&[("DATABASE_URL", "not a postgres url")]);
+        let prepared = prepare_chat(&on, Some(&who), &headers, body())
+            .await
+            .map_err(|_| "a valid body")
+            .expect("a prepared chat");
+        let system = prepared.messages[0]
+            .content
+            .clone()
+            .expect("a system message");
+        assert!(!system.contains("[Features switched off:"), "{system}");
     }
 
     /// [`state_with_ask_back`] with `AI_SEMANTIC_LAYER` set too.

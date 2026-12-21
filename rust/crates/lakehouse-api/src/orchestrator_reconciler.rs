@@ -140,28 +140,55 @@ pub fn authored_job_name(pipeline_id: &str) -> String {
 /// `Postgres` (single query via [`pipelines::list_runnable_pipelines`]), probe
 /// `Dagster` via [`DgClient::orchestrator_status`], and request a single-flight
 /// reload via `reloader` when drift is found.
+///
+/// Kept as the four-argument entry point for callers with no installation
+/// switches; [`reconcile_once_with_disabled_modules`] is the production path
+/// that carries `ADM-5`'s switched-off modules.
 pub async fn reconcile_once(
     pool: &PgPool,
     dagster: &DgClient,
     reloader: &OrchestratorReloader,
     cooldown: Duration,
 ) -> ReconcileOutcome {
-    let page = match pipelines::list_runnable_pipelines(pool).await {
-        Ok(page) => page,
-        Err(err) => {
-            tracing::warn!(
-                %err,
-                "orchestrator drift reconciler: failed to list runnable pipelines from Postgres"
-            );
-            return ReconcileOutcome::StoreFailed;
-        }
-    };
+    reconcile_once_with_disabled_modules(pool, dagster, reloader, cooldown, &[]).await
+}
 
-    let expected_jobs: BTreeSet<String> = page
-        .pipelines
-        .iter()
-        .map(|p| authored_job_name(&p.id))
-        .collect();
+/// [`reconcile_once`] with the installation's switched-off modules (`ADM-5`).
+///
+/// `ADM-5 Opus review fix (B1)`: with `Module::Pipelines` disabled the
+/// expected authored job set is empty and `Postgres` is not queried. Stale
+/// `authored__*` jobs still loaded in `Dagster` are therefore seen once as
+/// `JobSetMismatch`, which triggers one clean reload (the code location's own
+/// `_fetch_authored_pipelines` returns zero jobs on `404 module_disabled`);
+/// the next tick then finds nothing left to differ and stays `InSync`.
+pub async fn reconcile_once_with_disabled_modules(
+    pool: &PgPool,
+    dagster: &DgClient,
+    reloader: &OrchestratorReloader,
+    cooldown: Duration,
+    disabled_modules: &[crate::modules::Module],
+) -> ReconcileOutcome {
+    let expected_jobs = if crate::modules::is_disabled(
+        disabled_modules,
+        crate::modules::Module::Pipelines,
+    ) {
+        BTreeSet::new()
+    } else {
+        let page = match pipelines::list_runnable_pipelines(pool).await {
+            Ok(page) => page,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "orchestrator drift reconciler: failed to list runnable pipelines from Postgres"
+                );
+                return ReconcileOutcome::StoreFailed;
+            }
+        };
+        page.pipelines
+            .iter()
+            .map(|p| authored_job_name(&p.id))
+            .collect()
+    };
 
     let status = match dagster.orchestrator_status().await {
         Ok(status) => status,
@@ -221,6 +248,7 @@ pub fn spawn_with_interval(state: &AppState, interval: Duration) {
 
     let dagster = std::sync::Arc::clone(&state.dagster);
     let reloader = state.orchestrator_reloader.clone();
+    let disabled_modules = state.config.disabled_modules.clone();
 
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -228,7 +256,14 @@ pub fn spawn_with_interval(state: &AppState, interval: Duration) {
 
         loop {
             ticker.tick().await;
-            let _ = reconcile_once(&pool, &dagster, &reloader, RECONCILE_COOLDOWN).await;
+            let _ = reconcile_once_with_disabled_modules(
+                &pool,
+                &dagster,
+                &reloader,
+                RECONCILE_COOLDOWN,
+                &disabled_modules,
+            )
+            .await;
         }
     });
 }
@@ -352,5 +387,116 @@ mod tests {
             loaded_jobs: Vec::new(),
         };
         assert_eq!(detect_drift(&expected, &status, TEST_LOCATION), None);
+    }
+
+    fn reconciler_status_body(jobs: &[&str]) -> serde_json::Value {
+        let jobs: Vec<serde_json::Value> = jobs
+            .iter()
+            .map(|name| serde_json::json!({ "name": name }))
+            .collect();
+        serde_json::json!({
+            "data": {
+                "workspaceOrError": {
+                    "__typename": "Workspace",
+                    "locationEntries": [{
+                        "name": TEST_LOCATION,
+                        "loadStatus": "LOADED",
+                        "updatedTimestamp": 1_700_000_000.0,
+                        "locationOrLoadError": { "__typename": "RepositoryLocation" }
+                    }]
+                },
+                "instance": { "daemonHealth": { "allDaemonStatuses": [] } },
+                "repositoriesOrError": {
+                    "__typename": "RepositoryConnection",
+                    "nodes": [{
+                        "name": "__repository__",
+                        "jobs": jobs
+                    }]
+                }
+            }
+        })
+    }
+
+    /// `ADM-5 Opus review fix (B1)`: with `pipelines` switched off the
+    /// reconciler never queries Postgres, treats the expected authored job set
+    /// as empty, clears the stale loaded jobs with one reload and then stays
+    /// in sync without reloading again.
+    #[tokio::test]
+    async fn pipelines_off_skips_the_store_query_and_converges_after_one_reload() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use wiremock::matchers::{body_string_contains, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("workspaceOrError"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(reconciler_status_body(&["authored__pl_stale"])),
+            )
+            .mount(&server)
+            .await;
+
+        let dagster = DgClient::new(format!("{}/graphql", server.uri()));
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloader = OrchestratorReloader::with_runner(Duration::from_millis(1), {
+            let reloads = Arc::clone(&reloads);
+            move || {
+                let reloads = Arc::clone(&reloads);
+                Box::pin(async move {
+                    reloads.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            }
+        });
+        // `connect_lazy` performs no I/O. If the reconciler tried to list
+        // runnable pipelines despite `pipelines` being off, this unreachable
+        // pool would fail with `StoreFailed` instead of the reload outcome.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .unwrap();
+        let disabled = [crate::modules::Module::Pipelines];
+
+        let first = reconcile_once_with_disabled_modules(
+            &pool,
+            &dagster,
+            &reloader,
+            Duration::ZERO,
+            &disabled,
+        )
+        .await;
+        assert_eq!(
+            first,
+            ReconcileOutcome::ReloadRequested {
+                reason: DriftReason::JobSetMismatch {
+                    missing: Vec::new(),
+                    stale: vec!["authored__pl_stale".to_owned()],
+                },
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+
+        // The reload's `_fetch_authored_pipelines` answered the empty set the
+        // switched-off module returns, so the next tick has zero mismatch.
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("workspaceOrError"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reconciler_status_body(&[])))
+            .mount(&server)
+            .await;
+        let second = reconcile_once_with_disabled_modules(
+            &pool,
+            &dagster,
+            &reloader,
+            Duration::ZERO,
+            &disabled,
+        )
+        .await;
+        assert_eq!(second, ReconcileOutcome::InSync { expected_count: 0 });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
     }
 }

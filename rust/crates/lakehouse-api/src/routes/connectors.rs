@@ -473,7 +473,10 @@ const NAME_IGNORES_CASE_CONFLICT: &str =
 
 /// `ADM-5` D12: refuse a connector type the operator switched off, before
 /// any row, credential or probe exists, or before Dagster is asked anything.
-fn refuse_disabled_connector_type(state: &AppState, kind: &str) -> ApiResult<()> {
+///
+/// `ADM-5 Opus review fix (S5)`: `pub(super)` so the sibling
+/// `connector_runs` routes (`resume`, `restart_capture`) call the same refusal.
+pub(super) fn refuse_disabled_connector_type(state: &AppState, kind: &str) -> ApiResult<()> {
     if state.config.is_connector_type_disabled(kind) {
         return Err(ApiError::BadRequest(
             crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE.to_owned(),
@@ -3946,6 +3949,10 @@ async fn save_ingest_spec(
     let stored = connectors::get_connector_dial_info(pool(&state)?, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
+    // `ADM-5 Opus review fix (S5)`: changing a switched-off connector's ingest
+    // spec is a mutation of that connector type too; refuse it before parsing
+    // dials or probing anything.
+    refuse_disabled_connector_type(&state, &stored.kind)?;
     let repoint = stored.is_repoint_to(&dial);
     let required = credential_slots_read(&body.adapter, &dial);
     // `SEC-25` (a): a dial that reads NO credential slot (Kafka with auth
