@@ -2246,8 +2246,8 @@ mod tests {
     /// `SRC-47` (QA `LH-SRC-7-51`): the failure alert names the latest failed
     /// attempt's fixed class phrase, as the run log does. A retry that ends
     /// in a different class wins over the attempts before it, and no phrase
-    /// from an earlier attempt leaks in. Fails while the alert text is only
-    /// "{who} run {run_id} failed".
+    /// from an earlier attempt leaks in. Fails while the alert text names
+    /// only the connector, the run, and the link.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_failed_run_alert_names_the_latest_failed_attempts_class_lh_src_7_51(
         pool: sqlx::PgPool,
