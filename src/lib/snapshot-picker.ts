@@ -40,6 +40,11 @@ export function pinSnapshot(
   if (!/^\d+$/.test(snapshotId)) return null
   if (engine === "trino") return pinSnapshotOnTrino(sql, snapshotId, tableRef)
   if (engine !== "clickhouse") return null
+  // `DATA-79` (QA `LH-DATA-58-03`): a statement pinned on Trino and then
+  // pinned on ClickHouse must not keep both forms — ClickHouse cannot read
+  // `FOR VERSION AS OF` and refuses the whole statement. The new pin first
+  // takes out every pin the other engine wrote.
+  sql = removeTrinoPins(sql)
   const setting = `iceberg_snapshot_id = ${snapshotId}`
 
   const clause = lastTopLevelSettings(sql)
@@ -71,6 +76,10 @@ function pinSnapshotOnTrino(
   tableRef: string | undefined
 ): string | null {
   if (!tableRef) return null
+  // `DATA-79`: the reverse order — a ClickHouse pin left in the statement
+  // when Trino pins it must go, or the `SETTINGS` clause rides along into a
+  // Trino statement. Pins this engine wrote on other tables stay.
+  sql = removeClickHousePin(sql)
   const parts = tableRef.split(".").map((part) => {
     const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
     return `"?${escaped}"?`
@@ -122,14 +131,45 @@ export function pinnedSnapshots(sql: string): string[] {
  * A statement with no pin comes back unchanged.
  */
 export function unpinSnapshots(sql: string): string {
+  return removeClickHousePin(removeTrinoPins(sql))
+}
+
+/**
+ * `DATA-79`: the statement ready for `engine` after an engine switch — a
+ * pin the old engine wrote is rewritten in the new engine's form when one
+ * id carries over, and removed when it cannot. Trino to ClickHouse
+ * rewrites a single pinned version as the query-wide `SETTINGS` pin;
+ * several tables pinned to different versions have no such form, so their
+ * pins go. ClickHouse to Trino removes the pin: it names no table, so
+ * there is no reference to write `FOR VERSION AS OF` after. A statement
+ * with no pin for the old engine comes back unchanged.
+ */
+export function rewritePinForEngine(sql: string, engine: string): string {
+  if (engine === "clickhouse") {
+    const ids = [...new Set(trinoPins(sql).map((range) => range.id))]
+    if (ids.length === 0) return sql
+    const clean = removeTrinoPins(sql)
+    if (ids.length !== 1) return clean
+    return pinSnapshot(clean, "clickhouse", ids[0]!) ?? clean
+  }
+  if (engine === "trino") return removeClickHousePin(sql)
+  return sql
+}
+
+/** Every Trino pin taken out, from the end, so the earlier offsets stay right. */
+function removeTrinoPins(sql: string): string {
   let out = sql
-  // Trino's pins first, from the end, so the earlier offsets stay right.
   for (const range of trinoPins(out).reverse()) {
     out = out.slice(0, range.from) + out.slice(range.to)
   }
-  const clickhouse = clickhousePin(out)
-  if (clickhouse === null) return out
-  const head = out.slice(0, clickhouse.clause)
+  return out
+}
+
+/** The ClickHouse pin taken out; a `SETTINGS` clause that held only it goes with it. */
+function removeClickHousePin(sql: string): string {
+  const clickhouse = clickhousePin(sql)
+  if (clickhouse === null) return sql
+  const head = sql.slice(0, clickhouse.clause)
   return clickhouse.kept.length === 0
     ? head.replace(/\s+$/, "")
     : `${head}SETTINGS ${clickhouse.kept.join(", ")}`
