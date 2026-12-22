@@ -60,10 +60,13 @@
 //! refuses it with 409 before anything is written.
 //!
 //! Principle 4: what an alert says is built here from ids and names the
-//! console already shows (connector or file name, ids, a relative link),
-//! never from the orchestrator's error text or a step's output (decision
-//! D8). Failures of the orchestrator, the rule store or the database are
-//! logged and answered with fixed text.
+//! console already shows (connector or file name, ids, a relative link)
+//! plus, for a failed connector run, the fixed class phrase of its latest
+//! failed attempt (`SRC-47`, QA `LH-SRC-7-51`; the run log's own words from
+//! `lakehouse_store::connector_run::ErrorClass`), never from the
+//! orchestrator's error text or a step's output (decision D8). Failures of
+//! the orchestrator, the rule store or the database are logged and answered
+//! with fixed text.
 
 use lakehouse_alerts::{AlertKind, AlertRule, RuleDelivery, SilenceSource};
 use lakehouse_core::ApiError;
@@ -654,7 +657,17 @@ async fn deliver_failure_alerts(
     let link = crate::runtime_settings::console_link(state, &path).await;
     let who = format!("Connector {} ({})", connector.name, connector.id);
     let mut matched = 0;
-    let text = format!("{who} run {run_id} failed. View: {link}");
+    // `SRC-47` (QA `LH-SRC-7-51`): the alert names why the run failed, in
+    // the run log's fixed class words. A phrase lookup that fails must not
+    // lose the alert, so it falls back to the honest "not classified" class
+    // instead of failing the report the sensor will not retry.
+    let phrase = connector_run::latest_failure_class(pool, run_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(connector_run::ErrorClass::Other)
+        .phrase();
+    let text = format!("{who} run {run_id} failed: {phrase}. View: {link}");
     matched += deliver_with_rules(
         state,
         pool,
@@ -2228,5 +2241,108 @@ mod tests {
         ] {
             assert_eq!(FinalStatus::of(word), None, "{word} does not end a run");
         }
+    }
+
+    /// `SRC-47` (QA `LH-SRC-7-51`): the failure alert names the latest failed
+    /// attempt's fixed class phrase, as the run log does. A retry that ends
+    /// in a different class wins over the attempts before it, and no phrase
+    /// from an earlier attempt leaks in. Fails while the alert text is only
+    /// "{who} run {run_id} failed".
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_run_alert_names_the_latest_failed_attempts_class_lh_src_7_51(
+        pool: sqlx::PgPool,
+    ) {
+        use lakehouse_store::connector_run::{
+            AttemptReport, ErrorClass, RunTrigger, record_attempt, start_run,
+        };
+        let h = harness(&pool, &[("al-f", "connector_failure", CONNECTOR)]).await;
+        let now = OffsetDateTime::now_utc();
+        start_run(
+            &pool,
+            CONNECTOR,
+            "run-class",
+            RunTrigger::Schedule,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let at = |table: &'static str,
+                  attempt: i32,
+                  ended: i64,
+                  class: ErrorClass,
+                  wait: Option<i32>| AttemptReport {
+            table,
+            target: "",
+            attempt,
+            started_at: now,
+            ended_at: now + time::Duration::seconds(ended),
+            rows: 0,
+            error_class: Some(class),
+            wait_seconds: wait,
+        };
+        record_attempt(
+            &pool,
+            CONNECTOR,
+            "run-class",
+            &at("orders", 1, 2, ErrorClass::Unreachable, None),
+        )
+        .await
+        .unwrap();
+        record_attempt(
+            &pool,
+            CONNECTOR,
+            "run-class",
+            &at("customers", 1, 4, ErrorClass::Unreachable, Some(60)),
+        )
+        .await
+        .unwrap();
+        record_attempt(
+            &pool,
+            CONNECTOR,
+            "run-class",
+            &at("customers", 2, 12, ErrorClass::SettingRejected, None),
+        )
+        .await
+        .unwrap();
+        h.knows_run("run-class", Some(CONNECTOR), "FAILURE").await;
+
+        let resp = h.failed("run-class").await;
+        assert_eq!(resp["matched"], 1);
+        let posts = h.posts_to("al-f").await;
+        assert_eq!(posts.len(), 1);
+        assert!(
+            posts[0].contains("failed: a setting was rejected"),
+            "{}",
+            posts[0]
+        );
+        assert!(
+            !posts[0].contains("the source could not be reached"),
+            "{}",
+            posts[0]
+        );
+    }
+
+    /// `SRC-47` (QA `LH-SRC-7-51`): a failed run with no attempt recorded
+    /// (an older orchestrator, or a run stopped before its first attempt
+    /// report) still gets a fixed phrase, and it is the honest
+    /// "not classified" one rather than silence or an invented cause.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_run_without_a_recorded_attempt_says_the_failure_is_not_classified(
+        pool: sqlx::PgPool,
+    ) {
+        let h = harness(&pool, &[("al-f", "connector_failure", CONNECTOR)]).await;
+        h.knows_run("run-no-attempt", Some(CONNECTOR), "FAILURE")
+            .await;
+
+        let resp = h.failed("run-no-attempt").await;
+        assert_eq!(resp["matched"], 1);
+        let posts = h.posts_to("al-f").await;
+        assert_eq!(posts.len(), 1);
+        assert!(
+            posts[0].contains("failed: the failure is not classified"),
+            "{}",
+            posts[0]
+        );
     }
 }

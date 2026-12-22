@@ -3849,6 +3849,11 @@ async fn save_ingest_spec(
     // than surfacing as a rejected run later.
     lakehouse_store::ingest_spec::validate_load_modes(&body.adapter, &body.source_objects)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    // `SRC-47` (QA `LH-SRC-6-52`): a pattern where the files/SFTP loader
+    // reads one exact object can only fail unclassified at run time; refused
+    // here, at save time, with a fixed message.
+    lakehouse_store::ingest_spec::validate_exact_object_names(&body.adapter, &body.source_objects)
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     // `SRC-44` (QA `LH-SRC-6-41`): a Kafka connector saved as a batch, or a
     // stream on any other adapter, has no loader and would only fail at the
     // first run; refused here with a fixed sentence.
