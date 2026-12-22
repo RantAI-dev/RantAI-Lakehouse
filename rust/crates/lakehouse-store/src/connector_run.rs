@@ -238,7 +238,34 @@ impl ErrorClass {
         )
     }
 
-    const fn phrase(self) -> &'static str {
+    /// The class whose stored word ([`Self::as_str`]) is `word`; `None` for
+    /// any other word, so an unknown stored word is never guessed into a
+    /// class.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "unreachable" => Some(Self::Unreachable),
+            "timeout" => Some(Self::Timeout),
+            "source_busy" => Some(Self::SourceBusy),
+            "api_unreachable" => Some(Self::ApiUnreachable),
+            "sign_in_refused" => Some(Self::SignInRefused),
+            "address_refused" => Some(Self::AddressRefused),
+            "unsupported" => Some(Self::Unsupported),
+            "setting_rejected" => Some(Self::SettingRejected),
+            "schema_decision_pending" => Some(Self::SchemaDecisionPending),
+            "other" => Some(Self::Other),
+            "permission_missing" => Some(Self::PermissionMissing),
+            "rate_limited" => Some(Self::RateLimited),
+            "not_signed_in" => Some(Self::NotSignedIn),
+            _ => None,
+        }
+    }
+
+    /// The fixed sentence for this class, shared by the run log line and the
+    /// load-failure alert (`SRC-47`, QA `LH-SRC-7-51`): our words for the
+    /// class, never the source's own error text (SEC-11).
+    #[must_use]
+    pub const fn phrase(self) -> &'static str {
         match self {
             Self::Unreachable => "the source could not be reached",
             Self::Timeout => "the source did not answer in time",
@@ -1167,6 +1194,34 @@ pub async fn get_run_log(
             })
             .collect(),
     }))
+}
+
+/// The class of a run's latest failed attempt (`SRC-47`, QA `LH-SRC-7-51`):
+/// a failure that will not be retried (`wait_seconds` is null) outranks one
+/// that announced a retry wait, and within each group the attempt that ended
+/// last wins, so a retry's last class is the run's class. `None` when the
+/// run has no failed attempt recorded (an older orchestrator, or a run
+/// stopped before its first attempt report) or the stored word is not a
+/// class [`ErrorClass::parse`] knows; the caller then says so honestly
+/// instead of inventing a cause.
+///
+/// # Errors
+///
+/// [`StoreError::Database`] if the query fails.
+pub async fn latest_failure_class(
+    pool: &PgPool,
+    run_id: &str,
+) -> Result<Option<ErrorClass>, StoreError> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT error_class FROM connector_run_attempt \
+         WHERE run_id = $1 AND result = 'failed' AND error_class IS NOT NULL \
+         ORDER BY wait_seconds IS NULL DESC, ended_at DESC, table_name ASC, attempt DESC \
+         LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(word,)| ErrorClass::parse(&word)))
 }
 
 /// What [`purge_older_than`] removed.

@@ -2378,6 +2378,62 @@ pub fn validate_load_modes(
     Ok(())
 }
 
+/// Why a source object's name cannot be saved (`SRC-47`, QA `LH-SRC-6-52`).
+/// Fixed text; it names only the object the request itself sent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidObjectName {
+    /// A pattern where one exact object name is read: the `files` loader
+    /// uses the name verbatim as the object-store key and the `sftp` loader
+    /// verbatim as the remote path, so a name holding `*`, `?` or `[` can
+    /// only fail at run time.
+    #[error(
+        "source object {name:?} is a pattern, not an object name: this source type reads one \
+         exact object per name, so write the full name of one object"
+    )]
+    Pattern {
+        /// The source object's name.
+        name: String,
+    },
+}
+
+/// Check each source object's name for the adapters that read it as one
+/// exact object (`SRC-47`, QA `LH-SRC-6-52`): `files` (`adapters/files.py`
+/// reads `obj["name"]` as the exact S3 key) and `sftp` (`adapters/sftp.py`
+/// opens it as the exact remote path). A pattern such as `qa_orders/*.csv`
+/// was accepted by "Add by name" and then failed the run as "the failure is
+/// not classified"; refused here, at save time, with a fixed message.
+/// Other adapters resolve their names through a catalogue or driver that
+/// refuses an unknown name in its own words, and a `*` in such a name is
+/// not this validator's to judge.
+///
+/// # Errors
+///
+/// Returns [`InvalidObjectName::Pattern`] for the first object whose name
+/// holds a pattern character (`*`, `?` or `[`).
+pub fn validate_exact_object_names(
+    adapter: &str,
+    source_objects: &serde_json::Value,
+) -> Result<(), InvalidObjectName> {
+    if !matches!(adapter, "files" | "sftp") {
+        return Ok(());
+    }
+    let Some(objects) = source_objects.as_array() else {
+        return Ok(());
+    };
+    for object in objects {
+        let name = object
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if name.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+            return Err(InvalidObjectName::Pattern {
+                name: name.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The most columns an object may leave out (`SRC-11`); generous for any
 /// table.
 const MAX_EXCLUDED_COLUMNS: usize = 2000;
@@ -3434,6 +3490,47 @@ mod tests {
             ),
             Err(InvalidLoadMode::NotForAdapter { .. })
         ));
+    }
+
+    /// `SRC-47` (QA `LH-SRC-6-52`): a pattern where `files` or `sftp` reads
+    /// one exact object (`qa_orders/*.csv`) is refused at save time, while an
+    /// exact key or path passes and another adapter's names are not this
+    /// validator's to judge.
+    #[test]
+    fn validate_exact_object_names_refuses_a_pattern_for_files_and_sftp_only() {
+        let check = |adapter: &str, object: serde_json::Value| {
+            validate_exact_object_names(adapter, &serde_json::json!([object]))
+        };
+        for (adapter, name) in [
+            ("files", "qa_orders/*.csv"),
+            ("files", "qa_orders/orders_?.csv"),
+            ("files", "qa_orders/orders[2026].csv"),
+            ("sftp", "data/*.csv"),
+        ] {
+            assert!(
+                matches!(
+                    check(
+                        adapter,
+                        serde_json::json!({ "name": name, "target": "orders" })
+                    ),
+                    Err(InvalidObjectName::Pattern { name: refused }) if refused == name
+                ),
+                "{adapter} pattern {name} must be refused at save time"
+            );
+        }
+        let exact = serde_json::json!([
+            { "name": "qa_orders/orders_2026.csv", "target": "orders" },
+            { "name": "orders.csv", "target": "orders2" },
+        ]);
+        assert_eq!(validate_exact_object_names("files", &exact), Ok(()));
+        assert_eq!(validate_exact_object_names("sftp", &exact), Ok(()));
+        // Not an object-name adapter, and not an array: nothing to check.
+        let pattern = serde_json::json!([{ "name": "sch.*", "target": "t" }]);
+        assert_eq!(validate_exact_object_names("sql", &pattern), Ok(()));
+        assert_eq!(
+            validate_exact_object_names("files", &serde_json::Value::Null),
+            Ok(())
+        );
     }
 
     /// `SRC-10` decision 6: only objects in a deduplicating mode have a key
