@@ -27,7 +27,7 @@ One row per row of the spec's Target table.
 | Detection | Added, removed, renamed-as-removed-and-added, and type-changed columns detected on every run | 1. After any run, see which columns of a source table were added, removed or changed type since the run before. A rename shows as one removed and one added. |
 | Per-connector policy | Four choices, matching Airbyte: apply non-breaking automatically (default), apply all, ask first, pause | 2. Choose one of four policies per connector; a new connector starts on "apply non-breaking automatically". |
 | Breaking changes (column removed, type narrowed, primary key changed) | Always pause the affected table and ask, whatever the policy | 3. When a column is removed, a type is narrowed or the primary key changes, that table stops loading and waits for a person, under every policy. The connector's other tables keep loading. |
-| Removed columns | Kept in the table and marked inactive, never dropped (Databricks behaviour) | 4. After approving a removal, keep the column and its old values in the table, marked inactive. |
+| Removed columns | Kept in the table and marked inactive, never dropped (Databricks behaviour) | 4. After approving a removal, keep the column and its old values in the table, marked inactive; the old values are kept except for a table replaced on every run (decision 11). |
 | Notice | A notice on the connector page listing each change, and an alert (`SRC-7`) | 5. Read each change on the connector's page, and approve the ones that wait. 6. Get the "schema changed" alert that `SRC-7` built. |
 
 ## Not included
@@ -60,6 +60,7 @@ Rows 5 to 9 are beyond the spec.
 | 8 | Beyond the spec: where "marked inactive" shows. | On the connector's page and in the table's column list (the Schema tab of the Bronze table). | 2026-10-09 |
 | 9 | Beyond the spec: a type change the table cannot hold in the same column. **Changed 2026-10-09 after measurement**: the signed text said the new values land in a second column. That is true only for files, REST, MongoDB, Kafka and SFTP. For a SQL source the load fails, and keeps failing after the source is put back. | Files, REST, MongoDB, Kafka, SFTP: the new values land in a second column named `<column>__v_text`; the notice names both. SQL sources: such a change always makes the table wait, and is never loaded into the existing column. | 2026-10-10 (as changed) |
 | 10 | Beyond the spec, new on 2026-10-09: what Approve does for a SQL type change the column cannot hold (integer to text, text to number, a changed decimal scale). | Approve is refused with a plain message: the table keeps waiting until the column is changed back at the source, or the table is removed from the connector and added again under a new target. Loading the new type into a second column, or rebuilding the table, is follow-up work. | 2026-10-10 |
+| 11 | Beyond the spec, new on 2026-12-22 (`SRC-77`, QA `LH-SRC-8-02`): what a removed column holds in a table loaded in "Replace all rows" or "Replace all rows, one per key". | Honest notice, the loader is not changed: each run rewrites the whole table from a source that no longer has the column, so after approval the column stays, marked inactive, but holds no values; earlier values stay readable in the table's earlier versions (time travel). The Schema changes tab says so, in one fixed sentence, under the pending removal before Approve. A table with no load mode is a Replace table. Incremental, append, history and incremental-dedup tables keep their old rows and get no sentence. | 2026-12-22 |
 
 ## Limits to tell a customer
 
@@ -67,6 +68,10 @@ Rows 5 to 9 are beyond the spec.
   their schema changes are not handled here (`SRC-4`).
 - For files, REST, MongoDB, Kafka and SFTP a policy cannot hold a change back,
   and a removed column is not reported (decision 4).
+- A table loaded in "Replace all rows" or "Replace all rows, one per key"
+  does not keep the old values of a removed column: the column stays, marked
+  inactive, with no values; earlier values are readable through the table's
+  earlier versions (decision 11).
 - "Apply all" adds new tables only for PostgreSQL, MySQL, MariaDB and SQL
   Server (decision 2).
 - A SQL column whose type changes to one its Bronze column cannot hold
@@ -113,7 +118,7 @@ Target row works as written" checkable and cover the decisions above.
 | 5 | Spec: as a user without `connector:manage`, approve a change or set a policy; and make the orchestrator unable to reach the API during a run | The user is refused; the run fails with an honest message and nothing is loaded unchecked | Pass 2026-10-23 (product owner) |
 | 6 | Rename a column at the source; run | One removed and one added are listed; the table pauses | Pass 2026-10-23 (product owner) |
 | 7 | Narrow a column's type, then change a table's primary key; run each | The table pauses each time, under the default policy and under "apply all" | Pass 2026-10-23 (product owner) |
-| 8 | Approve the removal from row 3 | The table loads again; the column is still there with its old values, marked inactive on the connector page and in the Schema tab | Pass 2026-10-23 (product owner) |
+| 8 | Approve the removal from row 3 | The table loads again; the column is still there with its old values (a table replaced on every run holds no values in it, and the tab said so before Approve; decision 11), marked inactive on the connector page and in the Schema tab | Pass 2026-10-23 (product owner) |
 | 9 | Set "ask first"; add a column at the source; run | The table loads without the new column; the notice lists it; after approval the next run has it | Pass 2026-10-23 (product owner) |
 | 10 | With a "schema changed" alert rule (`SRC-7`), repeat row 2 | The alert arrives, naming the connector and table | Pass 2026-10-23 (product owner) |
 | 11 | Set "apply all" on a PostgreSQL connector; create a table in a schema it loads from; run | The table is added to the connector and loaded; the notice lists it | Pass 2026-10-23 (product owner) |
