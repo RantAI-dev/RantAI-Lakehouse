@@ -84,3 +84,17 @@ Commands run:
 Not verified: `bun run lint`, full `bun run test`, a clean typecheck, any browser check (CI). The test for the detail page wiring (ingest spec to prop) was not added; the plan asked only for panel tests.
 
 ## Review
+
+### Round 1 (planner, 2026-12-22, head `9dcfd669e`)
+
+Diff read against the plan and AGENTS.md. No `BLOCKER`, no `SHOULD-FIX`.
+
+- Checked: the schema change's `objectName` is the source object's `name`
+  (`dagster/dispar_orchestrate/ingest_factory.py:778` posts `obj["name"]`),
+  so the set built from `sourceObjects[].name` matches `group.objectName`.
+- Checked: no new request; `DEFAULT_LOAD_MODE` is reused, not repeated.
+- Nit (not blocking): the `replacedTables` prop doc says "see
+  `replacedTables`"; it means `replacedTableNames`.
+- Verification: the full frontend block (`bun run typecheck`, `lint`,
+  `test`) runs on the PR's GitHub CI (owner: no builds on this VM); the
+  developer's local run is one test file (24 pass).
