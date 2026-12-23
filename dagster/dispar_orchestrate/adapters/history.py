@@ -89,7 +89,8 @@ value's text. So no two different rows frame to the same bytes, and:
   how it is stored), `d` a date, `c` a time, `x` bytes in hex, `j` a list or
   object as JSON with sorted keys and no spaces.
 
-Key columns, the sink's `_ingested_at` and `dlt`'s `_dlt_*` columns are not hashed.
+Key columns, the sink's `_ingested_at`, `dlt`'s `_dlt_*` columns and a folder row's
+`_source_file_fingerprint` (`SRC-78`) are not hashed.
 Keys are matched by the same encoding (`key_token`), so a naive and a UTC datetime,
 or `Decimal` 1.10 and 1.1, are one key.
 
@@ -142,6 +143,9 @@ HISTORY_COLUMNS = ("_valid_from", "_valid_to", "_is_current", "_row_hash")
 # The columns the sink and `dlt` own: never taken from the source, never hashed.
 OWN_COLUMNS = ("_ingested_at", "_dlt_id", "_dlt_load_id")
 SYSTEM_COLUMNS = (*HISTORY_COLUMNS, *OWN_COLUMNS)
+# `SRC-78`: the fingerprint of the file a folder row came from. It changes when the
+# file is rewritten even if the row does not, so it is not part of a version.
+SOURCE_FINGERPRINT_COLUMN = "_source_file_fingerprint"
 
 # How many keys one read of the table asks for (`In` list of a filter).
 READ_CHUNK = 1000
@@ -241,7 +245,7 @@ def row_hash(row: Mapping[str, Any], key: Iterable[str]) -> str:
     # Errors
 
     Raises `HistoryRefused` for a value of a type with no encoding."""
-    skipped = {*key, *SYSTEM_COLUMNS}
+    skipped = {*key, *SYSTEM_COLUMNS, SOURCE_FINGERPRINT_COLUMN}
     digest = hashlib.sha256()
     for column in sorted(c for c in row if c not in skipped):
         value = row[column]

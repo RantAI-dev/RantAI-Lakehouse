@@ -14,6 +14,7 @@ Run with:
 from __future__ import annotations
 
 import pytest
+import requests
 
 from dispar_orchestrate import bronze_catalog
 from dispar_orchestrate.bronze_catalog import (
@@ -495,3 +496,74 @@ def test_query_json_includes_clickhouse_error_body_and_truncates_huge_messages(m
     assert msg.endswith("... (truncated)")
     assert len(msg) < 1700
 
+
+
+# ── the folder file manifest (SRC-78) ────────────────────────────────────
+
+
+def _manifest_store(monkeypatch, rows):
+    """A ClickHouse that holds the manifest table and `rows` for the read."""
+    executed: list[str] = []
+    queries: list[str] = []
+    schema = bronze_catalog._FILE_MANIFEST_SCHEMA
+
+    def query(target, stmt):
+        queries.append(stmt)
+        if "FROM system.tables" in stmt:
+            return [{"engine": schema.engine, "sorting_key": ", ".join(schema.order_by)}]
+        if "FROM system.columns" in stmt:
+            return [{"name": name, "type": ty} for name, ty in schema.columns]
+        return rows
+
+    monkeypatch.setattr(bronze_catalog, "_ch_query_json", query)
+    monkeypatch.setattr(bronze_catalog, "_ch_exec", lambda target, stmt: executed.append(stmt))
+    return executed, queries
+
+
+def test_record_loaded_file_creates_the_table_and_inserts_an_escaped_row(monkeypatch):
+    executed = []
+    monkeypatch.setattr(bronze_catalog, "_ch_query_json", lambda target, stmt: [])
+    monkeypatch.setattr(bronze_catalog, "_ch_exec", lambda target, stmt: executed.append(stmt))
+    bronze_catalog.record_loaded_file(
+        connector_id="conn-files",
+        target_table="orders",
+        file="sales/it's\\.csv",
+        fingerprint="e1:16",
+        size=16,
+        rows=None,
+        run_id="run-1",
+        target=_CH,
+    )
+    assert any("CREATE TABLE IF NOT EXISTS lake.`bronze_meta.file_manifest`" in s for s in executed)
+    insert = next(s for s in executed if s.startswith("INSERT"))
+    assert "('conn-files', 'orders', 'sales/it\\'s\\\\.csv', 'e1:16', 16, NULL, 'run-1', " in insert
+
+
+def test_loaded_files_reads_the_current_fingerprint_per_file_of_one_target(monkeypatch):
+    _, queries = _manifest_store(monkeypatch, [{"file": "sales/a.csv", "fingerprint": "e1:16"}])
+    assert bronze_catalog.loaded_files("conn-files", "orders", target=_CH) == {"sales/a.csv": "e1:16"}
+    read = queries[-1]
+    assert "FINAL" in read and "connector_id = 'conn-files'" in read and "target = 'orders'" in read
+
+
+def test_loaded_files_does_not_turn_a_failed_read_into_nothing_loaded(monkeypatch):
+    def fail(target, stmt):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(bronze_catalog, "_ch_query_json", fail)
+    monkeypatch.setattr(bronze_catalog, "_ch_exec", lambda target, stmt: None)
+    with pytest.raises(requests.ConnectionError):
+        bronze_catalog.loaded_files("conn-files", "orders", target=_CH)
+
+
+def test_clear_file_manifest_deletes_one_connectors_target_only(monkeypatch):
+    executed, _ = _manifest_store(monkeypatch, [])
+    bronze_catalog.clear_file_manifest("conn-files", "orders", target=_CH)
+    delete = next(s for s in executed if s.startswith("DELETE"))
+    assert delete == (
+        "DELETE FROM lake.`bronze_meta.file_manifest` WHERE connector_id = 'conn-files' AND target = 'orders'"
+    )
+
+
+def test_the_manifest_is_not_part_of_the_registry_schemas():
+    assert bronze_catalog._FILE_MANIFEST_SCHEMA not in bronze_catalog.EXPECTED_SCHEMAS

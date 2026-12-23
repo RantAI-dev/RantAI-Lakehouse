@@ -982,6 +982,109 @@ def last_committed_offset(
     return int(value) if value is not None else None
 
 
+# ── Loaded files of a folder object (`SRC-78`) ───────────────────────────
+#
+# `lake.bronze_meta.file_manifest` is which files of a folder have been loaded
+# into which Bronze table, for the `new_files` load mode (`SRC-78` D6). Like
+# `ingest_offset`, it is CURRENT STATE (one row per connector, target and file)
+# with one owner, `_FILE_MANIFEST_SCHEMA`, in its own tuple and not in
+# `EXPECTED_SCHEMAS`.
+#
+# A row is written only AFTER the file's rows are committed, so a run that dies
+# between the two loads the file again (at-least-once, as for Kafka offsets).
+# Losing a row can only repeat a load; a row that outlives its table's rows
+# would skip a file, so every load that rewrites or empties the table removes
+# the target's rows first (`clear_file_manifest`).
+#
+# `file` comes from the source (an object key or a remote path), so unlike most
+# values this module writes it is not server-controlled. `_sql_string_literal`
+# escapes backslashes and quotes, which is all a `ClickHouse` string literal
+# needs, so it is safe for any name.
+_FILE_MANIFEST_SCHEMA = TableSchema(
+    table_name="bronze_meta.file_manifest",
+    columns=(
+        ("connector_id", "String"),
+        ("target", "String"),
+        ("file", "String"),
+        ("fingerprint", "String"),
+        ("size", "UInt64"),
+        ("rows", "Nullable(UInt64)"),  # NULL means "not measured", as for `ingest_run`
+        ("run_id", "String"),
+        ("loaded_at", "String"),
+    ),
+    engine="ReplacingMergeTree",
+    order_by=("connector_id", "target", "file"),
+)
+
+
+def record_loaded_file(
+    *,
+    connector_id: str,
+    target_table: str,
+    file: str,
+    fingerprint: str,
+    size: int,
+    rows: int | None,
+    run_id: str = "",
+    target: "ClickHouseTarget | None" = None,
+) -> None:
+    """Upsert that `file`, as `fingerprint`, is in `target_table`. Call it only
+    AFTER the file's rows are committed (see the section header)."""
+    ch = target or ClickHouseTarget.from_env()
+    _assert_or_create_all(ch, (_FILE_MANIFEST_SCHEMA,))
+    rows_literal = "NULL" if rows is None else str(int(rows))
+    values = (
+        f"({_sql_string_literal(connector_id)}, {_sql_string_literal(target_table)}, "
+        f"{_sql_string_literal(file)}, {_sql_string_literal(fingerprint)}, {int(size)}, "
+        f"{rows_literal}, {_sql_string_literal(run_id)}, {_sql_string_literal(_utc_now_iso())})"
+    )
+    _ch_exec(
+        ch,
+        "INSERT INTO lake.`bronze_meta.file_manifest` "
+        "(connector_id, target, file, fingerprint, size, rows, run_id, loaded_at) VALUES " + values,
+    )
+
+
+def loaded_files(
+    connector_id: str, target_table: str, *, target: "ClickHouseTarget | None" = None
+) -> dict[str, str]:
+    """`{file: fingerprint}` of what is loaded into `target_table`. A failed read
+    raises: an empty answer here means "load everything", so "`ClickHouse` did
+    not answer" must not look like it.
+
+    # Errors
+
+    Whatever `_assert_or_create_all` and the query raise."""
+    ch = target or ClickHouseTarget.from_env()
+    _assert_or_create_all(ch, (_FILE_MANIFEST_SCHEMA,))
+    rows = _ch_query_json(
+        ch,
+        "SELECT file, fingerprint FROM lake.`bronze_meta.file_manifest` FINAL "
+        f"WHERE connector_id = {_sql_string_literal(connector_id)} "
+        f"AND target = {_sql_string_literal(target_table)}",
+    )
+    return {str(row["file"]): str(row["fingerprint"]) for row in rows}
+
+
+def clear_file_manifest(
+    connector_id: str, target_table: str, *, target: "ClickHouseTarget | None" = None
+) -> None:
+    """Forget what was loaded into `target_table`, before the table is rewritten
+    or emptied (`SRC-78` D6): the next `new_files` run then loads every file.
+
+    # Errors
+
+    Whatever `_assert_or_create_all` and the delete raise."""
+    ch = target or ClickHouseTarget.from_env()
+    _assert_or_create_all(ch, (_FILE_MANIFEST_SCHEMA,))
+    _ch_exec(
+        ch,
+        "DELETE FROM lake.`bronze_meta.file_manifest` "
+        f"WHERE connector_id = {_sql_string_literal(connector_id)} "
+        f"AND target = {_sql_string_literal(target_table)}",
+    )
+
+
 # ── Storage per layer (OPS-8 part C) ─────────────────────────────────────
 #
 # `_STORAGE_LAYER_SNAPSHOT_SCHEMA` is the table

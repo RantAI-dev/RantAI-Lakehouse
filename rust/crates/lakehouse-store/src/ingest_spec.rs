@@ -1890,6 +1890,10 @@ pub enum LoadMode {
     /// (`SRC-10` decisions 1, 9 and 10). Reads the whole source on every
     /// run, so it takes a key and no cursor.
     History,
+    /// Append the rows of each file of a folder that is new or changed since
+    /// the last successful load (`SRC-78` D2). Only for a folder object
+    /// ([`is_folder_object`]) of `files` or `sftp`.
+    NewFiles,
 }
 
 impl LoadMode {
@@ -1913,6 +1917,15 @@ impl LoadMode {
     pub const fn is_incremental(self) -> bool {
         matches!(self, Self::Incremental | Self::IncrementalDedup)
     }
+}
+
+/// Whether a source object means "every `.csv` file directly under this
+/// prefix or directory" (`SRC-78` D1): a `files` or `sftp` object whose name
+/// ends in `/`. The loader applies the same rule (`is_folder_object` in
+/// `dagster/dispar_orchestrate/adapters/folder.py`).
+#[must_use]
+pub fn is_folder_object(adapter: &str, name: &str) -> bool {
+    matches!(adapter, "files" | "sftp") && name.ends_with('/')
 }
 
 /// One object (table, endpoint, sheet range) an ingest job targets.
@@ -1964,7 +1977,7 @@ pub enum InvalidLoadMode {
     /// `loadMode` is not a [`LoadMode`].
     #[error(
         "source object {name:?} has loadMode {mode:?}; use replace, append, incremental, \
-         replace_dedup, incremental_dedup or history"
+         replace_dedup, incremental_dedup, history or new_files"
     )]
     Unknown {
         /// The source object's name.
@@ -2040,6 +2053,26 @@ pub enum InvalidLoadMode {
          _valid_to, _is_current or _row_hash: the mode adds those columns"
     )]
     ReservedKeyColumn {
+        /// The source object's name.
+        name: String,
+    },
+    /// `new_files` on anything but a folder of `files` or `sftp`
+    /// (`SRC-78` D2): there is no list of files to compare against.
+    #[error(
+        "source object {name:?} asks for loadMode new_files, which is only for a folder of files \
+         or SFTP: a name that ends in /"
+    )]
+    NewFilesNeedsFolder {
+        /// The source object's name.
+        name: String,
+    },
+    /// `append` on a folder (`SRC-78` D2): every run would add every file
+    /// again.
+    #[error(
+        "source object {name:?} is a folder, and loadMode append would add every file again on \
+         each run; use new_files"
+    )]
+    FolderCannotAppend {
         /// The source object's name.
         name: String,
     },
@@ -2272,9 +2305,11 @@ pub fn kafka_source_objects(
 /// cursor column that is a plain name of sensible length, with plain `incremental` on a `saas`
 /// object (it appends; a business-app record must merge on its key, final review BLOCKER 18),
 /// with a deduplicating mode and no `primaryKey`, or with a `primaryKey` that is
-/// not a usable key. For `cdc` (`SRC-4` decision S2-g) only `incremental_dedup` (the
-/// default when no mode is given) and `history` are accepted, both with a key, and
-/// no cursor is asked for: [`InvalidLoadMode::NotForChangeCapture`] otherwise.
+/// not a usable key, with `new_files` on anything but a folder object of `files`
+/// or `sftp`, or with `append` on a folder object (`SRC-78` D2). For `cdc`
+/// (`SRC-4` decision S2-g) only `incremental_dedup` (the default when no mode is
+/// given) and `history` are accepted, both with a key, and no cursor is asked
+/// for: [`InvalidLoadMode::NotForChangeCapture`] otherwise.
 pub fn validate_load_modes(
     adapter: &str,
     source_objects: &serde_json::Value,
@@ -2318,6 +2353,15 @@ pub fn validate_load_modes(
         };
         if change_capture && !matches!(mode, LoadMode::IncrementalDedup | LoadMode::History) {
             return Err(InvalidLoadMode::NotForChangeCapture { name });
+        }
+        // `SRC-78` D2: `new_files` needs a folder, and a folder is never
+        // appended whole.
+        let folder = is_folder_object(adapter, &name);
+        if mode == LoadMode::NewFiles && !folder {
+            return Err(InvalidLoadMode::NewFilesNeedsFolder { name });
+        }
+        if mode == LoadMode::Append && folder {
+            return Err(InvalidLoadMode::FolderCannotAppend { name });
         }
         if mode.needs_key() && !has_key {
             return Err(InvalidLoadMode::NoKey { name });
@@ -2394,6 +2438,13 @@ pub enum InvalidObjectName {
         /// The source object's name.
         name: String,
     },
+    /// A folder name ends in one `/` (`SRC-78` D1); two or more name no
+    /// folder.
+    #[error("source object {name:?} ends in more than one /: a folder name ends in exactly one")]
+    DoubleSlash {
+        /// The source object's name.
+        name: String,
+    },
 }
 
 /// Check each source object's name for the adapters that read it as one
@@ -2406,10 +2457,14 @@ pub enum InvalidObjectName {
 /// refuses an unknown name in its own words, and a `*` in such a name is
 /// not this validator's to judge.
 ///
+/// A name that ends in one `/` is a folder (`SRC-78` D1) and passes, unless
+/// it holds a pattern character.
+///
 /// # Errors
 ///
 /// Returns [`InvalidObjectName::Pattern`] for the first object whose name
-/// holds a pattern character (`*`, `?` or `[`).
+/// holds a pattern character (`*`, `?` or `[`), and
+/// [`InvalidObjectName::DoubleSlash`] for one that ends in more than one `/`.
 pub fn validate_exact_object_names(
     adapter: &str,
     source_objects: &serde_json::Value,
@@ -2427,6 +2482,11 @@ pub fn validate_exact_object_names(
             .unwrap_or_default();
         if name.chars().any(|c| matches!(c, '*' | '?' | '[')) {
             return Err(InvalidObjectName::Pattern {
+                name: name.to_owned(),
+            });
+        }
+        if name.ends_with("//") {
+            return Err(InvalidObjectName::DoubleSlash {
                 name: name.to_owned(),
             });
         }
@@ -3587,6 +3647,66 @@ mod tests {
             { "name": "a", "target": "a", "loadMode": "replace_dedup", "primaryKey": ["id"] },
         ]);
         assert_eq!(validate_load_modes("files", &replace), Ok(()));
+    }
+
+    /// `SRC-78` D1: one trailing `/` names a folder; two do not.
+    #[test]
+    fn validate_exact_object_names_accepts_a_folder_and_refuses_a_double_slash() {
+        let check = |adapter: &str, name: &str| {
+            validate_exact_object_names(
+                adapter,
+                &serde_json::json!([{ "name": name, "target": "t" }]),
+            )
+        };
+        for adapter in ["files", "sftp"] {
+            assert_eq!(check(adapter, "sales/orders/"), Ok(()));
+            assert!(matches!(
+                check(adapter, "sales//"),
+                Err(InvalidObjectName::DoubleSlash { .. })
+            ));
+            assert!(matches!(
+                check(adapter, "sales/*/"),
+                Err(InvalidObjectName::Pattern { .. })
+            ));
+        }
+    }
+
+    /// `SRC-78` D2: `new_files` is for a folder of `files` or `sftp`, and a
+    /// folder takes every mode but `append`.
+    #[test]
+    fn validate_load_modes_offers_new_files_to_a_files_or_sftp_folder_only() {
+        let check = |adapter: &str, name: &str, mode: &str| {
+            validate_load_modes(
+                adapter,
+                &serde_json::json!([{ "name": name, "target": "t", "loadMode": mode,
+                    "primaryKey": ["id"] }]),
+            )
+        };
+        for adapter in ["files", "sftp"] {
+            for mode in ["new_files", "replace", "replace_dedup", "history"] {
+                assert_eq!(check(adapter, "sales/", mode), Ok(()), "{adapter} {mode}");
+            }
+            assert!(matches!(
+                check(adapter, "sales/", "append"),
+                Err(InvalidLoadMode::FolderCannotAppend { .. })
+            ));
+            assert!(matches!(
+                check(adapter, "sales.csv", "new_files"),
+                Err(InvalidLoadMode::NewFilesNeedsFolder { .. })
+            ));
+            assert_eq!(check(adapter, "sales.csv", "append"), Ok(()));
+        }
+        for adapter in ["sql", "rest", "saas", "mongodb"] {
+            assert!(matches!(
+                check(adapter, "sales/", "new_files"),
+                Err(InvalidLoadMode::NewFilesNeedsFolder { .. })
+            ));
+        }
+        assert!(matches!(
+            check("cdc", "sales/", "new_files"),
+            Err(InvalidLoadMode::NotForChangeCapture { .. })
+        ));
+        assert!(!LoadMode::NewFiles.needs_key() && !LoadMode::NewFiles.is_incremental());
     }
 
     #[test]

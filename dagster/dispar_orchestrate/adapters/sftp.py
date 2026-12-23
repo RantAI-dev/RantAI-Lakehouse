@@ -29,6 +29,9 @@ SFTP makes exactly one connection per run, so a single
 a-different-host case here for `checking_resolver`'s wider net to
 close.
 
+Folders (`SRC-78`): an object name ending in `/` is every `.csv` file directly
+in that directory (`open_folder`; the shared rules are in `adapters/folder.py`).
+
 Types (`SRC-74`): the file's cells leave this adapter typed, each column by the
 inference the Table finder's preview uses over every value of the file
 (`adapters/csv_types.py`), not as the text `csv.DictReader` gives.
@@ -47,13 +50,15 @@ from __future__ import annotations
 
 import csv
 import io
+import stat
 from dataclasses import dataclass
 from typing import Any, Iterable
 
 import paramiko
 
 from dispar_orchestrate import ssrf_guard
-from dispar_orchestrate.adapters import csv_types
+from dispar_orchestrate.adapters import csv_types, folder
+from dispar_orchestrate.adapters.files import _MAX_OBJECT_BYTES
 from dispar_orchestrate.adapters.sql import _validate_hostname
 from dispar_orchestrate.ssrf_guard_sftp import PinnedHostKeyPolicy
 
@@ -144,6 +149,72 @@ def open_session(spec: dict, secrets: dict[str, str], resolved: ssrf_guard.Resol
     return client, client.open_sftp()
 
 
+def _check_format(spec: dict) -> None:
+    """# Errors
+
+    Raises `ValueError` for a `fileFormat` this adapter does not read."""
+    file_format = spec.get("fileFormat", "csv")
+    if file_format not in _SUPPORTED_FILE_FORMATS:
+        raise ValueError(f"sftp adapter does not support fileFormat {file_format!r} (supported: {_SUPPORTED_FILE_FORMATS})")
+
+
+def _listed_files(entries: list, directory: str) -> tuple[folder.ListedFile, ...]:
+    """The regular `.csv` files of one directory listing, sorted by name. The
+    fingerprint is `st_mtime` and size (`SRC-78` D2). Directories, links and
+    other entries are not files of the folder."""
+    folder.check_listing_size(len(entries))
+    listed = []
+    for entry in entries:
+        if not stat.S_ISREG(entry.st_mode or 0) or not folder.is_csv_name(entry.filename):
+            continue
+        listed.append(
+            folder.ListedFile(
+                file=f"{directory.rstrip('/')}/{entry.filename}",
+                fingerprint=f"{int(entry.st_mtime or 0)}:{int(entry.st_size or 0)}",
+                size=int(entry.st_size or 0),
+                modified=float(entry.st_mtime or 0),
+            )
+        )
+    return tuple(sorted(listed, key=lambda f: f.file))
+
+
+def open_folder(
+    spec: dict,
+    secrets: dict[str, str],
+    name: str,
+    *,
+    resolve_checked=ssrf_guard.resolve_checked,
+) -> folder.OpenFolder:
+    """List the folder object `name` (`SRC-78`) over one session pinned to the
+    checked address; `read` uses that session, so nothing is dialled again and
+    `resolved` is `None`.
+
+    # Errors
+
+    Raises what `resolve_host`, `open_session` and the listing raise (a missing
+    directory is the server's "no such file"), `ValueError` for an unsupported
+    format, and `folder.FolderRefused` for a listing over its bound. `read`
+    raises `folder.FolderRefused` for a file over the size cap.
+    """
+    resolved = resolve_host(spec, resolve_checked=resolve_checked)
+    _check_format(spec)
+    _client, sftp = open_session(spec, secrets, resolved)
+
+    base_path = spec["path"].rstrip("/")
+    sub_path = name.strip("/")
+    directory = f"{base_path}/{sub_path}" if sub_path else (base_path or "/")
+
+    def _read(listed: folder.ListedFile) -> list[dict]:
+        if listed.size > _MAX_OBJECT_BYTES:
+            raise folder.FolderRefused(
+                f"a file of the folder exceeds this adapter's {_MAX_OBJECT_BYTES}-byte cap"
+            )
+        reader = csv.DictReader(io.StringIO(sftp.open(listed.file).read().decode("utf-8")))
+        return folder.with_file_columns(reader.fieldnames, list(reader), listed)
+
+    return folder.OpenFolder(files=_listed_files(sftp.listdir_attr(directory), directory), read=_read, resolved=None)
+
+
 def build_source(
     spec: dict,
     secrets: dict[str, str],
@@ -156,9 +227,7 @@ def build_source(
     opened, pinned, by `open_session`."""
     resolved = resolve_host(spec, resolve_checked=resolve_checked)
 
-    file_format = spec.get("fileFormat", "csv")
-    if file_format not in _SUPPORTED_FILE_FORMATS:
-        raise ValueError(f"sftp adapter does not support fileFormat {file_format!r} (supported: {_SUPPORTED_FILE_FORMATS})")
+    _check_format(spec)
 
     _client, sftp = open_session(spec, secrets, resolved)
 

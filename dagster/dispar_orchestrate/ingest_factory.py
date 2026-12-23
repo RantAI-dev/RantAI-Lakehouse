@@ -134,6 +134,16 @@ column left out is never reported as removed at the source (D9). Only the
 batch SQL path has such a gate. The same names go to the sink as `drop_columns`
 (`SRC-48`), which removes them from a table that is replaced on every load.
 
+# Folders of files (`SRC-78`)
+
+A `files` or `sftp` object whose name ends in `/` is every `.csv` file directly
+under it (`adapters/folder.py`). `replace`, `replace_dedup` and `history` read all
+of them into the one table. `new_files` (`_run_new_files`) loads only the files
+that are new or changed against `lake.bronze_meta.file_manifest`, one commit per
+file, and records each file after its commit, so a run that dies between the two
+loads that file again (at-least-once). Every other load of a `files` or `sftp`
+table removes the table's manifest rows before it writes.
+
 # Secrets
 
 Resolved via `secret_resolver.resolve_secret_ref`, using
@@ -146,6 +156,7 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -166,6 +177,7 @@ from dagster import (
     RunsFilter,
     SensorEvaluationContext,
     SensorResult,
+    get_dagster_logger,
     job,
     op,
     sensor,
@@ -186,6 +198,7 @@ from dispar_orchestrate import (
 from dispar_orchestrate.adapters import csv_types
 from dispar_orchestrate.adapters import dedup as dedup_adapter
 from dispar_orchestrate.adapters import files as files_adapter
+from dispar_orchestrate.adapters import folder as folder_adapter
 from dispar_orchestrate.adapters import mongodb as mongodb_adapter
 from dispar_orchestrate.adapters import oracle as oracle_adapter
 from dispar_orchestrate.adapters import rest as rest_adapter
@@ -199,9 +212,12 @@ from dispar_orchestrate.adapters.kafka import topic_id as kafka_topic_id
 from dispar_orchestrate.adapters.sink import LoadPlan, UnsupportedLoadMode, load_via_sink
 from dispar_orchestrate.bronze_catalog import (
     ClickHouseTarget,
+    clear_file_manifest,
     last_committed_offset,
+    loaded_files,
     record_ingest_offset,
     record_ingest_run,
+    record_loaded_file,
 )
 from dispar_orchestrate.column_gate import UnsupportedColumnType, reject_unsupported_column_types
 from dispar_orchestrate.ingest_errors import (
@@ -858,6 +874,120 @@ def _single_table_request(connector_id: str, object_name: Any, action: Any) -> t
     return object_name, action
 
 
+_FOLDER_ADAPTERS = {"files": files_adapter, "sftp": sftp_adapter}
+
+
+class FileLoadFailed(Exception):
+    """A file of a folder whose load ended with failed jobs (`SRC-78` D6): it is
+    not recorded as loaded, so the next run loads it again. Fixed message."""
+
+
+def _pinned(dial: dict, resolved: Any):
+    """The pin a load holds while it reads, or nothing when there is none to hold."""
+    host = _host_of(dial)
+    if resolved is None or host is None:
+        return nullcontext()
+    return ssrf_guard.pinned_resolution(host, resolved)
+
+
+def _whole_folder(dial: dict, opened: folder_adapter.OpenFolder) -> list[dict]:
+    """Every row of every listed file, for the modes that rewrite the table
+    (`SRC-78` D2). Read before the load, so a refusal keeps its own message.
+
+    # Errors
+
+    Raises `folder_adapter.FolderRefused` for a folder with no `.csv` file (the
+    table is left as it is, never emptied on a guess) and for one with more files
+    than a run may load (D7): a part of the folder would leave a table that
+    silently misses rows."""
+    if not opened.files:
+        raise folder_adapter.FolderRefused("the folder holds no .csv file, so the table was left as it is")
+    if len(opened.files) > folder_adapter.MAX_FILES_PER_RUN:
+        raise folder_adapter.FolderRefused(
+            f"the folder holds more than {folder_adapter.MAX_FILES_PER_RUN} files, which this load mode reads "
+            "all at once: use new_files, or split the folder"
+        )
+    with _pinned(dial, opened.resolved):
+        return [row for listed in opened.files for row in opened.read(listed)]
+
+
+def _run_new_files(
+    connector: dict, obj: dict, secrets: dict[str, str], run_id: str | None, refresh: str | None
+) -> tuple[int | None, tuple[sink_adapter.LoadedColumn, ...]]:
+    """One `new_files` load of a folder object (`SRC-78` D2, D6 to D8): append the
+    rows of each file that is new or changed since it was last loaded into this
+    table, one commit per file, and record each file only after its commit. Returns
+    the rows added (`None` when a load could not count them) and the table's
+    columns, empty when no file added a row.
+
+    A refresh loads the whole folder again, as it does for `append`: the record is
+    forgotten first, and `remove` empties the table too. The first failing file
+    ends the run; the files before it stay loaded and recorded.
+
+    # Errors
+
+    Raises what the listing, the reads, the sink and the manifest raise, and
+    `FileLoadFailed` for a load that ended with failed jobs."""
+    connector_id, dial, target = connector["id"], connector["dial"], obj["target"]
+    log = get_dagster_logger()
+    opened = _FOLDER_ADAPTERS[connector["adapter"]].open_folder(dial, secrets, obj["name"])
+    sink_config = sink_adapter.SinkConfig.from_bronze_ingest_config(
+        dlt_pipeline.BronzeIngestConfig.from_env(), author=_run_author(connector_id, run_id)
+    )
+    if refresh is not None:
+        # Before the table is emptied: a failure between the two repeats a load
+        # later, the other order would skip files of an empty table.
+        clear_file_manifest(connector_id, target)
+        if refresh == "remove":
+            sink_adapter.clear_table(target, sink_config)
+    done = loaded_files(connector_id, target)
+    pending = sorted(
+        (f for f in opened.files if done.get(f.file) != f.fingerprint), key=lambda f: (f.modified, f.file)
+    )
+    if not pending:
+        log.info("no new or changed files")
+        return 0, ()
+    batch = pending[: folder_adapter.MAX_FILES_PER_RUN]
+    if len(pending) > len(batch):
+        log.info(f"{len(pending) - len(batch)} more new or changed files wait for the next run")
+
+    total: int | None = 0
+    columns: tuple[sink_adapter.LoadedColumn, ...] = ()
+    for listed in batch:
+        with _pinned(dial, opened.resolved):
+            text_rows = opened.read(listed)
+        count: int | None = 0
+        if text_rows:
+            source = csv_types.CsvRows(lambda rows=text_rows: rows)
+            # SRC-74 (decisions D4, D5), per file: a column keeps the type the table holds.
+            held = sink_adapter.held_column_types(target, sink_config)
+            rows = source.for_table(held, lambda name: sink_adapter.bronze_column_names([name])[0]) if held else source
+            outcome = sink_adapter.load_via_sink(rows, target, sink_config, LoadPlan(mode="append"))
+            if outcome.has_failed_jobs:
+                raise FileLoadFailed("a file of the folder could not be loaded; it is loaded again on the next run")
+            count, columns = outcome.rows, outcome.columns
+        record_loaded_file(
+            connector_id=connector_id,
+            target_table=target,
+            file=listed.file,
+            fingerprint=listed.fingerprint,
+            size=listed.size,
+            rows=count,
+            run_id=run_id or "",
+        )
+        total = None if total is None or count is None else total + count
+        log.info(f"loaded file {listed.file!r}: {'an unknown number of' if count is None else count} rows")
+    return total, columns
+
+
+def _without_file_columns(
+    columns: tuple[sink_adapter.LoadedColumn, ...],
+) -> tuple[sink_adapter.LoadedColumn, ...]:
+    """A folder table's own two columns are not columns of the source, so the schema
+    observation does not see them (`SRC-78` D5)."""
+    return tuple(c for c in columns if c.name not in folder_adapter.FILE_COLUMNS)
+
+
 def _run_one_object(
     connector: dict, obj: dict, run_id: str | None = None, action: str | None = None
 ) -> int | None:
@@ -911,6 +1041,10 @@ def _run_one_object(
 
     if action == ACTION_CLEAR:
         try:
+            if adapter_name in _FOLDER_ADAPTERS:
+                # `SRC-78` D6: first, so an emptied table never keeps a record that
+                # would make the next run skip its files.
+                clear_file_manifest(connector_id, obj["target"])
             sink_adapter.clear_table(
                 obj["target"],
                 sink_adapter.SinkConfig.from_bronze_ingest_config(
@@ -946,6 +1080,24 @@ def _run_one_object(
             if adapter_name == "sql" and dial.get("driver") == "oracle"
             else obj
         )
+        # `SRC-78` D1 and D2. The API refuses the two bad pairs at save time; a
+        # spec that got here another way is refused again.
+        folder_object = adapter_name in _FOLDER_ADAPTERS and folder_adapter.is_folder_object(obj["name"])
+        load_mode = obj.get("loadMode")
+        if load_mode == "new_files" and not folder_object:
+            raise UnsupportedLoadMode("load mode 'new_files' is only for a folder of files or SFTP")
+        if load_mode == "append" and folder_object:
+            raise UnsupportedLoadMode("load mode 'append' would add every file of a folder again on each run")
+        if load_mode == "new_files":
+            rows_added, columns = _run_new_files(
+                connector, obj, secrets, run_id, _REFRESH_OF_ACTION.get(action or "")
+            )
+            _record(rows=rows_added, status="succeeded")
+            if columns:
+                _register_in_catalog(connector_id, obj)
+                _observe_after_load(connector_id, obj["name"], _without_file_columns(columns), run_id)
+            return rows_added
+
         plan = _load_plan(adapter_name, column_obj, refresh=_REFRESH_OF_ACTION.get(action or ""))
         gate = _make_gate(connector, column_obj, run_id)
         # SRC-48: only passed when there are some, so a load with no exclusions calls the
@@ -1014,7 +1166,15 @@ def _run_one_object(
         if adapter is None:
             raise UnknownAdapter(f"ingest_factory: no adapter dispatch for adapter={adapter_name!r}")
 
-        if adapter_name == "sheets":
+        if adapter_name in _FOLDER_ADAPTERS:
+            # `SRC-78` D6: every mode but `new_files` rewrites or appends without the
+            # record, so the record goes before the table changes.
+            clear_file_manifest(connector_id, obj["target"])
+
+        if folder_object:
+            folder_rows = _whole_folder(dial, adapter.open_folder(dial, secrets, obj["name"]))
+            source, resolved = csv_types.CsvRows(lambda: folder_rows), None
+        elif adapter_name == "sheets":
             result = adapter.build_source(dial, secrets)
             if not result.supported:
                 _record(rows=None, status="unsupported", error=result.reason or "")
@@ -1111,7 +1271,12 @@ def _run_one_object(
             # describe its fields): observed AFTER the load (SRC-8, D4). sql
             # and a describing saas vendor were observed before it; sheets
             # returned above.
-            _observe_after_load(connector_id, obj["name"], outcome.columns, run_id)
+            _observe_after_load(
+                connector_id,
+                obj["name"],
+                _without_file_columns(outcome.columns) if folder_object else outcome.columns,
+                run_id,
+            )
         return outcome.rows
     except (
         ssrf_guard.SsrfBlocked,
@@ -1120,6 +1285,8 @@ def _run_one_object(
         # SRC-74 D5: a file whose column does not fit the type the table holds it as. Fixed
         # message: the column and the two types, never a value.
         csv_types.ColumnTypeMismatch,
+        # SRC-78: a folder that cannot be loaded as asked. Fixed message.
+        folder_adapter.FolderRefused,
         # SRC-10: a deduplicating load that cannot be done as asked (a row with
         # no key value, too many keys). Fixed message: counts and names only.
         dedup_adapter.DedupRefused,
