@@ -169,6 +169,44 @@ describe("useQueryStudio engine switch SQL rewrite", () => {
     expect(hook.result.current.sql).toBe(CH_STARTER)
     expect(hook.result.current.engineRewrite).toBeNull()
   })
+
+  // `DATA-79` (QA `LH-DATA-58-03`): switching the engine under a pinned
+  // statement rewrites the pin rather than leaving the old engine's form.
+  it("rewrites a Trino pin as the ClickHouse setting when the engine switches", async () => {
+    window.localStorage.clear()
+    stubLists()
+    visit("/query-studio?sql=SELECT%201&engine=trino")
+    const hook = renderHook(() => useQueryStudio(queryDraftKey("u1", null)))
+    await waitFor(() => expect(hook.result.current.engine).toBe("trino"))
+
+    act(() =>
+      hook.result.current.setSql(
+        "SELECT * FROM iceberg.bronze.qa_gov6_allow FOR VERSION AS OF 111"
+      )
+    )
+    act(() => hook.result.current.setEngine("clickhouse"))
+
+    expect(hook.result.current.sql).toBe(
+      "SELECT * FROM iceberg.bronze.qa_gov6_allow\nSETTINGS iceberg_snapshot_id = 111"
+    )
+  })
+
+  it("removes a ClickHouse pin when the engine switches to Trino", async () => {
+    window.localStorage.clear()
+    stubLists()
+    visit("/query-studio?sql=SELECT%201&engine=clickhouse")
+    const hook = renderHook(() => useQueryStudio(queryDraftKey("u1", null)))
+    await waitFor(() => expect(hook.result.current.engine).toBe("clickhouse"))
+
+    act(() =>
+      hook.result.current.setSql(
+        "SELECT * FROM icecat_api.`bronze.qa_gov6_allow`\nSETTINGS iceberg_snapshot_id = 111"
+      )
+    )
+    act(() => hook.result.current.setEngine("trino"))
+
+    expect(hook.result.current.sql).toBe("SELECT * FROM icecat_api.`bronze.qa_gov6_allow`")
+  })
 })
 
 // QS-12 (LH-QS-4-07), D15: a `/query-studio?run=<id>` handoff asks for that

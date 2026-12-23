@@ -20,6 +20,7 @@ import { levelAtLeast } from "@/lib/access-level"
 import { catalogRefusal } from "@/lib/catalog-refusal"
 import { readableErrorMessage } from "@/lib/notify-message"
 import { newRunId } from "@/lib/run-id"
+import { rewritePinForEngine } from "@/lib/snapshot-picker"
 import {
   dropLegacyDraft,
   MAX_QUERY_TABS,
@@ -536,8 +537,13 @@ export function useQueryStudio(draftKey: string | null) {
             starter !== undefined &&
             open.engine !== next &&
             open.sql === rewriteStarterSqlForEngine(starter, open.engine)
-          const rewritten =
+          const starterRewritten =
             untouched ? rewriteStarterSqlForEngine(open.sql, next) : open.sql
+          // `DATA-79`: a pin is written in the old engine's form, which the
+          // new engine cannot read — rewrite it where one id carries over,
+          // else take it out, rather than leaving an unrunnable statement.
+          const rewritten =
+            open.engine !== next ? rewritePinForEngine(starterRewritten, next) : starterRewritten
           if (rewritten === open.sql) return { ...open, engine: next }
           return {
             ...open,

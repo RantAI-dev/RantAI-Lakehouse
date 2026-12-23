@@ -1,6 +1,12 @@
 import { describe, expect, it } from "bun:test"
 import type { LakehouseSnapshot } from "@/services/contracts/lakehouse"
-import { pinSnapshot, pinnedSnapshots, snapshotRetentionText, unpinSnapshots } from "./snapshot-picker"
+import {
+  pinSnapshot,
+  pinnedSnapshots,
+  rewritePinForEngine,
+  snapshotRetentionText,
+  unpinSnapshots,
+} from "./snapshot-picker"
 
 const T = "SELECT * FROM icecat_api.`bronze.orders`"
 
@@ -126,6 +132,74 @@ describe("pinSnapshot on Trino", () => {
     expect(pinSnapshot(T, "trino", bigId, "bronze.orders")).toContain(
       `FOR VERSION AS OF ${bigId}`
     )
+  })
+})
+
+// `DATA-79` (QA `LH-DATA-58-03`): pinning on one engine, switching, and
+// pinning again must leave one pin, in the new engine's form — a statement
+// holding both forms is refused by either engine.
+describe("pinSnapshot across engines", () => {
+  it("takes the Trino pin out when ClickHouse pins the statement afterwards", () => {
+    const trino = pinSnapshot(
+      "SELECT * FROM iceberg.bronze.orders",
+      "trino",
+      "111",
+      "bronze.orders"
+    )!
+    const next = pinSnapshot(trino, "clickhouse", "222")!
+    expect(next).toBe(
+      "SELECT * FROM iceberg.bronze.orders\nSETTINGS iceberg_snapshot_id = 222"
+    )
+    expect(pinnedSnapshots(next)).toEqual(["222"])
+  })
+
+  it("takes the ClickHouse pin out when Trino pins the statement afterwards, keeping other settings", () => {
+    const clickhouse = pinSnapshot(
+      "SELECT * FROM iceberg.bronze.orders\nSETTINGS max_threads = 1",
+      "clickhouse",
+      "111"
+    )!
+    const next = pinSnapshot(clickhouse, "trino", "222", "bronze.orders")!
+    expect(next).toBe(
+      "SELECT * FROM iceberg.bronze.orders FOR VERSION AS OF 222\nSETTINGS max_threads = 1"
+    )
+    expect(pinnedSnapshots(next)).toEqual(["222"])
+  })
+
+  it("rewrites a single Trino pin as the ClickHouse setting when the engine switches", () => {
+    const trino = pinSnapshot(
+      "SELECT * FROM iceberg.bronze.orders",
+      "trino",
+      "111",
+      "bronze.orders"
+    )!
+    expect(rewritePinForEngine(trino, "clickhouse")).toBe(
+      "SELECT * FROM iceberg.bronze.orders\nSETTINGS iceberg_snapshot_id = 111"
+    )
+  })
+
+  it("removes Trino pins pinned to different versions when the engine switches to ClickHouse", () => {
+    let sql = "SELECT * FROM bronze.orders o JOIN bronze.items i ON o.id = i.order_id"
+    sql = pinSnapshot(sql, "trino", "7", "bronze.orders")!
+    sql = pinSnapshot(sql, "trino", "8", "bronze.items")!
+    expect(rewritePinForEngine(sql, "clickhouse")).toBe(
+      "SELECT * FROM bronze.orders o JOIN bronze.items i ON o.id = i.order_id"
+    )
+  })
+
+  it("removes the ClickHouse pin when the engine switches to Trino, keeping other settings", () => {
+    const clickhouse = pinSnapshot("SELECT * FROM bronze.orders", "clickhouse", "111")!
+    expect(rewritePinForEngine(`${clickhouse}, max_threads = 1`, "trino")).toBe(
+      "SELECT * FROM bronze.orders\nSETTINGS max_threads = 1"
+    )
+    expect(rewritePinForEngine(clickhouse, "trino")).toBe("SELECT * FROM bronze.orders")
+  })
+
+  it("leaves a statement with no pin for the old engine unchanged on a switch", () => {
+    expect(rewritePinForEngine("SELECT 1 SETTINGS max_threads = 1", "trino")).toBe(
+      "SELECT 1 SETTINGS max_threads = 1"
+    )
+    expect(rewritePinForEngine("SELECT 1", "clickhouse")).toBe("SELECT 1")
   })
 })
 
