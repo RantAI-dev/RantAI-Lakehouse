@@ -154,6 +154,7 @@ const LOAD_MODE_LABEL: Record<LoadMode, string> = {
   replace_dedup: "Replace all rows, one per key",
   incremental_dedup: "Add only new rows, one per key",
   history: "Keep history",
+  new_files: "Load new and changed files",
 }
 
 /** `SRC-4` decision S2-g: the two modes change capture offers, in the words the product owner signed. */
@@ -192,15 +193,24 @@ function loadModeHint(mode: LoadMode, cursor: string): string {
       } is higher than the last one seen into the rows already there, updating the row of a key it already holds.`
     case "history":
       return "Every version of a row is kept, with the time a load first saw it (_valid_from), the time it was replaced (_valid_to) and a mark on the current one (_is_current). Each run reads the whole table."
+    // SRC-78 decisions D3, D4 and D6, one sentence each.
+    case "new_files":
+      return "Each run adds the rows of new and changed files, so a changed file is added again and its earlier rows stay. Rows of a file removed from the folder stay in the table. A run that stops between loading a file and recording it loads that file again."
   }
 }
+
+/** `SRC-78` D1: a files or SFTP name ending in `/` is every .csv file directly in that folder. */
+const isFolderObject = (adapter: string, name: string) =>
+  (adapter === "files" || adapter === "sftp") && name.endsWith("/")
 
 /**
  * The modes a source offers. Replace, append, replace-and-deduplicate and history run on
  * every batch source (history reads the whole table, so it needs no cursor); the two incremental ones are pushed into a SQL query, so
  * no other adapter runs them (SRC-10 decision 2).
  */
-function loadModesFor(adapter: string): LoadMode[] {
+function loadModesFor(adapter: string, name: string): LoadMode[] {
+  // SRC-78 D2: a folder offers new_files and never append, which would add every file again on each run.
+  if (isFolderObject(adapter, name)) return ["replace", "new_files", "replace_dedup", "history"]
   // SRC-4 decision S2-g: change capture keeps the current row per key (the default) or every change.
   if (adapter === "cdc") return ["incremental_dedup", "history"]
   // SRC-3 AD6: a business-app object loads incrementally by the cursor its vendor declares (the finder shows
@@ -241,9 +251,19 @@ export function loadModeProblem(selected: {
   primaryKey?: string[]
   /** The connector's adapter, when the caller knows it: `saas` cannot save plain `incremental`. */
   adapter?: string
+  /** The object's name, when the caller knows it: a name ending in `/` is a folder (`SRC-78`). */
+  name?: string
 }): string | null {
   // The API refuses each of these (`validate_load_modes`), so they are shown before saving (SRC-10 decision 3).
   // One at a time, the cursor first: it is the one the field next to the mode asks for.
+  // SRC-78 D2: new_files needs a folder, and a folder is never appended whole.
+  const folder = isFolderObject(selected.adapter ?? "", selected.name ?? "")
+  if (selected.loadMode === "new_files" && !folder) {
+    return "Loading new and changed files is for a folder only: a name that ends in /."
+  }
+  if (selected.loadMode === "append" && folder) {
+    return "A folder cannot add all rows again on each run: choose “Load new and changed files”."
+  }
   // PR #216 final review BLOCKER 18: plain `incremental` appends a changed business-app record as a second row.
   if (selected.adapter === "saas" && selected.loadMode === "incremental") {
     return "A business app can only add new rows one per key: choose “Add only new rows, one per key”."
@@ -263,6 +283,10 @@ export function loadModeProblem(selected: {
   }
   return null
 }
+
+/** `SRC-78` D1: said under "Add by name" for files and SFTP. */
+export const FOLDER_NAME_NOTE =
+  "A name ending in / means every .csv file directly in that folder, not the folders inside it."
 
 /** Said under the box an Oracle change-capture connector's tables are typed in (`SRC-4` Amendment 10, S10-c). */
 export const ORACLE_BY_HAND_NOTE =
@@ -752,7 +776,7 @@ function IngestEditor({
                 {nameProblems[i] ? <p className="text-xs text-destructive">{nameProblems[i]}</p> : null}
                 <LoadModeFields
                   selected={s}
-                  modes={loadModesFor(adapter)}
+                  modes={loadModesFor(adapter, s.name)}
                   savedMode={saved.find((t) => t.name === s.name)?.loadMode ?? null}
                   columns={columnsOf.get(s.name) ?? null}
                   detectedKey={keysOf.get(s.name) ?? null}
@@ -826,7 +850,7 @@ function IngestEditor({
                 oracleByHand
                   ? "SCHEMA.TABLE"
                   : adapter === "sftp" || adapter === "files"
-                  ? "orders.csv"
+                  ? "orders.csv or sales/"
                   : finder === "oracle"
                     ? "SCHEMA.TABLE"
                     : adapter === "rest"
@@ -851,6 +875,9 @@ function IngestEditor({
             <p className="text-xs text-destructive" role="alert">
               {manualProblem}
             </p>
+          ) : null}
+          {adapter === "sftp" || adapter === "files" ? (
+            <p className="text-xs text-muted-foreground">{FOLDER_NAME_NOTE}</p>
           ) : null}
           <p className="text-xs text-muted-foreground">
             {oracleByHand

@@ -8,6 +8,7 @@ import {
   defaultTarget,
   labelTarget,
   isAutoDisablePause,
+  FOLDER_NAME_NOTE,
   loadModeProblem,
   lockedColumns,
   NO_SCHEDULED_RUNS_WHILE_PAUSED,
@@ -566,6 +567,46 @@ describe("ConnectorIngestPanel load modes and keys", () => {
       "Keep history",
     ])
     expect(screen.getByText(/Adding only new rows, with or without one row per key, is offered for SQL sources and business apps only/)).toBeDefined()
+  })
+
+  it.each(["files", "sftp"])(
+    "offers a %s folder new and changed files and not append, and saves it (SRC-78)",
+    async (adapter) => {
+      const calls = stubFetch({
+        ...SPEC,
+        adapter,
+        dial: {} as unknown as typeof SPEC.dial,
+        sourceObjects: [{ name: "sales/", target: "files_sales" }],
+      })
+      render(<ConnectorIngestPanel connectorId="conn-files" connectorName="files" />)
+      const mode = await modeOf("sales/")
+      fireEvent.click(mode)
+      expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+        "Replace all rows",
+        "Load new and changed files",
+        "Replace all rows, one per key",
+        "Keep history",
+      ])
+      fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" })
+      chooseOption(mode, "Load new and changed files")
+      expect(screen.getByText(/a changed file is added again and its earlier rows stay/)).toBeDefined()
+      expect(screen.getByText(/removed from the folder stay in the table/)).toBeDefined()
+      expect(screen.getByText(/loads that file again/)).toBeDefined()
+      expect(screen.getByText(FOLDER_NAME_NOTE)).toBeDefined()
+      fireEvent.click(saveButton())
+      await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true))
+      expect((calls.find((c) => c.method === "PUT")?.body as { sourceObjects: unknown }).sourceObjects).toEqual([
+        { name: "sales/", target: "files_sales", loadMode: "new_files" },
+      ])
+    }
+  )
+
+  it("says what does not fit a folder or a single file (SRC-78)", () => {
+    expect(loadModeProblem({ loadMode: "new_files", adapter: "files", name: "sales/" })).toBeNull()
+    expect(loadModeProblem({ loadMode: "new_files", adapter: "sftp", name: "sales.csv" })).toMatch(/folder only/)
+    expect(loadModeProblem({ loadMode: "new_files", adapter: "rest", name: "sales/" })).toMatch(/folder only/)
+    expect(loadModeProblem({ loadMode: "append", adapter: "files", name: "sales/" })).toMatch(/cannot add all rows again/)
+    expect(loadModeProblem({ loadMode: "append", adapter: "files", name: "sales.csv" })).toBeNull()
   })
 
   it("offers five modes to a business app, without the append-only incremental one (final review BLOCKER 18)", async () => {

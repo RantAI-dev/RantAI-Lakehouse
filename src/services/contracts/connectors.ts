@@ -716,7 +716,9 @@ export type SourceObject = {
  * and `history` keeps every version of a row, closing the old one and adding a
  * new one when a run sees it changed. The deduplicating modes and `history` need
  * a `primaryKey`; `history` reads the whole source every run and takes no
- * `incrementalKey` (`SRC-10`, decision 10).
+ * `incrementalKey` (`SRC-10`, decision 10). `new_files` is only for a folder
+ * object of files or SFTP (a name ending in `/`): it appends the rows of each
+ * file that is new or changed since the last successful load (`SRC-78`).
  */
 export type LoadMode =
   | "replace"
@@ -725,6 +727,7 @@ export type LoadMode =
   | "replace_dedup"
   | "incremental_dedup"
   | "history"
+  | "new_files"
 
 /**
  * Credential reference NAMES only (`env:FOO`, `file:/…`), never a
