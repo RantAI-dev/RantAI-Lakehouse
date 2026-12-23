@@ -276,6 +276,12 @@ def test_a_failure_is_named_with_a_word_of_the_closed_list_by_type_and_code() ->
         assert word in discover.ERROR_CLASSES
 
 
+def test_a_refused_certificate_is_a_tls_failure_and_not_an_unnamed_one() -> None:
+    outer = _driver_error("oracledb")(SimpleNamespace(full_code="DPY-6005"))
+    outer.__cause__ = _driver_error("oracledb")(SimpleNamespace(full_code="DPY-6002"))
+    assert discover.classify_discovery(outer) == discover.TLS_FAILED == "tls_failed"
+
+
 def test_an_oracle_privilege_error_wrapped_by_the_orm_is_no_permission_and_a_refused_login_is_not() -> None:
     import sqlalchemy.exc
 

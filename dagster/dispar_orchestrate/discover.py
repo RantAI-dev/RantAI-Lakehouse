@@ -180,7 +180,7 @@ class TooManyObjects(Exception):
     """The source holds more than can be scanned."""
 
 
-# `ingest_errors` (SRC-11) names a failure with its own ten words; discovery
+# `ingest_errors` (SRC-11) names a failure with its own words; discovery
 # reports D10's. A word with no discovery counterpart (`source_busy`,
 # `api_unreachable`, `setting_rejected`, `schema_decision_pending`, `other`) is
 # `failed`: said as an unnamed failure, not guessed into another class.
@@ -188,12 +188,16 @@ class TooManyObjects(Exception):
 # SRC-49 (QA TC-1712): a 401 or 403 from a REST endpoint is `ingest_errors.SIGN_IN_REFUSED`, and
 # discovery has the same word, so a preview says "The source refused the connector's credential."
 # instead of "The source could not be read."
+#
+# SRC-82: a certificate that could not be verified is `ingest_errors.TLS_FAILED`, and discovery's
+# word for it is the same one. Without this line a refused certificate read as `failed`.
 _FROM_INGEST = {
     ingest_errors.SIGN_IN_REFUSED: SIGN_IN_REFUSED,
     ingest_errors.UNREACHABLE: UNREACHABLE,
     ingest_errors.TIMEOUT: TIMEOUT,
     ingest_errors.ADDRESS_REFUSED: ADDRESS_REFUSED,
     ingest_errors.UNSUPPORTED: NOT_SUPPORTED,
+    ingest_errors.TLS_FAILED: TLS_FAILED,
 }
 
 
