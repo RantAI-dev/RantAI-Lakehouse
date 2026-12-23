@@ -159,8 +159,10 @@ async fn an_unsupported_connector_type_refuses_the_rotation_and_leaves_the_ref_u
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     let message = body["error"].as_str().unwrap_or_default();
     assert!(
-        message.contains("cannot be probed by this build"),
-        "expected the unsupported-type refusal text, got {message:?}"
+        // SRC-82 review SHOULD-FIX 2: the sentence must not blame the type.
+        message.contains("cannot be tested, so a secret rotation cannot be verified")
+            && message.contains("no saved connection settings"),
+        "expected the not-testable refusal text, got {message:?}"
     );
 
     let after = secret_ref_columns(&app.pool, "conn-kafka-unsupported-test").await;
