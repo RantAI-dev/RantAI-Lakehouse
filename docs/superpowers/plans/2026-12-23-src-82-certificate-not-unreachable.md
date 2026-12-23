@@ -140,3 +140,7 @@ Round 1, 2026-12-23, planner, on `03fadaa50`. No BLOCKER.
   itself. Say "connector {id} cannot be tested, so a secret rotation cannot be
   verified and was NOT applied: {message}", correct the comment above it, and
   the assertion in `tests/connector_secret_rotate.rs`.
+
+Round 2, 2026-12-23, on `62ea1cc48`. Both closed: `dc684bfd7` (SHOULD-FIX 1;
+six cases, `from error` and `from None`) and `62ea1cc48` (SHOULD-FIX 2). No
+open finding. Rust is compiled for the first time by the PR's CI.
