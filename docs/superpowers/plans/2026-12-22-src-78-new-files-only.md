@@ -214,3 +214,25 @@ Developer, one PR slice (tasks 1-6), 2026-12-23. Not pushed, no PR.
 - QA rows F1-F3 on the feature page: Not run.
 
 ## Review
+
+### Review round 1 (planner, 2026-12-23)
+
+Reviewed `17aa06abf..57f05fe35` against D1–D8 and AGENTS.md. No `BLOCKER`, no `SHOULD-FIX`.
+
+Decisions on the handoff's mismatches:
+
+1. **Run log lines (D7/D8).** Accepted as built: the file names, "no new or changed files" and the
+   waiting count go to the Dagster run log, not the connector's run log (a closed event list with a
+   CHECK, migration `0072`). The QA cases `LH-SRC-6-47` / `LH-SRC-6-52` ask only that the second run
+   loads the new file and not the old one again; QA reads that from the row counts and the
+   `_source_file` column (D5). The plan's acceptance line "the run log names the 2 files" is replaced
+   by "`_source_file` names the 2 files". Connector-log events for folder files are follow-up work.
+2. **`EXPECTED_SCHEMAS`.** Accepted: D6 (follow `ingest_offset`) wins over the task text.
+3. **1,000 files with a rewriting mode.** Accepted: refusing and leaving the table as it is fails
+   closed; a partial folder under `replace` would silently miss rows.
+
+Checked in the diff: the listing runs under the pinned address (`open_folder`), reads are pinned by
+the caller; the manifest row is written after each file's commit and cleared before every other load,
+Clear and Refresh of a `files`/`sftp` table; pending files are taken oldest first (D7); the reserved
+columns are kept out of the schema observation; `new_files` never reaches the sink's mode list (it
+appends file by file). Not re-run by the reviewer: Rust (owner's rule, CI only); CI is the check.
