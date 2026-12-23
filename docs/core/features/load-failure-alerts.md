@@ -69,7 +69,7 @@ the spec.
 | 9 | Beyond the spec: the orchestrator reports runs only when `PIPELINE_RUN_TOKEN` is set, and it is optional in compose. | Keep it optional; the Alerts page says plainly when it is not set, so "no alerts" is never silent (principle 2). | 2026-10-09 |
 | 10 | Beyond the spec: who sees where a rule sends (`DEC-16`, QA `LH-SRC-7-04`). | Only a person with `alert:write`. A person with `alert:read` sees the rule, its state and whether it sends to a webhook or an e-mail address, not the address. | 2026-11-12 |
 | 11 | Beyond the spec: the owner of a chart alert sees where their own rule sends, without `alert:write` (plan decision D16, `BI-19` part C). | The owner of a chart alert sees the target of their own rule, because it is their own address. Everyone else without `alert:write` sees it hidden, as row 10 says. | *(proposed, not yet signed)* |
-| 12 | Beyond the spec: where a "run succeeded" alert is recorded (QA `TC-1695`). | On its rule: the Rules list shows when the rule last sent, or that the message did not arrive and why. A success opens no incident, so it is not listed under Active Incidents and does not light the bell. Only the latest one is kept. | changed 2026-11-12 (`SRC-40`), *(proposed, not yet signed)* |
+| 12 | Beyond the spec: where a "run succeeded" alert is recorded (QA `TC-1695`). | On its rule: the Rules list shows when the rule last sent, or that the message did not arrive and why. A success opens no incident, so it is not listed under Active Incidents and does not light the bell. Only the latest one is kept. | changed 2026-11-12 (`SRC-40`), signed 2026-12-22 (product owner; QA `LH-SRC-7-03` is judged by checklist row 14) |
 
 ## Limits to tell a customer
 
@@ -99,7 +99,7 @@ Target row works as written" checkable and cover the decisions above.
 | 1 | Spec: every Target row above works as written | Rows 6 to 10 pass | Pass 2026-10-23 (product owner) |
 | 2 | Spec: break a connector's password; run it, with a failed-run rule to an email address and one to a webhook | The run fails and an email and a webhook arrive within 5 minutes | Pass 2026-10-23 (product owner) |
 | 3 | Spec: open Sources without pressing Test | The connector list shows the failure | Pass 2026-10-23 (product owner) |
-| 4 | Spec: with no success rule, run a healthy connector | No success alert. Create a success rule for that connector; run again: one arrives | Pass 2026-10-23 (product owner) |
+| 4 | Spec: with no success rule, run a healthy connector | No success alert. Create a success rule for that connector; run again: one arrives, recorded on the rule (decision 12, row 14) | Pass 2026-10-23 (product owner) |
 | 5 | Spec: as a user without `alert:write`, create a rule; and cause a delivery to fail (a webhook that answers 500) | The user is refused; the failed delivery is shown with an honest message and no server text | Pass 2026-10-23 (product owner) |
 | 6 | Run the broken connector twice more, with a "3 in a row" rule | The rule fires once, after the third run | Pass 2026-10-23 (product owner) |
 | 7 | Upload a file that fails to load, with an upload rule in place; do not open the upload | An alert arrives within 5 minutes | Pass 2026-10-23 (product owner) |
