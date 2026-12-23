@@ -120,6 +120,26 @@ ODBC driver does. Renaming discovery's "TLS error" wording.
 error", a run says the certificate could not be verified, after one attempt.
 `LH-SRC-7-11`: with the token unset, `/alerts` shows the notice on both tabs.
 
+### Result (staging, build `401fcf21`, 2026-12-23)
+
+- `SRC-82`, Oracle through a TLS proxy with an untrusted certificate: Test
+  answers `tls_failed`, "The TLS handshake with the source failed."; the run
+  says "the source's certificate could not be verified", one attempt, 9 s.
+  Before the fix the same connector took four attempts and 21 minutes.
+- `SRC-82`, SQL Server: a stand-in that speaks TDS up to the TLS handshake,
+  with a self-signed certificate. Staging's real ODBC driver refused it and
+  the run ended after one attempt with the same sentence, on three runs. A
+  source that is really off still says "could not be reached" and retries.
+- `SRC-83`: the notice shows on both tabs when `runEventsConfigured` is false
+  and on neither when true. The false answer was set in the browser; the
+  token on the staging API was not unset.
+- `SRC-84`: Zendesk, Confluence, SharePoint and Dynamics 365 without saved
+  settings answer the new sentence.
+- Not retested on staging: PostgreSQL with a refused certificate, and an
+  Oracle certificate that is trusted but has another DN (unit test only).
+- Seen once, not explained: one run request on the SQL Server stand-in
+  answered without a run id although the run was created. It did not repeat.
+
 ## Review
 
 Round 1, 2026-12-23, planner, on `03fadaa50`. No BLOCKER.
