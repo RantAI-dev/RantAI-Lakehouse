@@ -13,6 +13,7 @@ import {
   SettingsIcon,
   TagsIcon,
 } from "lucide-react"
+import { ModuleGate } from "@/components/module-gate"
 import { LineTabsList, type LineTab } from "@/components/patterns/line-tabs"
 import { PageHeader } from "@/components/patterns/page-header"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
@@ -92,7 +93,7 @@ const ADMIN_SECTIONS: readonly AnySettingsSection[] = [
  * settings and the deployment's own.
  */
 export function SettingsPage() {
-  const { hasPermission } = useAuth()
+  const { hasPermission, disabledModules, disabledConnectorTypes } = useAuth()
   const canAdminister = hasPermission("settings:write")
   const sections = canAdminister ? ADMIN_SECTIONS : SETTINGS_SECTIONS
   const tabs = canAdminister ? [...ADMIN_TABS, ...TABS] : TABS
@@ -119,6 +120,8 @@ export function SettingsPage() {
             <DeploymentSettings
               onOpenEmail={() => setSection("email")}
               onOpenAssistant={() => setSection("assistant")}
+              disabledModules={disabledModules}
+              disabledConnectorTypes={disabledConnectorTypes}
             />
           </TabsContent>
         ) : null}
@@ -154,7 +157,12 @@ export function SettingsPage() {
           <TagKeysPage />
         </TabsContent>
         <TabsContent value="maps">
-          <MapsPage />
+          {/* `ADM-5` D2/D14: maps are part of the dashboards module; the tab
+              stays in the strip, and its content says switched off when the
+              module is off instead of calling a refused `/api/maps`. */}
+          <ModuleGate module="dashboards">
+            <MapsPage />
+          </ModuleGate>
         </TabsContent>
       </Tabs>
     </div>

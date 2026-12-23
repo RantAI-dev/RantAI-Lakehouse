@@ -28,11 +28,13 @@ import { UploadsPanel } from "./uploads-panel"
  * `/connectors/<id>`, from its name, the row menu, or a press anywhere on its
  * row (plan `docs/superpowers/plans/2026-10-05-connector-detail-page.md`).
  */
-function ConnectorsTab() {
+function ConnectorsTab({ disabledConnectorTypes = [] }: { disabledConnectorTypes?: readonly string[] }) {
   const router = useRouter()
   const state = useService((s) => connectorService.listConnectors(s), [])
 
-  const columns = useMemo(() => getConnectorColumns(), [])
+  // `ADM-5` D14: the list's "Switched off" badge follows both the API flag
+  // and the session's switched-off type names.
+  const columns = useMemo(() => getConnectorColumns(disabledConnectorTypes), [disabledConnectorTypes])
 
   const tableUrlState = useTableUrlState()
   const filteredData = useMemo(
@@ -110,10 +112,22 @@ type SourcesTab = "connectors" | "uploads"
  * refresh or a shared link lands on it. Plan T11, feature page
  * `docs/core/features/upload-file.md`.
  */
-export function ConnectorsPage() {
+export function ConnectorsPage({
+  disabledConnectorTypes = [],
+  uploadsDisabled = false,
+}: {
+  /** `ADM-5` D14: the switched-off connector types, passed from the route's auth context. */
+  disabledConnectorTypes?: readonly string[]
+  /** `ADM-5` D14: the `uploads` module is switched off — no Upload file button or Uploaded files tab. */
+  uploadsDisabled?: boolean
+} = {}) {
   const pathname = usePathname()
   const searchParams = useSearchParams()
-  const urlTab: SourcesTab = searchParams.get("tab") === "uploads" ? "uploads" : "connectors"
+  // `ADM-5` D14: a direct `?tab=uploads` falls back to the core Connectors
+  // tab while the uploads module is switched off; `/connectors/upload` is
+  // gated by its own layout.
+  const urlTab: SourcesTab =
+    !uploadsDisabled && searchParams.get("tab") === "uploads" ? "uploads" : "connectors"
   const [tab, setTab] = useState<SourcesTab>(urlTab)
   // A link to the other tab of this same page changes only the URL: the
   // page stays mounted, so the URL's tab is taken over here, during render.
@@ -146,10 +160,12 @@ export function ConnectorsPage() {
         description="Databases, change capture, object storage, files, REST APIs, message topics and business apps. Data enters the platform here before processing."
         actions={
           <>
-            <Button variant="outline" size="sm" render={<Link href="/connectors/upload" />}>
-              <UploadIcon data-icon="inline-start" />
-              Upload file
-            </Button>
+            {!uploadsDisabled ? (
+              <Button variant="outline" size="sm" render={<Link href="/connectors/upload" />}>
+                <UploadIcon data-icon="inline-start" />
+                Upload file
+              </Button>
+            ) : null}
             <Button size="sm" render={<Link href="/connectors/create" />}>
               <PlusIcon data-icon="inline-start" />
               New Connector
@@ -160,12 +176,15 @@ export function ConnectorsPage() {
       <Tabs value={tab} onValueChange={(v) => selectTab(v as SourcesTab)} className="gap-4">
         <TabsList>
           <TabsTrigger value="connectors">Connectors</TabsTrigger>
-          <TabsTrigger value="uploads">Uploaded files</TabsTrigger>
+          {!uploadsDisabled ? <TabsTrigger value="uploads">Uploaded files</TabsTrigger> : null}
         </TabsList>
         <TabsContent value="connectors">
-          <ConnectorsTab />
+          <ConnectorsTab disabledConnectorTypes={disabledConnectorTypes} />
         </TabsContent>
         <TabsContent value="uploads">
+          {/* `ADM-5` D14: the tab and this content are omitted when `uploads`
+              is switched off (`uploadsDisabled`), and `/connectors/upload` is
+              gated by its own layout. */}
           <UploadsPanel />
         </TabsContent>
       </Tabs>

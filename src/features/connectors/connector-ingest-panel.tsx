@@ -388,6 +388,7 @@ export function ConnectorIngestPanel({
   onPaused,
   onRunEnded,
   signInReason = null,
+  switchedOffReason = null,
 }: {
   connectorId: string
   connectorName: string
@@ -397,6 +398,11 @@ export function ConnectorIngestPanel({
    * connector and while the sign-in status is loading. The page reads it from the sign-in panel.
    */
   signInReason?: string | null
+  /**
+   * `ADM-5` D12 / `ADM-5-AC8`: the connector's type is switched off for this installation. Run now
+   * and the per-table actions are disabled with this sentence as their tooltip.
+   */
+  switchedOffReason?: string | null
   onTableCount?: (count: number) => void
   /** Called after Resume lifted a pause (`SRC-11`), so the page reloads the connector and the pause goes. */
   onResumed?: () => void
@@ -452,6 +458,7 @@ export function ConnectorIngestPanel({
       onPaused={onPaused}
       onRunEnded={onRunEnded}
       signInReason={signInReason}
+      switchedOffReason={switchedOffReason}
     />
   )
 }
@@ -468,6 +475,7 @@ function IngestEditor({
   onPaused,
   onRunEnded,
   signInReason,
+  switchedOffReason,
 }: {
   connectorId: string
   connectorName: string
@@ -480,6 +488,7 @@ function IngestEditor({
   onPaused?: () => void
   onRunEnded?: (run: ConnectorRun) => void
   signInReason: string | null
+  switchedOffReason: string | null
 }) {
   const adapter = spec.adapter ?? ""
   const isCdc = adapter === "cdc"
@@ -681,6 +690,8 @@ function IngestEditor({
   /** Why a table cannot be refreshed or cleared now, or `null` (SRC-10 decision 5). */
   function tableActionBlock(name: string): string | null {
     if (!saved.some((t) => t.name === name) || dirty) return "Save your changes before refreshing or clearing a table."
+    // `ADM-5` D12: a switched-off connector type cannot run, so neither can one table.
+    if (switchedOffReason) return switchedOffReason
     if (pausedReason) return `Paused: ${pausedReason}`
     // `SRC-50`: a refresh or a clear starts a run, which the API refuses while signed out.
     if (signInReason) return signInReason
@@ -1029,15 +1040,19 @@ function IngestEditor({
       onPaused={capturesChanges ? undefined : onPaused}
       resumeOnCaptureTab={isCdc}
       blockedReason={
-        pausedReason
-          ? `Paused: ${pausedReason}`
-          : signInReason
-            ? signInReason
-            : dirty
-              ? "Save your changes before running."
-              : !isStream && saved.length === 0
-                ? "Save at least one table to run."
-                : null
+        // `ADM-5` D12 / `ADM-5-AC8`: a switched-off connector type says so
+        // before every other reason, and Run now carries it as its tooltip.
+        switchedOffReason
+          ? switchedOffReason
+          : pausedReason
+            ? `Paused: ${pausedReason}`
+            : signInReason
+              ? signInReason
+              : dirty
+                ? "Save your changes before running."
+                : !isStream && saved.length === 0
+                  ? "Save at least one table to run."
+                  : null
       }
     />
   )
@@ -1686,6 +1701,7 @@ function IngestRuns({
       size="sm"
       variant="outline"
       disabled={runNow.status === "pending" || watching || blockedReason !== null}
+      title={blockedReason ?? undefined}
       onClick={async () => {
         const result = await runNow.run(connectorId)
         if (result?.runId) state.launch(result.runId)

@@ -248,6 +248,12 @@ pub enum ConfigError {
     /// memory (`BI-44`). The message names the conflicting variables.
     #[error("{0}")]
     EngineMutualExclusion(String),
+    /// `LAKEHOUSE_DISABLED_MODULES` names a key that is not one of the
+    /// twelve signed D2 modules (`ADM-5` D8). Fails config resolution and
+    /// names the bad value and every valid key, so a mistyped switch stops
+    /// the API instead of silently leaving a module on.
+    #[error("LAKEHOUSE_DISABLED_MODULES: {0}")]
+    InvalidDisabledModule(String),
 }
 
 /// The language the copilot answers in when the user's message is too short
@@ -1250,6 +1256,19 @@ pub struct Config {
     /// (`AI_RELEVANT_TABLES`), instead of every table in full. `true` when
     /// unset or empty, and for `"true"`; `false` only for `"false"`.
     pub ai_relevant_tables: bool,
+    /// Feature modules switched off for this whole installation
+    /// (`LAKEHOUSE_DISABLED_MODULES`; `ADM-5` D1/D2/D6). Parsed and expanded
+    /// once at start: `dashboards` also carries `reports` and `embed`, and
+    /// the stored list is what `GET /api/auth/me` reports to the console.
+    /// Empty means everything is on. An unknown key fails config resolution
+    /// ([`ConfigError::InvalidDisabledModule`]).
+    pub disabled_modules: Vec<crate::modules::Module>,
+    /// Exact `connector_type.name` values switched off for this whole
+    /// installation (`LAKEHOUSE_DISABLED_CONNECTOR_TYPES`; `ADM-5` D1/D12).
+    /// Trimmed and deduplicated at parse time. The names are checked against
+    /// the database's `connector_type` table at start-up, because only the
+    /// table owns the valid names (D8). Empty means every type is on.
+    pub disabled_connector_types: Vec<String>,
     /// The commit this image was built from — `rust/Dockerfile`'s `ARG
     /// GIT_SHA=unknown` / `ENV GIT_SHA=${GIT_SHA}` pair (WS4 item C2), the
     /// same convention `dagster/Dockerfile` already uses for the code
@@ -1390,6 +1409,8 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("install_mode", &self.install_mode)
             .field("query_engine", &self.query_engine)
+            .field("disabled_modules", &self.disabled_modules)
+            .field("disabled_connector_types", &self.disabled_connector_types)
             .field("ch_url", &self.ch_url)
             .field("ch_user", &self.ch_user)
             .field("ch_password", &REDACTED)
@@ -2049,6 +2070,8 @@ impl Config {
     ///   non-empty but not one of its two names.
     /// - [`ConfigError::EngineMutualExclusion`], if `bi-only` mode names
     ///   both engine URLs, or names Trino without a `TRINO_URL`.
+    /// - [`ConfigError::InvalidDisabledModule`], if
+    ///   `LAKEHOUSE_DISABLED_MODULES` names a key outside the signed D2 set.
     ///
     /// An unparseable `SMTP_PORT` does NOT error — see [`Config::smtp_port`].
     #[allow(
@@ -2152,6 +2175,19 @@ impl Config {
         let query_engine =
             QueryEngine::from_env_value(env.get("LAKEHOUSE_QUERY_ENGINE").map(String::as_str))?;
         validate_bi_only_engines(install_mode, query_engine, env)?;
+
+        // `ADM-5`: parse both switches before the fields are built. An
+        // unknown module name fails resolution here (D8); connector type
+        // names are validated against the database at start-up.
+        let disabled_modules = crate::modules::parse_disabled_modules(
+            env.get("LAKEHOUSE_DISABLED_MODULES")
+                .map_or("", String::as_str),
+        )
+        .map_err(|err| ConfigError::InvalidDisabledModule(err.to_string()))?;
+        let disabled_connector_types = crate::modules::parse_disabled_connector_types(
+            env.get("LAKEHOUSE_DISABLED_CONNECTOR_TYPES")
+                .map_or("", String::as_str),
+        );
 
         Ok(Self {
             install_mode,
@@ -2409,6 +2445,8 @@ impl Config {
                 "AI_RELEVANT_TABLES",
                 ConfigError::UnsupportedAiRelevantTables,
             )?,
+            disabled_modules,
+            disabled_connector_types,
             git_sha: or_default(env, "GIT_SHA", "unknown"),
             login_max_failures: parse_positive_u32_or_default(env, "LOGIN_MAX_FAILURES", 5),
             login_max_failures_from_env: env_sets_positive_u32(env, "LOGIN_MAX_FAILURES"),
@@ -2513,6 +2551,23 @@ impl Config {
     #[must_use]
     pub const fn is_bi_only(&self) -> bool {
         matches!(self.install_mode, InstallMode::BiOnly)
+    }
+
+    /// Whether `module` is switched off for this installation (`ADM-5` D2,
+    /// with D6's dashboards → reports/embed implication).
+    #[must_use]
+    pub fn is_module_disabled(&self, module: crate::modules::Module) -> bool {
+        crate::modules::is_disabled(&self.disabled_modules, module)
+    }
+
+    /// Whether the connector type named `name` (an exact
+    /// `connector_type.name` value) is switched off for this installation
+    /// (`ADM-5` D12).
+    #[must_use]
+    pub fn is_connector_type_disabled(&self, name: &str) -> bool {
+        self.disabled_connector_types
+            .iter()
+            .any(|disabled| disabled == name)
     }
 
     /// The engine a request that names none gets: the installation's
@@ -4236,5 +4291,71 @@ mod tests {
             matches!(err, ConfigError::EngineMutualExclusion(_)),
             "a second engine must refuse start-up: {err:?}"
         );
+    }
+
+    /// `ADM-5` D1/D2/D6: both switches parse from the environment, an
+    /// unset or empty variable is everything on, whitespace and duplicates
+    /// are tolerated, and `dashboards` expands to `reports` and `embed`.
+    #[test]
+    fn adm5_disabled_modules_parse_and_expand_d6() {
+        let cfg = Config::from_map(&map(&[])).unwrap();
+        assert_eq!(cfg.disabled_modules, Vec::<crate::modules::Module>::new());
+        assert_eq!(cfg.disabled_connector_types, Vec::<String>::new());
+
+        let cfg = Config::from_map(&map(&[
+            (
+                "LAKEHOUSE_DISABLED_MODULES",
+                " pipelines , reports , pipelines ",
+            ),
+            (
+                "LAKEHOUSE_DISABLED_CONNECTOR_TYPES",
+                " Kafka , MongoDB , Kafka ",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.disabled_modules,
+            vec![
+                crate::modules::Module::Pipelines,
+                crate::modules::Module::Reports
+            ]
+        );
+        assert_eq!(
+            cfg.disabled_connector_types,
+            vec!["Kafka".to_owned(), "MongoDB".to_owned()]
+        );
+        assert!(cfg.is_module_disabled(crate::modules::Module::Pipelines));
+        assert!(!cfg.is_module_disabled(crate::modules::Module::Alerts));
+        assert!(cfg.is_connector_type_disabled("Kafka"));
+        assert!(!cfg.is_connector_type_disabled("PostgreSQL"));
+
+        let cfg = Config::from_map(&map(&[("LAKEHOUSE_DISABLED_MODULES", "dashboards")])).unwrap();
+        assert_eq!(
+            cfg.disabled_modules,
+            vec![
+                crate::modules::Module::Dashboards,
+                crate::modules::Module::Reports,
+                crate::modules::Module::Embed
+            ]
+        );
+        assert!(cfg.is_module_disabled(crate::modules::Module::Reports));
+        assert!(cfg.is_module_disabled(crate::modules::Module::Embed));
+    }
+
+    /// `ADM-5` D8: a mistyped module name fails config resolution and the
+    /// error names the mistyped value and lists the valid modules.
+    #[test]
+    fn adm5_unknown_module_refuses_start_up_and_names_the_value_and_valid_keys() {
+        let err = Config::from_map(&map(&[(
+            "LAKEHOUSE_DISABLED_MODULES",
+            "pipelines,pipelnes",
+        )]))
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(matches!(err, ConfigError::InvalidDisabledModule(_)));
+        assert!(message.contains("pipelnes"), "{message}");
+        for module in crate::modules::Module::ALL {
+            assert!(message.contains(module.as_str()), "{message}");
+        }
     }
 }

@@ -86,6 +86,8 @@ export type StudioActionId =
 /** What the page hands the list: the studio, and the page's own controls. */
 export type StudioActionContext = {
   readonly studio: ReturnType<typeof useQueryStudio>
+  /** `ADM-5 Opus review fix (S8)`: false when `assistant` is switched off, hiding "Switch to Ask". */
+  readonly askEnabled?: boolean
   readonly onSave: () => void
   readonly onSaveAsNew: () => void
   /** Present only when the person may author dashboard SQL sources. */
@@ -199,13 +201,15 @@ export function studioActions(ctx: StudioActionContext): StudioAction[] {
       reason: oneStatement ? undefined : SELECT_ONE,
       run: () => void studio.explain.run(),
     },
-    {
-      id: "mode",
-      label: studio.tab === "sql" ? "Switch to Ask" : "Switch to SQL",
-      icon: studio.tab === "sql" ? Bot : FileCode2,
-      group: "Edit",
-      run: () => studio.setTab(studio.tab === "sql" ? "nl" : "sql"),
-    },
+    ctx.askEnabled === false
+      ? null
+      : {
+          id: "mode",
+          label: studio.tab === "sql" ? "Switch to Ask" : "Switch to SQL",
+          icon: studio.tab === "sql" ? Bot : FileCode2,
+          group: "Edit",
+          run: () => studio.setTab(studio.tab === "sql" ? "nl" : "sql"),
+        },
     {
       id: "engine",
       label: `Run on ${queryEngineLabel(otherEngine)}`,

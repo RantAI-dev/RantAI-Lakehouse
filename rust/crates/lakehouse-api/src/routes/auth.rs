@@ -814,6 +814,15 @@ struct MeResponse {
     /// (no `tenant_ids`) or when the follow-up read fails — same
     /// fail-soft posture as `email`/`roles` above.
     tenants: Vec<identity::TenantSummary>,
+    /// Canonical keys of the modules switched off on this installation
+    /// (`ADM-5` D14): `LAKEHOUSE_DISABLED_MODULES` after D6's expansion
+    /// (`dashboards` also lists `reports` and `embed`). Empty when nothing
+    /// is switched off. The console filters its navigation, pages and tools
+    /// from this list rather than keeping its own copy of the rules.
+    disabled_modules: Vec<String>,
+    /// Exact `connector_type.name` values switched off on this installation
+    /// (`ADM-5` D14). Empty when nothing is switched off.
+    disabled_connector_types: Vec<String>,
 }
 
 /// `GET /api/auth/me` — the authenticated caller's own identity, shaped
@@ -878,6 +887,13 @@ pub async fn me(
         permissions: principal.permissions.as_strings(),
         must_change_password: principal.must_change_password,
         tenants,
+        disabled_modules: state
+            .config
+            .disabled_modules
+            .iter()
+            .map(|module| module.as_str().to_owned())
+            .collect(),
+        disabled_connector_types: state.config.disabled_connector_types.clone(),
     };
     Ok((StatusCode::OK, ApiJson(body)).into_response())
 }

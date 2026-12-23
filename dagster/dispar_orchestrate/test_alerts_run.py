@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 import requests
 
-from dispar_orchestrate import alerts_run
+from dispar_orchestrate import alerts_run, module_gate
 from dispar_orchestrate.alerts_run import AlertsRunConfig, _headers, run_alerts
 
 
@@ -64,6 +64,9 @@ class HeadersTests(unittest.TestCase):
 
 
 class RunAlertsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        module_gate.reset_logged_for_tests()
+
     def test_posts_to_the_alerts_run_endpoint_with_both_headers_and_timeout(self) -> None:
         response = mock.Mock(spec=requests.Response)
         response.raise_for_status.return_value = None
@@ -93,6 +96,39 @@ class RunAlertsTests(unittest.TestCase):
         )
         context = _FakeContext()
 
+        with mock.patch.object(alerts_run.requests, "post", return_value=response):
+            with self.assertRaises(requests.HTTPError):
+                run_alerts(context, _cfg())
+
+    def test_a_404_module_disabled_skips_cleanly_and_logs_once(self) -> None:
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        context = _FakeContext()
+        with mock.patch.object(alerts_run.requests, "post", return_value=response):
+            first = run_alerts(context, _cfg())
+            second = run_alerts(context, _cfg())
+
+        self.assertEqual(first, {"skipped": True, "reason": "module_disabled"})
+        self.assertEqual(second, {"skipped": True, "reason": "module_disabled"})
+        context.log.warning.assert_called_once()
+        self.assertIn("module_disabled", context.log.warning.call_args[0][0])
+        self.assertIn("alerts", context.log.warning.call_args[0][0])
+
+    def test_another_404_still_raises_as_an_http_error(self) -> None:
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {"error": "No such address"}
+        response.raise_for_status.side_effect = requests.HTTPError(
+            "404 Client Error: Not Found"
+        )
+        context = _FakeContext()
         with mock.patch.object(alerts_run.requests, "post", return_value=response):
             with self.assertRaises(requests.HTTPError):
                 run_alerts(context, _cfg())

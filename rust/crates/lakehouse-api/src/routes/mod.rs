@@ -1032,6 +1032,13 @@ pub fn router(state: AppState) -> Router {
 /// response instead. Like the gate, it is added before the two fallbacks, so
 /// a `404` or `405` writes nothing.
 ///
+/// `ADM-5` (D11): `module_gate` sits inside `auth_gate` and outside
+/// `audit_gate`, so an unauthenticated call still gets `401` first, a
+/// switched-off route answers D3's fixed `404 module_disabled` before any
+/// handler runs, and no audit row is invented for a module that does not
+/// exist on this installation. `POLICY_TABLE` is untouched (the default
+/// config maps every route to no module).
+///
 /// `ADM-2` (plan adm-120): the picture route's drain sits between the gate
 /// and the fallbacks, so it wraps the gate but not the fallbacks. It is
 /// outside `auth_gate` because the gate's `401` is one of the early answers
@@ -1063,6 +1070,10 @@ fn gated(routes: Router<AppState>, state: AppState) -> Router {
             state.clone(),
             crate::audit_coverage::audit_gate,
         ))
+        // `ADM-5` D11: switched-off modules answer D3's fixed 404 inside
+        // `auth_gate` (so 401 still wins) and outside `audit_gate` (so a
+        // switched-off route writes no audit row).
+        .layer(from_fn_with_state(state.clone(), module_gate))
         .layer(from_fn_with_state(state.clone(), auth_gate))
         // `ADM-2` (plan adm-120): the picture route's drain, outside the
         // gate and inside the timeout. See `routes::picture_drain`.
@@ -1071,6 +1082,42 @@ fn gated(routes: Router<AppState>, state: AppState) -> Router {
         .fallback(no_such_address)
         .layer(from_fn_with_state(state.clone(), timeout_middleware))
         .with_state(state)
+}
+
+/// The fixed D3 body of a switched-off route (`ADM-5`).
+///
+/// Field order is the contract's order: `error` first (`module_disabled`),
+/// then `message` — the same sentence the assistant receives when it calls
+/// a tool of a switched-off module.
+#[derive(Debug, Serialize)]
+struct ModuleDisabledBody {
+    error: &'static str,
+    message: &'static str,
+}
+
+/// Refuses every route of a switched-off module with D3's fixed `404`
+/// (`ADM-5` D3/D11).
+///
+/// Runs inside `auth_gate` so an unauthenticated call is answered `401`
+/// first; public routes of a switched-off module (the embed and public
+/// dashboard routes) still reach this layer and answer `404`. The path is
+/// the concrete request URI rather than the matched route pattern because
+/// `/api/governance/{kind}` carries both gated and core kinds
+/// (`crate::modules::module_for_path` documents the split).
+async fn module_gate(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(module) = crate::modules::module_for_path(req.uri().path())
+        && state.config.is_module_disabled(module)
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            ApiJson(ModuleDisabledBody {
+                error: crate::modules::MODULE_DISABLED_ERROR,
+                message: crate::modules::MODULE_DISABLED_MESSAGE,
+            }),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// The name `crate::audit_coverage::AUDIT_TABLE` gives `POST /api/ai/tool`,

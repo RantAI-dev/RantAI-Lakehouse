@@ -36,6 +36,20 @@ describe("a public link in the browser (BI-19 part A)", () => {
     await screen.findByText("This link does not work")
   })
 
+  // ADM-5 D3/D14: the API's 404 `module_disabled` body says the embed
+  // module is switched off, not that the share link is gone.
+  it("shows the switched-off sentence for a module_disabled 404 (ADM-5)", async () => {
+    stub(() =>
+      json(
+        { error: "module_disabled", message: "This feature is switched off on this installation." },
+        404
+      )
+    )
+    render(<PublicDashboard token="p_off" />)
+    expect(await screen.findByText("This feature is switched off on this installation.")).toBeTruthy()
+    expect(screen.queryByText("This link does not work")).toBeNull()
+  })
+
   it("asks for the password, keeps the ticket for the session and sends it", async () => {
     const calls = stub((url) => {
       if (url.endsWith("/unlock")) return json({ ticket: "t-123", expiresAt: "2030-01-01T00:00:00Z" })

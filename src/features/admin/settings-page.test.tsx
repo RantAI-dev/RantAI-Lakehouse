@@ -7,7 +7,7 @@ mock.module("next/navigation", () => ({
   useRouter: () => ({ push: () => {}, replace: () => {}, refresh: () => {}, back: () => {}, forward: () => {}, prefetch: () => {} }),
 }))
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { AuthProvider, useAuth } from "@/features/auth/auth-provider"
 import { SettingsPage } from "./settings-page"
@@ -22,13 +22,24 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } })
 
 /** Records every path the page read, and answers each with what it needs to render. */
-function stubApi(permissions = ["settings:write", "governance:write"]) {
+function stubApi(
+  permissions = ["settings:write", "governance:write"],
+  disabled: { disabledModules?: string[]; disabledConnectorTypes?: string[] } = {}
+) {
   const paths: string[] = []
   spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
     const path = String(input)
     paths.push(path)
     if (path.includes("/api/auth/me"))
-      return json({ id: "u1", name: "Admin", email: null, roles: ["Admin"], permissions, tenants: [] })
+      return json({
+        id: "u1",
+        name: "Admin",
+        email: null,
+        roles: ["Admin"],
+        permissions,
+        tenants: [],
+        ...disabled,
+      })
     if (path.includes("/api/auth/providers")) return json({ oidc: false })
     if (path.includes("/api/governance/tag-keys")) return json([])
     if (path.includes("/api/maps")) return json({ maps: [] })
@@ -186,5 +197,19 @@ describe("Settings sections (WEB-3 S3-D6)", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Tag keys" }))
     expect(await screen.findByText("No tag keys")).toBeTruthy()
     expect(replace).toHaveBeenCalledWith(null, "", "/admin/settings?section=tag-keys")
+  })
+
+  it("shows the session's switched-off modules and connector types on Deployment (ADM-5-AC10)", async () => {
+    search = new URLSearchParams("section=deployment")
+    stubApi(["settings:write"], {
+      disabledModules: ["pipelines", "reports"],
+      disabledConnectorTypes: ["Kafka"],
+    })
+    renderPage()
+    await screen.findByText("authenticated")
+    const section = await screen.findByRole("region", { name: "Switched-off features" })
+    expect(within(section).getByText("pipelines")).toBeTruthy()
+    expect(within(section).getByText("reports")).toBeTruthy()
+    expect(within(section).getByText("Kafka")).toBeTruthy()
   })
 })

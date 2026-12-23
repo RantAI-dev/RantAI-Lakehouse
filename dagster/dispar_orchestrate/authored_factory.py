@@ -128,7 +128,7 @@ from dagster import (
     sensor,
 )
 
-from dispar_orchestrate import op_metadata
+from dispar_orchestrate import module_gate, op_metadata
 from dispar_orchestrate.bronze_catalog import (
     ClickHouseTarget,
     _ch_exec,
@@ -317,6 +317,13 @@ def _fetch_authored_pipelines(cfg: AuthoredPipelineConfig) -> list[dict[str, Any
                 headers=_headers(cfg),
                 timeout=10,
             )
+            # `ADM-5` D15: pipelines is switched off. Build no authored jobs
+            # (including no stale cache) and log it once, not once per retry.
+            if module_gate.response_is_module_disabled(resp):
+                module_gate.log_module_disabled_once(
+                    "pipelines", "/api/pipelines/runnable"
+                )
+                return []
             resp.raise_for_status()
             body = resp.json()
         except requests.RequestException as exc:
@@ -652,15 +659,26 @@ def _compiled_sql(cfg: AuthoredPipelineConfig, pipeline_id: str) -> CompiledRun:
     a body that is not `{ "sql": ..., "readsIceberg": ... }` -- neither of
     which a retry changes, so the op fails without retrying.
 
+    [`module_gate.ModuleDisabledError`] when the API answers the
+    `ADM-5` switched-off `404 module_disabled` body; the op treats it as a
+    clean skip, not a retryable failure (`ADM-5 Opus review fix (B2)`).
+
     `requests.RequestException` propagates UNWRAPPED, and the op retries: an
     unreachable API, a timeout or a 5xx are the infrastructure failures the
     retry policy exists for.
     """
+    path = f"/api/pipelines/runnable/{quote(pipeline_id, safe='')}/compile"
     resp = requests.post(
-        f"{cfg.api_url}/api/pipelines/runnable/{quote(pipeline_id, safe='')}/compile",
+        f"{cfg.api_url}{path}",
         headers=_headers(cfg),
         timeout=60,
     )
+    # `ADM-5` D15 + `ADM-5 Opus review fix (B2)`: check the switched-off answer
+    # before the refusal statuses/raise_for_status. A 404 from a switched-off
+    # pipelines module must skip cleanly, not be raised/retried as a failure
+    # or reported as a vanished pipeline.
+    if module_gate.response_is_module_disabled(resp):
+        raise module_gate.ModuleDisabledError("pipelines", path)
     if resp.status_code in _ENFORCE_REFUSAL_STATUSES:
         raise AuthoredEnforceRefused(_refusal_message(resp))
     # Any other non-2xx (401 a token that is not the run identity, 404 a
@@ -769,6 +787,9 @@ def _publish_check(
 
     [`AuthoredEnforceRefused`] for 404/409/422 — the pipeline vanished, has no
     author, or the staged set is not the one it writes: no retry changes that.
+    [`module_gate.ModuleDisabledError`] for the `ADM-5` switched-off
+    `404 module_disabled` body (`ADM-5 Opus review fix (B2)`), which the op
+    treats as a clean skip after dropping its staging tables.
     Any other non-2xx raises through `raise_for_status()` and stays retryable
     (an outage, a 503). A 2xx whose body is not `{publish: bool, reason?: str}`
     is [`AuthoredEnforceRefused`] too.
@@ -785,12 +806,19 @@ def _publish_check(
             for prepared_write in prepared
         ],
     }
+    path = f"/api/pipelines/runnable/{quote(pipeline_id, safe='')}/publish-check"
     resp = requests.post(
-        f"{cfg.api_url}/api/pipelines/runnable/{quote(pipeline_id, safe='')}/publish-check",
+        f"{cfg.api_url}{path}",
         headers=_headers(cfg),
         json=body,
         timeout=60,
     )
+    # `ADM-5` D15 + `ADM-5 Opus review fix (B2)`: the publish-check endpoint
+    # lives under `/api/pipelines`; a switched-off pipelines module answers
+    # this 404 body. Check it before the refusal statuses (which include 404)
+    # and raise_for_status so the op aborts staging and skips cleanly.
+    if module_gate.response_is_module_disabled(resp):
+        raise module_gate.ModuleDisabledError("pipelines", path)
     if resp.status_code in _ENFORCE_REFUSAL_STATUSES:
         raise AuthoredEnforceRefused(_refusal_message(resp))
     # Any other non-2xx (401, 5xx) raises here and is retried: the API may be
@@ -1092,6 +1120,12 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
             run = _compiled_sql(cfg, pipeline["id"])
         except AuthoredEnforceRefused as exc:
             _fail_no_retry(f"authored pipeline {pipeline['id']!r} refused: {exc}", exc)
+        except module_gate.ModuleDisabledError as exc:
+            # `ADM-5 Opus review fix (B2)`: pipelines is switched off on this
+            # installation. Log once and return a clean skip (no Failure, no
+            # retry, no ClickHouse statement).
+            module_gate.log_module_disabled_once(exc.feature, exc.path, context.log)
+            return {"rows": 0, "skipped_verbs": ["module_disabled"]}
         except Exception as exc:
             # BLD-26 (LH-BLD-15-03 finding 1): log the error into Dagster's
             # MessageEvent stream so `/runs/{runId}/logs` shows why the attempt
@@ -1203,6 +1237,14 @@ def _op_for_pipeline(pipeline: dict[str, Any]) -> Any:
             for prepared_write in prepared:
                 abort_write(ch, prepared_write)
             _fail_no_retry(f"authored pipeline {pipeline['id']!r} not published: {exc}", exc)
+        except module_gate.ModuleDisabledError as exc:
+            # `ADM-5 Opus review fix (B2)`: pipelines was switched off while
+            # this run was staging. Drop every staging table and return the
+            # same clean skip as the compile call, not a retryable failure.
+            for prepared_write in prepared:
+                abort_write(ch, prepared_write)
+            module_gate.log_module_disabled_once(exc.feature, exc.path, context.log)
+            return {"rows": 0, "skipped_verbs": ["module_disabled"]}
         except BaseException as exc:
             if isinstance(exc, Exception):
                 context.log.error(_format_op_error(pipeline["id"], "publish-check", exc))
@@ -1629,6 +1671,10 @@ def _fetch_runnable_triggers(cfg: AuthoredPipelineConfig) -> list[dict[str, Any]
         headers=_headers(cfg),
         timeout=TRIGGERS_FETCH_TIMEOUT_SECONDS,
     )
+    if module_gate.response_is_module_disabled(resp):
+        raise module_gate.ModuleDisabledError(
+            "pipelines", "/api/pipelines/runnable/triggers"
+        )
     resp.raise_for_status()
     body = resp.json()
     if not isinstance(body, dict) or not isinstance(body.get("pipelines"), list):
@@ -1660,6 +1706,13 @@ def _post_trigger_checks(
                 json={"checks": chunk},
                 timeout=TRIGGER_CHECKS_TIMEOUT_SECONDS,
             )
+            if module_gate.response_is_module_disabled(resp):
+                module_gate.log_module_disabled_once(
+                    "pipelines",
+                    "/api/pipelines/runnable/trigger-checks",
+                    getattr(context, "log", None) if context is not None else None,
+                )
+                continue
             resp.raise_for_status()
         except requests.RequestException as exc:
             _log_warning(
@@ -1782,6 +1835,12 @@ def build_authored_dependency_sensor(
 
         try:
             triggers = _fetch_runnable_triggers(cfg_)
+        except module_gate.ModuleDisabledError as exc:
+            module_gate.log_module_disabled_once(
+                exc.feature, exc.path, getattr(context, "log", None)
+            )
+            yield SkipReason("pipelines is switched off on this installation; skipping tick")
+            return
         except (requests.RequestException, ValueError) as exc:
             _log_warning(
                 context,
@@ -2212,7 +2271,17 @@ def build_authored_lag_sensor(
                 headers=_headers(cfg_),
                 timeout=LAG_BATCH_TIMEOUT_SECONDS,
             )
+            if module_gate.response_is_module_disabled(resp):
+                raise module_gate.ModuleDisabledError(
+                    "pipelines", "/api/pipelines/runnable/lag-checks"
+                )
             resp.raise_for_status()
+        except module_gate.ModuleDisabledError as exc:
+            module_gate.log_module_disabled_once(
+                exc.feature, exc.path, getattr(context, "log", None)
+            )
+            yield SkipReason("pipelines is switched off on this installation; skipping tick")
+            return
         except requests.RequestException as exc:
             # Transport, timeout, 4xx, or 5xx: skip this tick cleanly and retry next interval.
             context.log.warning(

@@ -152,6 +152,14 @@ pub(in crate::routes) async fn run_tool(
     if registry::find(name).is_none() {
         return json!({ "error": format!("unknown tool: {name}") });
     }
+    // `ADM-5` D13: the module switch hides a switched-off module's tools
+    // from the offered list, and this refuses a model that names one anyway
+    // (or an approval replay) with the installation's fixed sentence.
+    if crate::modules::module_for_tool(name)
+        .is_some_and(|module| state.config.is_module_disabled(module))
+    {
+        return json!({ "error": crate::modules::MODULE_DISABLED_MESSAGE });
+    }
     // The switch hides `ask_user` from the chat's tool list, but a model can
     // name a tool it was not given and the gate does not know the switch, so
     // the refusal sits here, where `/api/ai/tool` and the chat both run tools.
@@ -1009,6 +1017,27 @@ mod tests {
 
     fn dispatch_test_state() -> AppState {
         AppState::new(Config::from_map(&HashMap::new()).unwrap())
+    }
+
+    /// `ADM-5` D13: a tool whose module is switched off is refused by name
+    /// with D3's fixed sentence, even though it is no longer offered.
+    #[tokio::test]
+    async fn a_switched_off_modules_tool_is_refused_by_run_tool() {
+        let env = HashMap::from([(
+            "LAKEHOUSE_DISABLED_MODULES".to_owned(),
+            "pipelines".to_owned(),
+        )]);
+        let state = AppState::new(Config::from_map(&env).unwrap());
+        let refused = run_tool(&state, None, "list_pipelines", &Map::new()).await;
+        assert_eq!(
+            refused,
+            json!({ "error": "This feature is switched off on this installation." })
+        );
+        let other = run_tool(&state, None, "get_query_limits", &Map::new()).await;
+        assert_ne!(
+            other["error"],
+            json!("This feature is switched off on this installation.")
+        );
     }
 
     /// D3.5: every registered tool reaches a real dispatch arm (never the

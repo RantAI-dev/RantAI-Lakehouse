@@ -5,12 +5,14 @@ import { GitBranch } from "lucide-react"
 import {
   activeNavHref,
   canOpen,
+  filterNavSectionsForDisabledModules,
   filterNavSectionsForInstallMode,
   isHiddenInBiOnly,
   NAV_GROUPS,
   pageTitleFor,
   ROUTE_ACCESS,
   routeMatches,
+  visibleNavGroups,
   type NavGroup,
 } from "./nav-config"
 
@@ -395,5 +397,64 @@ describe("BI-44: navigation in a bi-only installation", () => {
       items: [{ title: "Pipelines", href: "/pipelines", icon: GitBranch, requires: [] }],
     }
     expect(filterNavSectionsForInstallMode([section], "bi-only")).toEqual([])
+  })
+})
+
+// ADM-5 D14: each switchable nav entry names its module; the core entries
+// decision 2 protects carry none and are never hidden.
+describe("ADM-5: navigation with modules switched off", () => {
+  const items = (groups: NavGroup[]) => groups.flatMap((group) => group.items)
+
+  it("maps each switchable nav entry to its module and leaves the core entries unguarded", () => {
+    const byHref = new Map(NAV_GROUPS.flatMap((g) => g.items).map((item) => [item.href, item]))
+    expect(byHref.get("/dashboards")?.module).toBe("dashboards")
+    expect(byHref.get("/query-studio")?.module).toBe("query_studio")
+    expect(byHref.get("/pipelines")?.module).toBe("pipelines")
+    expect(byHref.get("/governance/policies")?.module).toBe("governance")
+    expect(byHref.get("/governance/data-quality")?.module).toBe("governance")
+    expect(byHref.get("/governance/approvals")?.module).toBe("governance")
+    expect(byHref.get("/alerts")?.module).toBe("alerts")
+
+    for (const core of ["/", "/catalog", "/connectors", "/health", "/audit", "/admin/users", "/admin/settings"]) {
+      expect(byHref.get(core)?.module).toBeUndefined()
+    }
+  })
+
+  it("hides a switched-off module's entries, drops its empty group, and keeps core entries", () => {
+    const visible = visibleNavGroups(NAV_GROUPS, { disabledModules: ["pipelines", "dashboards"] })
+    const hrefs = visible.flatMap((group) => group.items.map((item) => item.href))
+    expect(hrefs).not.toContain("/pipelines")
+    expect(hrefs).not.toContain("/dashboards")
+    expect(visible.some((group) => group.label === "Build")).toBe(false)
+    for (const kept of ["/", "/catalog", "/connectors", "/health", "/audit", "/admin/settings"]) {
+      expect(hrefs).toContain(kept)
+    }
+    // The source groups are untouched.
+    expect(NAV_GROUPS.flatMap((g) => g.items).some((item) => item.href === "/pipelines")).toBe(true)
+  })
+
+  it("combines the module filter with the BI-44 install-mode and ADM-13 permission filters", () => {
+    const visible = visibleNavGroups(NAV_GROUPS, {
+      installMode: "bi-only",
+      disabledModules: ["alerts", "governance"],
+      hasPermission: (permission) => ["catalog:read", "alert:read", "pipeline:read", "policy:read"].includes(permission),
+    })
+    const hrefs = items(visible).map((item) => item.href)
+    expect(hrefs).toContain("/catalog")
+    // Hidden by bi-only, by the module switch, and by permissions respectively.
+    expect(hrefs).not.toContain("/pipelines")
+    expect(hrefs).not.toContain("/alerts")
+    expect(hrefs).not.toContain("/governance/policies")
+    expect(hrefs).not.toContain("/dashboards")
+  })
+
+  it("drops a group left with no items and returns the same array when nothing is disabled", () => {
+    const section: NavGroup = {
+      label: "Build",
+      items: [{ title: "Pipelines", href: "/pipelines", icon: GitBranch, requires: [], module: "pipelines" }],
+    }
+    expect(filterNavSectionsForDisabledModules([section], ["pipelines"])).toEqual([])
+    expect(filterNavSectionsForDisabledModules(NAV_GROUPS, [])).toBe(NAV_GROUPS)
+    expect(filterNavSectionsForDisabledModules(NAV_GROUPS)).toBe(NAV_GROUPS)
   })
 })

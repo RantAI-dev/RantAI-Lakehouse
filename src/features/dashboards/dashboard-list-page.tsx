@@ -185,8 +185,17 @@ export function DashboardListPage() {
   // Folders are listed to everyone who can see dashboards; filing needs
   // `dashboard:write`, which the API enforces (policy.rs).
   const foldersState = useService((s) => dashboardService.listFolders(s), [])
-  const reportsState = useService((s) => dashboardReportService.listReports(s), [])
   const auth = useAuth()
+  // `ADM-5` D6/D14: with the reports module switched off, the Reports tab and
+  // its read go with it; dashboards themselves stay on.
+  const reportsDisabled = auth.isModuleDisabled("reports")
+  const reportsState = useService(
+    (s) =>
+      reportsDisabled
+        ? Promise.resolve({ reports: [], truncated: false, maxCharts: 0 })
+        : dashboardReportService.listReports(s),
+    [reportsDisabled],
+  )
   const me = auth.user?.id
   // The caller's own personal space is called "Personal space"; the folder
   // manager never offers one, and a dashboard is filed only in an ordinary
@@ -198,7 +207,9 @@ export function DashboardListPage() {
   const fileable = React.useMemo(() => folderChoices(folders, me), [folders, me])
   const reloadFolders = foldersState.reload
   const canFile = auth.hasPermission("dashboard:write")
-  const tabValues = canFile ? WRITER_TABS : READER_TABS
+  const tabValues = (canFile ? WRITER_TABS : READER_TABS).filter(
+    (value) => !(reportsDisabled && value === "reports")
+  )
   const [tab, setTabRaw] = useUrlTab<TabValue>("tab", tabValues)
   // The personal space is created on first use: a writer with none yet opens it
   // once, then the folder list is read again.
@@ -518,7 +529,7 @@ export function DashboardListPage() {
               <ItemPicture item={templateItem(t)} charts={null} size="sm" className="h-10 w-16 shrink-0" />
             )}
             onDashboard={() => setCreateOpen(true)}
-            onReport={() => router.push("/dashboards/reports/new")}
+            onReport={reportsDisabled ? undefined : () => router.push("/dashboards/reports/new")}
             onTemplate={setUsing}
             onImport={() => setImportOpen(true)}
           />

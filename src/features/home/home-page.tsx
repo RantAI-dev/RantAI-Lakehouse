@@ -23,6 +23,7 @@ import {
 import { pipelineRows } from "@/lib/home-pipelines"
 import { homePrompts } from "@/lib/home-prompts"
 import { homeStatus, type CheckState } from "@/lib/home-status"
+import { isModuleDisabledIn, moduleForPath } from "@/lib/modules"
 import { cn } from "@/lib/utils"
 import {
   connectorService,
@@ -41,8 +42,9 @@ import {
   EmptyHome,
   PreviewPicker,
 } from "./home-customize"
+import { HomeFallback } from "./home-fallback"
 import { SHORTCUTS } from "./home-shortcuts"
-import { EASE, FOCUS } from "./home-ui"
+import { EASE, FOCUS, greeting } from "./home-ui"
 import {
   FocalDashboard,
   NeedsAttention,
@@ -115,8 +117,17 @@ import { useHomeLayout } from "./use-home-layout"
  * `POST /api/ai/chat` answers 503 and the conversation page shows that.
  */
 export function HomePage() {
+  const { isModuleDisabled } = useAuth()
+  // `ADM-5` decision 5 / `ADM-5-AC12`: with the assistant module off, Home
+  // shows the Data Explorer search instead of the chat composer and mounts
+  // no Copilot state at all.
+  if (isModuleDisabled("assistant")) return <HomeFallback />
+  return <AssistantHome />
+}
+
+function AssistantHome() {
   const router = useRouter()
-  const { user, hasPermission } = useAuth()
+  const { user, hasPermission, disabledModules } = useAuth()
   const copilot = useCopilot()
   const composer = React.useRef<ChatComposerHandle>(null)
   const [pending, setPending] = React.useState<{
@@ -126,12 +137,15 @@ export function HomePage() {
   } | null>(null)
 
   // ADM-13 review round 1, B3 (D10.3): Home widgets whose page the person cannot open
-  // are not rendered and send no request.
-  const canPipelines = canOpen("/pipelines", hasPermission)
-  const canAlerts = canOpen("/alerts", hasPermission)
+  // are not rendered and send no request. `ADM-5` D14: a switched-off
+  // module's widget is hidden and asks nothing too, so Home never shows an
+  // error for a feature the installation turned off.
+  const moduleOn = (href: string) => !isModuleDisabledIn(disabledModules, moduleForPath(href))
+  const canPipelines = canOpen("/pipelines", hasPermission) && moduleOn("/pipelines")
+  const canAlerts = canOpen("/alerts", hasPermission) && moduleOn("/alerts")
   const canConnectors = canOpen("/connectors", hasPermission)
-  const canBoards = canOpen("/dashboards", hasPermission)
-  const canSaved = canOpen("/query-studio", hasPermission)
+  const canBoards = canOpen("/dashboards", hasPermission) && moduleOn("/dashboards")
+  const canSaved = canOpen("/query-studio", hasPermission) && moduleOn("/query-studio")
   const canCatalog = canOpen("/catalog", hasPermission)
   const canCopilot = canOpen("/copilot", hasPermission)
 
@@ -343,7 +357,11 @@ export function HomePage() {
   })
   const askStarters = homePrompts({ mode: "ask" })
 
-  const starts = shown.shortcuts.filter((id) => canOpen(SHORTCUTS[id].href, hasPermission))
+  const shortcutAllowed = (id: keyof typeof SHORTCUTS) => {
+    const href = SHORTCUTS[id].href
+    return canOpen(href, hasPermission) && moduleOn(href)
+  }
+  const starts = shown.shortcuts.filter(shortcutAllowed)
 
   const pipelineList = pipelines.data?.pipelines ?? []
   // The list route answers 503 with `error` set when the orchestrator could
@@ -401,7 +419,7 @@ export function HomePage() {
         errorText={pipelines.data?.error ? "Couldn't reach the orchestrator to list pipelines." : undefined}
         rows={pipelineRows(pipelineList, 4)}
         hasPipelines={pipelineList.length > 0}
-        canConnect={canOpen("/connectors/create", hasPermission)}
+        canConnect={canOpen("/connectors/create", hasPermission) && moduleOn("/connectors/create")}
         onAskWhy={(name) => fill(`Why did ${name} fail?`, "ask")}
       />
     ),
@@ -496,7 +514,7 @@ export function HomePage() {
               <EditableShortcuts
                 ids={starts}
                 hidden={hiddenIds(
-                  SHORTCUT_IDS.filter((id) => canOpen(SHORTCUTS[id].href, hasPermission)),
+                  SHORTCUT_IDS.filter(shortcutAllowed),
                   starts,
                 )}
                 onReorder={layout.reorderShortcuts}
@@ -585,11 +603,4 @@ function ShortcutLink({ id }: { id: keyof typeof SHORTCUTS }) {
 function checkState(status: string): CheckState {
   if (status === "success") return "ok"
   return status === "error" ? "error" : "loading"
-}
-
-function greeting(): string {
-  const h = new Date().getHours()
-  if (h < 12) return "Good morning"
-  if (h < 18) return "Good afternoon"
-  return "Good evening"
 }

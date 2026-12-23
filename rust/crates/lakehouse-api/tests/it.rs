@@ -50,6 +50,9 @@
 // reaches as `crate::common` (its own `use crate::common;`, `OPS-32` D4).
 mod common;
 
+mod adm5_auth_me;
+mod adm5_connectors;
+mod adm5_module_gate;
 mod agents_approval;
 // WEB-4: `agents_employee_ceiling` tested the retired employee-create
 // route's `agent:manage` ceiling; the route and its tests were removed.

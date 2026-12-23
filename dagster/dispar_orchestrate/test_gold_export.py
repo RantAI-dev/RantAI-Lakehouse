@@ -47,7 +47,7 @@ from dagster import (
     build_op_context,
 )
 
-from dispar_orchestrate import gold_export
+from dispar_orchestrate import gold_export, module_gate
 from dispar_orchestrate.gold_export import (
     GoldExportConfig,
     InvalidKeepCopiesError,
@@ -149,6 +149,65 @@ class GoldExportHeaderTests(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(body, {"rowsExported": 5})
+
+    def test_export_one_mart_raises_module_disabled_skip_on_404(self) -> None:
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        with mock.patch.object(
+            gold_export.requests, "post", return_value=response
+        ):
+            with self.assertRaises(module_gate.ModuleDisabledError) as raised:
+                gold_export.export_one_mart(_cfg(), "mart_a")
+        self.assertEqual(raised.exception.feature, "gold_exports")
+
+    def test_list_gold_marts_skips_cleanly_when_the_module_is_disabled(self) -> None:
+        module_gate.reset_logged_for_tests()
+        response = mock.Mock(spec=requests.Response)
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "module_disabled",
+            "message": "This feature is switched off on this installation.",
+        }
+        response.raise_for_status.side_effect = AssertionError(
+            "raise_for_status must not run on module_disabled"
+        )
+        context = build_op_context()
+        with mock.patch.object(
+            gold_export.GoldExportConfig, "from_env", return_value=_cfg()
+        ), mock.patch.object(
+            gold_export.requests, "get", return_value=response
+        ), mock.patch.object(
+            gold_export.module_gate, "log_module_disabled_once"
+        ) as logged:
+            self.assertEqual(list(gold_export.list_gold_marts(context)), [])
+        logged.assert_called_once()
+        self.assertEqual(logged.call_args.args[0], "gold_exports")
+
+    def test_export_gold_mart_skips_cleanly_when_the_module_is_disabled(self) -> None:
+        module_gate.reset_logged_for_tests()
+        err = module_gate.ModuleDisabledError(
+            "gold_exports", "/api/gold/export/mart_a"
+        )
+        cfg = mock.Mock(marts=["mart_a"], ch=None)
+        context = build_op_context()
+        with mock.patch.object(
+            gold_export.GoldExportConfig, "from_env", return_value=cfg
+        ), mock.patch.object(
+            gold_export, "export_one_mart", side_effect=err
+        ), mock.patch.object(
+            gold_export.module_gate, "log_module_disabled_once"
+        ) as logged:
+            body = gold_export.export_gold_mart(context, "mart_a")
+        self.assertEqual(body, {"skipped": True, "reason": "module_disabled"})
+        logged.assert_called_once()
+        self.assertEqual(logged.call_args.args[0], "gold_exports")
 
     def test_enabled_publications_are_fetched_with_the_same_auth_headers(self) -> None:
         """`list_gold_marts` reads the enabled mart list from

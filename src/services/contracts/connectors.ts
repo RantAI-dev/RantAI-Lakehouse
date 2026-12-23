@@ -26,6 +26,13 @@ export type Connector = {
   pausedReason: string | null
   /** When the pause began; `null` when not paused. */
   pausedAt: string | null
+  /**
+   * `ADM-5` D12/D14: the connector's type is switched off for this
+   * installation (`LAKEHOUSE_DISABLED_CONNECTOR_TYPES`). Absent from an older
+   * server or when the type is on; a connector stays listed and its tables
+   * stay readable, but it does not load and cannot be run.
+   */
+  switchedOff?: boolean
 }
 
 export type SchemaChangePolicy =

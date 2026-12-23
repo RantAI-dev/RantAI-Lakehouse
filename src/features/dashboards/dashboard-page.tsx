@@ -259,7 +259,12 @@ export function DashboardPage({ boardId }: { boardId: string }) {
   // board until an editor presses "Save as default".
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const { hasPermission, user } = useAuth();
+  const { hasPermission, user, isModuleDisabled } = useAuth();
+  // `ADM-5 Opus review fix (S2/S3)`: the report subscriptions dialog and the
+  // public-link/embed share panels belong to `reports` and `embed`; hide those
+  // controls when the operator switched them off (dashboards stays usable).
+  const reportsDisabled = isModuleDisabled("reports");
+  const embedDisabled = isModuleDisabled("embed");
   // `SEC-109` (`LH-BI-19-05`): only a caller who can read or write alerts is
   // offered the active "Alert me…" flow; a Dashboard Viewer without either
   // gets no active save dialog that the API would refuse (`BI-19` C3's own
@@ -1550,7 +1555,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
                   onDownloadPdf={() => setPdfOpen(true)}
                   onExportFile={() => void downloadFile()}
                   onSaveTemplate={canWrite ? () => setTemplateOpen(true) : undefined}
-                  onSubscriptions={() => setSubsOpen(true)}
+                  onSubscriptions={reportsDisabled ? undefined : () => setSubsOpen(true)}
                   pdfSupported={data?.pdfSupported === true}
                   canDownload={canDownload}
                   onDuplicate={() => void duplicateDashboard()}
@@ -1786,18 +1791,19 @@ export function DashboardPage({ boardId }: { boardId: string }) {
               canShare={canManage && !ownerId}
               canWrite={canWrite}
               canDownload={canDownload}
+              embedDisabled={embedDisabled}
               dataFrom={pageDataFrom}
               autoRefresh={autoSec > 0 ? (REFRESH_OPTIONS.find((o) => o.seconds === autoSec)?.label ?? "On") : "Off"}
               cacheRule={data?.cacheRule}
               onShare={() => setShareOpen(true)}
               onFreshness={() => { setFreshError(null); setFreshOpen(true); }}
-              onSubscriptions={() => setSubsOpen(true)}
+              onSubscriptions={reportsDisabled ? undefined : () => setSubsOpen(true)}
               onHistory={() => setHistoryOpen(true)}
             />,
             sidePanel.host,
           )
         : null}
-      {!isDefault ? <ShareDialog board={board} dashName={dashName} open={shareOpen && canManage} onOpenChange={setShareOpen} /> : null}
+      {!isDefault ? <ShareDialog board={board} dashName={dashName} open={shareOpen && canManage} onOpenChange={setShareOpen} embedDisabled={embedDisabled} /> : null}
       {themeOpen ? (
         <ThemeFontDialog open={themeOpen} onOpenChange={setThemeOpen} theme={data?.theme} font={data?.font}
           allowedFonts={data?.reporting?.fonts ?? SHIPPED_FONT_IDS} saving={savingTheme} error={themeError} onSave={(c) => void saveThemeAndFont(c)} />
@@ -1812,7 +1818,7 @@ export function DashboardPage({ boardId }: { boardId: string }) {
       {renameOpen ? (
         <RenameDashboardDialog open={renameOpen} onOpenChange={setRenameOpen} currentName={dashName} onSave={(n) => void renameDashboard(n)} />
       ) : null}
-      {subsOpen ? (
+      {!reportsDisabled && subsOpen ? (
         <SubscriptionsDialog
           open={subsOpen}
           onOpenChange={setSubsOpen}

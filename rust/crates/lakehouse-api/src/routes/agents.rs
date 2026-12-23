@@ -472,9 +472,16 @@ fn risk_label(risk: ai_registry::Risk) -> &'static str {
 /// when a tool's name has no matching row, not absent from the list: the
 /// registry is the source of truth for WHICH tools exist, `audit_event`
 /// only for how often each one ran.
-fn list_tools_body(usage_counts: &[(String, i64)]) -> Vec<RegistryTool> {
+fn list_tools_body(
+    usage_counts: &[(String, i64)],
+    disabled_modules: &[crate::modules::Module],
+) -> Vec<RegistryTool> {
     ai_registry::TOOLS
         .iter()
+        .filter(|spec| {
+            !crate::modules::module_for_tool(spec.name)
+                .is_some_and(|module| crate::modules::is_disabled(disabled_modules, module))
+        })
         .map(|spec| {
             let schema = (spec.schema)();
             let description = schema["function"]["description"]
@@ -517,7 +524,10 @@ pub async fn list_tools(
     let scope =
         crate::routes::audit_scope::scope_for_principal(&state, &principal, &headers).await?;
     let usage_counts = agents::tool_usage_counts_30d(pool(&state)?, &scope).await?;
-    Ok(ApiJson(list_tools_body(&usage_counts)))
+    Ok(ApiJson(list_tools_body(
+        &usage_counts,
+        &state.config.disabled_modules,
+    )))
 }
 
 // ── Runs ───────────────────────────────────────────────────────────────
@@ -1516,12 +1526,14 @@ async fn write_headless_audit(
 /// `SYSTEM_ASK_SUFFIX`/`SYSTEM_BUILD_SUFFIX` constants (this route cannot
 /// reach those — see the module doc comment on [`run_employee`]), but the
 /// same intent: read-only in `ask` mode, tool-using in `build` mode.
-fn headless_system_prompt(is_build: bool) -> String {
+/// `ADM-5 Opus review fix (B3)`: switched-off modules are named here too, so
+/// a headless employee does not pretend it can use them.
+fn headless_system_prompt(is_build: bool, disabled_modules: &[crate::modules::Module]) -> String {
     let base = "Kamu adalah digital employee di RantAI Lakehouse, berjalan tanpa pengawasan \
                 langsung (headless). Selesaikan instruksi berikut menggunakan tool yang \
                 tersedia. Jawab ringkas dalam Bahasa Indonesia berdasarkan HASIL TOOL yang \
                 nyata; jangan mengarang angka.";
-    if is_build {
+    let mut prompt = if is_build {
         format!(
             "{base}\n\nMODE: BUILD. Kamu boleh memanggil tool tulis (write) yang tersedia \
              sesuai izinmu."
@@ -1531,17 +1543,27 @@ fn headless_system_prompt(is_build: bool) -> String {
             "{base}\n\nMODE: ASK (read-only). Jangan memanggil tool tulis apa pun — hanya \
              baca dan analisis."
         )
+    };
+    if let Some(note) = crate::routes::ai::prompt::disabled_modules_note(disabled_modules) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&note);
     }
+    prompt
 }
 
 /// The tool list a headless run is offered: every tool the employee's
 /// permissions allow, less the writes outside build mode, and never
 /// `ask_user`. A run has nobody to answer a question, so a model that asked
 /// would only stall.
-fn headless_tools(perms: &PermissionSet, is_build: bool) -> Vec<Value> {
+fn headless_tools(
+    perms: &PermissionSet,
+    is_build: bool,
+    disabled_modules: &[crate::modules::Module],
+) -> Vec<Value> {
     // BI-37 D10: a digital employee has no dashboard rules of its own, so the
     // per-dashboard reach is `None` and the plain permission decides.
-    ai_registry::tool_schemas_for(Some(perms), None)
+    // `ADM-5` D13: switched-off modules' tools are never offered.
+    ai_registry::tool_schemas_for(Some(perms), None, disabled_modules)
         .into_iter()
         .filter(|t| {
             let name = t["function"]["name"].as_str().unwrap_or("");
@@ -1686,7 +1708,10 @@ async fn run_headless_loop_inner(
     let mut messages = vec![
         LlmMessage {
             role: LlmMessageRole::System,
-            content: Some(headless_system_prompt(is_build)),
+            content: Some(headless_system_prompt(
+                is_build,
+                &state.config.disabled_modules,
+            )),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -1699,7 +1724,7 @@ async fn run_headless_loop_inner(
             name: None,
         },
     ];
-    let tools = headless_tools(perms, is_build);
+    let tools = headless_tools(perms, is_build, &state.config.disabled_modules);
 
     // `principal` is the run principal `run_employee` built once, before the
     // run starts (`build_run_principal`, `SEC-68`/`SEC-76`), and it is used
@@ -2430,7 +2455,7 @@ mod tests {
     /// failed with E0425 (unresolved function).
     #[test]
     fn list_tools_body_reflects_the_real_registry_not_seeded_fantasy_data() {
-        let tools = list_tools_body(&[]);
+        let tools = list_tools_body(&[], &[]);
         assert!(
             tools.iter().any(|t| t.name == "run_sql"),
             "must reflect ai_registry::TOOLS, not agent_tool seed rows"
@@ -2445,7 +2470,7 @@ mod tests {
     #[test]
     fn list_tools_body_counts_real_audit_events() {
         let events = vec![("run_sql".to_owned(), 3_i64)];
-        let tools = list_tools_body(&events);
+        let tools = list_tools_body(&events, &[]);
         assert_eq!(
             tools
                 .iter()
@@ -2939,19 +2964,60 @@ mod tests {
             .collect()
     }
 
+    /// `ADM-5 Opus review fix (B3)`: the headless system prompt names the
+    /// switched-off modules and leaves the prompt unchanged when none are off.
+    #[test]
+    fn headless_system_prompt_names_switched_off_modules() {
+        for is_build in [false, true] {
+            let on = headless_system_prompt(is_build, &[]);
+            assert!(!on.contains("[Features switched off:"), "{on}");
+        }
+        let disabled = [
+            crate::modules::Module::Pipelines,
+            crate::modules::Module::Reports,
+        ];
+        let off = headless_system_prompt(false, &disabled);
+        assert!(off.contains("Pipelines (pipelines)"), "{off}");
+        assert!(off.contains("Reports (reports)"), "{off}");
+        assert!(
+            off.contains("Pipelines are switched off on this installation."),
+            "{off}"
+        );
+        assert!(
+            off.contains("MODE: ASK (read-only)."),
+            "the mode line stays before the note: {off}"
+        );
+    }
+
     #[test]
     fn a_headless_run_is_never_offered_ask_user() {
         // The registry holds the tool and the admin may use every tool, so
         // only the run's own filter keeps it out, in either mode.
         assert!(ai_registry::find(ai_registry::ASK_USER).is_some());
         for is_build in [false, true] {
-            let tools = headless_tools(&admin_perms(), is_build);
+            let tools = headless_tools(&admin_perms(), is_build, &[]);
             let names = names_of(&tools);
             assert!(!names.contains(&ai_registry::ASK_USER), "{names:?}");
             assert!(names.contains(&"run_sql"), "{names:?}");
         }
-        let none = headless_tools(&PermissionSet::default(), true);
+        let none = headless_tools(&PermissionSet::default(), true, &[]);
         assert!(!names_of(&none).contains(&ai_registry::ASK_USER));
+    }
+
+    /// `ADM-5` D13: a headless run and the agents tool listing both drop the
+    /// tools of a switched-off module.
+    #[test]
+    fn a_switched_off_module_is_dropped_from_the_agent_tool_lists() {
+        let disabled = [crate::modules::Module::Pipelines];
+        let headless = headless_tools(&admin_perms(), true, &disabled);
+        let names = names_of(&headless);
+        assert!(!names.contains(&"list_pipelines"), "{names:?}");
+        assert!(!names.contains(&"create_pipeline"), "{names:?}");
+        assert!(names.contains(&"run_sql"), "{names:?}");
+
+        let listed = list_tools_body(&[], &disabled);
+        assert!(!listed.iter().any(|t| t.name == "list_pipelines"));
+        assert!(listed.iter().any(|t| t.name == "run_sql"));
     }
 
     // PR review fix (SHOULD-FIX): the in-loop refusal had no test; only the
@@ -2986,14 +3052,15 @@ mod tests {
                 "{name}"
             );
             for is_build in [false, true] {
-                let tools = headless_tools(&admin_perms(), is_build);
+                let tools = headless_tools(&admin_perms(), is_build, &[]);
                 assert!(!names_of(&tools).contains(&name), "{name} {is_build}");
             }
         }
         // Reading one's reports is still allowed.
         assert_eq!(headless_refusal("list_report_subscriptions"), None);
         assert!(
-            names_of(&headless_tools(&admin_perms(), false)).contains(&"list_report_subscriptions")
+            names_of(&headless_tools(&admin_perms(), false, &[]))
+                .contains(&"list_report_subscriptions")
         );
     }
 

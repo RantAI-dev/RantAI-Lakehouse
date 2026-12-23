@@ -1,5 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 import { Database, BarChart3, GitBranch, Bell, Plug, Bookmark, ShieldCheck, Server } from "lucide-react";
+import { isModuleDisabledIn } from "@/lib/modules";
+import type { ModuleKey } from "@/services/contracts/auth";
 import type { Mode } from "./use-copilot";
 
 /**
@@ -14,6 +16,15 @@ export type Capability = {
   desc: string;
   icon: LucideIcon;
   write?: boolean;
+  /**
+   * The switchable module whose tools this menu group wraps (`ADM-5` D13).
+   * A group whose module is off is hidden from the Tools menu, and its tools
+   * are not sent in the turn's allowlist. Absent for a group that spans core
+   * surfaces plus switchable modules (Query Data, Connectors, Operations):
+   * the server filters individual tools by `module_for_tool`, so hiding the
+   * whole group would remove core reads with it.
+   */
+  module?: ModuleKey;
   tools: string[]; // tool names in services/clients/ai-tools.ts
   /**
    * The read tools of a write capability (`write: true`). Ask mode sends these
@@ -65,6 +76,7 @@ export const CAPABILITIES: Capability[] = [
     desc: "Create & manage charts / boards",
     icon: BarChart3,
     write: true,
+    module: "dashboards",
     tools: ["describe_mart", "suggest_join", "list_sql_sources", "list_charts", "list_boards", "suggest_dashboard", "create_chart", "update_chart", "delete_chart", "create_board",
       // BI-17 part A / AI-8: formatting a chart and a dashboard's theme (named here or they never reach the model).
       "format_chart", "set_dashboard_theme",
@@ -133,6 +145,7 @@ export const CAPABILITIES: Capability[] = [
     desc: "Build/refresh Bronze→Silver→Gold, and manage individual pipelines & runs",
     icon: GitBranch,
     write: true,
+    module: "pipelines",
     tools: [
       "get_build_status",
       "trigger_lakehouse_build",
@@ -158,6 +171,7 @@ export const CAPABILITIES: Capability[] = [
     desc: "View, create & run threshold alerts and digests",
     icon: Bell,
     write: true,
+    module: "alerts",
     tools: [
       "list_alert_rules",
       "create_alert_rule",
@@ -195,6 +209,7 @@ export const CAPABILITIES: Capability[] = [
     desc: "Save & re-run named SQL queries",
     icon: Bookmark,
     write: true,
+    module: "query_studio",
     tools: ["save_query", "list_saved_queries", "run_saved_query"],
     // Ask mode sends these: the reads of this capability (see the type's `readTools`).
     readTools: [
@@ -207,6 +222,7 @@ export const CAPABILITIES: Capability[] = [
     desc: "Audit history, quality/classification rules, CDC & maintenance health, draft new policies/rules",
     icon: ShieldCheck,
     write: true,
+    module: "governance",
     tools: [
       "get_audit_history",
       "list_classification_rules",
@@ -245,9 +261,14 @@ export const CAPABILITIES: Capability[] = [
   },
 ];
 
-/** Capabilities available for a mode (Ask hides the write-capable ones). */
-export function capsForMode(mode: Mode): Capability[] {
-  return mode === "build" ? CAPABILITIES : CAPABILITIES.filter((c) => !c.write);
+/**
+ * Capabilities available for a mode (Ask hides the write-capable ones), and
+ * `ADM-5` D13 hides menu groups whose module is switched off.
+ */
+export function capsForMode(mode: Mode, disabledModules: readonly string[] = []): Capability[] {
+  return CAPABILITIES.filter(
+    (c) => (mode === "build" || !c.write) && !isModuleDisabledIn(disabledModules, c.module),
+  );
 }
 
 /**
@@ -255,12 +276,14 @@ export function capsForMode(mode: Mode): Capability[] {
  * sends every tool of each one; Ask mode sends the read-only tools of the
  * write capabilities too (`readTools`), so a question about saved queries or
  * connectors reaches the model. The menu (`capsForMode`) still hides the
- * write capabilities in Ask mode.
+ * write capabilities in Ask mode. `ADM-5` D13: a switched-off module's group
+ * sends no tools; the server's `run_tool` refuses any it is handed anyway.
  */
-export function toolsFromCaps(enabled: Set<string>, mode: Mode): string[] {
+export function toolsFromCaps(enabled: Set<string>, mode: Mode, disabledModules: readonly string[] = []): string[] {
   const names = new Set<string>();
   for (const cap of CAPABILITIES) {
     if (!enabled.has(cap.key)) continue;
+    if (isModuleDisabledIn(disabledModules, cap.module)) continue;
     if (mode === "build" || !cap.write) cap.tools.forEach((t) => names.add(t));
     else (cap.readTools ?? []).forEach((t) => names.add(t));
   }

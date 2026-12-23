@@ -8,8 +8,9 @@ import { useTheme } from "next-themes";
 import {
   Search, Bot, BarChart3, LayoutGrid, Plus, Download, Moon, Sun, Clock, Database, Star,
 } from "lucide-react";
-import { NAV_GROUPS, pageTitleFor, canOpen } from "@/components/app-shell/nav-config";
+import { NAV_GROUPS, pageTitleFor, visibleNavGroups } from "@/components/app-shell/nav-config";
 import { useAuth } from "@/features/auth/auth-provider";
+import { isModuleDisabledIn, moduleForPath } from "@/lib/modules";
 import { useBranding } from "@/hooks/use-branding";
 import { CertificationBadge } from "@/components/patterns/status-badge";
 import { assetService, dashboardService } from "@/services";
@@ -114,18 +115,24 @@ export function CommandPalette() {
   const pathname = usePathname();
   const { resolvedTheme, setTheme } = useTheme();
   // ADM-13 review round 1, S5: useAuth() with no fail-open path
-  const { hasPermission, user } = useAuth();
+  const { hasPermission, user, disabledModules, isModuleDisabled } = useAuth();
   const userId = user?.id ?? null;
+  // `ADM-5` D14: switched-off modules disappear from the palette's page list,
+  // its quick actions and its recent pages; their server searches are not sent.
+  const assistantDisabled = isModuleDisabled("assistant");
+  const dashboardsDisabled = isModuleDisabled("dashboards");
   // ADM-2 decision 13, as the navbar does: a page no menu item names is
   // recorded under the workspace's name, not the product's.
   const branding = useBranding();
 
   const groups = React.useMemo(() => {
-    return NAV_GROUPS.map((g) => ({
-      ...g,
-      items: g.items.filter((it) => canOpen(it.href, hasPermission)),
-    })).filter((g) => g.items.length > 0);
-  }, [hasPermission]);
+    return visibleNavGroups(NAV_GROUPS, { disabledModules, hasPermission });
+  }, [hasPermission, disabledModules]);
+
+  const visibleRecents = React.useMemo(
+    () => recents.filter((r) => !isModuleDisabledIn(disabledModules, moduleForPath(r.href))),
+    [recents, disabledModules]
+  );
 
   // Server-side catalog search behind the "Catalog assets" group (WS2 §13).
   // Debounced 250ms and abortable on every keystroke so a slow
@@ -183,7 +190,7 @@ export function CommandPalette() {
   React.useEffect(() => {
     if (!open) return;
     const term = search.trim();
-    if (!hasPermission("dashboard:read")) {
+    if (!hasPermission("dashboard:read") || dashboardsDisabled) {
       setDashHits([]);
       setDashFavourites([]);
       setDashRecent([]);
@@ -231,7 +238,7 @@ export function CommandPalette() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [open, search, hasPermission]);
+  }, [open, search, hasPermission, dashboardsDisabled]);
 
   // Open via ⌘K / Ctrl+K, and via an event from the navbar search box.
   React.useEffect(() => {
@@ -261,6 +268,8 @@ export function CommandPalette() {
     // would be the empty fallback and stay in the list. No account yet means
     // no place to record it.
     if (branding.loading || !userId) return;
+    // A switched-off page is never a recent page to return to (`ADM-5` D14).
+    if (isModuleDisabledIn(disabledModules, moduleForPath(pathname))) return;
     const title = pageTitleFor(pathname, branding.name);
     const href = pathname;
     try {
@@ -268,7 +277,7 @@ export function CommandPalette() {
       const next = [{ href, title }, ...prev].slice(0, 6);
       localStorage.setItem(recentKey(userId), JSON.stringify(next));
     } catch { /* ignore */ }
-  }, [pathname, branding.loading, branding.name, userId]);
+  }, [pathname, branding.loading, branding.name, userId, disabledModules]);
 
   // QA LH-DATA-11-06: one score for every asset row keeps the server's order.
   const paletteFilter = React.useMemo(
@@ -357,19 +366,19 @@ export function CommandPalette() {
 
         {/* Quick actions */}
         <Command.Group heading="Quick actions" className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wide [&_[cmdk-group-heading]]:text-muted-foreground">
-          {(hasPermission("assistant:use") || hasPermission("assistant:ask")) && (
+          {(hasPermission("assistant:use") || hasPermission("assistant:ask")) && !assistantDisabled && (
             <PaletteItem icon={Bot} label="Ask / build via AI Copilot" value="ai copilot chat ask build" onSelect={() => go("/")} />
           )}
-          {hasPermission("dashboard:read") && (
+          {hasPermission("dashboard:read") && !dashboardsDisabled && (
             <PaletteItem icon={BarChart3} label="Open Dashboards" value="dashboards visualization chart" onSelect={() => go("/dashboards")} />
           )}
-          {hasPermission("dashboard:write") && (
+          {hasPermission("dashboard:write") && !dashboardsDisabled && (
             <PaletteItem icon={Plus} label="Add a chart to a dashboard" value="new chart add tile dashboard" onSelect={() => go("/dashboards")} />
           )}
-          {hasPermission("dashboard:read") && (
+          {hasPermission("dashboard:read") && !dashboardsDisabled && (
             <PaletteItem icon={LayoutGrid} label="Browse all dashboards" value="dashboards list manage browse rename share" onSelect={() => go("/dashboards/browse")} />
           )}
-          {hasPermission("dashboard:read") && (
+          {hasPermission("dashboard:read") && !dashboardsDisabled && (
             <PaletteItem icon={Download} label="Export dashboard (YAML)" value="export yaml dashboard" onSelect={() => run(() => window.open("/api/dashboard/export", "_blank"))} />
           )}
           <PaletteItem
@@ -381,9 +390,9 @@ export function CommandPalette() {
         </Command.Group>
 
         {/* Recent */}
-        {recents.length ? (
+        {visibleRecents.length ? (
           <Command.Group heading="Recent" className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wide [&_[cmdk-group-heading]]:text-muted-foreground">
-            {recents.map((r) => (
+            {visibleRecents.map((r) => (
               <PaletteItem key={r.href} icon={Clock} label={r.title} value={`recent ${r.title} ${r.href}`} onSelect={() => go(r.href)} />
             ))}
           </Command.Group>

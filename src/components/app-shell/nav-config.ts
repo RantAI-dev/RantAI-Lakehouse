@@ -23,6 +23,8 @@ import {
 } from "lucide-react"
 
 import { PRODUCT_NAME } from "@/lib/product-branding"
+import { isModuleDisabledIn } from "@/lib/modules"
+import type { ModuleKey } from "@/services"
 
 export type NavItem = {
   title: string
@@ -39,6 +41,12 @@ export type NavItem = {
   action?: { title: string; icon: LucideIcon } & ({ href: string; opens?: never } | { opens: "chats"; href?: never })
   /** Permissions required to open this nav entry (any-of). Empty means any authenticated user. */
   requires: readonly string[]
+  /**
+   * The switchable module this entry belongs to (`ADM-5` D14). Absent on the
+   * core entries decision 2 says can never be switched off (Home, Catalog,
+   * Sources, Administration, health, audit).
+   */
+  module?: ModuleKey
 }
 
 export type NavGroup = {
@@ -108,6 +116,7 @@ export const NAV_GROUPS: NavGroup[] = [
         // the last board opened and never named after it. The list is the
         // home of the module (`BI-59`); a board's own address is `/dashboards/<id>`.
         requires: ["dashboard:read"],
+        module: "dashboards",
       },
     ],
   },
@@ -117,7 +126,7 @@ export const NAV_GROUPS: NavGroup[] = [
     defaultOpen: true,
     items: [
       { title: "Catalog", href: "/catalog", icon: Library, requires: ["catalog:read"] },
-      { title: "Query Studio", href: "/query-studio", icon: SearchCode, requires: ["query:read"] },
+      { title: "Query Studio", href: "/query-studio", icon: SearchCode, requires: ["query:read"], module: "query_studio" },
       { title: "Sources", href: "/connectors", icon: Plug, requires: ["connector:manage"] },
     ],
   },
@@ -125,7 +134,7 @@ export const NAV_GROUPS: NavGroup[] = [
     label: "Build",
     icon: GitBranch,
     items: [
-      { title: "Pipelines", href: "/pipelines", icon: GitBranch, requires: ["pipeline:read"] },
+      { title: "Pipelines", href: "/pipelines", icon: GitBranch, requires: ["pipeline:read"], module: "pipelines" },
     ],
   },
   {
@@ -137,15 +146,28 @@ export const NAV_GROUPS: NavGroup[] = [
       // their old addresses redirect. S3-D4: Policies is "Access rules", at
       // the same address.
       // ADM-13 review round 1, S4: policy:read only
-      { title: "Access rules", href: "/governance/policies", icon: ShieldCheck, requires: ["policy:read"] },
+      {
+        title: "Access rules",
+        href: "/governance/policies",
+        icon: ShieldCheck,
+        requires: ["policy:read"],
+        module: "governance",
+      },
       {
         title: "Data Quality",
         href: "/governance/data-quality",
         icon: ListChecks,
         requires: ["governance:read"],
+        module: "governance",
       },
       // Copilot's destructive tools and catalog access requests queue here.
-      { title: "Approvals", href: "/governance/approvals", icon: ClipboardCheck, requires: ["access:approve", "agent:approve"] },
+      {
+        title: "Approvals",
+        href: "/governance/approvals",
+        icon: ClipboardCheck,
+        requires: ["access:approve", "agent:approve"],
+        module: "governance",
+      },
     ],
   },
   {
@@ -156,7 +178,7 @@ export const NAV_GROUPS: NavGroup[] = [
       // Maintenance are sections of System status; their old addresses
       // redirect to `/health#<section>`.
       { title: "System status", href: "/health", icon: HeartPulse, requires: ["ops:read"] },
-      { title: "Alerts", href: "/alerts", icon: BellRing, requires: ["alert:read", "alert:write"] },
+      { title: "Alerts", href: "/alerts", icon: BellRing, requires: ["alert:read", "alert:write"], module: "alerts" },
       // GOV-1 Decision 9: the API answers 403 on `GET /api/governance/audit`
       // without `audit:read`, so the menu follows it (every role holds
       // `governance:read`, only Governance Admin holds `audit:read`).
@@ -240,6 +262,53 @@ export function filterNavSectionsForInstallMode(
       items: group.items.filter((item) => !isHiddenInBiOnly(item.href)),
     }))
     .filter((group) => group.items.length > 0)
+}
+
+/**
+ * `ADM-5` D14: drops sidebar entries whose module is switched off, and drops
+ * a group left with no entries. Core entries carry no `module` and are never
+ * removed here (decision 2).
+ */
+export function filterNavSectionsForDisabledModules(
+  sections: NavGroup[],
+  disabledModules?: readonly string[]
+): NavGroup[] {
+  if (!disabledModules || disabledModules.length === 0) return sections
+  return sections
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => !isModuleDisabledIn(disabledModules, item.module)),
+    }))
+    .filter((group) => group.items.length > 0)
+}
+
+/**
+ * The sidebar / command-palette sections a person may actually see: the
+ * `BI-44` install-mode filter (`full`, absent or unknown leaves the menu as
+ * it is), the `ADM-5` switched-off-module filter, and the `ADM-13`
+ * permission filter, in one pure call. The sidebar and the palette both read
+ * this so the two can never disagree about what is visible.
+ */
+export function visibleNavGroups(
+  sections: NavGroup[],
+  options: {
+    installMode?: string
+    disabledModules?: readonly string[]
+    hasPermission?: (permission: string) => boolean
+  } = {}
+): NavGroup[] {
+  let visible = filterNavSectionsForInstallMode(sections, options.installMode)
+  visible = filterNavSectionsForDisabledModules(visible, options.disabledModules)
+  if (options.hasPermission) {
+    const hasPermission = options.hasPermission
+    visible = visible
+      .map((group) => ({
+        ...group,
+        items: group.items.filter((item) => canOpen(item.href, hasPermission)),
+      }))
+      .filter((group) => group.items.length > 0)
+  }
+  return visible
 }
 
 /** The group (section) that contains the active page — for bottom-nav & sub-navigation. */

@@ -11,6 +11,7 @@ import { changedABoard, takeNewBoardChanges } from "./board-change";
 import { takeNewPipelineChanges } from "./pipeline-change";
 import { readNdjson } from "@/lib/ndjson";
 import { notifyError, notifySuccess } from "@/lib/notify";
+import { useOptionalAuth } from "@/features/auth/auth-provider";
 import { agentService, chatSessionService, chatTermService } from "@/services";
 import { isServiceError } from "@/services/errors";
 import { apiFetch } from "@/services/http";
@@ -349,6 +350,10 @@ function useCopilotState(
   canBuild: boolean,
   hasPermission: (permission: string) => boolean,
 ) {
+  // `ADM-5` D13: the allowlist a turn carries omits capabilities whose module
+  // the installation switched off (the server refuses them too).
+  const auth = useOptionalAuth();
+  const disabledModules = auth?.disabledModules;
   const [mode, setModeState] = React.useState<Mode>("ask");
   /**
    * Switches the mode for this session only and does not save it. Programmatic
@@ -558,7 +563,7 @@ function useCopilotState(
         body: JSON.stringify({
           mode: options?.mode ?? mode,
           stream: true,
-          tools: toolsFromCaps(enabledCaps, options?.mode ?? mode),
+          tools: toolsFromCaps(enabledCaps, options?.mode ?? mode, disabledModules),
           context: pageContextRef.current?.system,
           view: pageContextRef.current?.view,
           messages: chatHistory(next),
@@ -663,7 +668,7 @@ function useCopilotState(
       setDraft("");
       setLiveReasoning("");
     }
-  }, [busy, mode, sessionId, persist, enabledCaps]);
+  }, [busy, mode, sessionId, persist, enabledCaps, disabledModules]);
 
   /**
    * The user picked an option of a question the chat asked: remember it,

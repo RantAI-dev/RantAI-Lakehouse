@@ -136,6 +136,14 @@ services:
       PORT: "8080"
       APP_ENV: ${APP_ENV:-local}
       GIT_SHA: ${GIT_SHA:-unknown}
+      # ADM-5: hide and refuse modules and connector types for this whole
+      # installation. Comma-separated names; empty keeps everything on. A
+      # mistyped name stops the API at start and lists the valid ones. The
+      # console reads the switched-off lists from GET /api/auth/me, so only
+      # the API needs recreating (`docker compose up -d lakehouse-api`); no
+      # console rebuild and no data is deleted.
+      LAKEHOUSE_DISABLED_MODULES: ${LAKEHOUSE_DISABLED_MODULES:-}
+      LAKEHOUSE_DISABLED_CONNECTOR_TYPES: ${LAKEHOUSE_DISABLED_CONNECTOR_TYPES:-}
       LAKEHOUSE_INSTALL_MODE: bi-only
       LAKEHOUSE_QUERY_ENGINE: trino
       TRINO_URL: http://trino:8080

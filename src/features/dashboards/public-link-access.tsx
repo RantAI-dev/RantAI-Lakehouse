@@ -42,6 +42,8 @@ export type OpenResult<T> =
   | { kind: "ok"; data: T }
   | { kind: "password" }
   | { kind: "gone" }
+  /** `ADM-5` D14: the API's 404 `module_disabled` says the embed module is switched off, not that the link is gone. */
+  | { kind: "switched_off" }
   | { kind: "error" };
 
 /** `ticket` is what unlock just returned; otherwise the one kept for the session. */
@@ -51,7 +53,12 @@ export async function openPublic<T>(token: string, ticket?: string): Promise<Ope
     cache: "no-store",
     headers: sent ? { [TICKET_HEADER]: sent } : undefined,
   });
-  if (res.status === 404) return { kind: "gone" };
+  if (res.status === 404) {
+    // `ADM-5` D3/D14: a switched-off embed module answers 404 with this fixed
+    // error code; the viewer sees the switched-off sentence, not "link gone".
+    const body = await res.json().catch(() => null);
+    return body?.error === "module_disabled" ? { kind: "switched_off" } : { kind: "gone" };
+  }
   if (res.status === 401) {
     const body = await res.json().catch(() => null);
     if (body?.error === "password_required") {

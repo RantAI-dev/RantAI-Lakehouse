@@ -110,6 +110,29 @@ describe("SelectedTypeSummary marks", () => {
   })
 })
 
+describe("switched-off connector types (ADM-5 D14 / AC6)", () => {
+  it("drops every type in disabledTypes from the picker and keeps the others", () => {
+    render(
+      <ConnectorTypePicker
+        types={TYPES}
+        value={null}
+        onChange={() => {}}
+        disabledTypes={["PostgreSQL", "PostgreSQL CDC"]}
+      />,
+    )
+    expect(screen.queryByText("PostgreSQL")).toBeNull()
+    expect(screen.queryByText("PostgreSQL CDC")).toBeNull()
+    expect(tile("Oracle")).toBeTruthy()
+    expect(tile("SQL Server CDC")).toBeTruthy()
+  })
+
+  it("matches the connector type name exactly, so PostgreSQL does not hide PostgreSQL CDC", () => {
+    render(<ConnectorTypePicker types={TYPES} value={null} onChange={() => {}} disabledTypes={["PostgreSQL"]} />)
+    expect(screen.queryByText("PostgreSQL")).toBeNull()
+    expect(tile("PostgreSQL CDC")).toBeTruthy()
+  })
+})
+
 describe("unavailable tiles (SRC-6 F5)", () => {
   const SHEETS: ConnectorType = {
     name: "Google Sheets",

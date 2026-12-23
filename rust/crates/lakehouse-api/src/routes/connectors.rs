@@ -107,7 +107,7 @@ pub async fn list(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
     headers: HeaderMap,
-) -> ApiResult<ApiJson<Vec<connectors::Connector>>> {
+) -> ApiResult<ApiJson<Vec<ListedConnector>>> {
     let Some(Extension(principal)) = principal else {
         return Err(ApiError::unauthorized().into());
     };
@@ -117,9 +117,33 @@ pub async fn list(
     let filter = connectors::ConnectorFilter {
         tenant_id: Some(tenant_id),
     };
+    let connectors = connectors::list_connectors(pool(&state)?, &filter).await?;
     Ok(ApiJson(
-        connectors::list_connectors(pool(&state)?, &filter).await?,
+        connectors
+            .into_iter()
+            .map(|connector| ListedConnector {
+                switched_off: state.config.is_connector_type_disabled(&connector.kind),
+                connector,
+            })
+            .collect(),
     ))
+}
+
+/// One item of `GET /api/connectors`: the public [`connectors::Connector`]
+/// plus `switchedOff` (`ADM-5` D12). A connector whose type the operator
+/// switched off stays listed and marked, so its existing Bronze tables remain
+/// reachable in Data Explorer, but it does not load and cannot be run.
+///
+/// `switchedOff` lives on this API response shape rather than on the store's
+/// `Connector` struct, which has no access to the installation configuration.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedConnector {
+    /// The connector's public fields, flattened onto the same JSON object.
+    #[serde(flatten)]
+    pub connector: connectors::Connector,
+    /// Whether the installation has switched this connector's type off.
+    pub switched_off: bool,
 }
 
 /// The access rule of every `/api/connectors/{id}/*` route: the caller must
@@ -237,12 +261,18 @@ pub async fn list_ingestible(
     } else {
         Vec::new()
     };
+    // `ADM-5` D12: a connector of a switched-off type does not load, so the
+    // orchestrator's sensor and the replication metrics never see it here.
+    let visible: Vec<_> = all
+        .into_iter()
+        .filter(|c| !state.config.is_connector_type_disabled(&c.kind))
+        .collect();
     Ok(ApiJson(match window {
-        Some((after, until)) => all
+        Some((after, until)) => visible
             .into_iter()
             .filter(|c| is_due(c, after, until))
             .collect(),
-        None => all,
+        None => visible,
     }))
 }
 
@@ -305,8 +335,12 @@ fn is_due(
 ///
 /// 503 if no pool is configured; 500 on a database failure.
 pub async fn list_types(State(state): State<AppState>) -> ApiResult<ApiJson<Vec<ConnectorType>>> {
+    let types = connector_type::list_connector_types(pool(&state)?).await?;
     Ok(ApiJson(
-        connector_type::list_connector_types(pool(&state)?).await?,
+        types
+            .into_iter()
+            .filter(|t| !state.config.is_connector_type_disabled(&t.name))
+            .collect(),
     ))
 }
 
@@ -437,6 +471,21 @@ const HOST_CHANGE_NEEDS_CREDENTIALS: &str = "This connector connects using its h
 const NAME_IGNORES_CASE_CONFLICT: &str =
     "A connector with that name already exists (names ignore case).";
 
+/// `ADM-5` D12: refuse a connector type the operator switched off, before
+/// any row, credential or probe exists, or before Dagster is asked anything.
+///
+/// `ADM-5 Opus review fix (S5)`: `pub(super)` so the sibling
+/// `connector_runs` routes (`resume`, `restart_capture`) call the same refusal.
+pub(super) fn refuse_disabled_connector_type(state: &AppState, kind: &str) -> ApiResult<()> {
+    if state.config.is_connector_type_disabled(kind) {
+        return Err(ApiError::BadRequest(
+            crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE.to_owned(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// `SEC-14` (decision D4): the refusal for `PATCH` changing `host` on a
 /// connector that dials from that column — only a row with no adapter (the
 /// original `kind` dispatch reads `<user>@<host>:<port>/<database>` from
@@ -493,11 +542,16 @@ pub async fn update(
     .into_iter()
     .filter_map(|(field, changed)| changed.then_some(field))
     .collect();
+    let stored = connectors::get_connector_dial_info(pool(&state)?, &id).await?;
+    // `ADM-5` D12: a connector of a switched-off type cannot be edited.
+    if let Some(stored) = &stored {
+        refuse_disabled_connector_type(&state, &stored.kind)?;
+    }
     // SEC-14: before anything is written — a connector that dials from
     // `host` would send its stored credential to the new one.
     if let Some(new_host) = input.host.as_deref()
-        && let Some(stored) = connectors::get_connector_dial_info(pool(&state)?, &id).await?
-        && let Some(refusal) = host_change_refusal(&stored, new_host)
+        && let Some(stored) = stored.as_ref()
+        && let Some(refusal) = host_change_refusal(stored, new_host)
     {
         return Err(refusal.into());
     }
@@ -901,6 +955,10 @@ pub async fn create(
     };
     reject_legacy_secret_ref_fields(&body)?;
     let body: CreateConnectorBody = parse_body(&body)?;
+    let kind = required("type", &body.kind)?;
+    // `ADM-5` D12: a connector type the operator switched off is refused
+    // before any row, credential or probe exists.
+    refuse_disabled_connector_type(&state, &kind)?;
     let direction = required("direction", &body.direction)?;
     if !VALID_DIRECTIONS.contains(&direction.as_str()) {
         return Err(ApiError::BadRequest(format!(
@@ -930,7 +988,7 @@ pub async fn create(
         resolve_create_tenant(&state, &principal, &headers, body.tenant_id, &body.tenant).await?;
     let input = CreateConnectorInput {
         name: required("name", &body.name)?,
-        kind: required("type", &body.kind)?,
+        kind,
         direction,
         host: required("host", &body.host)?,
         credential: connectors::CredentialSpec {
@@ -3897,6 +3955,10 @@ async fn save_ingest_spec(
     let stored = connectors::get_connector_dial_info(pool(&state)?, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
+    // `ADM-5 Opus review fix (S5)`: changing a switched-off connector's ingest
+    // spec is a mutation of that connector type too; refuse it before parsing
+    // dials or probing anything.
+    refuse_disabled_connector_type(&state, &stored.kind)?;
     let repoint = stored.is_repoint_to(&dial);
     let required = credential_slots_read(&body.adapter, &dial);
     // `SEC-25` (a): a dial that reads NO credential slot (Kafka with auth
@@ -4364,6 +4426,13 @@ async fn launch_ingest(
 ) -> ApiResult<ApiJson<Value>> {
     let state = state.clone();
     let id = id.to_owned();
+    // `ADM-5` D12: Run now is refused for a connector whose type the
+    // operator switched off, before Dagster is asked anything. Unknown ids
+    // stay a 404.
+    let dial_info = connectors::get_connector_dial_info(pool(&state)?, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Connector {id} not found")))?;
+    refuse_disabled_connector_type(&state, &dial_info.kind)?;
     // `SRC-8` F6: a paused connector starts nothing, and this is answered
     // before Dagster is asked anything. Unknown ids stay a 404.
     match schema_change::is_paused(pool(&state)?, &id).await? {
@@ -5598,8 +5667,15 @@ mod tests {
         }
 
         fn state_for(pool: &sqlx::PgPool) -> AppState {
+            state_for_env(pool, &[])
+        }
+
+        fn state_for_env(pool: &sqlx::PgPool, overrides: &[(&str, &str)]) -> AppState {
             let mut env = std::collections::HashMap::new();
             env.insert("DATABASE_URL".to_owned(), database_url_for(pool));
+            for (key, value) in overrides {
+                env.insert((*key).to_owned(), (*value).to_owned());
+            }
             AppState::new(Config::from_map(&env).expect("a valid test Config"))
         }
 
@@ -5730,6 +5806,99 @@ mod tests {
                 .expect("detail");
             assert_eq!(detail.residency, "id-jakarta");
             assert_eq!(detail.tenant_id, Some(tenant.to_string()));
+        }
+
+        /// `ADM-5` D12: creating a connector of a switched-off type is
+        /// refused with the fixed 400 message and leaves no row behind.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn create_refuses_a_switched_off_connector_type(pool: sqlx::PgPool) {
+            let state = state_for_env(&pool, &[("LAKEHOUSE_DISABLED_CONNECTOR_TYPES", "Kafka")]);
+            let tenant = seed_tenant(&pool, "Acme Co", "acme-kafka-off").await;
+            let mut body: serde_json::Value =
+                serde_json::from_slice(&create_body("kafka-off", None)).unwrap();
+            body["type"] = json!("Kafka");
+            let body = Bytes::from(serde_json::to_vec(&body).unwrap());
+
+            let err = create(
+                State(state),
+                Some(principal_in(&[tenant])),
+                HeaderMap::new(),
+                body,
+            )
+            .await
+            .expect_err("a switched-off connector type must be refused");
+            assert_eq!(err.0.status(), 400);
+            assert_eq!(
+                err.0.to_string(),
+                crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE
+            );
+            let all = connectors::list_connectors(&pool, &connectors::ConnectorFilter::default())
+                .await
+                .unwrap();
+            assert!(all.iter().all(|c| c.name != "kafka-off"));
+        }
+
+        /// `ADM-5` D12: updating an existing connector whose type is
+        /// switched off is refused with the fixed 400 message.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn update_refuses_a_switched_off_connector_type(pool: sqlx::PgPool) {
+            let state = state_for_env(&pool, &[("LAKEHOUSE_DISABLED_CONNECTOR_TYPES", "Kafka")]);
+            let tenant = seed_tenant(&pool, "Acme Co", "acme-kafka-update-off").await;
+            let (created, _) = connectors::create_connector(
+                &pool,
+                &connectors::CreateConnectorInput {
+                    name: "kafka-existing".to_owned(),
+                    kind: "Kafka".to_owned(),
+                    direction: "source".to_owned(),
+                    host: "kafka.invalid:9092".to_owned(),
+                    credential: connectors::CredentialSpec {
+                        source: connectors::CredentialSource::Env,
+                        primary: connectors::CredentialKind::Password,
+                        secondary: None,
+                    },
+                    environment: "production".to_owned(),
+                    tenant: "Acme Co".to_owned(),
+                    residency: "ID".to_owned(),
+                    capabilities: Vec::new(),
+                    owner: None,
+                },
+            )
+            .await
+            .expect("seed a Kafka connector");
+            connectors::assign_tenant(&pool, &created.id, tenant)
+                .await
+                .expect("assign the tenant");
+
+            let err = update(
+                State(state),
+                Some(principal_in(&[tenant])),
+                Path(created.id.clone()),
+                Bytes::from_static(br#"{"name":"renamed"}"#),
+            )
+            .await
+            .expect_err("a switched-off connector type must not be editable");
+            assert_eq!(err.0.status(), 400);
+            assert_eq!(
+                err.0.to_string(),
+                crate::modules::CONNECTOR_TYPE_SWITCHED_OFF_MESSAGE
+            );
+            let ApiJson(detail) = super::super::detail(State(state_for(&pool)), Path(created.id))
+                .await
+                .expect("detail");
+            assert_eq!(detail.connector.name, "kafka-existing");
+        }
+
+        /// `ADM-5` D12: the type picker drops switched-off types and keeps
+        /// the rest, including unsupported roadmap types.
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn list_types_drops_a_switched_off_connector_type(pool: sqlx::PgPool) {
+            let state = state_for_env(&pool, &[("LAKEHOUSE_DISABLED_CONNECTOR_TYPES", "Kafka")]);
+            let ApiJson(types) = super::super::list_types(State(state))
+                .await
+                .expect("list connector types");
+            assert!(types.iter().all(|t| t.name != "Kafka"));
+            assert!(types.iter().any(|t| t.name == "PostgreSQL"));
+            assert!(types.iter().any(|t| t.name == "MongoDB"));
         }
     }
 
@@ -6313,6 +6482,7 @@ mod tests {
     fn ingestible(id: &str, adapter: &str, cron: Option<&str>) -> connectors::IngestibleConnector {
         connectors::IngestibleConnector {
             id: id.to_owned(),
+            kind: "PostgreSQL".to_owned(),
             adapter: adapter.to_owned(),
             ingest_mode: if adapter == "cdc" { "cdc" } else { "batch" }.to_owned(),
             dial: json!({}),

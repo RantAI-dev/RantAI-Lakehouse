@@ -24,18 +24,22 @@ mock.module("next/navigation", () => ({
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, mock } from "bun:test"
-import { AuthProvider } from "@/features/auth/auth-provider"
+import { AuthProvider, useAuth } from "@/features/auth/auth-provider"
 import { CommandPalette } from "./command-palette"
 
 const originalFetch = global.fetch
 const requested: string[] = []
 let authPermissions = ["*:*"]
+let authDisabledModules: string[] = []
+let authDisabledConnectorTypes: string[] = []
 
 afterEach(() => {
   global.fetch = originalFetch
   requested.length = 0
   pushed.length = 0
   authPermissions = ["*:*"]
+  authDisabledModules = []
+  authDisabledConnectorTypes = []
   currentPath = "/"
   cleanup()
 })
@@ -53,6 +57,8 @@ function authResponse(id = "u1") {
       roles: ["Admin"],
       permissions: authPermissions,
       tenants: [],
+      disabledModules: authDisabledModules,
+      disabledConnectorTypes: authDisabledConnectorTypes,
     }),
     { status: 200, headers: { "Content-Type": "application/json" } }
   )
@@ -549,5 +555,90 @@ describe("CommandPalette Recent pages (ADM-2)", () => {
     )
     expect(localStorage.getItem("rantai-recent-pages:u2") ?? "").not.toContain("/pipelines")
     expect(localStorage.getItem("rantai-recent-pages")).toBeNull()
+  })
+})
+
+// ADM-5 D14 / ADM-5-AC2: modules the installation switched off are gone from
+// the command palette's pages and quick actions, and their server searches
+// are not sent.
+describe("CommandPalette with modules switched off (ADM-5)", () => {
+  it("hides switched-off module pages and quick actions while keeping core pages", async () => {
+    authDisabledModules = ["pipelines", "dashboards", "alerts", "assistant"]
+    stubCatalog({ assets: [] })
+    render(
+      <AuthProvider>
+        <CommandPalette />
+      </AuthProvider>
+    )
+    fireEvent.keyDown(document, { key: "k", ctrlKey: true })
+    await screen.findByPlaceholderText(/Search pages/)
+    await waitFor(() => expect(screen.queryByText("Open Dashboards")).toBeNull())
+
+    // The page list: Pipelines, Dashboards and Alerts are gone; Home and the
+    // core pages remain.
+    expect(screen.queryByText("Pipelines")).toBeNull()
+    expect(screen.queryByText("Alerts")).toBeNull()
+    expect(screen.queryByText("Open Dashboards")).toBeNull()
+    expect(screen.queryByText("Ask / build via AI Copilot")).toBeNull()
+    expect(screen.getByText("Catalog")).toBeTruthy()
+    expect(screen.getByText("Sources")).toBeTruthy()
+    expect(screen.getByText("Access rules")).toBeTruthy()
+  })
+
+  it("sends no dashboard search or shortcuts when dashboards are switched off", async () => {
+    authDisabledModules = ["dashboards"]
+    authPermissions = ["dashboard:read"]
+    global.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes("/api/auth/me")) return authResponse()
+      if (url.includes("/api/branding")) {
+        return new Response(JSON.stringify(NO_BRANDING), { status: 200 })
+      }
+      requested.push(url)
+      if (url.includes("/api/dashboard")) {
+        return new Response(JSON.stringify({ hits: [], favourites: [], recent: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ assets: [] }), { status: 200 })
+    }) as unknown as typeof fetch
+    render(
+      <AuthProvider>
+        <CommandPalette />
+      </AuthProvider>
+    )
+    fireEvent.keyDown(document, { key: "k", ctrlKey: true })
+    const input = await screen.findByPlaceholderText(/Search pages/)
+    fireEvent.change(input, { target: { value: "orders" } })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(requested.some((u) => u.includes("/api/dashboard"))).toBe(false)
+  })
+
+  it("does not record a switched-off module page as a recent page and hides old recents to it", async () => {
+    authDisabledModules = ["pipelines"]
+    currentPath = "/pipelines/create"
+    localStorage.setItem(
+      "rantai-recent-pages:u1",
+      JSON.stringify([
+        { href: "/pipelines/p1", title: "Pipeline" },
+        { href: "/catalog", title: "Catalog" },
+      ])
+    )
+    stubCatalog({ assets: [] })
+    function AuthReady() {
+      return <span data-testid="auth">{useAuth().status}</span>
+    }
+    render(
+      <AuthProvider>
+        <AuthReady />
+        <CommandPalette />
+      </AuthProvider>
+    )
+    await waitFor(() => expect(screen.getByTestId("auth").textContent).toBe("authenticated"))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // The page itself is not recorded as a recent page.
+    expect(localStorage.getItem("rantai-recent-pages:u1") ?? "").not.toContain("/pipelines/create")
+    fireEvent.keyDown(document, { key: "k", ctrlKey: true })
+    await screen.findByPlaceholderText(/Search pages/)
+    // An old recent entry to the switched-off module is filtered out.
+    expect(screen.queryByText("Pipeline")).toBeNull()
   })
 })

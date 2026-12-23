@@ -76,7 +76,7 @@ export function ConnectorCreatePage() {
   const referenceMode =
     credentialSettings?.secretManager != null && (referenceChosen || !credentialSettings.typedCredentials)
   const [environment, setEnvironment] = React.useState("production")
-  const { user, activeTenantId } = useAuth()
+  const { user, activeTenantId, disabledConnectorTypes, isModuleDisabled } = useAuth()
   // Defaults to the tenant the user is acting as — the one the connector
   // list shows — so a new connector is visible to its creator.
   const [tenantId, setTenantId] = React.useState(activeTenantId ?? "")
@@ -99,16 +99,19 @@ export function ConnectorCreatePage() {
     if (tenantId === "" && activeTenantId) setTenantId(activeTenantId)
   }, [activeTenantId, tenantId])
 
-  // Default the selection to the first SUPPORTED type once the list
-  // loads, so the wizard never opens sitting on a disabled option a user
-  // could not have picked themselves.
+  // Default the selection to the first SUPPORTED type the installation
+  // allows once the list loads, so the wizard never opens sitting on a
+  // disabled option (unsupported or switched off, `ADM-5` D14) a user could
+  // not have picked themselves.
   React.useEffect(() => {
     if (selectedTypeName === null && types.status === "success") {
-      const firstSupported = types.data.find((t) => t.supported)
+      const firstSupported = types.data.find(
+        (t) => t.supported && !disabledConnectorTypes.includes(t.name)
+      )
       if (firstSupported) setSelectedTypeName(firstSupported.name)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [types.status])
+  }, [types.status, disabledConnectorTypes])
 
   // A new type means a new dial shape -- never carry the previous type's
   // fields into a struct that will reject them as unknown. Keyed on
@@ -454,17 +457,25 @@ export function ConnectorCreatePage() {
         {step === 0 ? (
           <div className="space-y-6">
             {/* A file is not a registered source: it has its own page
-                (DATA-9, `docs/core/features/upload-file.md`). */}
-            <p className="text-sm text-muted-foreground">
-              <Link href="/connectors/upload" className="text-primary underline-offset-4 hover:underline">
-                Have a file instead? Upload {ACCEPTED_FORMATS} files
-              </Link>
-            </p>
+                (DATA-9, `docs/core/features/upload-file.md`). `ADM-5` D14:
+                the link is gone when the uploads module is switched off. */}
+            {!isModuleDisabled("uploads") ? (
+              <p className="text-sm text-muted-foreground">
+                <Link href="/connectors/upload" className="text-primary underline-offset-4 hover:underline">
+                  Have a file instead? Upload {ACCEPTED_FORMATS} files
+                </Link>
+              </p>
+            ) : null}
             {types.status === "loading" ? (
               <LoadingSkeleton rows={4} />
             ) : (
               // The `error` state is answered above, before the form exists.
-              <ConnectorTypePicker types={types.data} value={selectedTypeName} onChange={setSelectedTypeName} />
+              <ConnectorTypePicker
+                types={types.data}
+                value={selectedTypeName}
+                onChange={setSelectedTypeName}
+                disabledTypes={disabledConnectorTypes}
+              />
             )}
             <div className="grid gap-4 border-t border-border pt-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
               <Field label="Name" htmlFor="connector-name" required>

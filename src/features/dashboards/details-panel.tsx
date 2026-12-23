@@ -66,7 +66,7 @@ function SectionLink({ children, onClick }: { readonly children: React.ReactNode
 const Quiet = ({ children }: { readonly children: React.ReactNode }) => <p className="py-1.5 text-sm text-muted-foreground">{children}</p>;
 
 export function DetailsPanel({
-  board, listed, canManage, canShare, canWrite, canDownload, dataFrom, autoRefresh, cacheRule,
+  board, listed, canManage, canShare, canWrite, canDownload, embedDisabled = false, dataFrom, autoRefresh, cacheRule,
   onShare, onFreshness, onSubscriptions, onHistory,
 }: {
   readonly board: string;
@@ -78,6 +78,8 @@ export function DetailsPanel({
   readonly canWrite: boolean;
   /** Subscriptions follow the download switch, as the ⋯ menu's item does. */
   readonly canDownload: boolean;
+  /** `ADM-5 Opus review fix (S3)`: hide public-link and embed rows when `embed` is switched off. */
+  readonly embedDisabled?: boolean;
   readonly dataFrom?: string | null;
   /** "Off" or "Every 5m". */
   readonly autoRefresh: string;
@@ -85,7 +87,8 @@ export function DetailsPanel({
   readonly cacheRule?: CacheRule | null;
   readonly onShare: () => void;
   readonly onFreshness: () => void;
-  readonly onSubscriptions: () => void;
+  /** `ADM-5 Opus review fix (S2)`: omitted when `reports` is switched off. */
+  readonly onSubscriptions?: () => void;
   readonly onHistory: () => void;
 }) {
   // Who has what needs manage on the dashboard; anyone else is not asked for it.
@@ -93,9 +96,10 @@ export function DetailsPanel({
     (signal) => (canManage ? dashboardService.getAccess("board", board, signal) : Promise.resolve(null)),
     [board, canManage],
   );
+  const showSubscriptions = canDownload && onSubscriptions !== undefined;
   const subs = useService(
-    (signal) => (canDownload ? reportService.list(board, signal) : Promise.resolve(null)),
-    [board, canDownload],
+    (signal) => (showSubscriptions ? reportService.list(board, signal) : Promise.resolve(null)),
+    [board, showSubscriptions],
   );
   const versions = useService((signal) => dashboardService.listVersions(board, signal), [board]);
 
@@ -112,8 +116,12 @@ export function DetailsPanel({
             <Row icon={UserPlus} label="Added here" value={accessValue((a) => `${a.rules.length.toLocaleString()} ${a.rules.length === 1 ? "person or role" : "people and roles"}`)} />
           </>
         ) : null}
-        <Row icon={Globe} label="Public link" value={listed ? (listed.publicToken ? "On" : "Off") : "…"} />
-        <Row icon={Code2} label="Embed" value={listed ? (listed.embedEnabled ? "On" : "Off") : "…"} />
+        {!embedDisabled ? (
+          <>
+            <Row icon={Globe} label="Public link" value={listed ? (listed.publicToken ? "On" : "Off") : "…"} />
+            <Row icon={Code2} label="Embed" value={listed ? (listed.embedEnabled ? "On" : "Off") : "…"} />
+          </>
+        ) : null}
       </Section>
 
       <Section title="Data">
@@ -122,7 +130,7 @@ export function DetailsPanel({
         <Row icon={History} label="Freshness" value={ruleLabel(cacheRule)} onClick={canWrite ? onFreshness : undefined} />
       </Section>
 
-      {canDownload ? (
+      {showSubscriptions && onSubscriptions ? (
         <Section title="Subscriptions" action={<SectionLink onClick={onSubscriptions}>Manage…</SectionLink>}>
           {subs.status === "loading" ? <Quiet>Loading…</Quiet> : null}
           {subs.status === "error" ? <Quiet>{subs.error.message}</Quiet> : null}

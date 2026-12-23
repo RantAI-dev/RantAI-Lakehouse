@@ -100,6 +100,57 @@ export function InstallationSummary({ deployment }: { deployment: DeploymentSett
 }
 
 /**
+ * `ADM-5` D14 / `ADM-5-AC10`: the read-only list of modules and connector
+ * types the installation operator switched off in `.env`. There is no
+ * console toggle (decision 4); a change is made in `.env` and applied by an
+ * API restart. Empty lists say "None" rather than drawing an empty box.
+ */
+export function SwitchedOffSummary({
+  disabledModules = [],
+  disabledConnectorTypes = [],
+}: {
+  disabledModules?: readonly string[]
+  disabledConnectorTypes?: readonly string[]
+}) {
+  const items = (values: readonly string[]) =>
+    values.length === 0 ? (
+      <span className="text-muted-foreground">None</span>
+    ) : (
+      <ul className="flex flex-wrap gap-1">
+        {values.map((value) => (
+          <li key={value}>
+            <Pill tone="warning">{value}</Pill>
+          </li>
+        ))}
+      </ul>
+    )
+  return (
+    <section
+      aria-label="Switched-off features"
+      className="flex flex-col gap-2 rounded-lg border px-3 py-2"
+    >
+      <h2 className="text-sm font-medium">Switched off</h2>
+      <p className="text-xs text-muted-foreground">
+        Controlled by the installation operator in <code className="font-mono">.env</code>{" "}
+        (<code className="font-mono">LAKEHOUSE_DISABLED_MODULES</code> and{" "}
+        <code className="font-mono">LAKEHOUSE_DISABLED_CONNECTOR_TYPES</code>); a restart applies a
+        change. Read-only here.
+      </p>
+      <dl className="flex flex-col gap-2 text-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <dt className="text-muted-foreground">Modules</dt>
+          <dd>{items(disabledModules)}</dd>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <dt className="text-muted-foreground">Connector types</dt>
+          <dd>{items(disabledConnectorTypes)}</dd>
+        </div>
+      </dl>
+    </section>
+  )
+}
+
+/**
  * Admin > Settings > Deployment (`ADM-6`): which of the deployment's
  * features are set up, and what is missing for the ones that are not.
  *
@@ -110,9 +161,15 @@ export function InstallationSummary({ deployment }: { deployment: DeploymentSett
 export function DeploymentSettings({
   onOpenEmail,
   onOpenAssistant,
+  disabledModules = [],
+  disabledConnectorTypes = [],
 }: {
   onOpenEmail?: () => void
   onOpenAssistant?: () => void
+  /** `ADM-5` D14 / `ADM-5-AC10`: the installation's switched-off modules, from `/api/auth/me`. */
+  disabledModules?: readonly string[]
+  /** `ADM-5` D12/D14 / `ADM-5-AC10`: the installed connector types switched off, from `/api/auth/me`. */
+  disabledConnectorTypes?: readonly string[]
 }) {
   const state = useService((signal) => settingsService.getDeployment(signal), [])
   const loaded = state.status === "success" ? state.data.features : []
@@ -127,6 +184,13 @@ export function DeploymentSettings({
       {state.status === "error" ? (
         <ErrorState error={state.error} onRetry={state.reload} />
       ) : null}
+      {/* `ADM-5` D14 / `ADM-5-AC10`: the session's disabled lists are known
+          before the deployment read answers, so the read-only section is
+          drawn either way. */}
+      <SwitchedOffSummary
+        disabledModules={disabledModules}
+        disabledConnectorTypes={disabledConnectorTypes}
+      />
       {deployment ? <InstallationSummary deployment={deployment} /> : null}
       {state.status === "success" ? (
         <ul className="flex flex-col gap-2" aria-label="Deployment features">

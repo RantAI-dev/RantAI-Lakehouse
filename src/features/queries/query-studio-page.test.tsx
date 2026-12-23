@@ -56,12 +56,17 @@ function visit(path: string) {
 }
 
 /** Answers the session and the Copilot sessions list; everything else is an empty success. */
-function stubNetwork(permissions: string[] = [], deployment?: unknown, requested?: string[]) {
+function stubNetwork(
+  permissions: string[] = [],
+  deployment?: unknown,
+  requested?: string[],
+  disabledModules: string[] = [],
+) {
   spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
     const path = String(input)
     requested?.push(path)
     if (path.includes("/api/auth/me")) {
-      return json({ id: "u1", name: "Analyst", email: null, roles: ["Analyst"], permissions, tenants: [] })
+      return json({ id: "u1", name: "Analyst", email: null, roles: ["Analyst"], permissions, tenants: [], disabledModules })
     }
     if (path.includes("/api/settings/deployment")) return json(deployment ?? { features: [] })
     if (path.includes("/api/ai/sessions")) return json({ sessions: [] })
@@ -119,6 +124,16 @@ const RESULT = {
   },
   plan: null,
 } as never
+
+describe("QueryStudioPage module switch", () => {
+  it("hides the Ask tab and opens the SQL editor when assistant is switched off (ADM-5 review fix S8)", async () => {
+    stubNetwork([], undefined, undefined, ["assistant"])
+    const { container } = renderPage()
+    expect(await screen.findByRole("tab", { name: "SQL" })).toBeTruthy()
+    expect(screen.queryByRole("tab", { name: "Ask" })).toBeNull()
+    await waitFor(() => expect(container.querySelector(".cm-editor")).toBeTruthy())
+  })
+})
 
 describe("QueryStudioPage Fix with AI", () => {
   it("shows the Fix with AI button only after a run has failed, not before one and not after one that succeeded", async () => {
