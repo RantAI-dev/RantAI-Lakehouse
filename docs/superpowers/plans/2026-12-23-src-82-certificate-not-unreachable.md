@@ -1,4 +1,4 @@
-# SRC-82, SRC-83: a refused certificate is not "unreachable"; the run-alerts notice is on the page people open
+# SRC-82, SRC-83, SRC-84: a refused certificate is not "unreachable"; the run-alerts notice is on the page people open
 
 Planner and reviewer: Claude Opus. Developer: a non-Opus agent. Anchors
 checked at `1df41851d`. One branch
@@ -17,6 +17,12 @@ on 2026-12-23 for the open QA findings to be fixed until the cases pass.
   `PIPELINE_RUN_TOKEN` unset, "Run alerts are not being reported" is shown
   only on the Rules & Digests tab. `/alerts` opens on Active Incidents, which
   says nothing.
+
+- **SRC-84** (QA `TC-1690`, 2026-12-23, Minor). A connector created without
+  saved connection settings (`adapter` NULL) answers a connection test with
+  "This build cannot test a \"Zendesk\" connector: no live-dial
+  implementation exists for this connector type yet." That is false: once its
+  settings are saved the same connector is tested.
 
 ## Why (SRC-82)
 
@@ -58,6 +64,12 @@ Discovery has one (`tls_failed`, `SRC-49`), but `_FROM_INGEST`
    status and shows the existing `RunAlertsNotice` once, above the tabs, so
    both tabs have it. It is removed from the rules page body. Same text. A
    status that cannot be read shows no notice, as today.
+7. SRC-84: in `probe_by_kind` (`connector_probe.rs`, the `adapter` NULL
+   fallback), the last arm answers, through `Outcome::not_testable_with`:
+   "This connector has no saved connection settings to test. Save its
+   connection settings, then test again." only when `info.adapter` is `None`.
+   An adapter word this build does not know keeps `Outcome::unsupported`. The
+   Postgres and S3 arms do not change.
 
 ## Tasks
 
@@ -90,6 +102,12 @@ Discovery has one (`tls_failed`, `SRC-49`), but `_FROM_INGEST`
    Server source dialled by IP needs a certificate naming that IP the way the
    driver accepts, so use the host name in the certificate; the connection
    test can pass where the load is refused.
+5. **SRC-84** (added 2026-12-23 after tasks 1 to 4 were handed out; built by a
+   separate developer run). Decision 7. *Check:* a unit test for `adapter`
+   NULL with a business-app kind, one for an unknown adapter word, and every
+   existing test or doc comment that quotes the old sentence for a NULL
+   adapter (`tests/connector_secret_rotate.rs` relies on "no dial", not on the
+   text; confirm). The console shows the message as is.
 
 ## Out of scope
 
