@@ -208,6 +208,10 @@ promise it keeps better than it says:
   widened. A SQL Server table the login cannot see is reported as missing CDC.
 - **Not in this slice.** MongoDB's setup check comes with MongoDB (slice 5); Oracle's with its
   change capture (slice 6, below).
+- **A SQL Server source dialled by IP address** (`SRC-82`). A load checks the certificate
+  through the ODBC driver, which needs it to name that IP the way the driver accepts. Use the host
+  name that is in the certificate. The connection test can pass where the load is then refused; the
+  run says the source's certificate could not be verified.
 
 ### Failed captures (`SRC-52` to `SRC-56`)
 

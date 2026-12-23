@@ -107,7 +107,7 @@ Target row works as written" checkable and cover the decisions above.
 | 9 | Create a "connector disabled" rule and a "schema change" rule | Both saved. They fire in the `SRC-11` and `SRC-8` checklists, not here | Pass 2026-10-23 (product owner) |
 | 10 | Read an alert from row 2 | It names the connector and the run and links to the console; no database error text | Pass 2026-10-23 (product owner) |
 | 11 | As a user who is not an administrator: create a rule for all connectors, then for another tenant's connector | Both refused with a plain message | Pass 2026-10-23 (product owner) |
-| 12 | (operator) Unset `PIPELINE_RUN_TOKEN`, restart, open the Alerts page | The page says run alerts are not being reported | Pass 2026-10-23 (product owner) |
+| 12 | (operator) Unset `PIPELINE_RUN_TOKEN`, restart, open the Alerts page | The page says run alerts are not being reported, above both tabs, so Active Incidents says it too (`SRC-83`) | Pass 2026-10-23 (product owner); above both tabs: not run |
 | 13 | As a user with `alert:read` and without `alert:write`, open the Alerts page and read `GET /api/alerts` | Each rule shows "Webhook" or "E-mail" and no address; the answer holds no webhook address and no e-mail address | Not run |
 | 14 | With a success rule for a connector, run the connector; open Alerts, Rules | The rule shows "Last sent" with the time; Active Incidents has no new row and the bell does not change | Not run |
 | 15 | As a user with `alert:read` and without `alert:write`, open Alerts, Rules; then open `/alerts/rules/new` | No "New rule" button and no switch on a rule; the address shows "You don't have access" | Not run |
