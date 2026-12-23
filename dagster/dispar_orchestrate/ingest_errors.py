@@ -10,7 +10,7 @@ whether that word is retried:
                           rate_limited
     not retried           sign_in_refused, permission_missing, address_refused,
                           unsupported, setting_rejected,
-                          schema_decision_pending, other
+                          schema_decision_pending, tls_failed, other
 
 `other` is a failure nobody taught this module about. It is NOT retried: a
 retry of something unexplained only delays the failure alert, and the
@@ -27,7 +27,9 @@ here now.
 
 An exception is recognised by its TYPE and its driver ERROR CODE (SQLSTATE,
 `pymysql` error number, `oracledb` code, HTTP status), never by message text,
-with ONE exception: PostgreSQL's refused sign-in. `psycopg2` raises a refusal
+with two exceptions: a refused certificate where the driver gives no code of
+its own for it (see `_is_certificate_element`, `SRC-82`), and PostgreSQL's
+refused sign-in. `psycopg2` raises a refusal
 while CONNECTING with no SQLSTATE at all (checked against the pinned 2.9.10:
 `pgcode` and `diag.sqlstate` are `None`, libpq reports none for a failed
 connection), so when the code is missing the server's own fixed wording
@@ -60,6 +62,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import ssl
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -97,6 +100,9 @@ RATE_LIMITED = "rate_limited"
 # SRC-50 (migration 0165): an authorization-code connector with no refresh
 # token. Not `sign_in_refused`: no token was sent, so the provider refused nothing.
 NOT_SIGNED_IN = "not_signed_in"
+# SRC-82 (migration 0178): the source was reached and its certificate could not
+# be verified. Not retried: the certificate is the same on the next attempt.
+TLS_FAILED = "tls_failed"
 
 RETRIED_CLASSES = frozenset({UNREACHABLE, TIMEOUT, SOURCE_BUSY, API_UNREACHABLE, RATE_LIMITED})
 ERROR_CLASSES = RETRIED_CLASSES | {
@@ -108,6 +114,7 @@ ERROR_CLASSES = RETRIED_CLASSES | {
     OTHER,
     PERMISSION_MISSING,
     NOT_SIGNED_IN,
+    TLS_FAILED,
 }
 
 # The fixed phrase for each class, for a Dagster `Failure` description. The
@@ -127,6 +134,7 @@ CLASS_PHRASES = {
     PERMISSION_MISSING: "the account lacks a permission at the source",
     RATE_LIMITED: "the source limited the rate of requests",
     NOT_SIGNED_IN: "the connector is not signed in",
+    TLS_FAILED: "the source's certificate could not be verified",
 }
 
 
@@ -374,7 +382,49 @@ def is_permission_refusal(exc: BaseException) -> bool:
     return any(_is_permission_element(e) for e in _chain(exc))
 
 
+# --- a refused certificate (SRC-82) -------------------------------------------
+
+# `oracledb`: the server certificate's DN is not the one the connector names.
+_ORACLE_CERT_DN_MISMATCH = "DPY-6002"
+# The ODBC driver's SQLSTATE for every failure to connect, a refused
+# certificate included.
+_SQLSTATE_CONNECT_FAILED = "08001"
+# OpenSSL's fixed words for a chain or name that does not verify.
+_OPENSSL_VERIFY_WORDING = "certificate verify failed"
+# libpq's own check of the host name (`sslmode=verify-full`): `server
+# certificate for "a" does not match host name "b"`.
+_LIBPQ_CERT_NAME_WORDING = "server certificate for"
+
+
+def _is_certificate_element(exc: BaseException) -> bool:
+    """Whether this one exception (not what it wraps) says the source's
+    certificate could not be VERIFIED. Any other TLS error (a reset or an EOF
+    in the handshake, `ssl.SSLEOFError`) is not one: it can be transient.
+
+    By type and code where the driver has one. `pyodbc` uses `08001` for a
+    refused certificate and for a server that is down, and `psycopg2` gives no
+    SQLSTATE while connecting, so for those two the fixed OpenSSL or libpq
+    wording is the only signal (the `_PG_REFUSAL_WORDING` precedent). The text
+    is read here and nowhere else; never logged or returned.
+    """
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    root = _root(exc)
+    first = _first_arg(exc)
+    if root == "oracledb":
+        return getattr(first, "full_code", None) == _ORACLE_CERT_DN_MISMATCH
+    if root == "pyodbc":
+        return first == _SQLSTATE_CONNECT_FAILED and _OPENSSL_VERIFY_WORDING in str(exc)
+    if root == "psycopg2" and _sqlstate(exc) is None:
+        message = str(exc)
+        return _OPENSSL_VERIFY_WORDING in message or _LIBPQ_CERT_NAME_WORDING in message
+    return False
+
+
 # --- classification ----------------------------------------------------------
+
+# The product's own services not answering. Transient, `api_unreachable`.
+_OWN_UNREACHABLE = (schema_observer.ObservationUnreachable, ApiUnreachable, StoreUnreachable)
 
 
 def _http_status(exc: BaseException) -> int | None:
@@ -461,7 +511,7 @@ def _classify_one(exc: BaseException) -> str | None:
     # The product's own types first: they say exactly what happened. The
     # specific ones before `ValueError` (`DedupRefused` and
     # `UnsupportedLoadMode` are `ValueError`s).
-    if isinstance(exc, (schema_observer.ObservationUnreachable, ApiUnreachable, StoreUnreachable)):
+    if isinstance(exc, _OWN_UNREACHABLE):
         return API_UNREACHABLE
     if isinstance(exc, (schema_observer.ObservationRefused, ApiRefused)):
         return SETTING_REJECTED
@@ -559,10 +609,20 @@ def classify(exc: BaseException) -> Classified:
 
     The outermost exception that says something decides; a credential refusal
     anywhere in the chain wins over a transient-looking wrapper (a driver
-    wrapped by SQLAlchemy or `dlt`). Nothing of the message is returned.
+    wrapped by SQLAlchemy or `dlt`), and so does, after it, a refused
+    certificate (`SRC-82`: `python-oracledb` wraps it in `DPY-6005`, "cannot
+    connect"), unless it is the certificate of one of the product's own
+    services. Nothing of the message is returned.
     """
     if any(_is_refusal_element(e) for e in _chain(exc)):
         return Classified(SIGN_IN_REFUSED, retried=False)
+    if any(_is_certificate_element(e) for e in _chain(exc)):
+        # SRC-82 review SHOULD-FIX 1: a chain holding one of the product's own
+        # "unreachable" types is about that service's certificate, not the
+        # source's. `_chain` follows `__context__`, so `from None` is covered.
+        if any(isinstance(e, _OWN_UNREACHABLE) for e in _chain(exc)):
+            return Classified(API_UNREACHABLE, retried=True)
+        return Classified(TLS_FAILED, retried=False)
     for element in _chain(exc):
         found = _classify_one(element)
         if found is not None:

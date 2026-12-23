@@ -46,10 +46,13 @@
 //! stay what the credential flows use.) They report
 //! [`Outcome::not_testable_here`] (`SRC-6` F3, F4):
 //! `supported: false`, no latency, so a credential change saves with
-//! `verified: false` and the connector's stored health is not touched. Any
-//! other type with no dial implementation and no adapter (MQTT, SAP/ERP,
-//! ...) reports [`Outcome::unsupported`]. Neither ever
-//! carries a fabricated latency or success. Adding a new supported type
+//! `verified: false` and the connector's stored health is not touched. A
+//! connector with no adapter whose label names neither `PostgreSQL` nor
+//! object storage has no saved connection settings, and the answer says so
+//! (`SRC-84`); it says nothing about whether its type can be tested. An
+//! adapter word this build does not know reports [`Outcome::unsupported`].
+//! None of these ever carries a fabricated latency or success. Adding a new
+//! supported type
 //! means adding both a real client dependency and a new arm here — never
 //! widening the `_` arm to claim more than this build can back up.
 //!
@@ -455,7 +458,8 @@ pub async fn probe_with(
 }
 
 /// The original `kind`-string dispatch (pre-WS3), kept as the fallback for
-/// a connector row with `adapter IS NULL` — see [`probe`]'s doc comment.
+/// a connector row with `adapter IS NULL` — see [`probe`]'s doc comment. An
+/// adapter word this build does not know reaches it too.
 async fn probe_by_kind(
     info: &ConnectorDialInfo,
     resolver: &dyn DynSecretResolver,
@@ -467,6 +471,13 @@ async fn probe_by_kind(
         probe_postgres(info, resolver, internal_hosts, ca).await
     } else if kind.contains("object storage") || kind.contains("s3") {
         probe_s3(info, resolver, internal_hosts).await
+    } else if info.adapter.is_none() {
+        // SRC-84: the missing thing is the saved settings, not a client for
+        // the type; once they are saved the same connector may be tested.
+        Outcome::not_testable_with(
+            "This connector has no saved connection settings to test. Save its connection \
+             settings, then test again.",
+        )
     } else {
         Outcome::unsupported(&info.kind)
     }
@@ -2077,16 +2088,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_kind_never_fabricates_a_latency_or_success() {
+    async fn unknown_adapter_never_fabricates_a_latency_or_success() {
         let resolver = EnvSecretResolver::with_map(std::collections::HashMap::new());
         for kind in ["Kafka", "MQTT", "MongoDB", "Oracle", "SAP / ERP", "SFTP"] {
-            let outcome = probe(
-                &info(kind, "h", "env:X", None),
-                &resolver,
-                &InternalHosts::NONE,
-                None,
-            )
-            .await;
+            let mut row = info(kind, "h", "env:X", None);
+            row.adapter = Some("unknown-adapter".to_owned());
+            let outcome = probe(&row, &resolver, &InternalHosts::NONE, None).await;
             assert!(!outcome.supported, "{kind} must be unsupported");
             assert!(!outcome.ok, "{kind} must never report ok=true");
             assert!(
@@ -2274,16 +2281,34 @@ mod tests {
     #[tokio::test]
     async fn unsupported_message_does_not_list_what_is_supported() {
         let resolver = EnvSecretResolver::with_map(std::collections::HashMap::new());
+        let mut row = info("MQTT", "h", "env:X", None);
+        row.adapter = Some("unknown-adapter".to_owned());
+        let outcome = probe(&row, &resolver, &InternalHosts::NONE, None).await;
+        assert!(!outcome.supported);
+        assert!(!outcome.message.contains("Supported today"));
+        assert!(!outcome.message.contains("PostgreSQL"));
+    }
+
+    /// `SRC-84`: with no adapter the connector has no saved settings, which
+    /// is not the same as a type this build cannot test.
+    #[tokio::test]
+    async fn a_business_app_with_no_saved_settings_is_told_to_save_them() {
+        let resolver = EnvSecretResolver::with_map(std::collections::HashMap::new());
         let outcome = probe(
-            &info("MQTT", "h", "env:X", None),
+            &info("Zendesk", "h", "env:X", None),
             &resolver,
             &InternalHosts::NONE,
             None,
         )
         .await;
         assert!(!outcome.supported);
-        assert!(!outcome.message.contains("Supported today"));
-        assert!(!outcome.message.contains("PostgreSQL"));
+        assert!(!outcome.ok);
+        assert!(outcome.latency_ms.is_none());
+        assert_eq!(
+            outcome.message,
+            "This connector has no saved connection settings to test. Save its connection \
+             settings, then test again."
+        );
     }
 
     #[tokio::test]

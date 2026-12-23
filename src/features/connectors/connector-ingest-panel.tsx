@@ -1521,6 +1521,8 @@ const ERROR_CLASS_LABEL: Record<string, string> = {
   rate_limited: "The source limited the rate of requests",
   // `SRC-50`: no token was sent, so this is not the provider's refusal.
   not_signed_in: "The connector is not signed in",
+  // `SRC-82`: the source was reached; its certificate was refused. Not retried.
+  tls_failed: "The source's certificate could not be verified",
 }
 
 /** The retried classes, for the word beside them; the others fail at once. */

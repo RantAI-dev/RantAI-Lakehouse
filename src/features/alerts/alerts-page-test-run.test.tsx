@@ -174,6 +174,22 @@ describe("the alerts page tests one rule", () => {
   })
 })
 
+// SRC-83: the view shows the run-alerts notice above both tabs, so the rules
+// page must not show a second one.
+describe("the rules page leaves the run-alerts notice to the view", () => {
+  it("shows none of its own", async () => {
+    setupFetch(200)
+    const answer = global.fetch
+    global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/api/alerts/status")
+        ? jsonResponse({ runEventsConfigured: false })
+        : answer(input, init)) as typeof fetch
+    renderPage()
+    await waitFor(() => expect(screen.getByText("Visitors in Bali")).toBeDefined())
+    expect(screen.queryByText(/Run alerts are not being reported/)).toBeNull()
+  })
+})
+
 // QA TC-1696 (SRC-40 D9): "New rule" is offered only to a person who may
 // create a rule. The page it opens takes `alert:write`, and the API refuses
 // the save for anyone else.

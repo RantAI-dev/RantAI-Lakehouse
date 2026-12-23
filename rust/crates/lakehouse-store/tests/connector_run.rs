@@ -155,6 +155,44 @@ async fn a_not_signed_in_attempt_is_stored_worded_and_not_retried(
     Ok(())
 }
 
+/// `SRC-82` (`0178`): `tls_failed` is stored, read back and worded in fixed
+/// text, and is not retried.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_certificate_attempt_is_stored_worded_and_not_retried(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    assert!(!ErrorClass::TlsFailed.is_transient());
+    assert_eq!(ErrorClass::TlsFailed.as_str(), "tls_failed");
+    assert_eq!(ErrorClass::parse("tls_failed"), Some(ErrorClass::TlsFailed));
+    let t0 = OffsetDateTime::now_utc() - Duration::minutes(5);
+    assert!(
+        start_run(&pool, PG, "run-certificate", RunTrigger::Schedule, None, t0)
+            .await
+            .unwrap()
+    );
+    let report = AttemptReport {
+        error_class: Some(ErrorClass::TlsFailed),
+        wait_seconds: None,
+        ..failed("tickets", 1, t0 + Duration::seconds(1), None)
+    };
+    assert!(
+        record_attempt(&pool, PG, "run-certificate", &report)
+            .await
+            .unwrap()
+    );
+    let log = get_run_log(&pool, PG, "run-certificate")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(log.attempts[0].error_class.as_deref(), Some("tls_failed"));
+    let text = log.to_text();
+    assert!(
+        text.contains("the source's certificate could not be verified"),
+        "{text}"
+    );
+    Ok(())
+}
+
 /// `SRC-3` slice 1 review, BLOCKER 1 (`0097`): `permission_missing` and
 /// `rate_limited` are stored, read back and worded in fixed text, and only
 /// the second is retried. A word outside the list is still refused by the

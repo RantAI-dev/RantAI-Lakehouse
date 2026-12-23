@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import socket
+import ssl
+import types
 
 import pytest
 import requests
@@ -121,7 +123,7 @@ def test_every_class_a_failure_can_get_is_in_the_closed_list_the_api_accepts() -
     assert e.ERROR_CLASSES == {
         "unreachable", "timeout", "source_busy", "api_unreachable", "sign_in_refused", "address_refused",
         "unsupported", "setting_rejected", "schema_decision_pending", "other", "permission_missing", "rate_limited",
-        "not_signed_in",
+        "not_signed_in", "tls_failed",
     }
     assert {c for _, c in _CASES} <= e.ERROR_CLASSES
     assert set(e.CLASS_PHRASES) == e.ERROR_CLASSES
@@ -265,6 +267,86 @@ def test_nothing_of_a_message_is_in_the_verdict() -> None:
     verdict = e.classify(_driver_error("pymysql")(1045, "Access denied for user 'secret_user'@'10.1.2.3'"))
     assert "secret_user" not in repr(verdict) and "10.1.2.3" not in repr(verdict)
     assert all("secret_user" not in phrase for phrase in e.CLASS_PHRASES.values())
+
+
+# --- a refused certificate (SRC-82) --------------------------------------------
+
+_ODBC_CERT_REFUSED = (
+    "[08001] [Microsoft][ODBC Driver 18 for SQL Server]SSL Provider: [error:0A000086:SSL routines::"
+    "certificate verify failed:subject name does not match host name] (-1) (SQLDriverConnect)"
+)
+_REFUSED_CERTIFICATE = e.Classified(e.TLS_FAILED, retried=False)
+
+
+def _oracle_error(full_code: str) -> Exception:
+    import oracledb
+
+    return oracledb.OperationalError(types.SimpleNamespace(full_code=full_code))
+
+
+def _caused_by(outer: Exception, inner: Exception) -> Exception:
+    outer.__cause__ = inner
+    return outer
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _caused_by(_oracle_error("DPY-6005"), _oracle_error("DPY-6002")),
+        _caused_by(_oracle_error("DPY-6005"), ssl.SSLCertVerificationError(1, "certificate verify failed")),
+        _wrapped_like_sqlalchemy(_driver_error("pyodbc")("08001", _ODBC_CERT_REFUSED)),
+        _pg(None, "connection to server failed: SSL error: certificate verify failed"),
+        _pg(None, 'server certificate for "db" does not match host name "10.0.0.5"'),
+    ],
+    ids=["oracle-dn", "oracle-issuer", "odbc", "libpq-chain", "libpq-name"],
+)
+def test_a_refused_certificate_is_not_unreachable_and_is_not_retried(exc) -> None:
+    assert e.classify(exc) == _REFUSED_CERTIFICATE
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _oracle_error("DPY-6005"),
+        _driver_error("pyodbc")("08001", "Unable to connect"),
+        _pg(None, "connection to server failed"),
+    ],
+    ids=["oracle", "odbc", "libpq"],
+)
+def test_a_connection_failure_that_names_no_certificate_stays_unreachable_and_retried(exc) -> None:
+    assert e.classify(exc) == e.Classified(e.UNREACHABLE, retried=True)
+
+
+def test_a_broken_handshake_is_not_a_refused_certificate() -> None:
+    assert e.classify(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")).error_class != e.TLS_FAILED
+
+
+def test_the_certificate_wording_is_read_from_a_driver_error_only() -> None:
+    assert e.classify(RuntimeError(_ODBC_CERT_REFUSED)).error_class == e.OTHER
+
+
+def test_a_refused_sign_in_wins_over_a_refused_certificate() -> None:
+    exc = _caused_by(_driver_error("pyodbc")("28000", "Login failed"), ssl.SSLCertVerificationError(1, "no"))
+    assert e.classify(exc) == e.Classified(e.SIGN_IN_REFUSED, retried=False)
+
+
+def _raised_from_none(outer: Exception, inner: Exception) -> Exception:
+    """What `except ...: raise outer from None` leaves behind."""
+    outer.__context__ = inner
+    outer.__suppress_context__ = True
+    return outer
+
+
+# SRC-82 review SHOULD-FIX 1
+@pytest.mark.parametrize("wrap", [_caused_by, _raised_from_none], ids=["from-error", "from-none"])
+@pytest.mark.parametrize(
+    "own",
+    [e.ApiUnreachable, e.StoreUnreachable, schema_observer.ObservationUnreachable],
+    ids=["api", "store", "observation"],
+)
+def test_a_certificate_failure_at_one_of_the_products_own_services_stays_api_unreachable(own, wrap) -> None:
+    exc = wrap(own("no answer"), ssl.SSLCertVerificationError(1, "certificate verify failed"))
+    assert e.classify(exc) == e.Classified(e.API_UNREACHABLE, retried=True)
 
 
 # --- the delays (D1) -----------------------------------------------------------

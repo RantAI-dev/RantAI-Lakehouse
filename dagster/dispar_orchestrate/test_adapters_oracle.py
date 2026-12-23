@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from dispar_orchestrate import ingest_errors
 from dispar_orchestrate.adapters.oracle import OracleServiceNameError, OracleTlsConfigError, build_source
 from dispar_orchestrate.ssrf_guard import ResolvedAddress, SsrfBlocked
 
@@ -400,8 +401,8 @@ def _tls_server(tmp_path, monkeypatch, common_name: str):
     return listener, handshakes
 
 
-def _dial_tls(port: int, dn: str) -> str:
-    """Open the engine `connection_parts` describes and return `oracledb`'s own message."""
+def _dial_tls(port: int, dn: str) -> Exception:
+    """Open the engine `connection_parts` describes and return the error it raised."""
     from sqlalchemy import create_engine
     from sqlalchemy.engine import URL
     from sqlalchemy.exc import DBAPIError
@@ -418,7 +419,7 @@ def _dial_tls(port: int, dn: str) -> str:
             engine.connect()
     finally:
         engine.dispose()
-    return str(failure.value.orig)
+    return failure.value
 
 
 def test_a_tls_dial_really_encrypts_and_checks_the_certificate_dn(tmp_path, monkeypatch):
@@ -435,11 +436,19 @@ def test_a_tls_dial_really_encrypts_and_checks_the_certificate_dn(tmp_path, monk
         right = _dial_tls(port, "CN=oracle-tls-g6")
         time.sleep(0.3)
         assert handshakes == ["ok"]
-        assert "DPY-6002" not in right
+        assert "DPY-6002" not in str(right.orig)
+        assert ingest_errors.classify(right).error_class == ingest_errors.UNREACHABLE
 
         # A DN the certificate does not carry: refused by the driver, whatever the chain.
         wrong = _dial_tls(port, "CN=somebody-else")
-        assert "DPY-6002" in wrong
+        assert "DPY-6002" in str(wrong.orig)
+        # SRC-82: the real driver wraps it in `DPY-6005`; it is not "unreachable".
+        assert ingest_errors.classify(wrong) == ingest_errors.Classified(ingest_errors.TLS_FAILED, retried=False)
+
+        # An issuer that is not trusted: `DPY-6005` over `ssl.SSLCertVerificationError`.
+        monkeypatch.delenv("SSL_CERT_FILE")
+        untrusted = _dial_tls(port, "CN=oracle-tls-g6")
+        assert ingest_errors.classify(untrusted) == ingest_errors.Classified(ingest_errors.TLS_FAILED, retried=False)
     finally:
         listener.close()
 

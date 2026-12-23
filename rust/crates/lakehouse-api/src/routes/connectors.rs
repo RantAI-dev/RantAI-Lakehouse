@@ -1601,16 +1601,17 @@ pub async fn rotate_secret(
 
     if !outcome.supported {
         // 422, not 409: nothing about this connector's STATE conflicts
-        // with the request — this build simply cannot verify ANY
-        // rotation for this connector type, so one is never applied
-        // unverified. `test_connection` reports the identical
-        // `supported: false` case as 200 (it is that route's whole
-        // successful, honest response shape); here it must fail the
-        // request instead, since the caller asked for a WRITE this
-        // handler cannot safely perform.
+        // with the request. The connector cannot be tested (a type this
+        // build cannot probe, or no saved connection settings), so a
+        // rotation is never applied unverified, and `outcome.message` says
+        // which (`SRC-82` review SHOULD-FIX 2). `test_connection` reports
+        // the identical `supported: false` case as 200 (it is that route's
+        // whole successful, honest response shape); here it must fail the
+        // request instead, since the caller asked for a WRITE this handler
+        // cannot safely perform.
         return Err(ApiError::Unprocessable(format!(
-            "connector {id}'s type cannot be probed by this build, so a secret rotation \
-             cannot be verified and was NOT applied: {}",
+            "connector {id} cannot be tested, so a secret rotation cannot be verified and \
+             was NOT applied: {}",
             outcome.message
         ))
         .into());
