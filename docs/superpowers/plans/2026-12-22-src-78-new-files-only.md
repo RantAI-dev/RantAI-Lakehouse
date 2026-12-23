@@ -124,4 +124,93 @@ rows, and the run log names the 2 files.
 
 ## Handoff
 
+Developer, one PR slice (tasks 1-6), 2026-12-23. Not pushed, no PR.
+
+### Commits
+
+| SHA | Task |
+| --- | --- |
+| `17aa06abf` | 1. Rust: `new_files`, the folder name, the save-time refusals |
+| `9367cf0a3` | 2. List a folder (`adapters/folder.py`, `files.py`, `sftp.py`) |
+| `632eb8fe1` | 3. `bronze_meta.file_manifest` |
+| `0bb29e66c` | 4. The `new_files` run |
+| `37ebfa774` | 5. Console |
+| `1e1cfa45e` | 6. Feature pages |
+
+### Plan mismatches (planner to decide)
+
+1. **The connector's run log cannot carry the D7/D8 lines.** It is a closed
+   list of fixed events (`LogEvent`, `connector_run.rs`; CHECK in
+   `0072_connector_run_record.sql`) with no free text, and no task extends it.
+   The file names, "no new or changed files" and the number waiting go to the
+   Dagster run log only; the connector page shows the attempt and row count.
+   If the acceptance line "the run log names the 2 files" means the connector
+   page, it needs new events, a migration and Rust/console work: not built.
+2. **Task 3 says "`EXPECTED_SCHEMAS` updated"; D6 says "the way
+   `ingest_offset` is".** `ingest_offset` is not in `EXPECTED_SCHEMAS`. I
+   followed D6: the manifest has its own `_FILE_MANIFEST_SCHEMA` tuple.
+3. **D7's 1,000-file bound against D2's "read every listed file".** For
+   `new_files` the rest wait. For `replace`, `replace_dedup` and `history` a
+   partial read would leave a table missing rows, so more than 1,000 files is
+   refused and the table is not changed.
+
+### Behaviour I chose where the plan is silent
+
+- A replace-like mode on a folder with no `.csv` file is refused; the table is
+  not emptied.
+- On S3 a prefix with nothing under it (a mistyped one too) is an empty folder:
+  `new_files` succeeds with 0 rows. A missing bucket, or a missing SFTP
+  directory, still fails.
+- SFTP: only regular files count; symbolic links are skipped.
+- The manifest rows of a target are removed before every other `files`/`sftp`
+  load (not only `replace`), before Clear, and on either Refresh, so a refresh
+  loads every file again.
+- `history` leaves `_source_file_fingerprint` out of the row hash, so a
+  rewritten file does not version unchanged rows.
+- A file with its own `_source_file` or `_source_file_fingerprint` column is
+  refused. A folder name ending in `//` is refused at save.
+
+### Limits (also on the feature page)
+
+- Switching a table from another mode to `new_files` appends every file below
+  the rows already there (Refresh, removing rows, fixes it).
+- `new_files` types one file at a time against the table's columns. A later
+  file that does not fit (text in a column the first file made `bigint`) fails
+  the run, and it and the files after it stay unloaded.
+- A Bronze table removed outside the connector keeps its manifest rows.
+
+### Not done
+
+- The assistant's `set_ingest_spec` tool schema
+  (`routes/ai/registry.rs`, `tool_schemas.json`) does not list `new_files`.
+  No task covers it.
+- `BACKLOG.md` and `PRODUCT.md` not touched.
+
+### Commands run
+
+- `pytest` (`/home/hv/.cache/rantai-dagster-venv`), every `test_*.py` that
+  imports the factory, the changed adapters or `bronze_catalog`, plus
+  `test_adapters_csv_types.py`, `test_ingest_errors.py`, `test_discover.py`:
+  **1467 passed, 0 failed**.
+- `bun test src/features/connectors/connector-ingest-panel.test.tsx`:
+  **116 pass, 0 fail**.
+- `eslint` on the three changed TypeScript files: 0 errors, 1 warning on a
+  line this branch did not change.
+- `python3 ops/lint/check_intra_package_imports.py`,
+  `check_bare_iceberg_count.py`: both exit 0.
+- `rustfmt --edition 2024 --check` on the two changed Rust files: exit 0.
+
+### Not verified
+
+- **Rust is not compiled, linted or tested** (owner's rule for this machine):
+  the new tests in `ingest_spec.rs`, the changed expectation in
+  `tests/ingest_run.rs` and clippy are for CI.
+- TypeScript typecheck and the rest of the console tests; the full Dagster
+  suite: CI.
+- No real S3, SFTP, ClickHouse or Lakekeeper. In particular the lightweight
+  `DELETE` on the manifest, the `s3fs` listing shape (`ETag`, `LastModified`,
+  the empty-prefix error) and appending file by file to an Iceberg table are
+  tested against fakes only. The G6 ingest gate was not run.
+- QA rows F1-F3 on the feature page: Not run.
+
 ## Review
