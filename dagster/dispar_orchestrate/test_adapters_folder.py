@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dispar_orchestrate.adapters import files, folder, sftp
+from dispar_orchestrate.adapters import files, folder, history, sftp
 from dispar_orchestrate.ssrf_guard import ResolvedAddress
 
 _CSV = b"id,name\n1,a\n2,b\n"
@@ -198,3 +198,9 @@ def test_an_sftp_file_over_the_size_cap_is_refused_before_it_is_opened(monkeypat
     with pytest.raises(folder.FolderRefused):
         opened.read(opened.files[0])
     assert asked["opened"] == []
+
+
+def test_a_rewritten_file_does_not_make_new_history_versions_of_unchanged_rows() -> None:
+    before = {"id": "1", "name": "a", "_source_file": "sales/a.csv", "_source_file_fingerprint": "1:8"}
+    after = {**before, "_source_file_fingerprint": "2:8"}
+    assert history.row_hash(before, ["id"]) == history.row_hash(after, ["id"])

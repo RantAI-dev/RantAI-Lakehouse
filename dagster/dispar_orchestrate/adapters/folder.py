@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from dispar_orchestrate import ssrf_guard
+from dispar_orchestrate.adapters.history import SOURCE_FINGERPRINT_COLUMN
 from dispar_orchestrate.adapters.sink import bronze_column_names
 
 # `SRC-78` D7: the most entries a folder may list, and the most files one run loads.
@@ -28,7 +29,7 @@ MAX_FILES_PER_RUN = 1_000
 
 # `SRC-78` D5: reserved names, like the history columns of `SRC-10`.
 SOURCE_FILE_COLUMN = "_source_file"
-FINGERPRINT_COLUMN = "_source_file_fingerprint"
+FINGERPRINT_COLUMN = SOURCE_FINGERPRINT_COLUMN
 FILE_COLUMNS = (SOURCE_FILE_COLUMN, FINGERPRINT_COLUMN)
 
 
@@ -88,7 +89,10 @@ def with_file_columns(header: list[str] | None, rows: list[Mapping], listed: Lis
 
     Raises `FolderRefused` when the file's own header uses one of the two names
     (in any spelling that lands on the same Bronze column): writing over it would
-    lose the file's data."""
+    lose the file's data.
+
+    Both values are rows' text before the load types its columns (`SRC-74`), and
+    both stay text: a listed file ends in `.csv` and a fingerprint holds a `:`."""
     if header and set(bronze_column_names(header)) & set(FILE_COLUMNS):
         raise FolderRefused(
             f"a file of the folder has its own column named {SOURCE_FILE_COLUMN} or {FINGERPRINT_COLUMN}: "

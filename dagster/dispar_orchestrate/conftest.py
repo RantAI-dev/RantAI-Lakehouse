@@ -127,3 +127,13 @@ def manager_http(monkeypatch: pytest.MonkeyPatch) -> FakeManagerHttp:
     fake = FakeManagerHttp()
     monkeypatch.setattr(secret_manager.requests, "request", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _no_file_manifest(monkeypatch) -> None:
+    """`SRC-78`: a `files` or `sftp` load forgets the table's loaded-file record
+    in `ClickHouse` before it writes; a unit test has no `ClickHouse`. Tests of the
+    record itself patch over this."""
+    from dispar_orchestrate import ingest_factory
+
+    monkeypatch.setattr(ingest_factory, "clear_file_manifest", lambda connector_id, target: None)
