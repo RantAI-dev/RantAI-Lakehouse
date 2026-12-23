@@ -71,9 +71,6 @@ export function AlertsPage() {
   // button is offered only to a person who may use it.
   const { hasPermission, user } = useAuth();
   const state = useService((s) => alertRuleService.listRules(s), []);
-  // D9: says whether run reports can arrive at all. If it cannot be read, no
-  // notice is shown (the rules list reports its own failure).
-  const runStatus = useService((s) => alertRuleService.getStatus(s), []);
   const connectorList = useService((s) => connectorService.listConnectors(s), []);
   const connectors = React.useMemo(
     () => (connectorList.status === "success" ? connectorList.data.map((c) => ({ id: c.id, name: c.name })) : []),
@@ -193,10 +190,6 @@ export function AlertsPage() {
           ) : null}
         </div>
       </div>
-
-      <RunAlertsNotice
-        runEventsConfigured={runStatus.status === "success" ? runStatus.data.runEventsConfigured : null}
-      />
 
       {/* QA LH-SRC-7-10 (SRC-40 D8): the list's banner says the refusal in
           words, never the API's code-first text (`permission_denied: alert:write`). */}

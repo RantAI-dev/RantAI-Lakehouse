@@ -1313,6 +1313,20 @@ describe("ConnectorIngestPanel run log", () => {
     expect(screen.queryByText("The source refused the sign-in")).toBeNull()
   })
 
+  it("words a refused certificate as that, not as a source that could not be reached (SRC-82)", async () => {
+    const log = {
+      ...LOG,
+      attempts: [
+        { table: "tickets", target: "", attempt: 1, startedAt: "2026-10-12T08:00:01.000Z", endedAt: "2026-10-12T08:00:02.000Z", rowsLoaded: 0, result: "failed", errorClass: "tls_failed", waitSeconds: null },
+      ],
+    }
+    stubFetch(SPEC, { runs: [LOG.run], logs: { "run-log-000001": log } })
+    panel()
+    fireEvent.click(await screen.findByRole("button", { name: "Show log" }))
+    expect(await screen.findByText("The source's certificate could not be verified")).toBeDefined()
+    expect(screen.queryByText("The source could not be reached")).toBeNull()
+  })
+
   it("downloads the same log as text from the same route with ?format=text", async () => {
     const calls = stubFetch(SPEC, { runs: [LOG.run], logs: { "run-log-000001": LOG } })
     const created: Blob[] = []
