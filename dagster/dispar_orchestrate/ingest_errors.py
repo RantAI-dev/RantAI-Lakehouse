@@ -423,6 +423,9 @@ def _is_certificate_element(exc: BaseException) -> bool:
 
 # --- classification ----------------------------------------------------------
 
+# The product's own services not answering. Transient, `api_unreachable`.
+_OWN_UNREACHABLE = (schema_observer.ObservationUnreachable, ApiUnreachable, StoreUnreachable)
+
 
 def _http_status(exc: BaseException) -> int | None:
     status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -508,7 +511,7 @@ def _classify_one(exc: BaseException) -> str | None:
     # The product's own types first: they say exactly what happened. The
     # specific ones before `ValueError` (`DedupRefused` and
     # `UnsupportedLoadMode` are `ValueError`s).
-    if isinstance(exc, (schema_observer.ObservationUnreachable, ApiUnreachable, StoreUnreachable)):
+    if isinstance(exc, _OWN_UNREACHABLE):
         return API_UNREACHABLE
     if isinstance(exc, (schema_observer.ObservationRefused, ApiRefused)):
         return SETTING_REJECTED
@@ -608,11 +611,17 @@ def classify(exc: BaseException) -> Classified:
     anywhere in the chain wins over a transient-looking wrapper (a driver
     wrapped by SQLAlchemy or `dlt`), and so does, after it, a refused
     certificate (`SRC-82`: `python-oracledb` wraps it in `DPY-6005`, "cannot
-    connect"). Nothing of the message is returned.
+    connect"), unless it is the certificate of one of the product's own
+    services. Nothing of the message is returned.
     """
     if any(_is_refusal_element(e) for e in _chain(exc)):
         return Classified(SIGN_IN_REFUSED, retried=False)
     if any(_is_certificate_element(e) for e in _chain(exc)):
+        # SRC-82 review SHOULD-FIX 1: a chain holding one of the product's own
+        # "unreachable" types is about that service's certificate, not the
+        # source's. `_chain` follows `__context__`, so `from None` is covered.
+        if any(isinstance(e, _OWN_UNREACHABLE) for e in _chain(exc)):
+            return Classified(API_UNREACHABLE, retried=True)
         return Classified(TLS_FAILED, retried=False)
     for element in _chain(exc):
         found = _classify_one(element)

@@ -330,6 +330,25 @@ def test_a_refused_sign_in_wins_over_a_refused_certificate() -> None:
     assert e.classify(exc) == e.Classified(e.SIGN_IN_REFUSED, retried=False)
 
 
+def _raised_from_none(outer: Exception, inner: Exception) -> Exception:
+    """What `except ...: raise outer from None` leaves behind."""
+    outer.__context__ = inner
+    outer.__suppress_context__ = True
+    return outer
+
+
+# SRC-82 review SHOULD-FIX 1
+@pytest.mark.parametrize("wrap", [_caused_by, _raised_from_none], ids=["from-error", "from-none"])
+@pytest.mark.parametrize(
+    "own",
+    [e.ApiUnreachable, e.StoreUnreachable, schema_observer.ObservationUnreachable],
+    ids=["api", "store", "observation"],
+)
+def test_a_certificate_failure_at_one_of_the_products_own_services_stays_api_unreachable(own, wrap) -> None:
+    exc = wrap(own("no answer"), ssl.SSLCertVerificationError(1, "certificate verify failed"))
+    assert e.classify(exc) == e.Classified(e.API_UNREACHABLE, retried=True)
+
+
 # --- the delays (D1) -----------------------------------------------------------
 
 
