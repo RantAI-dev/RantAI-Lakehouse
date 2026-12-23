@@ -1,0 +1,103 @@
+# SRC-82, SRC-83: a refused certificate is not "unreachable"; the run-alerts notice is on the page people open
+
+Planner and reviewer: Claude Opus. Developer: a non-Opus agent. Anchors
+checked at `1df41851d`. One branch
+(`fix/src-82-certificate-not-unreachable`), one PR. The product owner asked
+on 2026-12-23 for the open QA findings to be fixed until the cases pass.
+
+## Findings
+
+- **SRC-82** (QA `LH-SRC-4-18`, `TC-1690`, both 2026-12-23, Minor). An
+  Oracle source whose certificate has another DN, and a SQL Server source
+  dialled by IP whose certificate names a host, are reported as "The source
+  could not be reached". The source was reached; its certificate was refused.
+  The operator looks for a network problem, and the run retries for 21
+  minutes although the answer cannot change.
+- **SRC-83** (QA `LH-SRC-7-11`, 2026-12-23, Minor). With
+  `PIPELINE_RUN_TOKEN` unset, "Run alerts are not being reported" is shown
+  only on the Rules & Digests tab. `/alerts` opens on Active Incidents, which
+  says nothing.
+
+## Why (SRC-82)
+
+`ingest_errors.classify` lets the outermost exception decide.
+`python-oracledb` wraps the certificate failure (`DPY-6002`, or an
+`ssl.SSLCertVerificationError`) in `DPY-6005`, which is in
+`_ORACLE_UNREACHABLE`. The ODBC driver uses SQLSTATE `08001` for a refused
+certificate and for a server that is down (`_classify_driver`, `pyodbc`).
+There is no word for "the certificate was refused" in the run classes.
+Discovery has one (`tls_failed`, `SRC-49`), but `_FROM_INGEST`
+(`discover.py`) never yields it.
+
+## Decisions
+
+1. A new run class `tls_failed`, the word discovery already uses. **Not
+   retried.** Run log, alert and `CLASS_PHRASES` say "the source's
+   certificate could not be verified"; the console label is "The source's
+   certificate could not be verified".
+2. It is given only for a **certificate verification** failure. Any other TLS
+   error (a reset or an EOF during the handshake) keeps today's class: it can
+   be transient.
+3. It is searched for in the whole chain, after the credential refusal and
+   before the outermost-wins loop, because the driver's wrapper hides it.
+4. How it is recognised, by type and code first:
+   - `ssl.SSLCertVerificationError` anywhere in the chain;
+   - `oracledb` `full_code == "DPY-6002"`;
+   - `pyodbc`: SQLSTATE `08001` **and** the fixed OpenSSL wording
+     `certificate verify failed` in the message;
+   - `psycopg2` with no SQLSTATE: the fixed libpq/OpenSSL wordings
+     `certificate verify failed` or `server certificate for`.
+   The two wording reads follow the `_PG_REFUSAL_WORDING` precedent: read
+   there and nowhere else, never logged or returned. Say why at the site.
+   Object storage (`botocore` `SSLError`) stays as it is unless the chain
+   holds an `ssl.SSLCertVerificationError`.
+5. Discovery maps `ingest_errors.TLS_FAILED` to its own `TLS_FAILED`. The
+   connection test of an orchestrator-tested connector then says "Oracle
+   connection failed: TLS error" (`connector_probe.rs`, already there).
+6. SRC-83: `AlertsView` (`src/features/alerts/alerts-view.tsx`) reads the
+   status and shows the existing `RunAlertsNotice` once, above the tabs, so
+   both tabs have it. It is removed from the rules page body. Same text. A
+   status that cannot be read shows no notice, as today.
+
+## Tasks
+
+1. **Rust and migration.** `ErrorClass::TlsFailed` in
+   `lakehouse-store/src/connector_run.rs` (`as_str`, `parse`, `phrase`; not in
+   `is_transient`), the doc comment, the store tests that list every class,
+   and the next free migration number (`0178` at `1df41851d`; check
+   `origin/main` and open PRs) copying the shape of `0165` with its exact
+   list plus `tls_failed`. Update every exhaustive match and list you find
+   by grep. *Check:* `cargo fmt --check`; the rest is CI's (no cargo build,
+   clippy or test on this machine).
+2. **Dagster.** Decisions 1 to 5 in `ingest_errors.py` and `discover.py`, and
+   the comment above `_FROM_INGEST`. *Check:* unit tests: a real
+   `oracledb` `DPY-6005` with a `DPY-6002` cause and with an
+   `ssl.SSLCertVerificationError` cause are `tls_failed`, not retried; plain
+   `DPY-6005` stays `unreachable`, retried; `pyodbc` `08001` with
+   `[08001] [Microsoft][ODBC Driver 18 for SQL Server]SSL Provider: [error:0A000086:SSL routines::certificate verify failed:subject name does not match host name] (-1) (SQLDriverConnect)`
+   is `tls_failed`, `08001` "Unable to connect" stays `unreachable`; a
+   refused login still wins; `ssl.SSLEOFError` is not `tls_failed`;
+   `classify_discovery` gives `tls_failed`; `test_adapters_oracle.py`'s
+   wrong-DN case, if it can run without a network, is classified too.
+3. **Console.** `AttemptErrorClass`, `ERROR_CLASS_LABEL` (not in
+   `RETRIED_CLASSES`), and decision 6. *Check:* panel test for the label; an
+   `alerts-view` test that the notice shows on both tabs when
+   `runEventsConfigured` is `false`, exactly once, and not when `true` or
+   unreadable.
+4. **Docs.** `docs/core/features/load-failure-alerts.md` (checklist row 12:
+   the notice is above both tabs); the page that lists the retried classes, if
+   one does; `docs/core/features/databases-and-change-capture.md`: a SQL
+   Server source dialled by IP needs a certificate naming that IP the way the
+   driver accepts, so use the host name in the certificate; the connection
+   test can pass where the load is refused.
+
+## Out of scope
+
+Making the SQL Server connection test check the certificate exactly as the
+ODBC driver does. Renaming discovery's "TLS error" wording.
+
+## QA after deploy
+
+`LH-SRC-4-18`: an Oracle source with a refused certificate: Test says "TLS
+error", a run says the certificate could not be verified, after one attempt.
+`LH-SRC-7-11`: with the token unset, `/alerts` shows the notice on both tabs.
