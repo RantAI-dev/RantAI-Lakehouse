@@ -142,7 +142,7 @@ type Selected = {
 type Selection = Selected[]
 
 /** What a table gets when it is ticked: one copy of the source per run. */
-const DEFAULT_LOAD_MODE: LoadMode = "replace"
+export const DEFAULT_LOAD_MODE: LoadMode = "replace"
 
 /** `SRC-4` decision S2-g: a change-capture table keeps the current row per key unless history is chosen. */
 const defaultLoadMode = (adapter: string): LoadMode => (adapter === "cdc" ? "incremental_dedup" : DEFAULT_LOAD_MODE)

@@ -37,7 +37,7 @@ import { ConnectorIngestPanel } from "./connector-ingest-panel"
 import { ConnectorOAuthPanel, oauthSignIn } from "./connector-oauth-panel"
 import { ConnectorOverview } from "./connector-overview"
 import { ConnectorProbeHistoryPanel } from "./connector-probe-history-panel"
-import { ConnectorSchemaChangesPanel } from "./connector-schema-changes-panel"
+import { ConnectorSchemaChangesPanel, replacedTableNames } from "./connector-schema-changes-panel"
 import { ConnectorSetupChecks } from "./connector-setup-checks"
 import { RUN_COUNT_LATE_NOTE, useRunCountWait } from "./use-run-count-wait"
 import { DIRECTION_LABEL } from "./connectors-columns"
@@ -510,6 +510,7 @@ export function ConnectorDetailPage({ connectorId: id }: { connectorId: string }
               policy={c.schemaChangePolicy}
               pausedReason={c.pausedReason}
               runEndedKey={runEndedKey}
+              replacedTables={ingestSpec.status === "success" ? replacedTableNames(ingestSpec.data.sourceObjects) : undefined}
               onChanged={state.reload}
               onWaiting={onWaiting}
             />

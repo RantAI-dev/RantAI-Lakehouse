@@ -10,9 +10,11 @@ import {
   ConnectorSchemaChangesPanel,
   PAUSED_APPROVE_NOTE,
   PAUSED_NOTHING_TO_APPROVE_NOTE,
+  REPLACE_DROP_NOTE,
   SCHEMA_CHANGE_PAUSE_REASON,
   changeLabel,
   inactiveReasonLabel,
+  replacedTableNames,
   waitingTables,
 } from "./connector-schema-changes-panel"
 
@@ -366,5 +368,48 @@ describe("helpers", () => {
       inactiveColumns: [],
     }
     expect([...waitingTables(list)]).toEqual(["public.orders"])
+  })
+})
+
+// `SRC-77` (QA `LH-SRC-8-02`): said before Approve, only for a table each run rewrites whole.
+describe("the notice on a removed column of a replaced table", () => {
+  const removed: SchemaChangeList = { pending: [change({})], recent: [], inactiveColumns: [] }
+
+  it("names the tables of `replace`, `replace_dedup` and an object with no load mode", () => {
+    const names = replacedTableNames([
+      { name: "a", target: "a", loadMode: "replace" },
+      { name: "b", target: "b", loadMode: "replace_dedup" },
+      { name: "c", target: "c" },
+      { name: "d", target: "d", loadMode: "incremental" },
+      { name: "e", target: "e", loadMode: "append" },
+      { name: "f", target: "f", loadMode: "history" },
+      { name: "g", target: "g", loadMode: "incremental_dedup" },
+    ])
+    expect([...names].sort()).toEqual(["a", "b", "c"])
+  })
+
+  it("shows the sentence under a removed column of a table in the replaced set", async () => {
+    stubFetch([removed])
+    renderPanel({ replacedTables: new Set(["public.orders"]) })
+    expect(await screen.findByText(REPLACE_DROP_NOTE)).toBeTruthy()
+  })
+
+  it("does not show it for a table outside the set (incremental or append)", async () => {
+    stubFetch([removed])
+    renderPanel({ replacedTables: new Set(["public.other"]) })
+    expect(await screen.findByText("Column removed")).toBeTruthy()
+    expect(screen.queryByText(REPLACE_DROP_NOTE)).toBeNull()
+  })
+
+  it("does not show it on a column added change", async () => {
+    const added: SchemaChangeList = {
+      pending: [change({ kind: "column_added", columnName: "qty", beforeValue: null, afterValue: "integer", breaking: false })],
+      recent: [],
+      inactiveColumns: [],
+    }
+    stubFetch([added])
+    renderPanel({ replacedTables: new Set(["public.orders"]) })
+    expect(await screen.findByText("Column added")).toBeTruthy()
+    expect(screen.queryByText(REPLACE_DROP_NOTE)).toBeNull()
   })
 })

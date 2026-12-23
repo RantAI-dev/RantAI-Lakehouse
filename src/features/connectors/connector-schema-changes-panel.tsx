@@ -13,8 +13,10 @@ import type {
   SchemaChange,
   SchemaChangeList,
   SchemaChangePolicy,
+  SourceObject,
 } from "@/services/contracts/connectors"
 import { driverForType } from "./connector-form-parts"
+import { DEFAULT_LOAD_MODE } from "./connector-ingest-panel"
 
 /** The four policies, in the order decision 1 of `SRC-8` lists them. */
 export const POLICY_CHOICES: { value: SchemaChangePolicy; label: string; line: string }[] = [
@@ -113,6 +115,14 @@ function changeDetail(c: SchemaChange): React.ReactNode {
   }
 }
 
+/**
+ * `SRC-77` (QA `LH-SRC-8-02`): a table loaded in "Replace" mode is rewritten from the source on every run, so a
+ * column removed at the source stays after approval but holds no values; the earlier values are only in the
+ * table's earlier versions. Said before the user approves, one fixed sentence (decision 2).
+ */
+export const REPLACE_DROP_NOTE =
+  "This table is replaced on every run, so after approval the column stays, marked inactive, but holds no values. Earlier values stay readable in the table's earlier versions (time travel)."
+
 /** A table that "apply all" could not add is a notice, not a table that waits. */
 const isNotice = (c: SchemaChange) => c.kind === "table_added"
 
@@ -128,6 +138,23 @@ function groupByTable(changes: SchemaChange[]): Group[] {
   return [...groups.values()]
 }
 
+const NO_TABLES: ReadonlySet<string> = new Set()
+
+/**
+ * `SRC-77`: the names of the source objects that each run rewrites whole (`replace`, `replace_dedup`). An object
+ * with no `loadMode` runs as the default (`DEFAULT_LOAD_MODE`, decision 2).
+ */
+export function replacedTableNames(objects: readonly SourceObject[]): Set<string> {
+  return new Set(
+    objects
+      .filter((o) => {
+        const mode = o.loadMode ?? DEFAULT_LOAD_MODE
+        return mode === "replace" || mode === "replace_dedup"
+      })
+      .map((o) => o.name),
+  )
+}
+
 /** The tables of `list` that wait for a decision (notices do not count). */
 export function waitingTables(list: SchemaChangeList | null): Set<string> {
   return new Set((list?.pending ?? []).filter((c) => !isNotice(c)).map((c) => c.objectName))
@@ -136,10 +163,12 @@ export function waitingTables(list: SchemaChangeList | null): Set<string> {
 function PendingGroup({
   connectorId,
   group,
+  replacedTables,
   onDone,
 }: {
   connectorId: string
   group: Group
+  replacedTables: ReadonlySet<string>
   onDone: () => void
 }) {
   const notice = group.changes.every(isNotice)
@@ -188,6 +217,9 @@ function PendingGroup({
         ))}
       </ul>
       {blocked ? <p className="text-xs text-muted-foreground">{CANNOT_BE_LOADED_NOTE}</p> : null}
+      {!notice && replacedTables.has(group.objectName) && group.changes.some((c) => c.kind === "column_removed") ? (
+        <p className="text-xs text-muted-foreground">{REPLACE_DROP_NOTE}</p>
+      ) : null}
       {approve.status === "error" ? (
         <p role="alert" className="text-xs text-destructive">
           {approve.error.message}
@@ -303,6 +335,7 @@ export function ConnectorSchemaChangesPanel({
   policy,
   pausedReason = null,
   runEndedKey = 0,
+  replacedTables = NO_TABLES,
   onChanged,
   onWaiting,
 }: {
@@ -313,6 +346,8 @@ export function ConnectorSchemaChangesPanel({
   pausedReason?: string | null
   /** Moves on each run that ends (the page's signal that reloads the connector), so the list is read again. */
   runEndedKey?: number
+  /** `SRC-77`: the source objects loaded in `replace` or `replace_dedup` mode (see `replacedTables`); none by default. */
+  replacedTables?: ReadonlySet<string>
   onChanged: () => void
   onWaiting?: (tables: Set<string>, groups: number) => void
 }) {
@@ -364,7 +399,13 @@ export function ConnectorSchemaChangesPanel({
               ) : (
                 <ul className="divide-y divide-border rounded-md border border-border">
                   {groupByTable(list.data.pending).map((group) => (
-                    <PendingGroup key={group.objectName} connectorId={connectorId} group={group} onDone={done} />
+                    <PendingGroup
+                      key={group.objectName}
+                      connectorId={connectorId}
+                      group={group}
+                      replacedTables={replacedTables}
+                      onDone={done}
+                    />
                   ))}
                 </ul>
               )}
