@@ -167,7 +167,8 @@ const STOPPED_UNFINISHED_PHRASE: &str =
 /// `rate_limited`, are retried, the rest are not (`other` is an unclassified
 /// failure and is not retried: an unknown failure is not guessed to be
 /// transient). `permission_missing` and `rate_limited` came with `SRC-3`
-/// (`0097`, slice 1 review BLOCKER 1); `not_signed_in` with `SRC-50` (`0165`).
+/// (`0097`, slice 1 review BLOCKER 1); `not_signed_in` with `SRC-50` (`0165`);
+/// `tls_failed` with `SRC-82` (`0178`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
@@ -202,6 +203,11 @@ pub enum ErrorClass {
     /// provider refused nothing (`SRC-50`). Not retried: the answer stays the
     /// same until a person signs in.
     NotSignedIn,
+    /// The source was reached but its certificate could not be verified
+    /// (`SRC-82`): another DN or host name, or an untrusted issuer. Not
+    /// retried: the certificate is the same on the next attempt. Any other
+    /// TLS error keeps its own class, because it can be transient.
+    TlsFailed,
 }
 
 impl ErrorClass {
@@ -222,6 +228,7 @@ impl ErrorClass {
             Self::PermissionMissing => "permission_missing",
             Self::RateLimited => "rate_limited",
             Self::NotSignedIn => "not_signed_in",
+            Self::TlsFailed => "tls_failed",
         }
     }
 
@@ -257,6 +264,7 @@ impl ErrorClass {
             "permission_missing" => Some(Self::PermissionMissing),
             "rate_limited" => Some(Self::RateLimited),
             "not_signed_in" => Some(Self::NotSignedIn),
+            "tls_failed" => Some(Self::TlsFailed),
             _ => None,
         }
     }
@@ -280,6 +288,7 @@ impl ErrorClass {
             Self::PermissionMissing => "the account lacks a permission at the source",
             Self::RateLimited => "the source limited the rate of requests",
             Self::NotSignedIn => "the connector is not signed in",
+            Self::TlsFailed => "the source's certificate could not be verified",
         }
     }
 }
