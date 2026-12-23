@@ -120,6 +120,26 @@ ODBC driver does. Renaming discovery's "TLS error" wording.
 error", a run says the certificate could not be verified, after one attempt.
 `LH-SRC-7-11`: with the token unset, `/alerts` shows the notice on both tabs.
 
+### Result (staging, build `401fcf21`, 2026-12-23)
+
+- `SRC-82`, Oracle through a TLS proxy with an untrusted certificate: Test
+  answers `tls_failed`, "The TLS handshake with the source failed."; the run
+  says "the source's certificate could not be verified", one attempt, 9 s.
+  Before the fix the same connector took four attempts and 21 minutes.
+- `SRC-82`, SQL Server: a stand-in that speaks TDS up to the TLS handshake,
+  with a self-signed certificate. Staging's real ODBC driver refused it and
+  the run ended after one attempt with the same sentence, on three runs. A
+  source that is really off still says "could not be reached" and retries.
+- `SRC-83`: the notice shows on both tabs when `runEventsConfigured` is false
+  and on neither when true. The false answer was set in the browser; the
+  token on the staging API was not unset.
+- `SRC-84`: Zendesk, Confluence, SharePoint and Dynamics 365 without saved
+  settings answer the new sentence.
+- Not retested on staging: PostgreSQL with a refused certificate, and an
+  Oracle certificate that is trusted but has another DN (unit test only).
+- Seen once, not explained: one run request on the SQL Server stand-in
+  answered without a run id although the run was created. It did not repeat.
+
 ## Review
 
 Round 1, 2026-12-23, planner, on `03fadaa50`. No BLOCKER.
@@ -144,3 +164,46 @@ Round 1, 2026-12-23, planner, on `03fadaa50`. No BLOCKER.
 Round 2, 2026-12-23, on `62ea1cc48`. Both closed: `dc684bfd7` (SHOULD-FIX 1;
 six cases, `from error` and `from None`) and `62ea1cc48` (SHOULD-FIX 2). No
 open finding. Rust is compiled for the first time by the PR's CI.
+
+## Handoff
+
+Developer, 2026-12-23. Tasks 1 to 4. Task 5 (`SRC-84`) and the review fixes
+(`dc684bfd7`, `62ea1cc48`) were committed to this worktree by others while the
+checks below ran; this entry does not report on them.
+
+Commits:
+
+- `ca4c02113` task 1: `ErrorClass::TlsFailed`, migration `0178`, a store test.
+- `cfe593328` task 2: `ingest_errors.py`, `discover.py`, tests.
+- `a793e13d7` task 3: the label, the notice above the alert tabs, tests.
+- `03fadaa50` task 4: the three feature pages.
+
+Checks:
+
+- `cd dagster && ~/.cache/rantai-dagster-venv/bin/python -B -m pytest dispar_orchestrate -v -p no:cacheprovider`
+  (dlt and Dagster telemetry off): **3108 passed, 1 skipped** in 25 min, on the
+  code of `03fadaa50`.
+- After `dc684bfd7`, on `a971a7184`: `pytest` on `test_ingest_errors.py`,
+  `test_adapters_oracle.py`, `test_discover.py`: **202 passed**.
+- `bun run typecheck`: clean. `bun run lint`: 0 errors, 14 warnings.
+  `bun run test`: **6001 pass, 1 skip, 0 fail** (522 files). `node_modules` was a
+  temporary symlink to a sibling worktree with the same `bun.lock`; removed.
+- `ops/lint/check_intra_package_imports.py`, `check_bare_iceberg_count.py`: OK.
+- `cargo fmt --check` on `a971a7184`: clean.
+
+Not verified:
+
+- **Rust is not compiled or tested** (machine rule): the new store test and
+  migration `0178` are first checked by CI.
+- No compose change, so no `docker compose` check.
+- A real SQL Server or PostgreSQL certificate refusal: the `pyodbc` and
+  `psycopg2` cases are built error objects (`libodbc` is not on this machine).
+  The Oracle cases are the real driver against a loopback TLS server, for both
+  another DN (`DPY-6005` over `DPY-6002`) and an untrusted issuer (`DPY-6005`
+  over `ssl.SSLCertVerificationError`).
+- An earlier full `pytest` run, stopped by me because it looked hung (it was
+  slow), printed one `F` that I did not identify. The complete run had none.
+
+Against the plan: no mismatch in tasks 1 to 4. No existing store test lists
+every class, so task 1 adds its own test. Migration `0178` was free on
+`origin/main` and in the open PRs.

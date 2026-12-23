@@ -683,9 +683,9 @@ estimate (S, M, L), which the base has no field for.
 | `BLD-29` | Task | `BLD-26` Opus review follow-ups (non-blocking): guard lag-check against a concurrent in-flight re-upload chain run on the same downstream `targetLag` job; drop the unused `PreparedWrite.before` count query | Build | P3 | Done | [#884](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/884) | PR #815 Opus review, 2026-12-08 |
 | `AI-39` | Task | `AI-38` Opus review follow-ups (non-blocking): omit `sqlTable` when `ICEBERG_QUERY_DB` is unset (`None`), and align registered-vs-Lakekeeper foreign-tenant refusal wording | AI Copilot | P3 | Todo |  | PR #817 Opus review, 2026-12-08 |
 | `SRC-77` | Task | After a column is dropped at the source and the change is approved, a table in "Replace all rows" mode keeps the column with NULL in every row, while the checklist expects the old values. Either keep the old values or say in the schema-change notice that a Replace table does not keep them (they stay readable through time travel). Shipped in #911 (2026-12-23): the pending change for a dropped column of a Replace table says the column stays, holds no values, and earlier values stay readable through time travel; staging retest of `LH-SRC-8-02` still to run | Data | P3 | Done | #911 | QA `LH-SRC-8-02` (2026-11-19, Major per tester) |
-| `SRC-82` | Task | A source whose certificate is refused (Oracle with another DN, SQL Server dialled by IP) is reported as "The source could not be reached" and retried for 21 minutes. Name it as a certificate problem, in the connection test and in the run log, and do not retry it | Data | P3 | In Progress |  | QA `LH-SRC-4-18`, `TC-1690` (2026-12-23, Minor) |
-| `SRC-83` | Task | With `PIPELINE_RUN_TOKEN` unset, "Run alerts are not being reported" shows only on the Rules & Digests tab; the Alerts page opens on Active Incidents, which says nothing. Show it above both tabs | Data | P3 | In Progress |  | QA `LH-SRC-7-11` (2026-12-23, Minor) |
-| `SRC-84` | Task | A connector with no saved connection settings answers a connection test with "This build cannot test a … connector", although the type is testable once the settings are saved. Say that no settings are saved | Data | P3 | In Progress |  | QA `TC-1690` (2026-12-23, Minor) |
+| `SRC-82` | Task | A source whose certificate is refused (Oracle with another DN, SQL Server dialled by IP) is reported as "The source could not be reached" and retried for 21 minutes. Name it as a certificate problem, in the connection test and in the run log, and do not retry it | Data | P3 | Done | #914 | QA `LH-SRC-4-18`, `TC-1690` (2026-12-23, Minor) |
+| `SRC-83` | Task | With `PIPELINE_RUN_TOKEN` unset, "Run alerts are not being reported" shows only on the Rules & Digests tab; the Alerts page opens on Active Incidents, which says nothing. Show it above both tabs | Data | P3 | Done | #914 | QA `LH-SRC-7-11` (2026-12-23, Minor) |
+| `SRC-84` | Task | A connector with no saved connection settings answers a connection test with "This build cannot test a … connector", although the type is testable once the settings are saved. Say that no settings are saved | Data | P3 | Done | #914 | QA `TC-1690` (2026-12-23, Minor) |
 | `SRC-78` | Task | SFTP and object-storage connectors read every file again on each run ("Replace all rows, one per key" only), so a new file means a full reload. Offer a mode that loads only files that are new or changed since the last run | Data | P3 | Done | #913 | QA `LH-SRC-6-47` (2026-11-13) |
 | `SRC-79` | Task | Edit connector's last step, Review / Confirm changes, is empty although a field was changed (Records path); an empty header name disables Next with no reason given | Data | P3 | Done | [#884](https://github.com/RantAI-dev/RantAI-Lakehouse/pull/884) | QA `LH-SEC-15-02` (retest 2026-12-14, Minor) |
 | `DATA-81` | Task | Catalog list: no Tags column (table or Columns menu), so tags are not visible while filtering by tag; the row menu has no Edit; a Layer chip with no value empties the list ("No asset matches these filters"); the list orders the same search differently from Ctrl+K | Data | P3 | Todo |  | QA `LH-DATA-11-08` (retest 2026-12-17), `LH-DATA-11-06` (Minor) |
@@ -786,9 +786,9 @@ set by the product owner and are left empty until they are.
 | `SRC-76` | 2026-12-18 | 2026-12-18 (#873) | |
 | `SRC-80` | 2026-12-18 | 2026-12-18 (#877) | |
 | `SRC-81` | 2026-12-21 |  | |
-| `SRC-82` | 2026-12-23 |  | |
-| `SRC-83` | 2026-12-23 |  | |
-| `SRC-84` | 2026-12-23 |  | |
+| `SRC-82` | 2026-12-23 | 2026-12-23 (#914) | |
+| `SRC-83` | 2026-12-23 | 2026-12-23 (#914) | |
+| `SRC-84` | 2026-12-23 | 2026-12-23 (#914) | |
 | `SRC-58` | 2026-12-14 | 2026-12-14 (#849) | |
 | `DATA-75` | 2026-12-14 | 2026-12-14 (#849) | |
 | `DATA-76` | 2026-12-17 | 2026-12-17 (#863) | |
