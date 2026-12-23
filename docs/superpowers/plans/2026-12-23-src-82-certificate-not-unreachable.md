@@ -119,3 +119,24 @@ ODBC driver does. Renaming discovery's "TLS error" wording.
 `LH-SRC-4-18`: an Oracle source with a refused certificate: Test says "TLS
 error", a run says the certificate could not be verified, after one attempt.
 `LH-SRC-7-11`: with the token unset, `/alerts` shows the notice on both tabs.
+
+## Review
+
+Round 1, 2026-12-23, planner, on `03fadaa50`. No BLOCKER.
+
+- **SHOULD-FIX 1** (`ingest_errors.classify`). The certificate search walks
+  the whole chain before the product's own types are read, so a certificate
+  failure at one of the product's own services (`ApiUnreachable`,
+  `StoreUnreachable`, `schema_observer.ObservationUnreachable`, also when
+  raised `from None`, because `_chain` follows `__context__`) is `tls_failed`,
+  "the source's certificate", and is no longer retried. Checked by running it:
+  both `ApiUnreachable` and `StoreUnreachable` over an
+  `ssl.SSLCertVerificationError` give `tls_failed`. They must stay
+  `api_unreachable`, retried: a chain holding one of these three types is not
+  about the source's certificate. Test each of the three.
+- **SHOULD-FIX 2** (`routes/connectors.rs`, the secret rotation's 422). With
+  SRC-84 the sentence reads "type cannot be probed by this build, ...: This
+  connector has no saved connection settings to test", which contradicts
+  itself. Say "connector {id} cannot be tested, so a secret rotation cannot be
+  verified and was NOT applied: {message}", correct the comment above it, and
+  the assertion in `tests/connector_secret_rotate.rs`.
