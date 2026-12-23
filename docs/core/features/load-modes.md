@@ -82,6 +82,50 @@ Signed by the product owner on 2026-10-12 with "run it as the spec says": decisi
 - Deduplication needs a key; incremental modes need a SQL source or, for a business-app connector (`SRC-3`), an object with a change cursor. Objects without one (a Workday report, a NetSuite record type with no change time, Confluence spaces) are read in full each run, and the connector page says which and why.
 - A business-app vendor that reports deletes marks them in a column (`is_deleted`, or `status = deleted` for Zendesk) instead of removing the row, which the "deleted rows stay" limit above already says; a Workday report replaces the table each run, so a deleted row is gone there.
 
+## Folders of files (`SRC-78`)
+
+Object storage (S3-compatible) and SFTP. Plan and signed decisions D1 to D8
+(2026-12-23): `docs/superpowers/plans/2026-12-22-src-78-new-files-only.md`.
+
+A table whose name ends in `/` (typed under "Add by name") is every `.csv`
+file directly in that prefix or directory, not in the folders inside it, loaded
+into one table. Each row carries `_source_file` and `_source_file_fingerprint`;
+a file with its own column of either name is refused. The mode **Load new and
+changed files** adds, on each run, the rows of each file that is new or changed
+since it was last loaded into that table (S3: `ETag` and size; SFTP:
+modification time and size). Replace, replace and deduplicate, and history read
+every file; "Add all rows again" is not offered for a folder.
+
+Limits to tell a customer:
+
+- A changed file is added again and its earlier rows stay. Find them by
+  `_source_file` and the fingerprint.
+- Rows of a file removed from the folder stay in the table.
+- A run that stops between loading a file and recording it loads that file
+  again (at-least-once).
+- A run of "Load new and changed files" loads at most 1,000 files, oldest
+  first; the rest wait for the next run. The other modes read the whole folder
+  at once and fail, without changing the table, when it holds more than 1,000
+  files or none. A folder that lists more than 100,000 entries fails. Each file
+  may be at most 256 MiB.
+- Changing a table from another mode to "Load new and changed files" adds
+  every file below the rows already there. Use Refresh, removing rows, after
+  saving.
+- Each file is typed on its own against the table's columns: a later file whose
+  column does not fit the type an earlier one gave the table fails the run, and
+  that file and the ones after it stay unloaded until it is corrected.
+- The file names, "no new or changed files" and the number of files waiting are
+  written to the orchestrator's run log. The connector page's run log shows the
+  attempt and its row count only.
+- A Bronze table removed outside the connector keeps its record of loaded
+  files. Clear the table on the connector page to load them again.
+
+| # | Do this | Expect | Result |
+| --- | --- | --- | --- |
+| F1 | QA `LH-SRC-6-47` (SFTP): add a folder table in "Load new and changed files"; run; add one file of 5 rows and rewrite one; run again | First run loads all files. Second run loads 5 rows plus the rewritten file's rows; the orchestrator's run log names the 2 files | Not run |
+| F2 | QA `LH-SRC-6-52` (object storage): the same on a prefix | As F1 | Not run |
+| F3 | Run again with nothing changed | Succeeds with 0 rows; the orchestrator's run log says "no new or changed files" | Not run |
+
 ## Acceptance checklist
 
 Run on a real deployment. Mark each Pass, Fail, or Not run with the reason.

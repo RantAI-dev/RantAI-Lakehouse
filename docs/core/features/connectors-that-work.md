@@ -89,6 +89,10 @@ All seven defaults signed by the product owner on 2026-10-08 ("run everything as
   4.18, `SEC-52`) no longer supports 4.0 and 4.2.
 - An object-storage connector is tested only when it has an endpoint.
 - Google Sheets is not available.
+- Object storage and SFTP read CSV only. A name ending in `/` is every `.csv`
+  file directly in that folder, and can load only new and changed files
+  (`SRC-78`, QA `LH-SRC-6-47` and `LH-SRC-6-52`): see "Folders of files" in
+  `load-modes.md` for the limits and the checklist.
 - Business-app connectors (`SRC-3`): the eight supported types are tested
   from the console against the vendor; Workday Reports and NetSuite appear as
   not available, with the reason that they wait for a test on a real account.
