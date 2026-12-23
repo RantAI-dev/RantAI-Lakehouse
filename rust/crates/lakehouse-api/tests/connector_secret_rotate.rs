@@ -125,10 +125,11 @@ async fn a_probe_that_cannot_resolve_the_derived_ref_refuses_the_rotation_and_le
     );
 }
 
-/// A connector whose `type` this build has no dial implementation for at
-/// all (`Outcome::unsupported`, `connector_probe::probe_by_kind`) must
-/// refuse the rotation with 422 — a rotation for a type that can never be
-/// verified is never applied — and leave the stored ref untouched.
+/// A connector the probe answers `supported: false` for (here a `Kafka` row
+/// with no adapter, so no saved connection settings,
+/// `connector_probe::probe_by_kind`) must refuse the rotation with 422 — a
+/// rotation that cannot be verified is never applied — and leave the stored
+/// ref untouched.
 #[tokio::test]
 async fn an_unsupported_connector_type_refuses_the_rotation_and_leaves_the_ref_unchanged() {
     let app = spin_up().await;
