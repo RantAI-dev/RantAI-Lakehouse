@@ -37,7 +37,7 @@ dependencies = [
     # Parquet with `pyarrow.parquet`, so it imports pyarrow directly. Already
     # installed transitively by `pyiceberg` (25.0.1 in this project's venv on
     # 2026-10-19); named here so a pyiceberg bump cannot silently drop or move it.
-    "pyarrow==25.0.1",
+    "pyarrow==26.0.1",
     # `upload_formats.py` (`DATA-17` slice 4, plan AD8): the Avro container files an
     # upload may be (decision 12). `fastavro` is the Avro library with
     # wheels for this image's interpreter (1.13.1, installed and tested on 2026-10-21);
